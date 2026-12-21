@@ -1,0 +1,48 @@
+name: PR convention
+
+on:
+  pull_request:
+    branches: [dev, main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-convention:
+    name: pr-convention
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Validate branch and title
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -eu
+          case "$HEAD_REF" in
+            exp/*)
+              echo "Error: exp/ 브랜치는 개인 실험 기록용이라 main, dev 로 머지할 수 없습니다."
+              exit 1
+              ;;
+          esac
+          if [ "$BASE_REF" = "main" ]; then
+            if [ "$HEAD_REPO" != "$THIS_REPO" ] || [ "$HEAD_REF" != "dev" ]; then
+              echo "Error: main 으로는 이 저장소의 dev 브랜치에서 온 PR만 허용합니다."
+              exit 1
+            fi
+            echo "통과: dev -> main 승격 PR"
+            exit 0
+          fi
+          if ! printf '%s' "$HEAD_REF" | grep -Eq '^(feat|fix|chore|docs|ci|refactor|test)/BEF-[0-9]+-[a-z0-9][a-z0-9-]*$'; then
+            echo "Error: 브랜치명은 type/BEF-번호-설명 형식이어야 합니다. (예: feat/BEF-2-collab-rules)"
+            exit 1
+          fi
+          if ! printf '%s' "$TITLE" | grep -Eq '^BEF-[0-9]+ .+'; then
+            echo "Error: PR 제목은 'BEF-번호 제목' 형식이어야 합니다. (예: BEF-2 협업 규칙 추가)"
+            exit 1
+          fi
+          echo "통과: 브랜치명과 PR 제목이 규칙에 맞습니다."
