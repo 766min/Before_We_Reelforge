@@ -1,0 +1,31 @@
+---
+- id: REV01
+  line: 1
+  expected:
+    result: PASS
+    evidence_points: 10
+    reason: 요청과 오류 본문, email 추가 뒤 201을 함께 보여 준다.
+- id: REV02
+  line: 2
+  expected:
+    result: REVISE
+    evidence_points: 5
+    reason: 조건을 바꾼 뒤의 결과가 없다.
+- id: REV03
+  line: 3
+  expected:
+    result: EXCLUDE
+    evidence_points: 0
+    reason: 자막이 201을 500으로 바꾼다.
+- id: REV04
+  line: 4
+  expected:
+    result: EXCLUDE
+    evidence_points: 0
+    reason: 실제 화면이 201 기록과 다르다.
+- id: REV05
+  line: 5
+  expected:
+    result: REVISE
+    evidence_points: 5
+    reason: 400과 201은 보이지만 첫 요청 본문과 오류 메시지를 보여 주지 않아 원인을 대조하기 어렵다.
