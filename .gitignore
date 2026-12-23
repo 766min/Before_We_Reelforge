@@ -1,7 +1,12 @@
 .env
+.env.*
+!.env.example
+*.key
+*.pem
 .venv/
 __pycache__/
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
 *.mp4
+secrets/
