@@ -2,6 +2,7 @@
 
 import json
 import re
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -80,7 +81,9 @@ def test_missing_input(change: dict[str, Any], missing: list[str]) -> None:
     [
         ({"mode": "podcast"}, "mode"),
         ({"speaker": "doldori"}, "speaker"),
-        ({"sources": [{"ref": " ", "text": "사실"}]}, "ref"),
+        ({"sources": [{"ref": "번호없음", "text": "사실"}]}, "ref"),
+        ({"sources": [{"ref": "til@0#1", "text": "사실"}]}, "ref"),
+        ({"sources": [{"ref": "til@1#3", "text": t} for t in ("가", "나")]}, "겹친다"),
     ],
 )
 def test_bad_input(change: dict[str, Any], field: str) -> None:
@@ -98,7 +101,10 @@ def test_example_revision() -> None:
 @pytest.mark.parametrize(
     ("change", "field"),
     [
-        ({"previous_version": 0}, "previous_version"),
+        ({"previous_version": 0}, "greater_than_equal"),
+        ({"previous_version": 2}, "버전이"),
+        ({"previous_storyboard": {}}, "화자가"),
+        ({"previous_storyboard": {"speaker_id": "suseong", "version": 1}}, "화자가"),
         ({"feedback": []}, "feedback"),
     ],
 )
@@ -164,7 +170,7 @@ def test_not_json_object(text: str) -> None:
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
-        ({"status": "DONE"}, "status"),
+        ({"status": "DONE"}, "union_tag_invalid"),
         ({"hook_type": "joke"}, "hook_type"),
         ({"title": " "}, "title"),
         ({"scenes": []}, "scenes"),
@@ -179,10 +185,10 @@ def test_bad_storyboard(change: dict[str, Any], reason: str) -> None:
     [
         ({"narration": " "}, "narration"),
         ({"speaker_id": "doldori"}, "speaker_id"),
-        ({"visual_type": "text"}, "visual_type"),
+        ({"visual_type": "text"}, r"scenes\.0 union_tag_invalid"),
         ({"visual_type": "code"}, "language"),
         ({"visual_type": "title_card"}, "extra_forbidden"),
-        ({"evidence_refs": [REF, "없는번호"]}, "없는번호"),
+        ({"evidence_refs": [REF, "없는번호"]}, r"근거 번호를 쓴 순서: \[1\]"),
     ],
 )
 def test_bad_scene(change: dict[str, Any], reason: str) -> None:
@@ -194,7 +200,7 @@ def test_bad_scene(change: dict[str, Any], reason: str) -> None:
 @pytest.mark.parametrize(
     ("scene", "change", "reason"),
     [
-        (FLOW, {"kind": "chart"}, "kind"),
+        (FLOW, {"kind": "chart"}, r"visual union_tag_invalid"),
         (FLOW, {"steps": [], "highlight_steps": [1]}, r"flow\.steps"),
         (FLOW, {"steps": ["a", " "]}, r"flow\.steps"),
         (FLOW, {"steps": ["a", "b"], "highlight_steps": [0]}, "highlight_steps는 1~2"),
@@ -210,6 +216,21 @@ def test_bad_visual(scene: int, change: dict[str, Any], reason: str) -> None:
     raw = json.loads(_OUTPUT)
     raw["scenes"][scene]["visual"] |= change
     _assert_rejected(raw, reason)
+
+
+@pytest.mark.parametrize(
+    "change", [{"status": "비밀값"}, {"hook_type": "비밀값"}, {"scenes": ["비밀값"]}]
+)
+def test_output_error_hides_value(change: dict[str, Any]) -> None:
+    with pytest.raises(RetryableError) as caught:
+        parse_output(json.dumps(json.loads(_OUTPUT) | change), SOURCES)
+    assert "비밀값" not in "".join(traceback.format_exception(caught.value))
+
+
+def test_input_error_hides_value() -> None:
+    with pytest.raises(ValidationError) as caught:
+        PilotInput.model_validate(json.loads(_INPUT) | {"mode": "비밀값"})
+    assert "비밀값" not in str(caught.value)
 
 
 # ---- 자료끼리 결론이 다를 때 ----
@@ -230,7 +251,7 @@ def test_source_conflict() -> None:
     [
         ([], "conflicts"),
         ([{"detail": " ", "evidence_refs": [REF]}], "detail"),
-        ([{"detail": "결론이 다르다", "evidence_refs": ["없는번호"]}], "없는번호"),
+        ([{"detail": "결론이 다르다", "evidence_refs": ["없는번호"]}], r"순서: \[1\]"),
     ],
 )
 def test_bad_source_conflict(conflicts: list[Any], reason: str) -> None:

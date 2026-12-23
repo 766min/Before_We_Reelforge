@@ -12,10 +12,12 @@ _HERE = Path(__file__).parent
 PROMPT = (_HERE / "pilot_prompt.md").read_text(encoding="utf-8")
 
 Text = Annotated[str, Field(pattern=r"\S")]  # 빈칸만 있으면 안 된다
+Ref = Annotated[str, Field(pattern=r"^[^@#\s]+@[1-9][0-9]*#[1-9][0-9]*$")]  # TIL이름@버전#번호
 
 
 class _Model(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # 오류 문구에 입력값(개인정보, 비공개 자료)을 넣지 않는다
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
 
 # ---- 입력 (코드 → AI) ----
@@ -27,7 +29,7 @@ class Persona(_Model):
 
 
 class Source(_Model):
-    ref: Text
+    ref: Ref
     text: Text
 
 
@@ -61,6 +63,23 @@ class PilotInput(_Model):
     sources: list[Source]
     channel: Channel = CHANNEL
     revision: Revision | None = None
+
+    @model_validator(mode="after")
+    def _refs_are_unique(self) -> Self:
+        if len({source.ref for source in self.sources}) != len(self.sources):
+            raise ValueError("sources의 근거 번호가 겹친다")
+        return self
+
+    @model_validator(mode="after")
+    def _previous_is_mine(self) -> Self:
+        if self.revision is None:
+            return self
+        previous = self.revision.previous_storyboard
+        if previous.get("speaker_id") != self.persona.speaker_id:
+            raise ValueError("previous_storyboard의 화자가 persona와 다르다")
+        if previous.get("version") != self.revision.previous_version:
+            raise ValueError("previous_storyboard의 버전이 previous_version과 다르다")
+        return self
 
     def missing(self) -> list[str]:
         """빠진 자료 이름. 하나라도 있으면 AI를 부르지 않는다 (NEEDS_INPUT)."""
@@ -169,13 +188,25 @@ def parse_output(raw: str, sources: list[Source]) -> Storyboard | SourceConflict
     try:
         output = _OUTPUT.validate_json(raw)
     except ValidationError as error:
-        raise RetryableError(f"콘티 형식 오류: {error}") from error
+        # 원래 오류에는 AI가 쓴 값이 들어 있어, 위치와 종류만 남기고 끊는다
+        raise RetryableError(f"콘티 형식 오류: {_summary(error)}") from None
 
     items = output.scenes if isinstance(output, Storyboard) else output.conflicts
-    unknown = {ref for item in items for ref in item.evidence_refs} - {s.ref for s in sources}
+    refs = {source.ref for source in sources}
+    unknown = [
+        n for n, item in enumerate(items, start=1) if not refs.issuperset(item.evidence_refs)
+    ]
     if unknown:
-        raise RetryableError(f"sources에 없는 근거 번호: {sorted(unknown)}")
+        raise RetryableError(f"sources에 없는 근거 번호를 쓴 순서: {unknown}")
     return output
+
+
+def _summary(error: ValidationError) -> str:
+    # value_error는 우리가 쓴 문구라 값이 섞이지 않는다
+    return "; ".join(
+        f"{'.'.join(map(str, e['loc']))} {e['msg'] if e['type'] == 'value_error' else e['type']}"
+        for e in error.errors(include_url=False, include_input=False)
+    )
 
 
 def warnings(storyboard: Storyboard) -> list[str]:
