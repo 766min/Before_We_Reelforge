@@ -15,6 +15,9 @@ def connect() -> psycopg.Connection[tuple[Any, ...]]:
     try:
         return psycopg.connect(url, connect_timeout=timeout)
     except psycopg.OperationalError as error:
+        # 접속 단계에서는 오류 번호가 없어 문구로 구분한다
+        if "password authentication failed" in str(error):
+            raise FatalError("DB 계정이나 비밀번호가 틀렸습니다.") from error
         raise RetryableError("DB 연결 실패") from error
     except psycopg.ProgrammingError:
         # 원래 문구에 주소의 비밀번호가 섞일 수 있어 끊는다

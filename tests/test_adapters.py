@@ -8,6 +8,7 @@ from langchain_core.exceptions import (
     ModelTimeoutError,
 )
 from langchain_openai import ChatOpenAI
+from psycopg.conninfo import make_conninfo
 
 from adapters.db import connect
 from adapters.llm import LangChainGenerator, get_llm
@@ -65,7 +66,18 @@ def test_bad_db_url_hides_password(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "비밀값" not in "".join(traceback.format_exception(caught.value))
 
 
-@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+
+
+@needs_db
 def test_db_connects() -> None:
     with connect() as conn:
         assert conn.execute("select 1").fetchone() == (1,)
+
+
+@needs_db
+def test_wrong_db_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    url = make_conninfo(os.environ["DATABASE_URL"], password="wrong")
+    monkeypatch.setenv("DATABASE_URL", url)
+    with pytest.raises(FatalError):
+        connect()
