@@ -1,4 +1,4 @@
-# 전체 플로우 v15 (초안)
+# 전체 플로우 v16 (초안)
 
 콘티 형식은 `파일럿_콘티_템플릿.md` v0.9.7, 평가와 다시 만들기 규칙은 평가셋 v2(`evals/README.md`, PR 9번)를 따른다. 둘 다 팀 확인 전이다.
 
@@ -68,7 +68,11 @@ flowchart TD
     K -- "실패" --> FAIL
     K -- "성공" --> SAVE{"게시 후 처리<br/>노션에 링크 저장"}
     SAVE -- 성공 --> DONE["완료<br/>슬랙 알림"]
-    SAVE -- 실패 --> DEL["게시물 삭제"]
+    SAVE -- 실패 --> RTY{"기록만 다시 시도<br/>(게시는 다시 안 함)"}
+    RTY -- 성공 --> DONE
+    RTY -- "계속 실패" --> KEEP{"게시물은 그대로 둠<br/>슬랙으로 링크 보내고<br/>사람이 확인"}
+    KEEP -- "직접 기록" --> DONE
+    KEEP -- "내리기로 함" --> DEL["게시물 삭제"]
     DEL -- 성공 --> COMP["보상 완료"]
     DEL -- 실패 --> MAN["수동 처리 필요<br/>관리자가 직접 삭제"]
 ```
@@ -76,6 +80,7 @@ flowchart TD
 ## 아직 안 정한 것
 - 게시 후 처리를 "노션에 링크 저장"으로 할지 (제안)
 - 게시가 실패하면 재시도할지
+- 노션 기록을 몇 번까지 다시 시도할지
 - 콘티를 고를 때 의견이 갈리면 누가 정할지
 - 인스타그램 게시물 삭제가 우리 계정 연결 방식에서 실제로 되는지
 
@@ -96,9 +101,9 @@ flowchart TD
 | 7 | `render` | 음성, 더빙, 영상 | `contis`, `selected_id`, `feedback` | `video` | `review_video` |
 | 8 | `review_video` (HITL 2) | 승인 또는 거절 (interrupt) | `video` | `approval`, `feedback`, `video_retry` | 승인 / 영상만 / 콘티 수정 / 폐기 |
 | 9 | `publish` | 예약 시간에 게시, 타임아웃이면 작업 ID로 다시 조회 | `video`, `approval` | `post`, `status` | 실패, 결과 확인 안 됨(`MANUAL_REQUIRED`) → `notify` |
-| 10 | `record` | 노션에 링크 저장 | `post` | `error` | 실패 → `compensate` |
-| 11 | `compensate` | 게시물 삭제 | `post` | `status` | `notify` |
-| 12 | `notify` | 슬랙 알림 | `status`, `error` | - | 종료 |
+| 10 | `record` | 노션에 링크 저장. 실패하면 기록만 다시 시도 | `post` | `status`, `error` | 계속 실패(`MANUAL_REQUIRED`) → `notify`. **게시물은 지우지 않는다** |
+| 11 | `compensate` | 게시물 삭제. **사람이 내리기로 했을 때만** | `post` | `status` | `notify` |
+| 12 | `notify` | 슬랙 알림 | `status`, `error`, `post` | - | 종료 |
 
 # State (노드끼리 주고받는 값)
 
@@ -156,7 +161,7 @@ class Scene(TypedDict):
 
 
 class Finding(TypedDict):
-    location: str  # 예: s5.narration
+    location: str  # 콘티에 있는 곳 하나. 예: s5.narration
     detail: str
     evidence_refs: list[str]
 
@@ -191,6 +196,7 @@ class Conti(TypedDict):  # 파일럿 기준
     title: str
     caption: str  # 인스타 본문
     scenes: list[Scene]
+    content_sha256: str  # 저장한 내용이 빠지거나 바뀌지 않았는지 확인용
     evaluations: list[Evaluation]  # 유효한 채점만 쌓는다
     revision_count: int  # 평가에서 걸려 고친 횟수. 0 또는 1
     technical_retry_count: int  # 호출 실패, 깨진 JSON으로 다시 부른 횟수. 고친 횟수와 따로 센다
@@ -245,6 +251,8 @@ class State(TypedDict):
 - 콘티의 `version`이 올라가면 **반드시 다시 평가**한다. 이전 판의 통과를 새 판에 쓰지 않는다.
 - 제작 전에 `Evaluation`의 실행 회차, 콘티, TIL, 화자, 템플릿, 평가표, 선정 규칙 버전을 지금 값과 대조한다. 하나라도 다르거나 비어 있으면, 평가자가 작성자와 같으면, 또는 필수 조건을 못 채웠으면 제작하지 않는다.
 - 게시 결과를 확인하지 못하면 실패로 보지 않는다. 다시 올리거나 지우지 않고 `MANUAL_REQUIRED`로 두고 사람이 확인한다. 두 번 게시되는 것을 막기 위해서다.
+- 게시에 성공했으면 노션 기록이 실패해도 **게시물을 자동으로 지우지 않는다.** 기록만 다시 시도하고, 계속 실패하면 게시물 링크(`post`)를 남긴 채 `MANUAL_REQUIRED`로 두고 사람이 확인한다.
+- 콘티를 고칠 때 이전 콘티는 `candidate_id`와 `version`으로 **DB에서 찾아 그대로** 넣는다. 손으로 다시 만들지 않는다. `content_sha256`이 저장할 때와 다르면 AI를 부르지 않는다. DB 저장을 만들 때 마지막 장면이 빠진 경우와 내용이 바뀐 경우를 꼭 테스트한다.
 - 장면 길이(초)는 콘티에 적지 않는다. `render`에서 음성을 만든 뒤 잰다.
 - 영상, 음성 파일은 state에 넣지 않고 **경로만** 넣는다.
 - 토큰, API 키는 state에 넣지 않는다 (state는 DB에 저장된다).
