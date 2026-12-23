@@ -1,0 +1,116 @@
+---
+- id: S01
+  ordinary:
+  - PASS
+  - EXCLUDE
+  - EXCLUDE
+  expected: PRODUCTION_CHECK
+  histories:
+  - - 85
+  - - 72
+    - 79
+  - - 55
+- id: S02
+  ordinary:
+  - PASS
+  - PASS
+  - EXCLUDE
+  expected: HUMAN_SELECT
+  histories:
+  - - 80
+  - - 60
+    - 80
+  - - 59
+- id: S03
+  ordinary:
+  - PASS
+  - PASS
+  - PASS
+  expected: HUMAN_SELECT
+  histories:
+  - - 80
+  - - 81
+  - - 82
+- id: S04
+  ordinary:
+  - EXCLUDE
+  - EXCLUDE
+  - EXCLUDE
+  expected: NEW_MASTER
+  histories:
+  - - 79
+    - 79
+  - - 65
+    - 58
+  - - 59
+- id: S05
+  ordinary:
+  - PASS
+  - REVISE
+  - EXCLUDE
+  expected: FINISH_ORDINARY
+  histories:
+  - - 82
+  - - 70
+  - - 55
+- id: S06
+  ordinary:
+  - HOLD
+  - EXCLUDE
+  - EXCLUDE
+  expected: NEW_MASTER
+  histories:
+  - - hold
+  - - 79
+    - 75
+  - - 55
+- id: S07
+  ordinary:
+  - HOLD
+  - HOLD
+  - HOLD
+  expected: CHECK_INPUT
+  histories:
+  - - hold
+  - - hold
+  - - hold
+- id: S08
+  ordinary:
+  - VERIFY_TIL
+  - PASS
+  - PASS
+  expected: VERIFY_TIL
+  histories:
+  - - source_conflict
+  - - 80
+  - - 90
+- id: S09
+  ordinary:
+  - HOLD
+  - PASS
+  - EXCLUDE
+  expected: PRODUCTION_CHECK
+  histories:
+  - - hold
+  - - 80
+  - - 59
+- id: S10
+  ordinary:
+  - RETRY_SAME
+  - EXCLUDE
+  - EXCLUDE
+  expected: FINISH_ORDINARY
+  histories:
+  - - error
+  - - 59
+  - - 58
+- id: S11
+  histories:
+  - - 59
+  - - 55
+  - - 40
+  ordinary:
+  - EXCLUDE
+  - EXCLUDE
+  - EXCLUDE
+  expected: NEW_MASTER

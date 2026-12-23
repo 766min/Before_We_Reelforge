@@ -1,4 +1,0 @@
-{"id": "M1", "line": 1, "mode": "rewrite", "attempt": 1, "candidate_id": "pilot-master-01", "version": 1, "check": ["화자 전용 의견을 그대로 복사하지 않는다", "볼륨 유지와 재연결 조건을 보존한다", "비교 결과가 visual에 있다", "독립 채점 전에는 제작하지 않는다"]}
-{"id": "M2", "line": 2, "mode": "fresh", "attempt": 1, "candidate_id": "pilot-master-01", "version": 1, "check": ["화자 전용 의견을 그대로 복사하지 않는다", "볼륨 유지와 재연결 조건을 보존한다", "비교 결과가 visual에 있다", "독립 채점 전에는 제작하지 않는다"]}
-{"id": "M3", "line": 3, "mode": "rewrite", "attempt": 2, "candidate_id": "pilot-master-01", "version": 2, "check": ["화자 전용 의견을 그대로 복사하지 않는다", "볼륨 유지와 재연결 조건을 보존한다", "비교 결과가 visual에 있다", "독립 채점 전에는 제작하지 않는다"]}
-{"id": "M4", "line": 4, "mode": "rewrite", "attempt": 3, "candidate_id": "pilot-master-01", "version": 3, "check": ["화자 전용 의견을 그대로 복사하지 않는다", "볼륨 유지와 재연결 조건을 보존한다", "비교 결과가 visual에 있다", "독립 채점 전에는 제작하지 않는다"]}

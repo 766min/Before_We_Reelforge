@@ -1,0 +1,176 @@
+---
+- id: O01
+  events:
+  - 59
+  expected:
+    action: EXCLUDE
+    valid: 1
+    edits: 0
+    reason: 최초 60점 미만
+- id: O02
+  events:
+  - 60
+  expected:
+    action: REVISE
+    valid: 1
+    edits: 0
+    reason: 60점은 수정 하한
+- id: O03
+  events:
+  - 79
+  expected:
+    action: REVISE
+    valid: 1
+    edits: 0
+    reason: 79점은 수정 상한
+- id: O04
+  events:
+  - 80
+  expected:
+    action: PASS
+    valid: 1
+    edits: 0
+    reason: 80점 포함
+- id: O05
+  events:
+  - 60
+  - edit
+  - 80
+  expected:
+    action: PASS
+    valid: 2
+    edits: 1
+    reason: 개선 후 통과
+- id: O06
+  events:
+  - 79
+  - edit
+  - 79
+  expected:
+    action: EXCLUDE
+    valid: 2
+    edits: 1
+    reason: 두 번째 수정 금지
+- id: O07
+  events:
+  - 75
+  - edit
+  - 55
+  expected:
+    action: EXCLUDE
+    valid: 2
+    edits: 1
+    reason: 개선 후 하락
+- id: O08
+  events:
+  - 90:visual
+  expected:
+    action: REVISE
+    valid: 1
+    edits: 0
+    reason: 화면 원인 누락
+- id: O09
+  events:
+  - 95:critical
+  expected:
+    action: EXCLUDE
+    valid: 1
+    edits: 0
+    reason: 사실 반전
+- id: O10
+  events:
+  - 75
+  - edit
+  - error
+  - retry
+  - 85
+  expected:
+    action: PASS
+    valid: 2
+    edits: 1
+    reason: 동일 버전 재호출
+- id: O11
+  events:
+  - 70
+  - edit
+  - hold
+  - attach
+  - 80
+  expected:
+    action: PASS
+    valid: 2
+    edits: 1
+    reason: 기존 자료 재첨부
+- id: O12
+  events:
+  - 70
+  - edit
+  - 79
+  - edit
+  expected:
+    action: BLOCK
+    valid: 2
+    edits: 1
+    reason: 수정 상한 초과
+- id: O13
+  events:
+  - 75
+  - edit
+  - 90:regression
+  expected:
+    action: EXCLUDE
+    valid: 2
+    edits: 1
+    reason: 고득점이어도 기존 학습 조건을 잃음
+- id: O14
+  events:
+  - hold
+  expected:
+    action: HOLD
+    valid: 0
+    edits: 0
+    reason: 개별 자료 부족
+- id: O15
+  events:
+  - source_conflict
+  expected:
+    action: VERIFY_TIL
+    valid: 0
+    edits: 0
+    reason: 공통 근거 충돌
+- id: O16
+  events:
+  - error
+  expected:
+    action: RETRY_SAME
+    valid: 0
+    edits: 0
+    reason: API 오류는 유효 평가 아님
+- id: O17
+  events:
+  - 72
+  - edit
+  - 90:unresolved
+  expected:
+    action: EXCLUDE
+    valid: 2
+    edits: 1
+    reason: 요청이 미해결이면 채택하지 않음
+- id: O18
+  events:
+  - 80
+  - edit
+  expected:
+    action: BLOCK
+    valid: 1
+    edits: 0
+    reason: 통과작을 일반 수정하지 않음
+- id: O19
+  events:
+  - warn
+  - 80
+  expected:
+    action: PASS
+    valid: 1
+    edits: 0
+    reason: 분량만 벗어나면 수정 기회를 쓰지 않는다
