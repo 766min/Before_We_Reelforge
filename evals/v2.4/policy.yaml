@@ -1,0 +1,53 @@
+---
+version: 2.4-draft
+scope: 파일럿 콘티 평가 개발용
+limits:
+  narration:
+  - 200
+  - 500
+  scenes:
+  - 5
+  - 10
+  count: 공백과 줄바꿈을 제외한 내레이션의 유니코드 코드 포인트 합계
+  on_violation: REVISE
+  subtitle_warning_above: 20
+scoring:
+  weights:
+    facts: 35
+    flow: 25
+    visual: 20
+    persona: 10
+    common: 10
+  pass_min: 80
+  revise_min: 60
+  gates:
+  - Q1 사실과 조건
+  - Q2 하나의 질문
+  - Q3 원인 시각화
+  - Q4 대사와 강조 대상 일치
+  - Q5 행동 이유
+  - 화자 판단 방식
+  - 템플릿과 분량
+  closing_question_required: false
+ordinary:
+  max_edits: 1
+  max_valid_evaluations: 2
+  revision_requires:
+  - fixed
+  - preserved
+  - no_new_error
+master:
+  trigger: NO_PASS_AFTER_ORDINARY
+  source: VERIFIED_TIL
+  references:
+  - rubric
+  - passed_storyboards
+  reuse_failed_candidate: false
+  max_valid_evaluations: null
+  final_failure: HUMAN_REVIEW_REQUIRED
+proposals:
+- 공백 제외 및 분량 이탈 시 수정
+- 60점 미만 일반 후보 제외, 고득점 필수 조건 미달도 1회 수정
+- 한 편 통과 시 제작 인계, 복수 통과 시 사람 선택
+- 개별 보류 기록 후 나머지 진행, 전부 보류 시 자료 점검
+auto_publish: false
