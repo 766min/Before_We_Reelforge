@@ -96,6 +96,14 @@ jobs:
         run: |
           out=$(docker run --rm reelforge:test)
           echo "$out" | grep -q "reelforge import ok"
+      - name: 새 볼륨에서 비루트 사용자로 로그 파일 만들기
+        run: |
+          docker tag reelforge:test reelforge-app  # compose가 다시 빌드하지 않게 이름을 맞춘다
+          out=$(docker compose -p reelforge run --rm -T --no-deps -e LOG_FILE=logs/app.log app sh -c \
+            'id -u && python -c "import logging; from common.logger import setup_logging; setup_logging(); logging.warning(\"log ok\")" && cat logs/app.log')
+          echo "$out"
+          echo "$out" | head -1 | grep -qx 1000
+          echo "$out" | grep -q "log ok"
       - name: 검사한 이미지를 파일로 저장
         if: github.event_name == 'push'
         run: docker save reelforge:test --output "$RUNNER_TEMP/image.tar"
