@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from typing import Any
 
 import psycopg
+from psycopg.errors import DeadlockDetected, SerializationFailure
 
 from common.config import positive_int, require
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
@@ -28,10 +29,12 @@ def connect() -> Iterator[psycopg.Connection[tuple[Any, ...]]]:
         # 접속 단계에서는 오류 번호가 없어 문구로 구분한다
         if "password authentication failed" in str(error):
             raise FatalError("DB 계정이나 비밀번호가 틀렸습니다.") from None
-        if saving:
+        # 이 두 오류는 DB가 전부 취소했다고 알려 준 것이라 처음부터 다시 해도 된다
+        undone = isinstance(error, SerializationFailure | DeadlockDetected)
+        if saving and not undone:
             # 이미 저장됐을 수 있어 다시 하면 두 번 저장된다
             raise ManualRequiredError("DB에 저장됐는지 알 수 없습니다.") from None
-        raise RetryableError(f"DB 연결 실패: {type(error).__name__}") from None
+        raise RetryableError(f"DB 작업 실패: {type(error).__name__}") from None
     except psycopg.Error as error:
         kind = type(error).__name__
         raise FatalError(f"DATABASE_URL이나 쿼리가 잘못됐습니다: {kind}") from None

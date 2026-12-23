@@ -159,6 +159,31 @@ def test_lost_while_saving() -> None:
 
 
 @needs_db
+def test_db_refuses_to_save() -> None:
+    """서로 읽은 표에 둘 다 쓰면, 늦게 저장하는 쪽을 DB가 거절한다."""
+    serializable = "set transaction isolation level serializable"
+    table = Identifier("bef18_" + os.urandom(4).hex())
+    read = SQL("select count(*) from {}").format(table)
+    write = SQL("insert into {} values (1)").format(table)
+    with connect() as conn:
+        conn.execute(SQL("create table {} (n int)").format(table))
+    try:
+        with pytest.raises(RetryableError, match="SerializationFailure"), connect() as late:
+            late.execute(serializable)
+            late.execute(read)
+            late.execute(write)
+            with connect() as early:
+                early.execute(serializable)
+                early.execute(read)
+                early.execute(write)
+    finally:
+        with connect() as conn:
+            count = conn.execute(read).fetchone()
+            conn.execute(SQL("drop table {}").format(table))
+    assert count == (1,)
+
+
+@needs_db
 def test_commit_only_at_the_end() -> None:
     with pytest.raises(FatalError), connect() as conn:
         conn.commit()
