@@ -14,3 +14,8 @@ def require(key: str) -> str:
     if not value:
         raise FatalError(f".env에 {key} 값이 없습니다.")
     return value
+
+
+def optional(key: str, default: str) -> str:
+    """없거나 비어 있으면 기본값을 쓴다."""
+    return os.getenv(key) or default

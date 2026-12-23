@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from common.config import require
+from common.config import optional, require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.logger import MaskingFormatter, setup_logging
 
@@ -17,6 +17,7 @@ _NOT_SECRET = {
     *("BUFFER_MCP_URL", "BUFFER_ORGANIZATION_ID", "BUFFER_CHANNEL_ID"),
     *("TTS_MODEL_ID", "TTS_VOICE_ID_A", "TTS_VOICE_ID_B", "TTS_VOICE_ID_C", "TTS_VOICE_ID_MS"),
     *("REVIEWER_ID", "RECOVERY_OWNER", "SLACK_CHANNEL_ID"),
+    *("LOG_LEVEL", "LOG_FILE", "LLM_TIMEOUT", "DB_CONNECT_TIMEOUT"),
     "DATABASE_URL",  # 주소 속 비밀번호만 가린다 (test_log_hides_patterns)
 }
 
@@ -41,6 +42,11 @@ def test_require_empty_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SOME_KEY", "")
     with pytest.raises(FatalError, match="SOME_KEY"):
         require("SOME_KEY")
+
+
+def test_optional_uses_default_for_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SOME_NAME", "")
+    assert optional("SOME_NAME", "5") == "5"
 
 
 def test_exceptions_do_not_overlap() -> None:
@@ -86,6 +92,7 @@ def test_log_keeps_normal_values(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         ("Authorization: Bearer abc.def-1", "Authorization: Bearer ***"),
         ("authorization: bearer abc", "authorization: bearer ***"),
+        ("key=sk-fake-12345678", "key=sk-***"),
         ("/me?access_token=abc&fields=id", "/me?access_token=***&fields=id"),
         ("postgresql://user:pw@host/db", "postgresql://user:***@host/db"),
         ("https://example.com/a:b", "https://example.com/a:b"),
@@ -96,11 +103,13 @@ def test_log_hides_patterns(message: str, expected: str) -> None:
 
 
 def test_setup_logging_hides_secret_in_traceback(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     monkeypatch.setattr(logging.root, "handlers", [])  # 끝나면 pytest의 설정으로 되돌아간다
     monkeypatch.setattr(logging.root, "level", logging.WARNING)
     monkeypatch.setenv("SOME_TOKEN", "fake-value-1234")
+    monkeypatch.setenv("LOG_LEVEL", "")
+    monkeypatch.setenv("LOG_FILE", str(tmp_path / "logs" / "app.log"))
     setup_logging()
     log = logging.getLogger("t")
     log.debug("안 보임")
@@ -109,7 +118,10 @@ def test_setup_logging_hides_secret_in_traceback(
     except ValueError:
         log.exception("실패")
     output = capsys.readouterr().err
-    assert "[ERROR] t - 실패" in output
+    assert "[ERROR] t:" in output
     assert "ValueError: ***" in output
     assert "fake-value-1234" not in output
     assert "안 보임" not in output
+    saved = (tmp_path / "logs" / "app.log").read_text(encoding="utf-8")
+    assert "ValueError: ***" in saved
+    assert "fake-value-1234" not in saved

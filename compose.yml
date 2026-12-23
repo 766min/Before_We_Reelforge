@@ -24,6 +24,8 @@ services:
         required: false
     environment:
       DATABASE_URL: postgresql://postgres:postgres@db:5432/reelforge
+    volumes:
+      - ./logs:/app/logs
 
 volumes:
   pgdata:
