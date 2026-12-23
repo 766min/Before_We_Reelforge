@@ -186,7 +186,7 @@ class Evaluation(TypedDict):
     decision: Literal["PASS", "REVISE", "EXCLUDE", "HOLD"]  # 코드가 판정
 
 
-class Conti(TypedDict):  # 파일럿 기준
+class Storyboard(TypedDict):  # 콘티 원문. to_saved가 만든 그대로. 저장한 뒤에는 고치지 않는다
     candidate_id: str  # 다시 만들어도 그대로
     version: int  # 몇 번째 판인지. 다시 만들 때마다 +1
     speaker_id: str  # 마스터 콘티는 마스터의 ID
@@ -197,6 +197,10 @@ class Conti(TypedDict):  # 파일럿 기준
     caption: str  # 인스타 본문
     scenes: list[Scene]
     content_sha256: str  # 저장한 내용이 빠지거나 바뀌지 않았는지 확인용
+
+
+class Conti(TypedDict):  # 원문 + 평가와 실행 관리 정보
+    storyboard: Storyboard  # 지금 판의 원문. 이전 판은 DB에 남긴다
     evaluations: list[Evaluation]  # 유효한 채점만 쌓는다
     revision_count: int  # 평가에서 걸려 고친 횟수. 0 또는 1
     technical_retry_count: int  # 호출 실패, 깨진 JSON으로 다시 부른 횟수. 고친 횟수와 따로 센다
@@ -252,7 +256,9 @@ class State(TypedDict):
 - 제작 전에 `Evaluation`의 실행 회차, 콘티, TIL, 화자, 템플릿, 평가표, 선정 규칙 버전을 지금 값과 대조한다. 하나라도 다르거나 비어 있으면, 평가자가 작성자와 같으면, 또는 필수 조건을 못 채웠으면 제작하지 않는다.
 - 게시 결과를 확인하지 못하면 실패로 보지 않는다. 다시 올리거나 지우지 않고 `MANUAL_REQUIRED`로 두고 사람이 확인한다. 두 번 게시되는 것을 막기 위해서다.
 - 게시에 성공했으면 노션 기록이 실패해도 **게시물을 자동으로 지우지 않는다.** 기록만 다시 시도하고, 계속 실패하면 게시물 링크(`post`)를 남긴 채 `MANUAL_REQUIRED`로 두고 사람이 확인한다.
-- 콘티를 고칠 때 이전 콘티는 `candidate_id`와 `version`으로 **DB에서 찾아 그대로** 넣는다. 손으로 다시 만들지 않는다. `content_sha256`이 저장할 때와 다르면 AI를 부르지 않는다. DB 저장을 만들 때 마지막 장면이 빠진 경우와 내용이 바뀐 경우를 꼭 테스트한다.
+- 콘티 원문(`Storyboard`)과 평가, 실행 관리 정보(`evaluations`, `revision_count`, `technical_retry_count`)는 **나눠서** 저장한다. 관리 정보를 원문에 넣지 않는다.
+- `previous_storyboard`에는 **원문만** 넣는다. `Conti` 전체를 넣으면 "모르는 칸이 있다" 오류로 막힌다. 고칠 점은 `feedback`으로 따로 준다.
+- 콘티를 고칠 때 이전 원문은 `candidate_id`와 `version`으로 **DB에서 찾아 그대로** 넣는다. 손으로 다시 만들지 않는다. `content_sha256`이 저장할 때와 다르면 AI를 부르지 않는다. DB 저장을 만들 때 마지막 장면이 빠진 경우와 내용이 바뀐 경우를 꼭 테스트한다.
 - 장면 길이(초)는 콘티에 적지 않는다. `render`에서 음성을 만든 뒤 잰다.
 - 영상, 음성 파일은 state에 넣지 않고 **경로만** 넣는다.
 - 토큰, API 키는 state에 넣지 않는다 (state는 DB에 저장된다).
