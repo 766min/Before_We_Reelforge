@@ -17,7 +17,15 @@ Ref = Annotated[str, Field(pattern=r"^[^@#\s]+@[1-9][0-9]*#[1-9][0-9]*$")]  # TI
 
 class _Model(BaseModel):
     # 오류 문구에 입력값(개인정보, 비공개 자료)을 넣지 않는다
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_unknown_fields(cls, data: Any) -> Any:
+        # extra="forbid"는 모르는 칸의 이름을 오류에 그대로 적어서 직접 막는다
+        if isinstance(data, dict) and not data.keys() <= cls.model_fields.keys():
+            raise ValueError("모르는 칸이 있다")
+        return data
 
 
 # ---- 입력 (코드 → AI) ----
@@ -46,6 +54,7 @@ class Feedback(_Model):
 
 
 class Revision(_Model):
+    candidate_id: Text  # 고치려는 콘티
     previous_version: int = Field(ge=1)
     previous_storyboard: dict[str, Any]
     feedback: list[Feedback] = Field(min_length=1)
@@ -74,10 +83,15 @@ class PilotInput(_Model):
     def _previous_is_mine(self) -> Self:
         if self.revision is None:
             return self
-        previous = self.revision.previous_storyboard
-        if previous.get("speaker_id") != self.persona.speaker_id:
+        try:
+            previous = SavedStoryboard.model_validate(self.revision.previous_storyboard)
+        except ValidationError as error:
+            raise ValueError(f"previous_storyboard 형식 오류: {_summary(error)}") from None
+        if previous.candidate_id != self.revision.candidate_id:
+            raise ValueError("previous_storyboard가 고치려는 콘티가 아니다")
+        if previous.speaker_id != self.persona.speaker_id:
             raise ValueError("previous_storyboard의 화자가 persona와 다르다")
-        if previous.get("version") != self.revision.previous_version:
+        if previous.version != self.revision.previous_version:
             raise ValueError("previous_storyboard의 버전이 previous_version과 다르다")
         return self
 
@@ -157,12 +171,13 @@ class DiagramScene(_Scene):
     visual: Annotated[FlowVisual | ComparisonVisual, Field(discriminator="kind")]
 
 
+HookType = Literal["question", "situation", "claim", "myth", "result"]
 Scene = Annotated[TitleCardScene | CodeScene | DiagramScene, Field(discriminator="visual_type")]
 
 
 class Storyboard(_Model):
     status: Literal["OK"]
-    hook_type: Literal["question", "situation", "claim", "myth", "result"]
+    hook_type: HookType
     title: Text
     caption: Text
     scenes: list[Scene] = Field(min_length=1)
@@ -181,6 +196,44 @@ class SourceConflict(_Model):
 _OUTPUT: TypeAdapter[Storyboard | SourceConflict] = TypeAdapter(
     Annotated[Storyboard | SourceConflict, Field(discriminator="status")]
 )
+
+
+# ---- 저장한 콘티 (to_saved가 만든 모양) ----
+
+
+class _SavedTitleCard(TitleCardScene):
+    scene_id: str
+
+
+class _SavedCode(CodeScene):
+    scene_id: str
+
+
+class _SavedDiagram(DiagramScene):
+    scene_id: str
+
+
+_SavedScene = Annotated[
+    _SavedTitleCard | _SavedCode | _SavedDiagram, Field(discriminator="visual_type")
+]
+
+
+class SavedStoryboard(_Model):
+    candidate_id: Text
+    version: int
+    speaker_id: Text
+    persona_version: Text
+    template_version: Text
+    hook_type: HookType
+    title: Text
+    caption: Text
+    scenes: list[_SavedScene] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _no_scene_is_lost(self) -> Self:
+        if [s.scene_id for s in self.scenes] != [f"s{n}" for n in range(1, len(self.scenes) + 1)]:
+            raise ValueError("scene_id가 s1부터 차례대로가 아니다")
+        return self
 
 
 def parse_output(raw: str, sources: list[Source]) -> Storyboard | SourceConflict:

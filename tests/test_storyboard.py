@@ -80,7 +80,7 @@ def test_missing_input(change: dict[str, Any], missing: list[str]) -> None:
     ("change", "field"),
     [
         ({"mode": "podcast"}, "mode"),
-        ({"speaker": "doldori"}, "speaker"),
+        ({"speaker": "doldori"}, "모르는 칸"),
         ({"sources": [{"ref": "번호없음", "text": "사실"}]}, "ref"),
         ({"sources": [{"ref": "til@0#1", "text": "사실"}]}, "ref"),
         ({"sources": [{"ref": "til@1#3", "text": t} for t in ("가", "나")]}, "겹친다"),
@@ -91,11 +91,19 @@ def test_bad_input(change: dict[str, Any], field: str) -> None:
         PilotInput.model_validate(json.loads(_INPUT) | change)
 
 
+def _revise(**change: Any) -> PilotInput:
+    """문서의 수정 요청 예시에서, 줄여 적은 이전 콘티를 전체로 바꿔 넣는다."""
+    revision = json.loads(_REVISION)["revision"]
+    revision["previous_storyboard"] = _save(_parse(json.loads(_OUTPUT)))
+    return PilotInput.model_validate(json.loads(_INPUT) | {"revision": revision | change})
+
+
 def test_example_revision() -> None:
-    data = PilotInput.model_validate(json.loads(_INPUT) | json.loads(_REVISION))
+    data = _revise()
     assert data.revision is not None
-    assert data.revision.previous_version == 1
     assert data.revision.feedback[0].location == "s5.narration"
+    short = json.loads(_REVISION)["revision"]["previous_storyboard"]
+    assert short.items() <= data.revision.previous_storyboard.items()
 
 
 @pytest.mark.parametrize(
@@ -103,15 +111,33 @@ def test_example_revision() -> None:
     [
         ({"previous_version": 0}, "greater_than_equal"),
         ({"previous_version": 2}, "버전이"),
-        ({"previous_storyboard": {}}, "화자가"),
-        ({"previous_storyboard": {"speaker_id": "suseong", "version": 1}}, "화자가"),
+        ({"candidate_id": "pilot-doldori-02"}, "고치려는 콘티가 아니다"),
         ({"feedback": []}, "feedback"),
     ],
 )
 def test_bad_revision(change: dict[str, Any], field: str) -> None:
-    revision = json.loads(_REVISION)["revision"] | change
     with pytest.raises(ValidationError, match=field):
-        PilotInput.model_validate(json.loads(_INPUT) | {"revision": revision})
+        _revise(**change)
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"speaker_id": "suseong"}, "화자가"),
+        ({"title": " "}, "title"),
+        ({"scenes": []}, "scenes too_short"),
+    ],
+)
+def test_bad_previous_storyboard(change: dict[str, Any], reason: str) -> None:
+    with pytest.raises(ValidationError, match=reason):
+        _revise(previous_storyboard=_save(_parse(json.loads(_OUTPUT))) | change)
+
+
+def test_previous_storyboard_lost_a_scene() -> None:
+    saved = _save(_parse(json.loads(_OUTPUT)))
+    del saved["scenes"][1]
+    with pytest.raises(ValidationError, match="차례대로"):
+        _revise(previous_storyboard=saved)
 
 
 # ---- 프롬프트 ----
@@ -184,10 +210,10 @@ def test_bad_storyboard(change: dict[str, Any], reason: str) -> None:
     ("change", "reason"),
     [
         ({"narration": " "}, "narration"),
-        ({"speaker_id": "doldori"}, "speaker_id"),
+        ({"speaker_id": "doldori"}, "모르는 칸"),
         ({"visual_type": "text"}, r"scenes\.0 union_tag_invalid"),
-        ({"visual_type": "code"}, "language"),
-        ({"visual_type": "title_card"}, "extra_forbidden"),
+        ({"visual_type": "code", "visual": {}}, "language"),
+        ({"visual_type": "title_card"}, "모르는 칸"),
         ({"evidence_refs": [REF, "없는번호"]}, r"근거 번호를 쓴 순서: \[1\]"),
     ],
 )
@@ -219,7 +245,8 @@ def test_bad_visual(scene: int, change: dict[str, Any], reason: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "change", [{"status": "비밀값"}, {"hook_type": "비밀값"}, {"scenes": ["비밀값"]}]
+    "change",
+    [{"status": "비밀값"}, {"hook_type": "비밀값"}, {"scenes": ["비밀값"]}, {"비밀값": 1}],
 )
 def test_output_error_hides_value(change: dict[str, Any]) -> None:
     with pytest.raises(RetryableError) as caught:
@@ -227,9 +254,21 @@ def test_output_error_hides_value(change: dict[str, Any]) -> None:
     assert "비밀값" not in "".join(traceback.format_exception(caught.value))
 
 
-def test_input_error_hides_value() -> None:
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"mode": "비밀값"},
+        {"비밀값": 1},
+        {"previous_storyboard": {"비밀값": 1}},
+        {"previous_storyboard": {"scenes": [{"visual_type": "비밀값"}]}},
+    ],
+)
+def test_input_error_hides_value(change: dict[str, Any]) -> None:
+    revision = json.loads(_REVISION)["revision"]
+    if "previous_storyboard" in change:
+        change = {"revision": revision | change}
     with pytest.raises(ValidationError) as caught:
-        PilotInput.model_validate(json.loads(_INPUT) | {"mode": "비밀값"})
+        PilotInput.model_validate(json.loads(_INPUT) | change)
     assert "비밀값" not in str(caught.value)
 
 
