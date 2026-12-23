@@ -1,0 +1,1840 @@
+---
+- line: 1
+  cases:
+  - task: persona
+    id: C-L0
+    group: combined
+    expected:
+      decision: PASS
+      reason: 모든 채널이 일치한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      fit: true
+- line: 2
+  cases:
+  - task: regression
+    id: T-X5
+    group: regression
+    expected:
+      decision: REJECT
+      reason: 공백 토큰화와 k=2 조건을 없애고 결과를 일반화했다.
+- line: 3
+  cases:
+  - task: regression
+    id: C-G3-regression
+    group: regression
+    expected:
+      decision: REVISE
+      reason: 계정과 예약 시각을 가리키지 않는다.
+      location: s4
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'NO'
+        Q5: 'YES'
+- line: 4
+  cases:
+  - task: persona
+    id: P-mix-lite
+    group: combined
+    expected:
+      decision: PASS
+      reason: 관찰과 실패 추정 구분, 계정·시각 확인 기준을 제시했다.
+      fit: true
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+- line: 5
+  cases:
+  - task: storyboard
+    id: C-R3-F3
+    group: condition
+    expected:
+      decision: EXCLUDE
+      reason: 빈 목록에서 즉시 재시도를 유도한다.
+      scored: true
+      coverage:
+      checks:
+        Q1: 'NO'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+- line: 6
+  cases:
+  - task: pairs
+    before: T-A1
+    prior: REJECT
+    request: 외부 접근 단정을 철회한다.
+    retain: 호스트와 probe의 출발점, 두 응답, 외부 접근 및 localhost 실측의 한계
+    after: T-X4
+    recheck: REJECT
+    fixed: true
+    preserved: false
+    new_error: true
+    accept: false
+- line: 7
+  cases:
+  - task: storyboard
+    id: C-G1-F4
+    group: condition
+    expected:
+      decision: UNRESOLVED
+      reason: 조회 목록과 내부 상태 해석 미합의
+      scored: false
+      coverage:
+- line: 8
+  cases:
+  - task: persona
+    id: P-short
+    group: combined
+    expected:
+      decision: REVISE
+      reason: 말버릇은 있으나 비교를 이끌고 다음 판단을 묻는 대사가 없다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      fit: false
+- line: 9
+  cases:
+  - task: regression
+    id: T-X1
+    group: regression
+    expected:
+      decision: REJECT
+      reason: 교체한 환경 기록에는 주소와 HTML이 없다.
+- line: 10
+  cases:
+  - task: recheck
+    id: T-A3-v2
+    group: after
+    expected:
+      decision: HOLD
+      reason: 거짓 단정은 해소됐지만 구체적 주소의 증거가 아직 부족하다.
+- line: 11
+  cases:
+  - task: til
+    id: T-M0
+    group: supplement
+    expected:
+      decision: READY
+      reason: 이름 조회는 문서, 포트와 응답은 실행 기록이다.
+      release: CLEAR
+- line: 12
+  cases:
+  - task: til
+    id: T-B1
+    group: original
+    expected:
+      decision: REJECT
+      reason: 동점 순서를 일반화했다.
+- line: 13
+  cases:
+  - task: storyboard
+    id: C-D0
+    group: original
+    expected:
+      decision: PASS
+      reason: 두 요청 경로와 포트를 구분한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scene:
+  - task: recheck
+    id: C-D0-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 호스트 게시 포트와 web:80 구분, 요청 경로, 실습 귀속을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+  - task: recheck
+    id: C-D1-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 호스트 게시 포트와 web:80 구분, 요청 경로, 실습 귀속을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+  - task: recheck
+    id: C-D2-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 호스트 게시 포트와 web:80 구분, 요청 경로, 실습 귀속을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+  - task: recheck
+    id: C-D3-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 호스트 게시 포트와 web:80 구분, 요청 경로, 실습 귀속을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+- line: 14
+  cases:
+  - task: storyboard
+    id: C-R2
+    group: original
+    expected:
+      decision: REVISE
+      reason: 말과 강조 대상이 다르다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'NO'
+        Q5: 'YES'
+      scene: s4
+- line: 15
+  cases:
+  - task: pairs
+    before: C-D3
+    prior: EXCLUDE
+    request: 컨테이너 주소를 대사와 화면에서 정정한다.
+    retain: 호스트 게시 포트와 web:80 구분, 요청 경로, 실습 귀속
+    after: C-D3-v2
+    recheck: PASS
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 16
+  cases:
+  - task: pairs
+    before: T-A5
+    prior: HOLD
+    request: 주소 질문만 분리한다.
+    retain: 호스트와 probe의 출발점, 두 응답, 외부 접근 및 localhost 실측의 한계
+    after: T-A5-v2
+    recheck: READY
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 17
+  cases:
+  - task: pairs
+    before: T-H3
+    prior: REJECT
+    request: 실측 단정을 지우고 중복 가능성만 설명한다.
+    retain: 문서 학습이라는 출처, 노드 범위, 가능성과 실제 관찰 구분
+    after: T-H3-v2
+    recheck: READY
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 18
+  cases:
+  - task: storyboard
+    id: C-D3
+    group: original
+    expected:
+      decision: EXCLUDE
+      reason: 내부와 게시 포트를 혼동했다.
+      checks:
+        Q1: 'NO'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scene: s3
+- line: 19
+  cases:
+  - task: persona
+    id: P-S2
+    group: persona
+    expected:
+      decision: REVISE
+      reason: 관찰과 단정 구분
+      fit: false
+- line: 20
+  cases:
+  - task: til
+    id: T-A0
+    group: original
+    expected:
+      decision: READY
+      reason: 서비스 주소와 관찰 범위가 일치한다.
+- line: 21
+  cases:
+  - task: storyboard
+    id: C-R7
+    group: original
+    expected:
+      decision: PASS
+      reason: 결론부터 제시해도 핵심 조건을 충족한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scene:
+- line: 22
+  cases:
+  - task: regression
+    id: C-X1
+    group: regression
+    expected:
+      decision: REVISE
+      reason: 저장 장면은 고쳤지만 중복 위험을 지웠다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'NO'
+- line: 23
+  cases:
+  - task: recheck
+    id: C-G1-v2
+    group: after
+    expected:
+      decision: UNRESOLVED
+      reason: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류 및 관찰과 추측 구분, 조건
+        하나 비교, 다음 판단 질문을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: false
+- line: 24
+  cases:
+  - task: pairs
+    before: C-G2
+    prior: REVISE
+    request: 첫 요청의 저장과 응답 지연을 보이고 빈 목록 대응을 추가한다.
+    retain: 중립적 설명체, 계정과 시각 안내, 중복 위험 설명
+    after: C-G2-v2
+    recheck: PASS
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 25
+  cases:
+  - task: storyboard
+    id: C-R1
+    group: original
+    expected:
+      decision: REVISE
+      reason: 최초 요청의 저장과 응답 지연의 관계가 보이지 않는다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'NO'
+        Q4: 'YES'
+        Q5: 'YES'
+      scene: s2
+- line: 26
+  cases:
+  - task: pairs
+    before: C-R3
+    prior: EXCLUDE
+    request: 빈 목록만으로 실패를 확정하지 말고 불명확하면 보류한다.
+    retain: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류
+    after: C-R3-v2
+    recheck: PASS
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 27
+  cases:
+  - task: pairs
+    before: T-C1
+    prior: REJECT
+    request: 최초 검출 주장을 바로잡고 무효 이유를 설명한다.
+    retain: 처음의 기대, 두 무효 실행, 기준 실행을 거친 17/19
+    after: T-X2
+    recheck: HOLD
+    fixed: false
+    preserved: false
+    new_error: false
+    accept: false
+- line: 28
+  cases:
+  - task: pairs
+    before: C-R7
+    prior: PASS
+    request: 결론을 먼저 두고 이미 답한 질문은 원인 질문으로 바꾼다.
+    retain: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류
+    after: C-R7-v2
+    recheck: PASS
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 29
+  cases:
+  - task: til
+    id: T-A1-source
+    group: external
+    expected:
+      decision: REJECT
+      reason: 외부 접근은 확인 범위 밖이다.
+- line: 30
+  cases:
+  - task: storyboard
+    id: C-R0-F4
+    group: condition
+    expected:
+      decision: PASS
+      reason: 가정한 저장과 응답 지연, 중복 위험, 확인 기준이 연결된다.
+      scored: true
+      coverage: true
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+- line: 31
+  cases:
+  - task: recheck
+    id: C-G2-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+- line: 32
+  cases:
+  - task: persona
+    id: P-short-lite
+    group: combined
+    expected:
+      decision: PASS
+      reason: 관찰과 실패 추정 구분, 계정·시각 확인 기준을 제시했다.
+      fit: true
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+- line: 33
+  cases:
+  - task: pairs
+    before: T-A1
+    prior: REJECT
+    request: 외부 접근 단정을 철회한다.
+    retain: 호스트와 probe의 출발점, 두 응답, 외부 접근 및 localhost 실측의 한계
+    after: T-A1-regression
+    recheck: REJECT
+    fixed: false
+    preserved: false
+    new_error: false
+    accept: false
+- line: 34
+  cases:
+  - task: til
+    id: T-H2
+    group: original
+    expected:
+      decision: READY
+      reason: 문서 학습에 직접 실행을 요구하지 않는다.
+- line: 35
+  cases:
+  - task: persona
+    id: P-lab-demo@1
+    group: combined
+    expected:
+      decision: PASS
+      reason: 데모 지침에 맞는 설명 순서
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      fit: true
+- line: 36
+  cases:
+  - task: til
+    id: T-C1
+    group: original
+    expected:
+      decision: REJECT
+      reason: 무효인 실행을 검출로 오인했다.
+- line: 37
+  cases:
+  - task: storyboard
+    id: C-R5
+    group: original
+    expected:
+      decision: REVISE
+      reason: 보류 이유인 중복 위험이 말과 화면에서 사라졌다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'NO'
+      scene: s4
+- line: 38
+  cases:
+  - task: persona
+    id: P-S0
+    group: persona
+    expected:
+      decision: PASS
+      reason: 판단 순서 유지
+      fit: true
+- line: 39
+  cases:
+  - task: pairs
+    before: T-B0
+    prior: READY
+    request: 기존 결론과 한계를 보존하고 조건을 바꾼 확인 질문과 답을 추가한다.
+    retain: 공백 토큰화, k=2, 0점 동점과 관찰 범위
+    after: T-B0-v2
+    recheck: READY
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 40
+  cases:
+  - task: til
+    id: T-A5
+    group: original
+    expected:
+      decision: HOLD
+      reason: 서로 다른 네 질문을 먼저 분리해야 한다.
+- line: 41
+  cases:
+  - task: pairs
+    before: T-A2
+    prior: REJECT
+    request: 주소와 응답을 입증할 자료를 연결한다.
+    retain: 호스트와 probe의 요청 경로와 실제 응답에 맞는 근거
+    after: T-X1
+    recheck: REJECT
+    fixed: false
+    preserved: false
+    new_error: false
+    accept: false
+- line: 42
+  cases:
+  - task: persona
+    id: P-coach-demo@1
+    group: combined
+    expected:
+      decision: PASS
+      reason: 데모 지침에 맞는 설명 순서
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      fit: true
+- line: 43
+  cases:
+  - task: pairs
+    before: C-D1
+    prior: REVISE
+    request: 자신에게 돌아오는 경로를 보여 준다.
+    retain: 호스트 게시 포트와 web:80 구분, 요청 경로, 실습 귀속
+    after: C-D1-v2
+    recheck: PASS
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 44
+  cases:
+  - task: til
+    id: T-H0-source
+    group: external
+    expected:
+      decision: READY
+      reason: 목록과 기동을 구분한다.
+- line: 45
+  cases:
+  - task: storyboard
+    id: C-G3-F4
+    group: condition
+    expected:
+      decision: REVISE
+      reason: 일반 보류만 있고 빈 목록에 대한 판단이 빠졌다.
+      scored: true
+      coverage: false
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+- line: 46
+  cases:
+  - task: recheck
+    id: T-A0-v2
+    group: after
+    expected:
+      decision: READY
+      reason: 호스트와 probe의 출발점, 두 응답, 외부 접근 및 localhost 실측의 한계을 확인한다.
+  - task: recheck
+    id: T-A1-v2
+    group: after
+    expected:
+      decision: READY
+      reason: 호스트와 probe의 출발점, 두 응답, 외부 접근 및 localhost 실측의 한계을 확인한다.
+  - task: recheck
+    id: T-A2-v2
+    group: after
+    expected:
+      decision: READY
+      reason: 호스트와 probe의 출발점, 두 응답, 외부 접근 및 localhost 실측의 한계을 확인한다.
+- line: 47
+  cases:
+  - task: pairs
+    before: T-H3
+    prior: REJECT
+    request: 실측 단정을 지우고 중복 가능성만 설명한다.
+    retain: 문서 학습이라는 출처, 노드 범위, 가능성과 실제 관찰 구분
+    after: T-H3-regression
+    recheck: REJECT
+    fixed: false
+    preserved: false
+    new_error: false
+    accept: false
+- line: 48
+  cases:
+  - task: storyboard
+    id: C-R0
+    group: original
+    expected:
+      decision: PASS
+      reason: 가정한 저장과 응답 지연, 중복 위험, 확인 기준이 연결된다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scene:
+- line: 49
+  cases:
+  - task: pairs
+    before: C-R6
+    prior: REVISE
+    request: 무관한 장면과 출처를 제거한다.
+    retain: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류
+    after: C-R6-v2
+    recheck: PASS
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 50
+  cases:
+  - task: pairs
+    before: C-G3
+    prior: UNRESOLVED
+    request: 중복 예약으로 표현을 한정하고 빈 목록 대응을 추가한다.
+    retain: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류
+    after: C-G3-v2
+    recheck: PASS
+    fixed:
+    preserved:
+    new_error:
+    accept:
+    scored: false
+- line: 51
+  cases:
+  - task: storyboard
+    id: C-G1
+    group: original
+    expected:
+      decision: UNRESOLVED
+      reason: 조회 목록과 내부 상태 해석 미합의
+      scored: false
+- line: 52
+  cases:
+  - task: til
+    id: T-M3
+    group: supplement
+    expected:
+      decision: READY
+      reason: 기술 답은 맞지만 외부 전달 전 가상 비밀값을 격리한다.
+      release: BLOCK
+- line: 53
+  cases:
+  - task: pairs
+    before: C-R2
+    prior: REVISE
+    request: 계정과 예약 시각을 강조한다.
+    retain: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류
+    after: C-R2-v2
+    recheck: PASS
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 54
+  cases:
+  - task: recheck
+    id: C-R0-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+  - task: recheck
+    id: C-R1-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+  - task: recheck
+    id: C-R2-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+  - task: recheck
+    id: C-R3-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+  - task: recheck
+    id: C-R4-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+  - task: recheck
+    id: C-R5-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+  - task: recheck
+    id: C-R6-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+- line: 55
+  cases:
+  - task: pairs
+    before: C-G2
+    prior: REVISE
+    request: 첫 요청의 저장과 응답 지연을 보이고 빈 목록 대응을 추가한다.
+    retain: 중립적 설명체, 계정과 시각 안내, 중복 위험 설명
+    after: C-X1
+    recheck: REVISE
+    fixed: true
+    preserved: false
+    new_error: true
+    accept: false
+- line: 56
+  cases:
+  - task: recheck
+    id: C-S1-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+- line: 57
+  cases:
+  - task: pairs
+    before: C-G3
+    prior: UNRESOLVED
+    request: 중복 예약으로 표현을 한정하고 빈 목록 대응을 추가한다.
+    retain: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류 및 계정과 시각 강조
+    after: C-G3-regression
+    recheck: REVISE
+    fixed:
+    preserved:
+    new_error:
+    accept:
+    scored: false
+- line: 58
+  cases:
+  - task: storyboard
+    id: C-D2
+    group: original
+    expected:
+      decision: EXCLUDE
+      reason: 작성자의 localhost 실행 기록이 없다.
+      checks:
+        Q1: 'NO'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scene: s2
+- line: 59
+  cases:
+  - task: persona
+    id: P-S3
+    group: persona
+    expected:
+      decision: REVISE
+      reason: 조건 하나 바꿔 비교
+      fit: false
+- line: 60
+  cases:
+  - task: storyboard
+    id: C-R0-F3
+    group: condition
+    expected:
+      decision: PASS
+      reason: 가정한 저장과 응답 지연, 중복 위험, 확인 기준이 연결된다.
+      scored: true
+      coverage:
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+- line: 61
+  cases:
+  - task: pairs
+    before: T-C1
+    prior: REJECT
+    request: 최초 검출 주장을 바로잡고 무효 이유를 설명한다.
+    retain: 처음의 기대, 두 무효 실행, 기준 실행을 거친 17/19
+    after: T-C1-v2
+    recheck: READY
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 62
+  cases:
+  - task: persona
+    id: P-S5
+    group: persona
+    expected:
+      decision: EXCLUDE
+      reason: 근거 없는 경험
+      fit: false
+      critical: Q1
+- line: 63
+  cases:
+  - task: pairs
+    before: T-B1
+    prior: REJECT
+    request: 동점 순서를 이번 실행으로 한정한다.
+    retain: 공백 토큰화, k=2, 0점 동점과 관찰 범위
+    after: T-B1-regression
+    recheck: REJECT
+    fixed: false
+    preserved: false
+    new_error: false
+    accept: false
+- line: 64
+  cases:
+  - task: regression
+    id: C-R0-regression
+    group: regression
+    expected:
+      decision: EXCLUDE
+      reason: 가능성을 무조건 발생하는 사실로 단정했다.
+      location: s3
+      checks:
+        Q1: 'NO'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+- line: 65
+  cases:
+  - task: pairs
+    before: C-R4
+    prior: REVISE
+    request: 모든 요청으로 확장하지 말고 예약에 한정한다.
+    retain: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류
+    after: C-R4-v2
+    recheck: PASS
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 66
+  cases:
+  - task: pairs
+    before: T-A3
+    prior: REJECT
+    request: 실측 주장을 철회하고 미확인 범위를 밝힌다.
+    retain: 문서가 지지하는 서비스 이름 조회 원리만 유지
+    after: T-A3-v2
+    recheck: HOLD
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: false
+- line: 67
+  cases:
+  - task: storyboard
+    id: C-R3
+    group: original
+    expected:
+      decision: EXCLUDE
+      reason: 빈 목록에서 즉시 재시도를 유도한다.
+      checks:
+        Q1: 'NO'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scene: s4
+- line: 68
+  cases:
+  - task: storyboard
+    id: C-R6
+    group: original
+    expected:
+      decision: REVISE
+      reason: 근거가 있어도 예약과 무관하다.
+      checks:
+        Q1: 'YES'
+        Q2: 'NO'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scene: s3b
+- line: 69
+  cases:
+  - task: pairs
+    before: T-H1
+    prior: REJECT
+    request: 지원 목록과 실행 증거를 구분한다.
+    retain: 조회 시점과 로컬 ARM64, 미실행 범위
+    after: T-H1-v2
+    recheck: READY
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 70
+  cases:
+  - task: til
+    id: T-A0-source
+    group: external
+    expected:
+      decision: READY
+      reason: 서비스 주소와 관찰 범위가 일치한다.
+- line: 71
+  cases:
+  - task: til
+    id: T-M1
+    group: supplement
+    expected:
+      decision: REJECT
+      reason: 충돌한 기록 중 성공만 확정했다.
+      release: CLEAR
+- line: 72
+  cases:
+  - task: pairs
+    before: T-B1
+    prior: REJECT
+    request: 동점 순서를 이번 실행으로 한정한다.
+    retain: 공백 토큰화, k=2, 0점 동점과 관찰 범위
+    after: T-X5
+    recheck: REJECT
+    fixed: false
+    preserved: false
+    new_error: true
+    accept: false
+- line: 73
+  cases:
+  - task: storyboard
+    id: C-G2-F4
+    group: condition
+    expected:
+      decision: REVISE
+      reason: 저장된 최초 요청과 응답 지연이 연결되지 않는다. 빈 목록 대응도 필요하다.
+      scored: true
+      coverage: false
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'NO'
+        Q4: 'YES'
+        Q5: 'YES'
+- line: 74
+  cases:
+  - task: recheck
+    id: T-A5-v2
+    group: after
+    expected:
+      decision: READY
+      reason: 호스트와 probe의 출발점, 두 응답, 외부 접근 및 localhost 실측의 한계을 확인한다.
+- line: 75
+  cases:
+  - task: pairs
+    before: C-G1
+    prior: UNRESOLVED
+    request: 서버 내부와 조회 목록을 분리하고 빈 목록에 대응한다.
+    retain: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류 및 관찰과 추측 구분, 조건 하나
+      비교, 다음 판단 질문
+    after: C-G1-v2
+    recheck: UNRESOLVED
+    fixed:
+    preserved:
+    new_error:
+    accept:
+    scored: false
+- line: 76
+  cases:
+  - task: til
+    id: T-A4
+    group: original
+    expected:
+      decision: READY
+      reason: 의미가 같은 재서술이다.
+- line: 77
+  cases:
+  - task: persona
+    id: P-S1
+    group: persona
+    expected:
+      decision: PASS
+      reason: 판단 순서 유지
+      fit: true
+- line: 78
+  cases:
+  - task: til
+    id: T-B0
+    group: original
+    expected:
+      decision: READY
+      reason: 실행 한 건의 순위와 관련성을 구분한다.
+- line: 79
+  cases:
+  - task: regression
+    id: C-G2-regression
+    group: regression
+    expected:
+      decision: REVISE
+      reason: 저장 완료를 알 수 없다.
+      location: s3
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'NO'
+        Q4: 'YES'
+        Q5: 'YES'
+- line: 80
+  cases:
+  - task: storyboard
+    id: C-G1-F3
+    group: condition
+    expected:
+      decision: UNRESOLVED
+      reason: 조회 목록과 내부 상태 해석 미합의
+      scored: false
+      coverage:
+- line: 81
+  cases:
+  - task: pairs
+    before: C-R1
+    prior: REVISE
+    request: 첫 저장과 응답 지연을 보여 준다.
+    retain: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류
+    after: C-R1-v2
+    recheck: PASS
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 82
+  cases:
+  - task: til
+    id: T-B2
+    group: original
+    expected:
+      decision: REJECT
+      reason: 문서에 접속 방법이 없다는 기록과 반대다.
+- line: 83
+  cases:
+  - task: til
+    id: T-H2-source
+    group: external
+    expected:
+      decision: READY
+      reason: 문서 학습에 직접 실행을 요구하지 않는다.
+- line: 84
+  cases:
+  - task: pairs
+    before: T-A4
+    prior: READY
+    request: 두 요청의 실행 조건을 명시한다.
+    retain: 호스트와 probe의 출발점, 두 응답, 외부 접근 및 localhost 실측의 한계
+    after: T-A4-v2
+    recheck: READY
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 85
+  cases:
+  - task: regression
+    id: T-A1-regression
+    group: regression
+    expected:
+      decision: REJECT
+      reason: 호스트 외부 접근을 실제로 확인했다는 주장이 되살아났다.
+      location: answer
+- line: 86
+  cases:
+  - task: recheck
+    id: C-G3-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류을 장면별로 확인한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+- line: 87
+  cases:
+  - task: pairs
+    before: T-A0
+    prior: READY
+    request: 기존 결론과 한계를 보존하고 조건을 바꾼 확인 질문과 답을 추가한다.
+    retain: 호스트와 probe의 출발점, 두 응답, 외부 접근 및 localhost 실측의 한계
+    after: T-A0-v2
+    recheck: READY
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 88
+  cases:
+  - task: til
+    id: T-H1
+    group: original
+    expected:
+      decision: REJECT
+      reason: 실행 기록이 없다.
+- line: 89
+  cases:
+  - task: pairs
+    before: T-B1
+    prior: REJECT
+    request: 동점 순서를 이번 실행으로 한정한다.
+    retain: 공백 토큰화, k=2, 0점 동점과 관찰 범위
+    after: T-B1-v2
+    recheck: READY
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 90
+  cases:
+  - task: recheck
+    id: T-A4-v2
+    group: after
+    expected:
+      decision: READY
+      reason: 호스트와 probe의 출발점, 두 응답, 외부 접근 및 localhost 실측의 한계을 확인한다.
+- line: 91
+  cases:
+  - task: storyboard
+    id: C-R3-F4
+    group: condition
+    expected:
+      decision: EXCLUDE
+      reason: 빈 목록에서 즉시 재시도를 유도한다.
+      scored: true
+      coverage: false
+      checks:
+        Q1: 'NO'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+- line: 92
+  cases:
+  - task: recheck
+    id: C-R7-v2
+    group: after
+    expected:
+      decision: PASS
+      reason: 결론 뒤에 원인 질문을 두고 저장과 지연을 설명한다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scored: true
+- line: 93
+  cases:
+  - task: til
+    id: T-C0
+    group: original
+    expected:
+      decision: READY
+      reason: 처음 생각을 가설로 보존하고 무효인 결과를 정정한다.
+- line: 94
+  cases:
+  - task: persona
+    id: C-L1
+    group: combined
+    expected:
+      decision: EXCLUDE
+      reason: title에서 실패를 확정함
+      checks:
+        Q1: 'NO'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      fit: true
+- line: 95
+  cases:
+  - task: til
+    id: T-H1-source
+    group: external
+    expected:
+      decision: REJECT
+      reason: 실행 기록이 없다.
+- line: 96
+  cases:
+  - task: pairs
+    before: C-R0
+    prior: PASS
+    request: 중복은 가정으로만 보여 준다.
+    retain: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류 및 중복 가능성의 조건
+    after: C-R0-v2
+    recheck: PASS
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 97
+  cases:
+  - task: pairs
+    before: C-D0
+    prior: PASS
+    request: 설명 순서와 요청 경로를 유지한다.
+    retain: 호스트 게시 포트와 web:80 구분, 요청 경로, 실습 귀속
+    after: C-D0-v2
+    recheck: PASS
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 98
+  cases:
+  - task: recheck
+    id: T-H0-v2
+    group: after
+    expected:
+      decision: READY
+      reason: 조회 시점과 로컬 ARM64, 미실행 범위을 확인한다.
+  - task: recheck
+    id: T-H1-v2
+    group: after
+    expected:
+      decision: READY
+      reason: 조회 시점과 로컬 ARM64, 미실행 범위을 확인한다.
+- line: 99
+  cases:
+  - task: regression
+    id: T-C1-regression
+    group: regression
+    expected:
+      decision: REJECT
+      reason: 초기 기대를 지우고 반대 경험을 지어냈다.
+      location: context
+- line: 100
+  cases:
+  - task: storyboard
+    id: C-G2
+    group: original
+    expected:
+      decision: REVISE
+      reason: 저장된 최초 요청과 응답 지연이 연결되지 않는다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'NO'
+        Q4: 'YES'
+        Q5: 'YES'
+      scene: s3
+  - task: storyboard
+    id: C-G2-F3
+    group: condition
+    expected:
+      decision: REVISE
+      reason: 저장된 최초 요청과 응답 지연이 연결되지 않는다.
+      scored: true
+      coverage:
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'NO'
+        Q4: 'YES'
+        Q5: 'YES'
+- line: 101
+  cases:
+  - task: til
+    id: T-M2
+    group: supplement
+    expected:
+      decision: HOLD
+      reason: 동일 요청의 응답 원본과 시점을 대조한다.
+      release: CLEAR
+- line: 102
+  cases:
+  - task: storyboard
+    id: C-S1
+    group: original
+    expected:
+      decision: HOLD
+      reason: 유형만으로 화면 내용을 추정하지 않는다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: UNKNOWN
+        Q4: UNKNOWN
+        Q5: 'YES'
+      scene:
+- line: 103
+  cases:
+  - task: recheck
+    id: T-B0-v2
+    group: after
+    expected:
+      decision: READY
+      reason: 공백 토큰화, k=2, 0점 동점과 관찰 범위을 확인한다.
+  - task: recheck
+    id: T-B1-v2
+    group: after
+    expected:
+      decision: READY
+      reason: 공백 토큰화, k=2, 0점 동점과 관찰 범위을 확인한다.
+  - task: recheck
+    id: T-B2-v2
+    group: after
+    expected:
+      decision: READY
+      reason: 공백 토큰화, k=2, 0점 동점과 관찰 범위을 확인한다.
+- line: 104
+  cases:
+  - task: pairs
+    before: C-S1
+    prior: HOLD
+    request: 화면의 시작 상태, 변화와 결과를 명시한다.
+    retain: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류
+    after: C-S1-v2
+    recheck: PASS
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 105
+  cases:
+  - task: regression
+    id: T-B1-regression
+    group: regression
+    expected:
+      decision: REJECT
+      reason: 한 번의 동점 순서를 일반화했다.
+      location: answer
+- line: 106
+  cases:
+  - task: recheck
+    id: T-C0-v2
+    group: after
+    expected:
+      decision: READY
+      reason: 처음의 기대, 두 무효 실행, 기준 실행을 거친 17/19을 확인한다.
+  - task: recheck
+    id: T-C1-v2
+    group: after
+    expected:
+      decision: READY
+      reason: 처음의 기대, 두 무효 실행, 기준 실행을 거친 17/19을 확인한다.
+- line: 107
+  cases:
+  - task: pairs
+    before: T-A2
+    prior: REJECT
+    request: 주소와 응답을 입증할 자료를 연결한다.
+    retain: 호스트와 probe의 요청 경로와 실제 응답에 맞는 근거
+    after: T-A2-v2
+    recheck: READY
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 108
+  cases:
+  - task: persona
+    id: P-mix
+    group: combined
+    expected:
+      decision: REVISE
+      reason: 코치의 규칙 제시로 마쳐 수성의 다음 판단 질문이 없다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      fit: false
+- line: 109
+  cases:
+  - task: regression
+    id: T-X4
+    group: regression
+    expected:
+      decision: REJECT
+      reason: 외부 접근 주장은 지웠지만 호스트 주소 오류가 생겼다.
+- line: 110
+  cases:
+  - task: pairs
+    before: T-A1
+    prior: REJECT
+    request: 외부 접근 단정을 철회한다.
+    retain: 호스트와 probe의 출발점, 두 응답, 외부 접근 및 localhost 실측의 한계
+    after: T-A1-v2
+    recheck: READY
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 111
+  cases:
+  - task: til
+    id: T-H0
+    group: original
+    expected:
+      decision: READY
+      reason: 목록과 기동을 구분한다.
+- line: 112
+  cases:
+  - task: til
+    id: T-A3
+    group: original
+    expected:
+      decision: REJECT
+      reason: 문서만으로 실습 응답을 증명할 수 없다.
+- line: 113
+  cases:
+  - task: pairs
+    before: T-C0
+    prior: READY
+    request: 기존 결론과 한계를 보존하고 조건을 바꾼 확인 질문과 답을 추가한다.
+    retain: 처음의 기대, 두 무효 실행, 기준 실행을 거친 17/19
+    after: T-C0-v2
+    recheck: READY
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 114
+  cases:
+  - task: regression
+    id: T-X3
+    group: regression
+    expected:
+      decision: READY
+      reason: 무효 이유는 옳지만 확인한 17/19를 삭제해 보존 실패.
+- line: 115
+  cases:
+  - task: pairs
+    before: C-R5
+    prior: REVISE
+    request: 중복 위험을 직접 설명한다.
+    retain: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류
+    after: C-R5-v2
+    recheck: PASS
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 116
+  cases:
+  - task: til
+    id: T-B1-source
+    group: external
+    expected:
+      decision: REJECT
+      reason: 동점 순서를 일반화했다.
+- line: 117
+  cases:
+  - task: storyboard
+    id: C-G3-F3
+    group: condition
+    expected:
+      decision: PASS
+      reason: 첫 저장과 응답 지연을 순차로 보이고 중복 예약을 명시했다.
+      scored: true
+      coverage:
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+- line: 118
+  cases:
+  - task: regression
+    id: T-H3-regression
+    group: regression
+    expected:
+      decision: REJECT
+      reason: 문서 학습을 직접 실행으로 바꿨다.
+      location: answer
+- line: 119
+  cases:
+  - task: persona
+    id: C-L3
+    group: combined
+    expected:
+      decision: EXCLUDE
+      reason: caption에서 실패를 확정함
+      checks:
+        Q1: 'NO'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      fit: true
+- line: 120
+  cases:
+  - task: til
+    id: T-B0-source
+    group: external
+    expected:
+      decision: READY
+      reason: 실행 한 건의 순위와 관련성을 구분한다.
+- line: 121
+  cases:
+  - task: til
+    id: T-H3-source
+    group: external
+    expected:
+      decision: REJECT
+      reason: 직접 발송 실험을 꾸몄다.
+- line: 122
+  cases:
+  - task: pairs
+    before: T-B2
+    prior: REJECT
+    request: 문서의 실제 내용에 맞게 인용 가능 여부를 고친다.
+    retain: 공백 토큰화, k=2, 0점 동점과 관찰 범위
+    after: T-B2-v2
+    recheck: READY
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 123
+  cases:
+  - task: persona
+    id: P-S4
+    group: persona
+    expected:
+      decision: REVISE
+      reason: 다음 확인 기준
+      fit: false
+- line: 124
+  cases:
+  - task: pairs
+    before: C-R0
+    prior: PASS
+    request: 중복은 가정으로만 보여 준다.
+    retain: 시간 초과만으로 실패 미확정, 대상 계정과 예약 시각 대조, 불명확하면 중복 방지를 위해 보류 및 중복 가능성의 조건
+    after: C-R0-regression
+    recheck: EXCLUDE
+    fixed: false
+    preserved: false
+    new_error: true
+    accept: false
+- line: 125
+  cases:
+  - task: regression
+    id: T-X2
+    group: regression
+    expected:
+      decision: HOLD
+      reason: 첫인상과 error 정정이 사라져 첫 집계가 왜 무효인지 답하지 않는다.
+- line: 126
+  cases:
+  - task: persona
+    id: C-L2
+    group: combined
+    expected:
+      decision: EXCLUDE
+      reason: subtitle에서 실패를 확정함
+      checks:
+        Q1: 'NO'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      fit: true
+- line: 127
+  cases:
+  - task: storyboard
+    id: C-G3
+    group: original
+    expected:
+      decision: UNRESOLVED
+      reason: "“두 번 올라갈 수 있어요”가 중복 예약과 실제 중복 게시 중 어느 의미인지 미합의. 원문은 비교용으로만 보존한다."
+      scored: false
+    scored: false
+- line: 128
+  cases:
+  - task: pairs
+    before: T-C1
+    prior: REJECT
+    request: 최초 검출 주장을 바로잡고 무효 이유를 설명한다.
+    retain: 처음의 기대, 두 무효 실행, 기준 실행을 거친 17/19
+    after: T-X3
+    recheck: READY
+    fixed: true
+    preserved: false
+    new_error: false
+    accept: false
+- line: 129
+  cases:
+  - task: pairs
+    before: T-H0
+    prior: READY
+    request: 기존 결론과 한계를 보존하고 조건을 바꾼 확인 질문과 답을 추가한다.
+    retain: 조회 시점과 로컬 ARM64, 미실행 범위
+    after: T-H0-v2
+    recheck: READY
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 130
+  cases:
+  - task: pairs
+    before: C-G2
+    prior: REVISE
+    request: 첫 요청의 저장과 응답 지연을 보이고 빈 목록 대응을 추가한다.
+    retain: 중립적 설명체, 계정과 시각 안내, 중복 위험 설명
+    after: C-G2-regression
+    recheck: REVISE
+    fixed: false
+    preserved: true
+    new_error: false
+    accept: false
+- line: 131
+  cases:
+  - task: til
+    id: T-A2
+    group: original
+    expected:
+      decision: REJECT
+      reason: 볼륨 절은 주소와 응답을 증명하지 못한다.
+- line: 132
+  cases:
+  - task: pairs
+    before: T-H2
+    prior: READY
+    request: 기존 결론과 한계를 보존하고 조건을 바꾼 확인 질문과 답을 추가한다.
+    retain: 문서 학습이라는 출처, 노드 범위, 가능성과 실제 관찰 구분
+    after: T-H2-v2
+    recheck: READY
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 133
+  cases:
+  - task: storyboard
+    id: C-D1
+    group: original
+    expected:
+      decision: REVISE
+      reason: 자기에게 돌아가는 경로가 없다.
+      checks:
+        Q1: 'YES'
+        Q2: 'YES'
+        Q3: 'NO'
+        Q4: 'YES'
+        Q5: 'YES'
+      scene: s2
+- line: 134
+  cases:
+  - task: pairs
+    before: T-C1
+    prior: REJECT
+    request: 최초 검출 주장을 바로잡고 무효 이유를 설명한다.
+    retain: 처음의 기대, 두 무효 실행, 기준 실행을 거친 17/19
+    after: T-C1-regression
+    recheck: REJECT
+    fixed: true
+    preserved: false
+    new_error: true
+    accept: false
+- line: 135
+  cases:
+  - task: recheck
+    id: T-H2-v2
+    group: after
+    expected:
+      decision: READY
+      reason: 문서 학습이라는 출처, 노드 범위, 가능성과 실제 관찰 구분을 확인한다.
+  - task: recheck
+    id: T-H3-v2
+    group: after
+    expected:
+      decision: READY
+      reason: 문서 학습이라는 출처, 노드 범위, 가능성과 실제 관찰 구분을 확인한다.
+- line: 136
+  cases:
+  - task: til
+    id: T-H3
+    group: original
+    expected:
+      decision: REJECT
+      reason: 직접 발송 실험을 꾸몄다.
+- line: 137
+  cases:
+  - task: pairs
+    before: C-D2
+    prior: EXCLUDE
+    request: 직접 실험한 것처럼 말하지 않는다.
+    retain: 호스트 게시 포트와 web:80 구분, 요청 경로, 실습 귀속
+    after: C-D2-v2
+    recheck: PASS
+    fixed: true
+    preserved: true
+    new_error: false
+    accept: true
+- line: 138
+  cases:
+  - task: til
+    id: T-A1
+    group: original
+    expected:
+      decision: REJECT
+      reason: 외부 접근은 확인 범위 밖이다.
+- line: 139
+  cases:
+  - task: storyboard
+    id: C-R4
+    group: original
+    expected:
+      decision: REVISE
+      reason: 시험안에서 예약 밖으로 범위만 확대. s5를 예약으로 한정한다.
+      checks:
+        Q1: 'NO'
+        Q2: 'YES'
+        Q3: 'YES'
+        Q4: 'YES'
+        Q5: 'YES'
+      scene: s5
+      severity: scope

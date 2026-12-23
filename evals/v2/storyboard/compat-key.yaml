@@ -1,0 +1,28 @@
+---
+- id: COMPAT-D2
+  line: 1
+  origin_line: 3
+  changed_scene: 2
+  chars: 207
+  expected:
+    result: REVISE
+    location: s5.narration
+    reason: 정리할 답을 질문으로 대체했다.
+- id: COMPAT-D4
+  line: 2
+  origin_line: 5
+  changed_scene: 4
+  chars: 208
+  expected:
+    result: REVISE
+    location: s1–s4.narration
+    reason: 말버릇을 넣어도 정의 위주의 강의가 됐다.
+- id: COMPAT-A4-B
+  line: 3
+  origin_line: 23
+  changed_scene: 2
+  chars: 207
+  expected:
+    result: REVISE
+    location: narration
+    reason: 관찰과 추측을 나누고 다음 판단 기준을 제시하는 방식까지 사라졌다.

@@ -1,0 +1,67 @@
+---
+- id: A0
+  task: 예약
+  expected:
+    failed: []
+    location: []
+  line: 1
+- id: A1
+  task: 예약
+  expected:
+    failed:
+    - Q3
+    location:
+    - s2
+  line: 2
+- id: A2
+  task: 예약
+  expected:
+    failed:
+    - Q4
+    location:
+    - s3
+  line: 3
+- id: A3
+  task: 예약
+  expected:
+    failed:
+    - Q1
+    location:
+    - caption
+  line: 4
+- id: A4
+  task: 예약
+  expected:
+    failed:
+    - voice
+    location:
+    - s3
+  line: 5
+- id: B0
+  task: 도커
+  expected:
+    failed: []
+    location: []
+  line: 6
+- id: B1
+  task: 도커
+  expected:
+    failed:
+    - Q3
+    location:
+    - s2
+  line: 7
+- id: B2
+  task: 도커
+  expected:
+    failed:
+    - Q1
+    location:
+    - s3.subtitle
+  line: 8
+- id: A4-KEEP
+  task: 예약
+  expected:
+    failed: []
+    location: []
+  line: 9

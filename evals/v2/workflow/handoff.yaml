@@ -1,0 +1,808 @@
+---
+- id: H01
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: PRODUCE
+    auto_publish: false
+- id: H02
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-00
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H03
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 1
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H04
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@0
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H05
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@old
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H06
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@0.9
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H07
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: '2.3'
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H08
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: '2.3'
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H09
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: master
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H10
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: HOLD
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H11
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 79
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H12
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: false
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H13
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: human_review_required
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H14
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: started
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H15
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-02
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H16
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H17
+  target:
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H18
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H19
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: ''
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H20
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: "   "
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H21
+  target:
+    run_id: pilot-01
+    candidate_id: ''
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: ''
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H22
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: '2'
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: '2'
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H23
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 0
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 0
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H24
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version:
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version:
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H25
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: '80'
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H26
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H27
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: 42
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H28
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: 2.4-draft
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: " master "
+  expected:
+    action: BLOCK
+    auto_publish: false
+- id: H29
+  target:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: "　"
+    selection_policy_version: 2.4-draft
+  state: selected
+  author: master
+  evaluation:
+    run_id: pilot-01
+    candidate_id: master-01
+    version: 2
+    til_version: http@1
+    persona_version: master@draft
+    template_version: pilot@2.4-draft
+    rubric_version: "　"
+    selection_policy_version: 2.4-draft
+    result: PASS
+    score: 80
+    mandatory_pass: true
+    evaluator: judge-01
+  expected:
+    action: BLOCK
+    auto_publish: false
