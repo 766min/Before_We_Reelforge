@@ -10,3 +10,4 @@ tests
 **/secrets
 **/*.key
 **/*.pem
+logs

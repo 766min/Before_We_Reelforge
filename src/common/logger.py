@@ -3,14 +3,22 @@
 import logging
 import os
 import re
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
-_FORMAT = "%(asctime)s [%(levelname)s] %(name)s - %(message)s"
+from common.config import optional
+from common.exceptions import FatalError
+
+_FORMAT = "%(asctime)s [%(levelname)s] %(name)s:%(lineno)d - %(message)s"
 _SECRET_SUFFIXES = ("_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_WEBHOOK_URL")
 _PATTERNS = (
+    re.compile(r"\b(sk-)[A-Za-z0-9_\-]{8,}"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=\-]+"),
     re.compile(r"(access_token=)[^&\s]+"),
     re.compile(r"(://[^:/\s@]+:)[^\s/]+(?=@)"),
 )
+# DEBUG로 켰을 때 요청 내용까지 쏟아내는 라이브러리
+_NOISY = ("httpcore", "httpx", "openai", "urllib3")
 
 
 class MaskingFormatter(logging.Formatter):
@@ -24,8 +32,20 @@ class MaskingFormatter(logging.Formatter):
         return text
 
 
-def setup_logging(level: int = logging.INFO) -> None:
-    """프로그램 시작할 때 한 번 부른다."""
-    handler = logging.StreamHandler()
-    handler.setFormatter(MaskingFormatter(_FORMAT))
-    logging.basicConfig(level=level, handlers=[handler], force=True)
+def setup_logging(level: str | None = None) -> None:
+    """프로그램 시작할 때 한 번 부른다. LOG_FILE이 있으면 파일에도 남긴다."""
+    level = (level or optional("LOG_LEVEL", "INFO")).upper()
+    if level not in logging.getLevelNamesMapping():
+        raise FatalError("LOG_LEVEL은 DEBUG, INFO, WARNING, ERROR 중 하나여야 합니다.")
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    log_file = optional("LOG_FILE", "")
+    if log_file:
+        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(
+            RotatingFileHandler(log_file, maxBytes=5_000_000, backupCount=3, encoding="utf-8")
+        )
+    for handler in handlers:
+        handler.setFormatter(MaskingFormatter(_FORMAT))
+    logging.basicConfig(level=level, handlers=handlers, force=True)
+    for name in _NOISY:
+        logging.getLogger(name).setLevel(logging.WARNING)
