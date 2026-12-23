@@ -7,6 +7,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from common.config import optional
+from common.exceptions import FatalError
 
 _FORMAT = "%(asctime)s [%(levelname)s] %(name)s:%(lineno)d - %(message)s"
 _SECRET_SUFFIXES = ("_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_WEBHOOK_URL")
@@ -33,6 +34,9 @@ class MaskingFormatter(logging.Formatter):
 
 def setup_logging(level: str | None = None) -> None:
     """프로그램 시작할 때 한 번 부른다. LOG_FILE이 있으면 파일에도 남긴다."""
+    level = (level or optional("LOG_LEVEL", "INFO")).upper()
+    if level not in logging.getLevelNamesMapping():
+        raise FatalError("LOG_LEVEL은 DEBUG, INFO, WARNING, ERROR 중 하나여야 합니다.")
     handlers: list[logging.Handler] = [logging.StreamHandler()]
     log_file = optional("LOG_FILE", "")
     if log_file:
@@ -42,7 +46,6 @@ def setup_logging(level: str | None = None) -> None:
         )
     for handler in handlers:
         handler.setFormatter(MaskingFormatter(_FORMAT))
-    level = (level or optional("LOG_LEVEL", "INFO")).upper()
     logging.basicConfig(level=level, handlers=handlers, force=True)
     for name in _NOISY:
         logging.getLogger(name).setLevel(logging.WARNING)

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from common.config import optional, require
+from common.config import optional, positive_int, require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.logger import MaskingFormatter, setup_logging
 
@@ -47,6 +47,26 @@ def test_require_empty_key(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_optional_uses_default_for_empty(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SOME_NAME", "")
     assert optional("SOME_NAME", "5") == "5"
+
+
+@pytest.mark.parametrize("value", ["five", "1.5", "0", "-1"])
+def test_positive_int_rejects(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("SOME_TIMEOUT", value)
+    with pytest.raises(FatalError, match="SOME_TIMEOUT"):
+        positive_int("SOME_TIMEOUT", 5)
+
+
+def test_positive_int_reads_value_or_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SOME_TIMEOUT", "7")
+    assert positive_int("SOME_TIMEOUT", 5) == 7
+    monkeypatch.setenv("SOME_TIMEOUT", "")
+    assert positive_int("SOME_TIMEOUT", 5) == 5
+
+
+def test_wrong_log_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOG_LEVEL", "LOUD")
+    with pytest.raises(FatalError, match="LOG_LEVEL"):
+        setup_logging()
 
 
 def test_exceptions_do_not_overlap() -> None:
