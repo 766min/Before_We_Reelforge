@@ -6,9 +6,10 @@ ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 WORKDIR /app
 
 COPY pyproject.toml uv.lock README.md ./
-RUN uv sync --locked --no-dev
+RUN uv sync --locked --no-dev --no-install-project
 
 COPY src ./src
+RUN uv sync --locked --no-dev
 
 
 FROM python:3.13-slim
@@ -21,7 +22,7 @@ RUN useradd --create-home --uid 1000 app
 WORKDIR /app
 COPY --from=builder --chown=app:app /app /app
 
-ENV PATH="/app/.venv/bin:$PATH" PYTHONPATH=/app/src
+ENV PATH="/app/.venv/bin:$PATH"
 USER app
 
-CMD ["python", "-c", "import common.config; print('reelforge import ok')"]
+CMD ["python", "-c", "import common.config, storyboard.pilot; print('reelforge import ok')"]
