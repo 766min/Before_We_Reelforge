@@ -45,6 +45,16 @@ def _assert_rejected(raw: Any, reason: str) -> None:
         parse_output(json.dumps(raw), SOURCES)
 
 
+def _save(storyboard: Storyboard, candidate_id: str = "pilot-doldori-01") -> dict[str, Any]:
+    return to_saved(
+        storyboard,
+        candidate_id=candidate_id,
+        version=1,
+        speaker_id="doldori",
+        persona_version="doldori@1",
+    )
+
+
 # ---- 입력 ----
 
 
@@ -91,33 +101,64 @@ def test_bad_input(change: dict[str, Any], field: str) -> None:
         PilotInput.model_validate(json.loads(_INPUT) | change)
 
 
+def _previous() -> dict[str, Any]:
+    """고치기 전 콘티 전체. 문서에는 마지막 장면만 있어 나머지는 출력 예시로 채운다."""
+    short = json.loads(_REVISION)["revision"]["previous_storyboard"]
+    raw = json.loads(_OUTPUT)
+    raw["scenes"][-1] = {k: v for k, v in short["scenes"][0].items() if k != "scene_id"}
+    return _save(_parse(raw), candidate_id=short["candidate_id"])
+
+
 def _revise(**change: Any) -> PilotInput:
-    """문서의 수정 요청 예시에서, 줄여 적은 이전 콘티를 전체로 바꿔 넣는다."""
-    revision = json.loads(_REVISION)["revision"]
-    revision["previous_storyboard"] = _save(_parse(json.loads(_OUTPUT)))
-    return PilotInput.model_validate(json.loads(_INPUT) | {"revision": revision | change})
+    revision = json.loads(_REVISION)["revision"] | {"previous_storyboard": _previous()} | change
+    return PilotInput.model_validate(json.loads(_INPUT) | {"revision": revision})
+
+
+def _feedback(location: str = "s5.narration", ref: str = REF) -> dict[str, Any]:
+    return {"feedback": [{"location": location, "detail": "고칠 점", "evidence_refs": [ref]}]}
 
 
 def test_example_revision() -> None:
-    data = _revise()
-    assert data.revision is not None
-    assert data.revision.feedback[0].location == "s5.narration"
+    previous = _previous()
     short = json.loads(_REVISION)["revision"]["previous_storyboard"]
-    assert short.items() <= data.revision.previous_storyboard.items()
+    assert {k: previous[k] for k in short} | {"scenes": previous["scenes"][-1:]} == short
+    # 피드백대로 external 예외가 정말 빠진 콘티다
+    assert "external" not in json.dumps(previous)
+    assert _revise().revision is not None
+
+
+def test_previous_storyboard_survives_db() -> None:
+    """JSONB는 칸 순서를 바꿔 돌려준다."""
+    _revise(previous_storyboard=json.loads(json.dumps(_previous(), sort_keys=True)))
 
 
 @pytest.mark.parametrize(
-    ("change", "field"),
+    ("change", "reason"),
     [
         ({"previous_version": 0}, "greater_than_equal"),
         ({"previous_version": 2}, "버전이"),
-        ({"candidate_id": "pilot-doldori-02"}, "고치려는 콘티가 아니다"),
+        ({"candidate_id": "pilot-doldori-99"}, "고치려는 콘티가 아니다"),
         ({"feedback": []}, "feedback"),
+        (_feedback(ref="til-docker-volume@1#99"), r"없는 근거를 쓴 순서: \[1\]"),
     ],
 )
-def test_bad_revision(change: dict[str, Any], field: str) -> None:
-    with pytest.raises(ValidationError, match=field):
+def test_bad_revision(change: dict[str, Any], reason: str) -> None:
+    with pytest.raises(ValidationError, match=reason):
         _revise(**change)
+
+
+@pytest.mark.parametrize("location", ["전체", "title", "s5", "s4.visual.right"])
+def test_feedback_location(location: str) -> None:
+    _revise(**_feedback(location))
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["s6", "s6.narration", "s5.naration", "s5.visual.right", "s3,s5", "title.컨테이너", "version"],
+)
+def test_bad_feedback_location(location: str) -> None:
+    with pytest.raises(ValidationError, match=r"없는 위치를 가리킨 순서: \[1\]"):
+        _revise(**_feedback(location))
 
 
 @pytest.mark.parametrize(
@@ -126,18 +167,27 @@ def test_bad_revision(change: dict[str, Any], field: str) -> None:
         ({"speaker_id": "suseong"}, "화자가"),
         ({"title": " "}, "title"),
         ({"scenes": []}, "scenes too_short"),
+        ({"title": "바뀐 제목"}, "저장할 때와 다르다"),
+        ({"scenes": _previous()["scenes"][:-1]}, "저장할 때와 다르다"),
+        ({"scenes": _previous()["scenes"][1:]}, "저장할 때와 다르다"),
     ],
 )
 def test_bad_previous_storyboard(change: dict[str, Any], reason: str) -> None:
     with pytest.raises(ValidationError, match=reason):
-        _revise(previous_storyboard=_save(_parse(json.loads(_OUTPUT))) | change)
+        _revise(previous_storyboard=_previous() | change)
 
 
-def test_previous_storyboard_lost_a_scene() -> None:
-    saved = _save(_parse(json.loads(_OUTPUT)))
-    del saved["scenes"][1]
-    with pytest.raises(ValidationError, match="차례대로"):
-        _revise(previous_storyboard=saved)
+def test_previous_storyboard_from_other_sources() -> None:
+    data = json.loads(_INPUT) | json.loads(_REVISION)
+    data["revision"]["previous_storyboard"] = _previous()
+    del data["sources"][0]  # 2번째 장면만 쓰는 근거
+    with pytest.raises(ValidationError, match=r"없는 근거를 쓴 장면: \[2\]"):
+        PilotInput.model_validate(data)
+
+
+def test_missing_input_comes_before_revision() -> None:
+    data = json.loads(_INPUT) | json.loads(_REVISION) | {"sources": []}
+    assert PilotInput.model_validate(data).missing() == ["sources"]
 
 
 # ---- 프롬프트 ----
@@ -342,16 +392,6 @@ def test_empty_evidence_is_warned() -> None:
 
 
 # ---- 저장 ----
-
-
-def _save(storyboard: Storyboard) -> dict[str, Any]:
-    return to_saved(
-        storyboard,
-        candidate_id="pilot-doldori-01",
-        version=1,
-        speaker_id="doldori",
-        persona_version="doldori@1",
-    )
 
 
 def test_example_saved() -> None:

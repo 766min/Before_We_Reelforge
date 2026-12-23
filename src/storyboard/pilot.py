@@ -1,5 +1,8 @@
 """파일럿 콘티: AI에게 줄 입력, AI 출력 검사, 저장할 모양."""
 
+import hashlib
+import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
@@ -80,11 +83,12 @@ class PilotInput(_Model):
         return self
 
     @model_validator(mode="after")
-    def _previous_is_mine(self) -> Self:
-        if self.revision is None:
+    def _revision_fits(self) -> Self:
+        if self.revision is None or self.missing():
             return self
+        raw = self.revision.previous_storyboard
         try:
-            previous = SavedStoryboard.model_validate(self.revision.previous_storyboard)
+            previous = SavedStoryboard.model_validate(raw)
         except ValidationError as error:
             raise ValueError(f"previous_storyboard 형식 오류: {_summary(error)}") from None
         if previous.candidate_id != self.revision.candidate_id:
@@ -93,6 +97,16 @@ class PilotInput(_Model):
             raise ValueError("previous_storyboard의 화자가 persona와 다르다")
         if previous.version != self.revision.previous_version:
             raise ValueError("previous_storyboard의 버전이 previous_version과 다르다")
+        if previous.content_sha256 != _content_sha256(raw):
+            raise ValueError("previous_storyboard의 내용이 저장할 때와 다르다")
+
+        if unknown := _unknown_refs(previous.scenes, self.sources):
+            raise ValueError(f"previous_storyboard에서 sources에 없는 근거를 쓴 장면: {unknown}")
+        feedback = self.revision.feedback
+        if unknown := _unknown_refs(feedback, self.sources):
+            raise ValueError(f"feedback에서 sources에 없는 근거를 쓴 순서: {unknown}")
+        if lost := [n for n, f in enumerate(feedback, start=1) if not _has_place(raw, f.location)]:
+            raise ValueError(f"feedback에서 이전 콘티에 없는 위치를 가리킨 순서: {lost}")
         return self
 
     def missing(self) -> list[str]:
@@ -228,12 +242,24 @@ class SavedStoryboard(_Model):
     title: Text
     caption: Text
     scenes: list[_SavedScene] = Field(min_length=1)
+    content_sha256: Text
 
-    @model_validator(mode="after")
-    def _no_scene_is_lost(self) -> Self:
-        if [s.scene_id for s in self.scenes] != [f"s{n}" for n in range(1, len(self.scenes) + 1)]:
-            raise ValueError("scene_id가 s1부터 차례대로가 아니다")
-        return self
+
+def _content_sha256(saved: dict[str, Any]) -> str:
+    """저장한 뒤 장면이 빠지거나 내용이 바뀌면 값이 달라진다. 칸 순서는 상관없다."""
+    body = {key: value for key, value in saved.items() if key != "content_sha256"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+def _has_place(saved: dict[str, Any], location: str) -> bool:
+    """전체, title, s5, s5.visual.code처럼 콘티에 실제로 있는 곳 하나를 가리키는지 본다."""
+    here: Any = {"전체": None, **{key: saved[key] for key in ("hook_type", "title", "caption")}}
+    here |= {scene["scene_id"]: scene for scene in saved["scenes"]}
+    for key in location.split("."):
+        if not isinstance(here, dict) or key not in here:
+            return False
+        here = here[key]
+    return True
 
 
 def parse_output(raw: str, sources: list[Source]) -> Storyboard | SourceConflict:
@@ -245,13 +271,17 @@ def parse_output(raw: str, sources: list[Source]) -> Storyboard | SourceConflict
         raise RetryableError(f"콘티 형식 오류: {_summary(error)}") from None
 
     items = output.scenes if isinstance(output, Storyboard) else output.conflicts
-    refs = {source.ref for source in sources}
-    unknown = [
-        n for n, item in enumerate(items, start=1) if not refs.issuperset(item.evidence_refs)
-    ]
-    if unknown:
+    if unknown := _unknown_refs(items, sources):
         raise RetryableError(f"sources에 없는 근거 번호를 쓴 순서: {unknown}")
     return output
+
+
+def _unknown_refs(
+    items: Sequence[_Scene | Conflict | Feedback], sources: list[Source]
+) -> list[int]:
+    """sources에 없는 근거 번호를 쓴 항목이 몇 번째인지. 번호 자체는 오류에 남기지 않는다."""
+    refs = {source.ref for source in sources}
+    return [n for n, item in enumerate(items, start=1) if not refs.issuperset(item.evidence_refs)]
 
 
 def _summary(error: ValidationError) -> str:
@@ -293,7 +323,7 @@ def to_saved(
     """저장할 모양. ID, 버전, 화자, 장면 번호는 AI가 아니라 코드가 붙인다."""
     body = storyboard.model_dump(exclude={"status"})
     scenes = [{"scene_id": f"s{n}", **scene} for n, scene in enumerate(body["scenes"], start=1)]
-    return {
+    saved = {
         "candidate_id": candidate_id,
         "version": version,
         "speaker_id": speaker_id,
@@ -302,3 +332,4 @@ def to_saved(
         **body,
         "scenes": scenes,
     }
+    return {**saved, "content_sha256": _content_sha256(saved)}
