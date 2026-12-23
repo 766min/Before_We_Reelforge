@@ -1,4 +1,4 @@
-# 전체 플로우 v14 (초안)
+# 전체 플로우 v15 (초안)
 
 콘티 형식은 `파일럿_콘티_템플릿.md` v0.9.7, 평가와 다시 만들기 규칙은 평가셋 v2(`evals/README.md`, PR 9번)를 따른다. 둘 다 팀 확인 전이다.
 
@@ -64,6 +64,7 @@ flowchart TD
     K -- "타임아웃" --> CHK{"올라갔는지 확인"}
     CHK -- "올라감" --> SAVE
     CHK -- "안 올라감" --> FAIL["게시 실패<br/>(지울 것 없음)"]
+    CHK -- "확인 안 됨" --> UNK["수동 처리 필요<br/>다시 올리거나 지우지 않고<br/>사람이 확인"]
     K -- "실패" --> FAIL
     K -- "성공" --> SAVE{"게시 후 처리<br/>노션에 링크 저장"}
     SAVE -- 성공 --> DONE["완료<br/>슬랙 알림"]
@@ -94,7 +95,7 @@ flowchart TD
 | 6 | `select_conti` (HITL 1) | 사람이 선택 (interrupt). 마스터 콘티가 60점 미만이거나 3번 다 떨어졌을 때도 여기서 확인 | `contis` | `selected_id`, `reselect_count` | 선택 / 다시 생성 / 사람이 고친 콘티 → `evaluate` / 폐기 |
 | 7 | `render` | 음성, 더빙, 영상 | `contis`, `selected_id`, `feedback` | `video` | `review_video` |
 | 8 | `review_video` (HITL 2) | 승인 또는 거절 (interrupt) | `video` | `approval`, `feedback`, `video_retry` | 승인 / 영상만 / 콘티 수정 / 폐기 |
-| 9 | `publish` | 예약 시간에 게시, 타임아웃이면 확인 | `video`, `approval` | `post` | 실패 → `notify` |
+| 9 | `publish` | 예약 시간에 게시, 타임아웃이면 작업 ID로 다시 조회 | `video`, `approval` | `post`, `status` | 실패, 결과 확인 안 됨(`MANUAL_REQUIRED`) → `notify` |
 | 10 | `record` | 노션에 링크 저장 | `post` | `error` | 실패 → `compensate` |
 | 11 | `compensate` | 게시물 삭제 | `post` | `status` | `notify` |
 | 12 | `notify` | 슬랙 알림 | `status`, `error` | - | 종료 |
@@ -134,6 +135,7 @@ class Fact(TypedDict):
 
 
 class Til(TypedDict):
+    version: str  # 예: til-docker-volume@1
     facts: list[Fact]  # 콘티 입력의 sources
     visual_requirement: str  # 화면만 봐도 알 수 있어야 하는 원리
     title: str
@@ -160,7 +162,16 @@ class Finding(TypedDict):
 
 
 class Evaluation(TypedDict):
+    # 무엇을 어떤 기준으로 채점했는지. 제작 전에 지금 값과 모두 같은지 대조한다
+    run_id: str
+    candidate_id: str
     version: int  # 몇 번째 판을 채점했는지
+    til_version: str
+    persona_version: str
+    template_version: str
+    rubric_version: str  # 평가표 버전
+    selection_policy_version: str  # 선정 규칙 버전
+    evaluator: str  # 콘티를 쓴 쪽과 달라야 한다
     checks: dict[str, Literal["YES", "NO", "UNKNOWN"]]  # Q1~Q5
     persona_fit: bool  # 그 화자다운가
     critical: bool  # 틀린 사실, 지어낸 경험, 공유 금지 정보
@@ -231,7 +242,9 @@ class State(TypedDict):
 - 마스터라고 통과 기준을 낮추지 않는다. 마스터 콘티가 60점 미만이거나, 내용이 틀리거나, 3번 다 떨어지면 사람이 확인한다. 다른 콘티를 자동으로 대신 쓰지 않는다.
 - 마스터에게는 앞의 세 콘티와 평가 의견을 주지 않는다. 다른 화자의 말투가 섞이지 않게 TIL부터 새로 쓴다. 다른 주제에서 통과한 콘티는 설명 구성만 참고한다.
 - 콘티 3개를 동시에 만들 거면 `contis`를 합치는 규칙(reducer)이 필요하다. 없으면 LangGraph가 동시에 쓰기 오류를 낸다.
-- TIL, 페르소나, 템플릿 버전이 모두 같으면 다시 평가하지 않는다. 하나라도 바뀌면 다시 평가한다.
+- 콘티의 `version`이 올라가면 **반드시 다시 평가**한다. 이전 판의 통과를 새 판에 쓰지 않는다.
+- 제작 전에 `Evaluation`의 실행 회차, 콘티, TIL, 화자, 템플릿, 평가표, 선정 규칙 버전을 지금 값과 대조한다. 하나라도 다르거나 비어 있으면, 평가자가 작성자와 같으면, 또는 필수 조건을 못 채웠으면 제작하지 않는다.
+- 게시 결과를 확인하지 못하면 실패로 보지 않는다. 다시 올리거나 지우지 않고 `MANUAL_REQUIRED`로 두고 사람이 확인한다. 두 번 게시되는 것을 막기 위해서다.
 - 장면 길이(초)는 콘티에 적지 않는다. `render`에서 음성을 만든 뒤 잰다.
 - 영상, 음성 파일은 state에 넣지 않고 **경로만** 넣는다.
 - 토큰, API 키는 state에 넣지 않는다 (state는 DB에 저장된다).
