@@ -13,10 +13,11 @@ from langchain_core.exceptions import (
 )
 from langchain_openai import ChatOpenAI
 from psycopg.conninfo import make_conninfo
+from psycopg.sql import SQL, Identifier
 
 from adapters.db import connect
 from adapters.llm import LangChainGenerator, get_llm
-from common.exceptions import FatalError, ReelforgeError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.llm import TextGenerator
 
 
@@ -148,6 +149,36 @@ def test_query_error(query: LiteralString, expected: type[ReelforgeError]) -> No
     with pytest.raises(expected) as caught, connect() as conn:
         conn.execute(query)
     assert "비밀값" not in _shown(caught.value)
+
+
+@needs_db
+def test_lost_while_saving() -> None:
+    with pytest.raises(ManualRequiredError), connect() as conn:
+        with connect() as other:  # 쿼리는 끝났고 저장만 남았을 때 연결을 끊는다
+            other.execute("select pg_terminate_backend(%s, 5000)", (conn.info.backend_pid,))
+
+
+@needs_db
+def test_commit_only_at_the_end() -> None:
+    with pytest.raises(FatalError), connect() as conn:
+        conn.commit()
+
+
+@needs_db
+def test_saves_on_success_and_undoes_on_error() -> None:
+    table = "bef18_" + os.urandom(4).hex()
+    with connect() as conn:
+        conn.execute(SQL("create table {} (n int)").format(Identifier(table)))
+    insert = SQL("insert into {} values (1)").format(Identifier(table))
+    with connect() as conn:
+        conn.execute(insert)
+    with pytest.raises(ValueError), connect() as conn:
+        conn.execute(insert)
+        raise ValueError
+    with connect() as conn:
+        count = conn.execute(SQL("select count(*) from {}").format(Identifier(table))).fetchone()
+        conn.execute(SQL("drop table {}").format(Identifier(table)))
+    assert count == (1,)
 
 
 @needs_db
