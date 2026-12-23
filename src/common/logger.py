@@ -1,11 +1,11 @@
-"""로그 설정. 키, 토큰, 비밀번호는 ***로 가린다."""
+"""로그 설정. 키, 토큰, 비밀번호, 웹훅 주소는 ***로 가린다."""
 
 import logging
 import os
 import re
 
 _FORMAT = "%(asctime)s [%(levelname)s] %(name)s - %(message)s"
-_SECRET_SUFFIXES = ("_KEY", "_SECRET", "_TOKEN", "_PASSWORD")
+_SECRET_SUFFIXES = ("_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_WEBHOOK_URL")
 _PATTERNS = (
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=\-]+"),
     re.compile(r"(access_token=)[^&\s]+"),

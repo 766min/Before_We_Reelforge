@@ -1,10 +1,24 @@
 import logging
+import re
+from pathlib import Path
 
 import pytest
 
 from common.config import require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.logger import MaskingFormatter, setup_logging
+
+# .env.example에서 로그에 나와도 되는 이름. 새 이름은 여기 적거나 로그에서 가려져야 한다
+_NOT_SECRET = {
+    *("APP_ENV", "TIMEZONE", "SCAN_CRON", "REELFORGE_PROMPT_LABEL"),
+    *("LLM_PROVIDER", "LLM_MODEL_LUNA", "LLM_MODEL_SOL", "LLM_MODEL_TERA"),
+    *("DRIVE_MCP_URL", "DRIVE_CREDENTIALS_PATH", "DRIVE_TOKEN_PATH", "DRIVE_ROOT_FOLDER_ID"),
+    *("NOTION_MCP_URL", "NOTION_DATA_SOURCE_ID", "LANGFUSE_BASE_URL"),
+    *("BUFFER_MCP_URL", "BUFFER_ORGANIZATION_ID", "BUFFER_CHANNEL_ID"),
+    *("TTS_MODEL_ID", "TTS_VOICE_ID_A", "TTS_VOICE_ID_B", "TTS_VOICE_ID_C", "TTS_VOICE_ID_MS"),
+    *("REVIEWER_ID", "RECOVERY_OWNER", "SLACK_CHANNEL_ID"),
+    "DATABASE_URL",  # 주소 속 비밀번호만 가린다 (test_log_hides_patterns)
+}
 
 
 def _format(message: str) -> str:
@@ -41,6 +55,24 @@ def test_exceptions_do_not_overlap() -> None:
 def test_log_hides_env_secrets(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     monkeypatch.setenv(name, "fake-value-1234")
     assert _format("a fake-value-1234 b fake-value-1234") == "a *** b ***"
+
+
+def test_log_hides_slack_webhook(monkeypatch: pytest.MonkeyPatch) -> None:
+    url = "https://hooks.slack.com/services/TFAKE/BFAKE/fake"
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", url)
+    assert _format(f"전송 실패: {url}") == "전송 실패: ***"
+
+
+def test_log_hides_every_secret_in_env_example(monkeypatch: pytest.MonkeyPatch) -> None:
+    example = Path(__file__).parents[1] / ".env.example"
+    names = re.findall(r"^([A-Z0-9_]+)=", example.read_text(encoding="utf-8"), re.M)
+    shown = set()
+    for name in names:
+        with monkeypatch.context() as patch:
+            patch.setenv(name, "fake-value-1234")
+            if "fake-value-1234" in _format("fake-value-1234"):
+                shown.add(name)
+    assert shown <= _NOT_SECRET
 
 
 def test_log_keeps_normal_values(monkeypatch: pytest.MonkeyPatch) -> None:

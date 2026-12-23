@@ -7,3 +7,6 @@
 .ruff_cache
 __pycache__
 tests
+**/secrets
+**/*.key
+**/*.pem
