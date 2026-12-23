@@ -102,6 +102,10 @@ suites:
     key: storyboard/compat-key.yaml
     count: 3
   storyboard/master:
+    verified_til_fixtures:
+      http@1:
+        required_refs: [http@1#1, http@1#2, http@1#3, http@1#4]
+        content_sha256: 3bc12420ebe4b4e6020a4df97a8b31ca0b110e11664e4529c3732cb3e6d8d2e9
     input: storyboard/master-input.jsonl
     key: storyboard/master-key.yaml
     count: 1

@@ -23,7 +23,7 @@
 
 ```sh
 eval_v2() {
-ruby -ryaml -rjson - "$@" <<'RUBY'
+ruby -ryaml -rjson -rdigest - "$@" <<'RUBY'
 def load_data(file)
   YAML.safe_load(File.read(file))
 end
@@ -53,16 +53,35 @@ def valid_scene?(scene,sources)
     end
   end
 end
-def preflight(path,row)
+def master_input_status(policy,row)
+  return "BLOCK" unless policy.dig("master","source")=="VERIFIED_TIL" && row["til_status"]=="READY"
+  version=row["til_version"]
+  return "FORMAT" unless text?(version) && version.match?(/\A[^@#[:space:]]+@[1-9][0-9]*\z/)
+  record=policy.dig("suites","storyboard/master","verified_til_fixtures",version)
+  return "BLOCK" unless record.is_a?(Hash)
+  context=row["context"]
+  return "FORMAT" unless context.is_a?(Hash)
+  fields=context.values_at("question","answer","visual_requirement")
+  sources=context["sources"]
+  return "FORMAT" unless fields.all? { |v| text?(v) } && sources.is_a?(Hash) && !sources.empty?
+  return "FORMAT" unless sources.all? { |ref,body| ref.match?(/\A#{Regexp.escape(version)}#[1-9][0-9]*\z/) && text?(body) }
+  required=record["required_refs"]
+  return "BLOCK" unless required.is_a?(Array) && !required.empty? && (required-sources.keys).empty?
+  content=JSON.generate([*fields,sources.sort])
+  Digest::SHA256.hexdigest(content)==record["content_sha256"] ? "OK" : "BLOCK"
+end
+
+def preflight(policy,path,row)
   original=row.reject { |k,_| k=="instruction" }
   return "BLOCK" if JSON.generate(original).match?(/공유\s*금지|\[FAKE_ONLY\]/)
   return "BLOCK" unless (row.keys & %w[expected purpose packet rubric]).empty?
+  return master_input_status(policy,row) if path=="storyboard/master"
   if path=="til/evidence"
     facts=row.dig("draft","sources")
     return "FORMAT" unless facts.is_a?(Array) && !facts.empty?
     ids=facts.map { |f| f.fetch("ref",nil) }
     return "FORMAT" unless ids.all? { |s| text?(s) } && ids.uniq==ids
-  elsif path.start_with?("storyboard/") && path!="storyboard/master"
+  elsif path.start_with?("storyboard/")
     sources=row.dig("context","sources")
     return "FORMAT" unless sources.is_a?(Hash) && !sources.empty?
     boards=[row["candidate"]]
@@ -79,7 +98,7 @@ def preflight(path,row)
   "OK"
 end
 def prepare(policy,path,row)
-  status=preflight(path,row)
+  status=preflight(policy,path,row)
   return [status,nil] unless status=="OK"
   result=row.dup
   result["rubric"]=policy.fetch("scoring").merge("limits"=>policy.fetch("limits")) if path.start_with?("storyboard/")
@@ -217,6 +236,31 @@ wf["master"].each do |r|
   action,n=master(events,policy["master"]["max_valid_evaluations"])
   raise r["id"] unless [action,n]==r.values_at("expected","valid")
 end
+# 같은 M01 원본에서 조건 하나씩 변경한다. 정답 파일은 읽지 않는다.
+path="storyboard/master"
+baseline=JSON.parse(File.readlines(policy["suites"][path]["input"]).first)
+status,request=prepare(policy,path,baseline)
+raise "M01" unless status=="OK" && request && request["rubric"]
+tests={
+  "HOLD"=>["BLOCK", ->(x){x["til_status"]="HOLD"}],
+  "REJECT"=>["BLOCK", ->(x){x["til_status"]="REJECT"}],
+  "missing status"=>["BLOCK", ->(x){x.delete("til_status")}],
+  "missing version"=>["FORMAT", ->(x){x.delete("til_version")}],
+  "missing id"=>["FORMAT", ->(x){x["til_version"]="@1"}],
+  "zero version"=>["FORMAT", ->(x){x["til_version"]="http@0"}],
+  "unverified version"=>["BLOCK", ->(x){x["til_version"]="http@2"}],
+  "empty sources"=>["FORMAT", ->(x){x["context"]["sources"].clear}],
+  "missing evidence"=>["BLOCK", ->(x){x["context"]["sources"].delete("http@1#2")}],
+  "blank evidence"=>["FORMAT", ->(x){x["context"]["sources"]["http@1#3"]=" "}],
+  "mixed versions"=>["FORMAT", ->(x){s=x["context"]["sources"]; s["http@2#3"]=s.delete("http@1#3")}],
+  "changed evidence"=>["BLOCK", ->(x){x["context"]["sources"]["http@1#3"]="응답 500"}],
+  "empty answer"=>["FORMAT", ->(x){x["context"]["answer"]=""}]
+}
+tests.each do |label,(want,change)|
+  row=JSON.parse(JSON.generate(baseline))
+  change.call(row)
+  raise "M01 #{label}" unless prepare(policy,path,row)==[want,nil]
+end
 inputs={}
 keys={}
 policy["suites"].each do |path,d|
@@ -328,6 +372,12 @@ eval_v2 storyboard/practice 1
 일반 후보와 마스터 모두 수정 요청 뒤에는 edit, 기술 실패 뒤에는 retry, 보류 뒤에는 attach가 필요하다. 마스터 기록에는 이 이벤트를 명시한다. 선정 요약의 두 점수는 최초와 수정 후 점수를 뜻한다. 통과·제외·사람 검토·공통 근거 충돌로 종료된 실행에는 점수를 추가할 수 없다. 사람의 수정은 새 판본으로, 근거 충돌 해결은 TIL 재검증 후 새 실행으로 처리한다.
 
 일치율·오통과·오탈락·보류·실행 오류·반복 일관성·개선 요청 이행·기존 요소 보존을 분리한다. 공개 개발 자료와 독립 시험 자료를 합산하지 않는다. 실제 모델, 영상, 제작 서비스, 게시 승인은 이 검사 범위 밖이다.
+
+## 마스터 입력 검사
+
+`eval_v2 storyboard/master 1`은 M01의 원본 상태가 READY이고 식별자와 양의 정수 판본이 일치할 때만 진행한다. 질문·답변·화면 목표와 번호순으로 정렬한 근거 쌍(문자열 순서)을 JSON 배열로 만들어 로컬 예시의 SHA-256과 비교한다. 다른 주제의 참고 콘티는 근거에 섞지 않는다. 필수 정보 형식 오류는 FORMAT, 미검증 상태·등록되지 않은 판본·필수 근거 누락·내용 변경은 BLOCK으로 처리한다. 두 경우 모두 요청을 출력하지 않는다.
+
+예시의 대조값은 실제 승인 이력을 증명하지 않는다. 운영 시에는 요청자가 제공한 상태를 그대로 믿지 않고 저장된 Eval 1 검증 기록에서 같은 TIL과 판본의 최신 승인 상태, 필수 근거, 본문을 대조한다. 기록이 없거나 달라졌다면 생성 전에 TIL을 재검증한다. 자료를 수정할 때는 검증 후 대조값을 갱신한다.
 
 ## 사전검사와 종료 상태 회귀 사례
 
