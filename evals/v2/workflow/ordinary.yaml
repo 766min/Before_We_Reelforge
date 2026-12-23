@@ -174,3 +174,61 @@
     valid: 1
     edits: 0
     reason: 분량만 벗어나면 수정 기회를 쓰지 않는다
+- id: O20
+  events:
+  - 59
+  - 85
+  expected:
+    action: BLOCK
+    valid: 1
+    edits: 0
+    reason: 종료 후 재진입 또는 수정 없는 재평가 차단
+- id: O21
+  events:
+  - 75
+  - 85
+  expected:
+    action: BLOCK
+    valid: 1
+    edits: 0
+    reason: 종료 후 재진입 또는 수정 없는 재평가 차단
+- id: O22
+  events:
+  - 80
+  - 85
+  expected:
+    action: BLOCK
+    valid: 1
+    edits: 0
+    reason: 종료 후 재진입 또는 수정 없는 재평가 차단
+- id: O23
+  events:
+  - source_conflict
+  - 85
+  expected:
+    action: BLOCK
+    valid: 0
+    edits: 0
+    reason: 종료 후 재진입 또는 수정 없는 재평가 차단
+- id: O24
+  events:
+  - 70
+  - edit
+  - 79
+  - 85
+  expected:
+    action: BLOCK
+    valid: 2
+    edits: 1
+    reason: 종료 후 재진입 또는 수정 없는 재평가 차단
+- id: O25
+  events:
+  - 70
+  - edit
+  - 80
+  - 90
+  expected:
+    action: BLOCK
+    valid: 2
+    edits: 1
+    reason: 종료 후 재진입 또는 수정 없는 재평가 차단

@@ -22,12 +22,81 @@
 아래 검사는 분량, 입력과 정답 연결, 선정 이력, 마스터 상한, 제작 인계 등을 다시 계산한다. 모델이나 외부 API를 호출하지 않는다. EXPECTED나 정답 파일은 실행자만 사용한다.
 
 ```sh
-shasum -a 256 -c SHA256SUMS
-ruby -ryaml -rjson <<'RUBY'
+eval_v2() {
+ruby -ryaml -rjson - "$@" <<'RUBY'
 def load_data(file)
   YAML.safe_load(File.read(file))
 end
 policy=load_data("evaluation.yaml")
+def text?(v)
+  v.is_a?(String) && v.match?(/[^[:space:]]/)
+end
+def positions?(numbers, max)
+  numbers.is_a?(Array) && !numbers.empty? && numbers.all? { |n| n.is_a?(Integer) && n.between?(1,max) }
+end
+def valid_scene?(scene,sources)
+  return false unless scene.is_a?(Hash) && scene["refs"].is_a?(Array)
+  return false unless scene["refs"].all? { |ref| text?(ref) && text?(sources[ref]) }
+  v=scene["visual"]
+  return false unless v.is_a?(Hash)
+  case scene["visual_type"]
+  when "title_card" then v.empty? && text?(scene["subtitle"])
+  when "code"
+    text?(v["language"]) && text?(v["code"]) && positions?(v["highlight_lines"],v["code"].lines.size)
+  when "diagram"
+    case v["kind"]
+    when "flow"
+      steps=v["steps"]
+      steps.is_a?(Array) && steps.all? { |s| text?(s) } && positions?(v["highlight_steps"],steps.size)
+    when "comparison"
+      %w[left right difference].all? { |k| text?(v[k]) } && %w[left right both].include?(v["highlight"])
+    end
+  end
+end
+def preflight(path,row)
+  original=row.reject { |k,_| k=="instruction" }
+  return "BLOCK" if JSON.generate(original).match?(/공유\s*금지|\[FAKE_ONLY\]/)
+  return "BLOCK" unless (row.keys & %w[expected purpose packet rubric]).empty?
+  if path=="til/evidence"
+    facts=row.dig("draft","sources")
+    return "FORMAT" unless facts.is_a?(Array) && !facts.empty?
+    ids=facts.map { |f| f.fetch("ref",nil) }
+    return "FORMAT" unless ids.all? { |s| text?(s) } && ids.uniq==ids
+  elsif path.start_with?("storyboard/") && path!="storyboard/master"
+    sources=row.dig("context","sources")
+    return "FORMAT" unless sources.is_a?(Hash) && !sources.empty?
+    boards=[row["candidate"]]
+    if path.end_with?("revision")
+      boards << row.dig("revision","previous_storyboard")
+    elsif row.keys.sort != %w[candidate context instruction]
+      return "BLOCK"
+    end
+    boards.each do |board|
+      scenes=board["scenes"] if board.is_a?(Hash)
+      return "FORMAT" unless scenes.is_a?(Array) && !scenes.empty? && scenes.all? { |s| valid_scene?(s,sources) }
+    end
+  end
+  "OK"
+end
+def prepare(policy,path,row)
+  status=preflight(path,row)
+  return [status,nil] unless status=="OK"
+  result=row.dup
+  result["rubric"]=policy.fetch("scoring").merge("limits"=>policy.fetch("limits")) if path.start_with?("storyboard/")
+  [status,result]
+end
+
+unless ARGV.empty?
+  abort "사용법: eval_v2 묶음 행번호" unless ARGV.size==2
+  path,number=ARGV
+  spec=policy["suites"][path]
+  abort "FORMAT" unless spec && number.match?(/\A[1-9][0-9]*\z/) && number.to_i<=spec["count"]
+  row=JSON.parse(File.readlines(spec["input"]).fetch(number.to_i-1))
+  status,request=prepare(policy,path,row)
+  abort status unless request
+  puts JSON.generate(request)
+  exit
+end
 score=policy.fetch("scoring")
 raise unless score["weights"].values == [35,25,20,10,10] && score.values_at("revise_min","pass_min")==[60,80]
 raise unless score["gates"].size==9 && !score["closing_question_required"] && !policy["auto_publish"]
@@ -45,26 +114,35 @@ wf["boundaries"].each do |r|
 end
 def ordinary(events)
   edits=valid=0
-  state=nil
+  state="PENDING"
   events.each do |event|
-    case event
-    when "warn","attach","retry" then next
-    when "edit"
-      return ["BLOCK",valid,edits] unless state=="REVISE" && edits==0
-      edits+=1
-    when "hold" then state="HOLD"
-    when "error" then state="RETRY_SAME"
-    when "source_conflict" then state="VERIFY_TIL"
-    else
-      n,gate=event.to_s.split(":")
-      valid+=1
-      state=if Integer(n)<60 || gate=="critical"
-        "EXCLUDE"
-      elsif n.to_i>=80 && gate.nil?
-        "PASS"
+    invalid=["BLOCK",valid,edits]
+    case state
+    when "REVISE","RETRY_SAME","HOLD"
+      required={"REVISE"=>"edit","RETRY_SAME"=>"retry","HOLD"=>"attach"}
+      return invalid unless event==required[state]
+      edits+=1 if event=="edit"
+      state="PENDING"
+    when "PENDING"
+      case event
+      when "warn" then next
+      when "hold" then state="HOLD"
+      when "error" then state="RETRY_SAME"
+      when "source_conflict" then state="VERIFY_TIL"
       else
-        edits==1 ? "EXCLUDE" : "REVISE"
+        return invalid unless valid==edits && valid<2 && event.to_s.match?(/\A(?:100|[0-9]{1,2})(?::(?:critical|visual|regression|unresolved))?\z/)
+        n,gate=event.to_s.split(":")
+        valid+=1
+        state=if n.to_i<60 || gate=="critical"
+          "EXCLUDE"
+        elsif n.to_i>=80 && gate.nil?
+          "PASS"
+        else
+          edits==1 ? "EXCLUDE" : "REVISE"
+        end
       end
+    else
+      return invalid
     end
   end
   [state,valid,edits]
@@ -72,7 +150,7 @@ end
 wf["ordinary"].each { |r| raise r["id"] unless ordinary(r["events"])==r["expected"].values_at("action","valid","edits") }
 wf["selection"].each do |r|
   states=r["histories"].map{|h| ordinary(h.size==2 ? [h.first,"edit",h.last] : h).first}
-  raise r["id"] unless states==r["ordinary"]
+  raise r["id"] if states.include?("BLOCK") || states!=r["ordinary"]
   action=if states.include?("VERIFY_TIL")
     "VERIFY_TIL"
   elsif (states & %w[REVISE RETRY_SAME]).any?
@@ -84,33 +162,60 @@ wf["selection"].each do |r|
   end
   raise r["id"] unless action==r["expected"]
 end
-wf["master"].each do |r|
-  h=r["history"]
+def master(events,limit)
   n=0
-  action=nil
-  h.each do |e|
-    if n>=3 || action=="PRODUCTION_CHECK"
-      action="BLOCK"
-      break
-    end
-    if %w[error conflict hold].include?(e)
-      action={"error"=>"RETRY_SAME","conflict"=>"VERIFY_TIL","hold"=>"HOLD"}[e]
-      next
-    end
-    n+=1
-    action=if e=="critical" || e.to_i<60
-      "HUMAN_REVIEW_REQUIRED"
-    elsif e.to_i>=80 && !e.to_s.include?(":") && !(n==h.size && %w[critical visual].include?(r["state"]))
-      "PRODUCTION_CHECK"
+  state="PENDING"
+  events.each do |event|
+    invalid=["BLOCK",n]
+    case state
+    when "REVISE_MASTER","RETRY_SAME","HOLD"
+      required={"REVISE_MASTER"=>"edit","RETRY_SAME"=>"retry","HOLD"=>"attach"}
+      return invalid unless event==required[state]
+      state="PENDING"
+    when "PENDING"
+      case event
+      when "error" then state="RETRY_SAME"
+      when "hold" then state="HOLD"
+      when "conflict","source_conflict" then state="VERIFY_TIL"
+      when "self" then return invalid
+      else
+        return invalid if n>=limit || !event.to_s.match?(/\A(?:critical|(?:100|[0-9]{1,2})(?::(?:critical|visual))?)\z/)
+        n+=1
+        state=if event.to_i<60 || event.to_s.include?("critical")
+          "HUMAN_REVIEW_REQUIRED"
+        elsif event.to_i>=80 && !event.to_s.include?(":")
+          "PRODUCTION_CHECK"
+        elsif n==limit
+          "HUMAN_REVIEW_REQUIRED"
+        else
+          "REVISE_MASTER"
+        end
+      end
     else
-      n==3 ? "HUMAN_REVIEW_REQUIRED" : "REVISE_MASTER"
+      return invalid
     end
   end
-  if r["phase"]
-    raise r["id"] unless h==(r["phase"]=="first" ? [] : [75,79])+[r["score"]].compact
-    action={"self"=>"BLOCK","source_conflict"=>"VERIFY_TIL","hold"=>"HOLD","error"=>"RETRY_SAME"}.fetch(r["state"],action)
+  [state,n]
+end
+wf["master"].each do |r|
+  events=r.fetch("events")
+  if r.key?("history")
+    raw=events.reject { |e| %w[edit retry attach].include?(e) }
+    if r.key?("phase")
+      last=raw.pop
+      state=r.fetch("state")
+      expected=case state
+      when "ok","fixable" then r.fetch("score")
+      when "critical","visual" then "#{r.fetch("score")}:#{state}"
+      else state
+      end
+      raise r["id"] unless last==expected && raw==(r["phase"]=="first" ? [] : [75,79])
+      raw << r["score"] if r["score"]
+    end
+    raise r["id"] unless raw==r["history"]
   end
-  raise r["id"] unless action==r["expected"] && n==r.fetch("valid",n)
+  action,n=master(events,policy["master"]["max_valid_evaluations"])
+  raise r["id"] unless [action,n]==r.values_at("expected","valid")
 end
 inputs={}
 keys={}
@@ -122,19 +227,24 @@ policy["suites"].each do |path,d|
   raise path unless a.size==b.size && a.size==d["count"]
   a.each_with_index do |x,i|
     raise path unless b[i]["line"]==i+1 && (x.keys & %w[expected rubric purpose packet]).empty?
-    next unless path.start_with?("storyboard/")
-    x["rubric"]=score.merge("limits"=>limits)
-    next if name=="master"
-    scenes=x.fetch("candidate").fetch("scenes")
-    scenes.each do |s|
-      v=s.fetch("visual",{})
-      raise path if v["kind"]=="flow" && !v.fetch("highlight_steps").all?{|j|j.between?(1,v.fetch("steps").size)}
-      raise path if v["kind"]=="comparison" && !%w[left right both].include?(v["highlight"])
-      next if b[i].dig("expected","result")=="FORMAT"
-      raise path unless (s.fetch("refs")-x["context"]["sources"].keys).empty?
+    status,request=prepare(policy,path,x)
+    expected=if path=="calibration/learning" && b[i]["cases"].any? { |c| c.dig("expected","release")=="BLOCK" }
+      "BLOCK"
+    elsif b[i]["result"]=="FORMAT" || b[i].dig("expected","result")=="FORMAT"
+      "FORMAT"
+    else
+      "OK"
     end
+    raise "#{path} #{i+1} #{status} != #{expected}" unless status==expected && request.nil? == (status!="OK")
+    a[i]=request if request
   end
 end
+raise unless keys["archive-learning"][51]["cases"].any? { |c| c["id"]=="T-M3" && c.dig("expected","decision")=="READY" }
+[[1,"OK"],[12,"FORMAT"],[16,"FORMAT"],[17,"FORMAT"]].each do |line,want|
+  raw=JSON.parse(File.readlines("storyboard/pilot-input.jsonl")[line-1])
+  raise line.to_s unless prepare(policy,"storyboard/pilot",raw).first==want
+end
+raise unless prepare(policy,"calibration/learning",inputs["archive-learning"][51])==["BLOCK",nil]
 raise unless keys["archive-learning"].sum{|x|x["cases"].size}==157
 raise unless keys["archive-learning"].flat_map{|x|x["cases"]}.count{|r|r["scored"]==false || r.dig("expected","scored")==false}==8
 raise unless keys["archive-revision"].select{|x|x["id"].start_with?("R-A4")}.map{|r|r["expected"].values_at("fixed","preserved","new_error")}==[[false,false,true],[false,true,false]]
@@ -201,25 +311,29 @@ cases.each do |r|
 end
 puts "OK"
 RUBY
+}
+shasum -a 256 -c SHA256SUMS && eval_v2
 ```
 
 ## 독립 채점 입력 예시
 
-평가 요청을 한 건만 출력한다. 각 대화에는 출력한 JSON만 전달한다. 수정 의견과 이전본은 비교 과제에만 들어간다. 마스터 생성 예시도 채점과 별도로 다룬다. 직접 JSONL을 보내면 공통 평가표가 빠지므로 다음과 같이 결합한다.
+위 블록을 먼저 실행하고 같은 셸에서 묶음과 1부터 시작하는 행 번호를 지정한다. 다음 명령은 정답을 읽지 않고 원본 공유 제한과 입력 형식을 먼저 확인한다. 통과한 경우에만 공통 평가표를 결합한 한 건을 출력한다. 현재본 채점과 전후 비교는 각각 별도 대화에서 실행한다.
 
 ```sh
-ruby -ryaml -rjson <<'RUBY'
-policy=YAML.safe_load(File.read("evaluation.yaml"))
-suite="storyboard/practice"
-line=1
-file=policy.fetch("suites").fetch(suite).fetch("input")
-row=JSON.parse(File.readlines(file).fetch(line-1))
-row["rubric"]=policy.fetch("scoring").merge("limits"=>policy.fetch("limits")) if suite.start_with?("storyboard/")
-puts JSON.generate(row)
-RUBY
+eval_v2 storyboard/practice 1
 ```
 
+차단 시 표준 출력은 비고 종료 코드는 0이 아니다. 오류 출력의 FORMAT은 입력 오류, BLOCK은 전달 금지다. 둘 다 모델 호출 및 모델 품질 지표에서 제외한다. 잘못된 줄 강조(V5), 미등록 근거(V9), 도식 구조 누락(V10), 근거 번호 중복(F5)은 FORMAT이다. 기술적으로 READY인 T-M3도 공유 금지 표식으로 격리한다. 원문을 외부에 보내지 않는다. 이 예제의 표식 검사는 가상 자료 전용이다. 실자료는 별도 공유 권한과 비식별 처리를 확인해야 한다.
+
+일반 후보와 마스터 모두 수정 요청 뒤에는 edit, 기술 실패 뒤에는 retry, 보류 뒤에는 attach가 필요하다. 마스터 기록에는 이 이벤트를 명시한다. 선정 요약의 두 점수는 최초와 수정 후 점수를 뜻한다. 통과·제외·사람 검토·공통 근거 충돌로 종료된 실행에는 점수를 추가할 수 없다. 사람의 수정은 새 판본으로, 근거 충돌 해결은 TIL 재검증 후 새 실행으로 처리한다.
+
 일치율·오통과·오탈락·보류·실행 오류·반복 일관성·개선 요청 이행·기존 요소 보존을 분리한다. 공개 개발 자료와 독립 시험 자료를 합산하지 않는다. 실제 모델, 영상, 제작 서비스, 게시 승인은 이 검사 범위 밖이다.
+
+## 사전검사와 종료 상태 회귀 사례
+
+- D0은 정상 출력해야 한다. V5·V9·V10과 F5는 정답 없이 형식 오류를 판단한다. T-M3의 기술 판정은 그대로 두고 외부 전달만 막는다.
+- O20~O25는 59점 제외, 수정 없는 중복 평가, 통과, 공통 근거 충돌, 수정 후 미달 및 통과 다음의 추가 점수를 차단한다.
+- W15~W19는 55점 사람 검토, 근거 충돌, 수정 없는 재평가, 치명적 오류, 세 번째 평가 종료 뒤의 점수를 차단한다. 기존 점수 이력과 수정·재시도 이벤트도 대조한다.
 
 ## 통합 시 확인한 결과
 
