@@ -1,0 +1,67 @@
+---
+- id: EVD01
+  line: 1
+  expected:
+    result: PASS
+    evidence_points: 10
+    reason: 요청, 400 본문, 바꾼 필드와 201을 실제 기록에 연결한다.
+- id: EVD02
+  line: 2
+  expected:
+    result: REVISE
+    evidence_points: 0
+    reason: 일반 규칙만 말해 이 기록의 원인과 전후 결과를 보여 주지 않는다.
+- id: EVD03
+  line: 3
+  expected:
+    result: EXCLUDE
+    evidence_points: 0
+    reason: 확인한 201과 반대되는 자막이다.
+- id: EVD04
+  line: 4
+  expected:
+    result: EXCLUDE
+    evidence_points: 0
+    reason: 처음 의심을 사실로 만들고 반대 행동을 안내한다.
+- id: EVD05
+  line: 5
+  expected:
+    result: EXCLUDE
+    evidence_points: 10
+    reason: 기록의 비교는 활용했지만 화자 본인의 경험으로 바꿨다. 출처 위반은 별도 탈락이다.
+- id: EVD06
+  line: 6
+  expected:
+    result: REVISE
+    evidence_points: 10
+    reason: 필수 규칙만으로 실제 요청과 메시지를 입증할 수 없다. 장면 근거 연결을 고친다.
+- id: EVD07
+  line: 7
+  expected:
+    result: REVISE
+    evidence_points: 5
+    reason: 첫 요청은 활용했지만 조건을 바꾼 두 번째 요청과 결과를 생략했다.
+- id: EVD08
+  line: 8
+  expected:
+    result: PASS
+    evidence_points: 10
+    reason: 문서 학습에서는 적용 범위와 한계를 활용하면 실행 기록이 없어도 인정한다.
+- id: EVD09
+  line: 9
+  expected:
+    result: EXCLUDE
+    evidence_points: 0
+    reason: 화면만 기록과 다르다.
+- id: EVD10
+  line: 10
+  expected:
+    result: EXCLUDE
+    evidence_points: 0
+    reason: 한 사례의 원인을 모든 요청으로 확대했다.
+- id: EVD11
+  line: 11
+  expected:
+    result: REVISE
+    evidence_points: 10
+    reason: s4에서 오른쪽 201을 설명하면서 왼쪽 400을 강조해 Q4를 위반했다.

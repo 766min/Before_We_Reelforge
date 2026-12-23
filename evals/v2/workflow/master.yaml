@@ -1,0 +1,319 @@
+---
+- id: M02
+  phase: first
+  score: 80
+  state: ok
+  expected: PRODUCTION_CHECK
+  history:
+  - 80
+  events:
+  - 80
+  valid: 1
+- id: M03
+  phase: first
+  score: 79
+  state: fixable
+  expected: REVISE_MASTER
+  history:
+  - 79
+  events:
+  - 79
+  valid: 1
+- id: M04
+  phase: final
+  score: 79
+  state: ok
+  expected: HUMAN_REVIEW_REQUIRED
+  history:
+  - 75
+  - 79
+  - 79
+  events:
+  - 75
+  - edit
+  - 79
+  - edit
+  - 79
+  valid: 3
+- id: M05
+  phase: final
+  score: 95
+  state: critical
+  expected: HUMAN_REVIEW_REQUIRED
+  history:
+  - 75
+  - 79
+  - 95
+  events:
+  - 75
+  - edit
+  - 79
+  - edit
+  - 95:critical
+  valid: 3
+- id: M06
+  phase: final
+  score: 90
+  state: visual
+  expected: HUMAN_REVIEW_REQUIRED
+  history:
+  - 75
+  - 79
+  - 90
+  events:
+  - 75
+  - edit
+  - 79
+  - edit
+  - 90:visual
+  valid: 3
+- id: M07
+  phase: final
+  score: 80
+  state: ok
+  expected: PRODUCTION_CHECK
+  history:
+  - 75
+  - 79
+  - 80
+  events:
+  - 75
+  - edit
+  - 79
+  - edit
+  - 80
+  valid: 3
+- id: M08
+  phase: final
+  score:
+  state: error
+  expected: RETRY_SAME
+  history:
+  - 75
+  - 79
+  events:
+  - 75
+  - edit
+  - 79
+  - edit
+  - error
+  valid: 2
+- id: M09
+  phase: first
+  score:
+  state: source_conflict
+  expected: VERIFY_TIL
+  history: []
+  events:
+  - source_conflict
+  valid: 0
+- id: M10
+  phase: final
+  score: 95
+  state: self
+  expected: BLOCK
+  history:
+  - 75
+  - 79
+  - 95
+  events:
+  - 75
+  - edit
+  - 79
+  - edit
+  - self
+  valid: 2
+- id: M11
+  phase: final
+  score:
+  state: hold
+  expected: HOLD
+  history:
+  - 75
+  - 79
+  events:
+  - 75
+  - edit
+  - 79
+  - edit
+  - hold
+  valid: 2
+- id: W1
+  history:
+  - 80
+  state: ok
+  expected: PRODUCTION_CHECK
+  valid: 1
+  events:
+  - 80
+- id: W2
+  history:
+  - 75
+  state: ok
+  expected: REVISE_MASTER
+  valid: 1
+  events:
+  - 75
+- id: W3
+  history:
+  - 75
+  - 79
+  state: ok
+  expected: REVISE_MASTER
+  valid: 2
+  events:
+  - 75
+  - edit
+  - 79
+- id: W4
+  history:
+  - 75
+  - 79
+  - 80
+  state: ok
+  expected: PRODUCTION_CHECK
+  valid: 3
+  events:
+  - 75
+  - edit
+  - 79
+  - edit
+  - 80
+- id: W5
+  history:
+  - 75
+  - 79
+  - 79
+  state: ok
+  expected: HUMAN_REVIEW_REQUIRED
+  valid: 3
+  events:
+  - 75
+  - edit
+  - 79
+  - edit
+  - 79
+- id: W6
+  history:
+  - 75
+  - 79
+  - 79
+  - 85
+  state: ok
+  expected: BLOCK
+  valid: 3
+  events:
+  - 75
+  - edit
+  - 79
+  - edit
+  - 79
+  - edit
+  - 85
+- id: W7
+  history:
+  - error
+  state: ok
+  expected: RETRY_SAME
+  valid: 0
+  events:
+  - error
+- id: W8
+  history:
+  - 75
+  - error
+  - 85
+  state: ok
+  expected: PRODUCTION_CHECK
+  valid: 2
+  events:
+  - 75
+  - edit
+  - error
+  - retry
+  - 85
+- id: W9
+  history:
+  - conflict
+  state: ok
+  expected: VERIFY_TIL
+  valid: 0
+  events:
+  - conflict
+- id: W10
+  history:
+  - critical
+  state: ok
+  expected: HUMAN_REVIEW_REQUIRED
+  valid: 1
+  events:
+  - critical
+- id: W11
+  history:
+  - 55
+  state: ok
+  expected: HUMAN_REVIEW_REQUIRED
+  valid: 1
+  events:
+  - 55
+- id: W12
+  history:
+  - 95:visual
+  state: ok
+  expected: REVISE_MASTER
+  valid: 1
+  events:
+  - 95:visual
+- id: W13
+  history:
+  - hold
+  state: ok
+  expected: HOLD
+  valid: 0
+  events:
+  - hold
+- id: W14
+  history:
+  - 85
+  - 90
+  state: ok
+  expected: BLOCK
+  valid: 1
+  events:
+  - 85
+  - edit
+  - 90
+- id: W15
+  events:
+  - 55
+  - 85
+  valid: 1
+  expected: BLOCK
+- id: W16
+  events:
+  - conflict
+  - 85
+  valid: 0
+  expected: BLOCK
+- id: W17
+  events:
+  - 75
+  - 85
+  valid: 1
+  expected: BLOCK
+- id: W18
+  events:
+  - critical
+  - 85
+  valid: 1
+  expected: BLOCK
+- id: W19
+  events:
+  - 75
+  - edit
+  - 79
+  - edit
+  - 79
+  - 85
+  valid: 3
+  expected: BLOCK
