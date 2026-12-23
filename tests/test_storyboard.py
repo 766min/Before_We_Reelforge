@@ -135,9 +135,7 @@ def test_every_hook_type(hook_type: str) -> None:
     [
         (FLOW, {"visual_type": "title_card", "visual": {}}),
         (FLOW, {"evidence_refs": []}),
-        (FLOW, {"visual": {"kind": "flow", "steps": ["a", "b"], "highlight_steps": []}}),
         (FLOW, {"visual": {"kind": "flow", "steps": ["a", "b"], "highlight_steps": [1, 2]}}),
-        (CODE, {"visual": {"language": "bash", "code": "a\nb", "highlight_lines": []}}),
         (CODE, {"visual": {"language": "bash", "code": "a\nb", "highlight_lines": [1, 2]}}),
     ],
 )
@@ -147,8 +145,8 @@ def test_good_scene(scene: int, change: dict[str, Any]) -> None:
     assert _parse(raw).model_dump() == raw
 
 
-@pytest.mark.parametrize("highlight", ["left", "right", None])
-def test_comparison_highlight(highlight: str | None) -> None:
+@pytest.mark.parametrize("highlight", ["left", "right", "both"])
+def test_comparison_highlight(highlight: str) -> None:
     raw = json.loads(_OUTPUT)
     raw["scenes"][COMPARISON]["visual"]["highlight"] = highlight
     assert _parse(raw).model_dump() == raw
@@ -197,11 +195,13 @@ def test_bad_scene(change: dict[str, Any], reason: str) -> None:
     ("scene", "change", "reason"),
     [
         (FLOW, {"kind": "chart"}, "kind"),
-        (FLOW, {"steps": [], "highlight_steps": []}, "steps"),
-        (FLOW, {"steps": ["a", " "], "highlight_steps": []}, "steps"),
+        (FLOW, {"steps": [], "highlight_steps": [1]}, r"flow\.steps"),
+        (FLOW, {"steps": ["a", " "]}, r"flow\.steps"),
         (FLOW, {"steps": ["a", "b"], "highlight_steps": [0]}, "highlight_steps는 1~2"),
         (FLOW, {"steps": ["a", "b"], "highlight_steps": [1, 3]}, "highlight_steps는 1~2"),
-        (COMPARISON, {"highlight": "middle"}, "highlight"),
+        (FLOW, {"highlight_steps": []}, "highlight_steps"),
+        (COMPARISON, {"highlight": None}, "highlight"),
+        (CODE, {"highlight_lines": []}, "highlight_lines"),
         (CODE, {"code": "a\nb", "highlight_lines": [0]}, "highlight_lines는 1~2"),
         (CODE, {"code": "a\nb", "highlight_lines": [1, 3]}, "highlight_lines는 1~2"),
     ],
@@ -248,14 +248,14 @@ def _storyboard(scenes: int = 5, length: int = 300, **change: Any) -> Storyboard
     return _parse(raw)
 
 
-@pytest.mark.parametrize("length", [250, 500])
+@pytest.mark.parametrize("length", [200, 500])
 def test_length_in_range(length: int) -> None:
     assert warnings(_storyboard(length=length)) == []
 
 
-@pytest.mark.parametrize("length", [249, 501])
+@pytest.mark.parametrize("length", [199, 501])
 def test_length_out_of_range(length: int) -> None:
-    assert warnings(_storyboard(length=length)) == [f"전체 대사 {length}자 (권장 250~500자)"]
+    assert warnings(_storyboard(length=length)) == [f"전체 대사 {length}자 (권장 200~500자)"]
 
 
 @pytest.mark.parametrize("scenes", [5, 10])

@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 
 from common.exceptions import RetryableError
 
-TEMPLATE_VERSION = "pilot@0.9.6"
+TEMPLATE_VERSION = "pilot@0.9.7"
 _HERE = Path(__file__).parent
 PROMPT = (_HERE / "pilot_prompt.md").read_text(encoding="utf-8")
 
@@ -96,7 +96,7 @@ def _check_numbers(name: str, numbers: list[int], last: int) -> None:
 class CodeVisual(_Model):
     language: Text
     code: Text
-    highlight_lines: list[int]
+    highlight_lines: list[int] = Field(min_length=1)
 
     @model_validator(mode="after")
     def _lines_exist(self) -> Self:
@@ -107,7 +107,7 @@ class CodeVisual(_Model):
 class FlowVisual(_Model):
     kind: Literal["flow"]
     steps: list[Text] = Field(min_length=1)
-    highlight_steps: list[int]
+    highlight_steps: list[int] = Field(min_length=1)
 
     @model_validator(mode="after")
     def _steps_exist(self) -> Self:
@@ -120,7 +120,7 @@ class ComparisonVisual(_Model):
     left: Text
     right: Text
     difference: Text
-    highlight: Literal["left", "right"] | None
+    highlight: Literal["left", "right", "both"]
 
 
 class TitleCardScene(_Scene):
@@ -182,8 +182,8 @@ def warnings(storyboard: Storyboard) -> list[str]:
     """권장 기준을 벗어난 곳. 탈락시키지 않고 표시만 한다."""
     found = []
     length = sum(_length(scene.narration) for scene in storyboard.scenes)
-    if not 250 <= length <= 500:
-        found.append(f"전체 대사 {length}자 (권장 250~500자)")
+    if not 200 <= length <= 500:
+        found.append(f"전체 대사 {length}자 (권장 200~500자)")
     if not 5 <= len(storyboard.scenes) <= 10:
         found.append(f"장면 {len(storyboard.scenes)}개 (권장 5~10개)")
     for number, scene in enumerate(storyboard.scenes, start=1):

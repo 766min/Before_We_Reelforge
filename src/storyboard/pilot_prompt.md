@@ -21,7 +21,7 @@ ID, 버전, 화자는 적지 않는다.
 4. 마무리 1개: `answer`를 말하고 도입에 답한다. 자연스러우면 질문 하나로 끝내도 되고 안 해도 된다.
    질문의 답은 `sources` 안에 있어야 한다. "여러분은 어떠세요?" 같은 뻔한 질문은 쓰지 않는다.
 
-장면은 5~10개, 전체 대사는 공백을 빼고 250~500자를 권장한다. 숫자를 맞추려고 늘리지 않는다.
+장면은 5~10개, 전체 대사는 공백을 빼고 200~500자를 권장한다. 숫자를 맞추려고 늘리지 않는다.
 
 ## 대사와 근거
 
@@ -38,14 +38,14 @@ ID, 버전, 화자는 적지 않는다.
 - `screen`: 화면에서 벌어지는 일을 문장으로 쓴다. 처음 상태, 바뀌는 것, 결과, 강조할 곳을 적는다.
 - `visual`: 화면에 실제로 그릴 내용이다. `screen`과 내용이 같아야 한다.
 - 대사가 말하는 대상과 화면이 강조하는 대상이 같아야 한다.
-- `screen`에 적은 강조할 곳은 `visual`의 강조 칸에도 적는다. 없으면 [] 또는 null로 둔다.
+- `screen`에 적은 강조할 곳은 `visual`의 강조 칸에도 적는다. 코드와 도식 장면은 강조 칸을 비우지 않는다.
 - 장면을 다 보면 `visual_requirement`를 화면만으로 알 수 있어야 한다.
 
 `visual_type`에 따라 `visual`을 이렇게 쓴다.
 - `title_card`: {}
-- `code`: {"language": "", "code": "", "highlight_lines": []}  (첫 줄이 1)
-- `diagram` 흐름: {"kind": "flow", "steps": [], "highlight_steps": []}  (강조할 단계 번호, 첫 단계가 1)
-- `diagram` 비교: {"kind": "comparison", "left": "", "right": "", "difference": "", "highlight": null}  (양쪽에 결과까지 적는다. 강조할 쪽은 "left" 또는 "right")
+- `code`: {"language": "", "code": "", "highlight_lines": []}  (강조할 줄 번호를 하나 이상, 첫 줄이 1)
+- `diagram` 흐름: {"kind": "flow", "steps": [], "highlight_steps": []}  (강조할 단계 번호를 하나 이상, 첫 단계가 1)
+- `diagram` 비교: {"kind": "comparison", "left": "", "right": "", "difference": "", "highlight": ""}  (양쪽에 결과까지 적는다. 강조할 쪽은 "left", "right", "both" 중 하나)
 
 ## 다시 만들 때
 
