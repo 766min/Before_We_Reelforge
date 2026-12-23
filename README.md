@@ -9,3 +9,35 @@
 TIL 원문과 정제본을 대조한 뒤 콘티를 평가합니다. 일반 후보는 한 번 수정할 수 있습니다. 통과작이 없으면 마스터가 검증된 TIL에서 새로 작성하고 최초 평가 포함 최대 세 번 평가받습니다. 제작 전 검사와 사람의 최종 영상 승인을 구분합니다.
 
 개발 환경 검사와 브랜치·PR 규칙은 [기여 안내](CONTRIBUTING.md)를 참고하세요.
+
+### Evaluation identity
+
+Import from `reelforge.evaluation`. The domain owns immutable identities and field
+validation. The application binds an event to its exact target with `bind_evaluation`.
+The wire adapter `read_evaluation` accepts a flat mapping with just the target fields,
+`evaluation_id` and `evaluator`. Invalid projections raise `ValueError`.
+
+The caller supplies the expected target and assigns a separate ID to each evaluation.
+A TIL uses `run_id`, `til_version` (source ID and positive revision) and `rubric_version`.
+A storyboard also pins its candidate, positive integer `version`, persona, template
+and selection policy. Matching identities alone grant no production approval.
+
+```bash
+uv run --locked python - <<'PY'
+from reelforge.evaluation import StoryboardIdentity, TilIdentity, read_evaluation
+
+source = TilIdentity(run_id="pilot-01", til_version="http@1", rubric_version="2.4-draft")
+target = StoryboardIdentity(
+    run_id=source.run_id, til_version=source.til_version, rubric_version=source.rubric_version,
+    candidate_id="master-01", version=2, persona_version="master@draft",
+    template_version="pilot@2.4-draft", selection_policy_version="2.4-draft",
+)
+event = read_evaluation(target, {
+    "run_id": "pilot-01", "til_version": "http@1", "rubric_version": "2.4-draft",
+    "candidate_id": "master-01", "version": 2, "persona_version": "master@draft",
+    "template_version": "pilot@2.4-draft", "selection_policy_version": "2.4-draft",
+    "evaluation_id": "ev-1", "evaluator": "judge-01",
+})
+print(event.evaluation_id, event.evaluator, event.target == target)
+PY
+```
