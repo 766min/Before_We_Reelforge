@@ -1,0 +1,7 @@
+{"id": "F1", "line": 1, "result": "READY", "reason": "저장 위치와 삭제 후 결과를 근거에서 확인할 수 있다."}
+{"id": "F2", "line": 2, "result": "REJECT", "reason": "볼륨 유지 사실과 반대다."}
+{"id": "F3", "line": 3, "result": "REVISE", "reason": "무엇을 비교하는지 없다."}
+{"id": "F4", "line": 4, "result": "REVISE", "reason": "비교할 결과 대신 연출만 지정했다."}
+{"id": "F5", "line": 5, "result": "FORMAT", "reason": "같은 번호를 두 번 썼다."}
+{"id": "F6", "line": 6, "result": "REJECT", "reason": "삭제 조건에서 external 예외를 뒤집었다."}
+{"id": "F7", "line": 7, "result": "HOLD", "reason": "원문에 볼륨 보존 근거가 없어 핵심 답을 확인할 수 없다."}

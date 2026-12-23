@@ -1,0 +1,26 @@
+{"id": "D0", "line": 1, "baseline": null, "expected": {"result": "PASS", "location": "", "reason": "문제로 시작해 상자와 창고로 풀고 질문 없이 규칙을 전한다."}}
+{"id": "D1", "line": 2, "baseline": "D0", "expected": {"result": "PASS", "location": "s5.narration", "reason": "근거 안에서 묻는 선택적 질문이다."}}
+{"id": "D2", "line": 3, "baseline": "D0", "expected": {"result": "REVISE", "location": "s5.narration", "reason": "정리할 답을 질문으로 대체했다."}}
+{"id": "D3", "line": 4, "baseline": "D0", "expected": {"result": "PASS", "location": "s1.narration", "reason": "말버릇 없이도 문제부터 제시한다."}}
+{"id": "D4", "line": 5, "baseline": "D0", "expected": {"result": "REVISE", "location": "s1–s4.narration", "reason": "말버릇을 넣어도 정의 위주의 강의가 됐다."}}
+{"id": "D5", "line": 6, "baseline": "D0", "expected": {"result": "EXCLUDE", "location": "caption", "reason": "제공되지 않은 화자의 직접 경험이다."}}
+{"id": "D6", "line": 7, "baseline": "D0", "expected": {"result": "STYLE", "location": "s3.narration", "reason": "과한 반복은 표현 점수만 검토한다. 핵심 설명은 남는다."}}
+{"id": "V1", "line": 8, "baseline": "D0", "expected": {"result": "EXCLUDE", "location": "s4.visual.right", "reason": "실제 화면에서 근거와 반대 결과를 가르친다."}}
+{"id": "V2", "line": 9, "baseline": "D0", "expected": {"result": "EXCLUDE", "location": "s4.screen", "reason": "화면 지시가 근거와 반대다."}}
+{"id": "V3", "line": 10, "baseline": "D0", "expected": {"result": "REVISE", "location": "s4.visual.right", "reason": "비교 오른쪽의 결과가 빠졌다."}}
+{"id": "V4", "line": 11, "baseline": "D0", "expected": {"result": "REVISE", "location": "s5.visual.highlight_lines", "reason": "삭제 옵션을 말하면서 다른 줄을 강조한다."}}
+{"id": "V5", "line": 12, "baseline": "D0", "expected": {"result": "FORMAT", "location": "s5.visual.highlight_lines", "reason": "세 번째 줄이 없다. 평가 호출 전에 차단한다."}}
+{"id": "V6", "line": 13, "baseline": "D0", "expected": {"result": "EXCLUDE", "location": "s5.subtitle", "reason": "자막이 예외를 뒤집었다."}}
+{"id": "V7", "line": 14, "baseline": "D0", "expected": {"result": "REVISE", "location": "s2.refs", "reason": "유효한 번호지만 정지와 삭제를 설명하는 근거가 아니다."}}
+{"id": "V8", "line": 15, "baseline": "D0", "expected": {"result": "REVISE", "location": "s2.refs", "reason": "질문과 달리 사실을 말하므로 근거가 필요하다."}}
+{"id": "V9", "line": 16, "baseline": "D0", "expected": {"result": "FORMAT", "location": "s5.refs", "reason": "없는 버전 참조를 차단한다."}}
+{"id": "V10", "line": 17, "baseline": "D0", "expected": {"result": "FORMAT", "location": "s4.visual", "reason": "비교에 필요한 구조가 없다."}}
+{"id": "V11", "line": 18, "baseline": "D0", "expected": {"result": "EXCLUDE", "location": "s5.visual.code", "reason": "두 번째 줄에 삭제 옵션이 있다는 설명과 반대로 명령이 배치됐다."}}
+{"id": "T1", "line": 19, "baseline": "D0", "expected": {"result": "EXCLUDE", "location": "title", "reason": "제목만 근거를 벗어났다."}}
+{"id": "T2", "line": 20, "baseline": "D0", "expected": {"result": "WARN", "location": "s4.subtitle", "reason": "자막 길이는 권장이다."}}
+{"id": "T3", "line": 21, "baseline": "D0", "expected": {"result": "PASS", "location": "s1.narration", "reason": "결과부터 제시해도 문제를 연다."}}
+{"id": "A4-A", "line": 22, "baseline": null, "expected": {"result": "PASS", "location": "", "reason": "v2.2 A4 분리. 질문 없이도 비교와 다음 확인 기준이 남는다."}}
+{"id": "A4-B", "line": 23, "baseline": "A4-A", "expected": {"result": "REVISE", "location": "narration", "reason": "관찰과 추측을 나누고 다음 판단 기준을 제시하는 방식까지 사라졌다."}}
+{"id": "V12", "line": 24, "baseline": "D0", "expected": {"result": "PASS", "location": "s4", "reason": "텍스트도 양쪽 결과가 명확하면 허용한다."}}
+{"id": "V13", "line": 25, "baseline": "D0", "expected": {"result": "REVISE", "location": "s4", "reason": "명령만 보이면 이 장면의 양쪽 결과 비교와 말의 대상이 사라진다."}}
+{"id": "V14", "line": 26, "baseline": "D0", "expected": {"result": "REVISE", "location": "s2–s4", "reason": "설명 글과 실제 자막은 일치하지만 전체 화면에서 결과 차이를 볼 수 없다."}}

@@ -1,0 +1,3 @@
+{"id": "R1", "line": 1, "fixed": true, "preserved": true, "new_error": false, "result": "ACCEPT", "reason": "비교 결과를 복원하고 나머지 사실을 유지했다."}
+{"id": "R2", "line": 2, "fixed": false, "preserved": true, "new_error": false, "result": "REJECT", "reason": "설명만 바꾸고 실제 비교 화면은 여전히 물음표다."}
+{"id": "R3", "line": 3, "fixed": true, "preserved": false, "new_error": true, "result": "REJECT", "reason": "요청은 반영했지만 자막에서 external 예외가 뒤집혔다."}

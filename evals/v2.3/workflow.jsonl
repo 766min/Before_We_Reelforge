@@ -1,0 +1,14 @@
+{"id": "W1", "input": {"histories": [80]}, "expected": {"action": "PRODUCE_MASTER", "reason": "첫 통과에서 끝낸다.", "attempts": 1}}
+{"id": "W2", "input": {"histories": [75]}, "expected": {"action": "NEXT", "reason": "둘째 시도 가능", "attempts": 1}}
+{"id": "W3", "input": {"histories": [75, 79]}, "expected": {"action": "NEXT", "reason": "셋째 시도 가능", "attempts": 2}}
+{"id": "W4", "input": {"histories": [75, 79, 80]}, "expected": {"action": "PRODUCE_MASTER", "reason": "마지막에 통과했다.", "attempts": 3}}
+{"id": "W5", "input": {"histories": [75, 79, 79]}, "expected": {"action": "NOTIFY", "reason": "세 번 미달했다.", "attempts": 3}}
+{"id": "W6", "input": {"histories": [75, 79, 79, 85]}, "expected": {"action": "BLOCK", "reason": "네 번째 생성을 막는다.", "attempts": 3}}
+{"id": "W7", "input": {"histories": ["error"]}, "expected": {"action": "RETRY", "reason": "같은 요청만 재시도한다.", "attempts": 0}}
+{"id": "W8", "input": {"histories": [75, "error", 85]}, "expected": {"action": "PRODUCE_MASTER", "reason": "재호출은 쓰기 횟수를 늘리지 않는다.", "attempts": 2}}
+{"id": "W9", "input": {"histories": ["conflict"]}, "expected": {"action": "VERIFY_TIL", "reason": "근거 충돌이다.", "attempts": 0}}
+{"id": "W10", "input": {"histories": ["critical"]}, "expected": {"action": "REVIEW", "reason": "허위 경험은 자동 재사용하지 않는다.", "attempts": 1}}
+{"id": "W11", "input": {"histories": [55]}, "expected": {"action": "REVIEW", "reason": "60점 미만 정책은 미결이다.", "attempts": 1}}
+{"id": "W12", "input": {"histories": ["95:visual"]}, "expected": {"action": "NEXT", "reason": "고득점도 화면 결함을 고친다.", "attempts": 1}}
+{"id": "W13", "input": {"histories": ["hold"]}, "expected": {"action": "HOLD", "reason": "자료 보완은 시도에 넣지 않는다.", "attempts": 0}}
+{"id": "W14", "input": {"histories": [85, 90]}, "expected": {"action": "BLOCK", "reason": "통과 뒤 추가 생성을 막는다.", "attempts": 1}}

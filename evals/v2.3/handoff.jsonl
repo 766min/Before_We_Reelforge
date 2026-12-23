@@ -1,0 +1,12 @@
+{"id": "H1", "input": {"source": "S01", "state": "current"}, "expected": {"action": "PRODUCE_A", "auto_publish": false}}
+{"id": "H2", "input": {"source": "S01", "state": "old"}, "expected": {"action": "BLOCK", "auto_publish": false}}
+{"id": "H3", "input": {"source": "S01", "state": "started"}, "expected": {"action": "BLOCK", "auto_publish": false}}
+{"id": "H4", "input": {"source": "S03", "state": "no_choice"}, "expected": {"action": "WAIT", "auto_publish": false}}
+{"id": "H5", "input": {"source": "S03", "state": "A"}, "expected": {"action": "PRODUCE_A", "auto_publish": false}}
+{"id": "H6", "input": {"source": "S03", "state": "C"}, "expected": {"action": "BLOCK", "auto_publish": false}}
+{"id": "H7", "input": {"source": "W3", "state": "current"}, "expected": {"action": "BLOCK", "auto_publish": false}}
+{"id": "H8", "input": {"source": "W4", "state": "self"}, "expected": {"action": "BLOCK", "auto_publish": false}}
+{"id": "H9", "input": {"source": "W4", "state": "current"}, "expected": {"action": "PRODUCE_MASTER", "auto_publish": false}}
+{"id": "H10", "input": {"source": "W5", "state": "archive"}, "expected": {"action": "REVIEW_ARCHIVE", "auto_publish": false}}
+{"id": "H11", "input": {"source": "W5", "state": "used_archive"}, "expected": {"action": "NOTIFY", "auto_publish": false}}
+{"id": "H12", "input": {"source": "S27", "state": "late"}, "expected": {"action": "BLOCK", "auto_publish": false}}
