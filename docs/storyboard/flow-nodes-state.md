@@ -1,0 +1,256 @@
+# 전체 플로우 v13 (초안)
+
+콘티 형식은 `파일럿_콘티_템플릿.md` v0.9.6, 평가와 다시 만들기 규칙은 평가셋 v2.3(`evals/v2.3/README.md`, PR 9번)을 따른다. 둘 다 팀 확인 전이다.
+
+통과 1개는 자동 진행, 마스터는 자동으로 최대 3번, 보류는 기다리지 않고 기록만 한다.
+평가셋과 다르게 정한 것: 마스터는 다른 사람 콘티를 고치지 않고 TIL부터 새로 쓴다. 셋 다 60점 미만이면 마스터를 부르지 않고 끝낸다.
+
+```mermaid
+flowchart TD
+    A["성수, 민지, 서인 TIL<br/>(노션, 트리거)"] --> B{"이미 처리한 글?"}
+    B -- 예 --> SKIP["건너뜀"]
+    B -- 아니오 --> C["정제<br/>중복 제거, 공식 문서 확인,<br/>사실 번호, 화면 목표 작성"]
+    C --> CK{"정제 검증"}
+    CK -- 실패 --> ASK["사람에게 알림"]
+    CK -- 통과 --> CAT["대주제 분류<br/>기준 TIL 템플릿"]
+    CAT --> D["페르소나별 콘티 3개 생성"]
+    P["개인 페르소나 3개"] --> D
+    D -- "자료끼리<br/>결론이 다름" --> TILX["콘티 모두 멈춤<br/>사람이 TIL 확인"]
+    D --> E{"Eval (콘티마다)<br/>치명 오류, 자료 부족,<br/>점수와 필수 조건 순서로"}
+    E -- "80점 이상이고<br/>고칠 문제 없음" --> PASS["통과 리스트"]
+    E -- "60~79점, 또는<br/>80점 이상인데 고칠 문제" --> CNT{"고칠 기회 1번<br/>이미 썼나?"}
+    CNT -- 아니오 --> RG["고칠 점을 반영해<br/>다시 생성"]
+    RG --> E
+    CNT -- 예 --> OUT["탈락<br/>DB에 저장만"]
+    E -- "치명 오류 또는<br/>60점 미만" --> OUT
+    E -- "판단할 자료 부족" --> HOLD["보류<br/>기록하고 쌓아 둠"]
+    HOLD --> N
+    E -- "TIL 자체가 틀림" --> TILX
+    OUT --> N{"모두 끝난 뒤<br/>통과 개수"}
+    PASS --> N
+    N -- "0개" --> EL{"60점 이상인 콘티가<br/>하나라도 있나?"}
+    EL -- 예 --> MS["마스터가 같은 TIL로<br/>콘티를 처음부터 씀"]
+    EL -- "아니오<br/>(셋 다 60점 미만)" --> STOP
+    MS --> ME{"같은 기준으로<br/>평가"}
+    ME -- "통과" --> V["영상 제작<br/>보이스 생성, 더빙"]
+    ME -- "60~79점, 또는<br/>80점 이상인데 고칠 문제" --> MC{"마스터 3번<br/>다 썼나?"}
+    ME -- "60점 미만 또는<br/>치명 오류" --> HM{"HITL<br/>사람이 확인"}
+    HM -- "다시 쓰기" --> MC
+    HM -- "폐기" --> END
+    MC -- 아니오 --> MR["마스터가 자기 콘티를<br/>고침"]
+    MR --> ME
+    MC -- 예 --> BK{"보관해 둔<br/>통과 콘티가 있나?"}
+    BK -- 예 --> V
+    BK -- 아니오 --> STOP["종료, DB에만 저장<br/>사람에게 알림"]
+    N -- "1개" --> V
+    N -- "2개 이상" --> SEL{"HITL 1<br/>사람이 선택"}
+    SEL -- "선택" --> V
+    SEL -. "안 고른 콘티" .-> KEEP["통과 콘티 보관"]
+    SEL -- "다 별로: 다시 생성<br/>(최대 2번)" --> RV
+    SEL -- "다 별로: 폐기" --> END
+    V --> H{"HITL 2<br/>영상 확인"}
+
+    H -- 거절 --> R["이유 작성"]
+    R --> S{"재제작 2번<br/>다 썼나?"}
+    S -- 예 --> END["종료"]
+    S -- 아니오 --> T{"사람이 선택"}
+    T -- "영상만 다시" --> V
+    T -- "콘티 수정" --> RV["코멘트 반영해<br/>콘티 다시 생성"]
+    RV --> E
+    T -- "폐기" --> END
+
+    H -- 승인 --> I["게시 시간 예약"]
+    I --> J["인스타그램 게시"]
+    J --> K{"게시 결과"}
+    K -- "타임아웃" --> CHK{"올라갔는지 확인"}
+    CHK -- "올라감" --> SAVE
+    CHK -- "안 올라감" --> FAIL["게시 실패<br/>(지울 것 없음)"]
+    K -- "실패" --> FAIL
+    K -- "성공" --> SAVE{"게시 후 처리<br/>노션에 링크 저장"}
+    SAVE -- 성공 --> DONE["완료<br/>슬랙 알림"]
+    SAVE -- 실패 --> DEL["게시물 삭제"]
+    DEL -- 성공 --> COMP["보상 완료"]
+    DEL -- 실패 --> MAN["수동 처리 필요<br/>관리자가 직접 삭제"]
+```
+
+## 아직 안 정한 것
+- 게시 후 처리를 "노션에 링크 저장"으로 할지 (제안)
+- 게시가 실패하면 재시도할지
+- 콘티를 고를 때 의견이 갈리면 누가 정할지
+- 인스타그램 게시물 삭제가 우리 계정 연결 방식에서 실제로 되는지
+
+---
+
+# 노드 정리 (LangGraph, 초안)
+
+마름모 분기는 노드가 아니라 **조건부 엣지**다. 노드는 일을 하는 곳만 만든다.
+
+| # | 노드 | 하는 일 | 읽는 state | 쓰는 state | 다음 |
+|---|---|---|---|---|---|
+| 1 | `collect` | 제출된 TIL 조회, 처리한 글 제외 | - | `sources` | 새 글 없으면 종료 |
+| 2 | `refine` | 중복 제거, 공식 문서 확인, 검증. AI가 사실을 나눠 번호를 붙이고 `visual_requirement`도 만듦 | `sources` | `til`, `error` | 실패 → `notify` |
+| 3 | `classify` | 대주제 분류 | `til` | `til.category` | `generate` |
+| 4 | `generate` | 콘티 생성, 다시 만들기, 마스터 콘티 작성. ID, 버전, 화자는 코드가 붙임 | `til`, `contis`, `feedback` | `contis`, `master_revision_count`, `error` | `evaluate`, 자료 충돌 → `notify` |
+| 5 | `evaluate` | 형식 검사(코드) → 채점과 문제 찾기(AI) → 판정(코드) | `til`, `contis` | `contis`, `error` | 다시 만들기, 통과 0개이고 60점 이상인 콘티 있음 → `generate`(마스터) / 통과 1개, 보관 콘티 사용 → `render` / 통과 2개 이상, 마스터 콘티 60점 미만 → `select_conti` / TIL 문제, 쓸 콘티 없음 → `notify` |
+| 6 | `select_conti` (HITL 1) | 사람이 선택 (interrupt). 마스터 콘티가 60점 미만일 때도 여기서 확인 | `contis` | `selected_id`, `reselect_count` | 선택 / 다시 생성 / 폐기 |
+| 7 | `render` | 음성, 더빙, 영상 | `contis`, `selected_id`, `feedback` | `video` | `review_video` |
+| 8 | `review_video` (HITL 2) | 승인 또는 거절 (interrupt) | `video` | `approval`, `feedback`, `video_retry` | 승인 / 영상만 / 콘티 수정 / 폐기 |
+| 9 | `publish` | 예약 시간에 게시, 타임아웃이면 확인 | `video`, `approval` | `post` | 실패 → `notify` |
+| 10 | `record` | 노션에 링크 저장 | `post` | `error` | 실패 → `compensate` |
+| 11 | `compensate` | 게시물 삭제 | `post` | `status` | `notify` |
+| 12 | `notify` | 슬랙 알림 | `status`, `error` | - | 종료 |
+
+# State (노드끼리 주고받는 값)
+
+State는 **하나**를 같이 쓰고, 각 노드는 **자기가 바꾼 키만** 돌려준다. 이게 팀의 프로토콜이다.
+
+```python
+from typing import Literal, NotRequired, TypedDict
+
+Status = Literal[
+    "DRAFT",
+    "PENDING_SELECT",
+    "RENDERING",
+    "PENDING_APPROVAL",
+    "SCHEDULED",
+    "PUBLISHING",
+    "PUBLISHED",
+    "HELD",
+    "DISCARDED",
+    "FAILED",
+    "COMPENSATED",
+    "MANUAL_REQUIRED",
+]
+
+
+class Source(TypedDict):
+    page_id: str
+    author: str
+    body: str
+
+
+class Fact(TypedDict):
+    ref: str  # 예: til-docker-volume@1#3
+    text: str  # 사실 하나
+
+
+class Til(TypedDict):
+    facts: list[Fact]  # 콘티 입력의 sources
+    visual_requirement: str  # 화면만 봐도 알 수 있어야 하는 원리
+    title: str
+    question: str
+    answer: str
+    body: str
+    category: NotRequired[str]
+
+
+class Scene(TypedDict):
+    scene_id: str  # s1, s2, ... 코드가 붙임
+    narration: str
+    screen: str  # 화면에서 벌어지는 일을 문장으로. 평가가 읽음
+    subtitle: str  # 강조 문구. 음성 자막은 render에서 따로 만든다
+    visual_type: Literal["title_card", "code", "diagram"]
+    visual: dict  # 영상 제작용. visual_type마다 칸이 다름 (템플릿 4번)
+    evidence_refs: list[str]  # 묻기만 하는 장면은 빈 목록
+
+
+class Finding(TypedDict):
+    location: str  # 예: s5.narration
+    detail: str
+    evidence_refs: list[str]
+
+
+class Evaluation(TypedDict):
+    version: int  # 몇 번째 판을 채점했는지
+    checks: dict[str, Literal["YES", "NO", "UNKNOWN"]]  # Q1~Q5
+    persona_fit: bool  # 그 화자다운가
+    critical: bool  # 틀린 사실, 지어낸 경험, 공유 금지 정보
+    components: dict[str, int]  # 사실 35, 흐름 25, 화면 20, 페르소나 10, 공통 10
+    findings: list[Finding]  # 다시 만들 때 AI에게 넘긴다
+    total: int  # 코드가 더함
+    decision: Literal["PASS", "REVISE", "EXCLUDE", "HOLD"]  # 코드가 판정
+
+
+class Conti(TypedDict):  # 파일럿 기준
+    candidate_id: str  # 다시 만들어도 그대로
+    version: int  # 몇 번째 판인지. 다시 만들 때마다 +1
+    speaker_id: str  # 마스터 콘티는 마스터의 ID
+    persona_version: str
+    template_version: str
+    hook_type: str  # 도입에 쓴 방식
+    title: str
+    caption: str  # 인스타 본문
+    scenes: list[Scene]
+    # 유효한 채점만 쌓는다. 마스터를 부를지(모두 60점 이상인지) 볼 때 쓴다
+    evaluations: list[Evaluation]
+    revision_count: int  # 평가에서 걸려 고친 횟수. 0 또는 1
+    technical_retry_count: int  # 호출 실패, 깨진 JSON으로 다시 부른 횟수. 고친 횟수와 따로 센다
+
+
+class Video(TypedDict):
+    path: str  # 파일 자체가 아니라 위치
+    sha256: str  # 승인한 영상 확인용
+    candidate_id: str
+    conti_version: int
+
+
+class Approval(TypedDict):
+    decision: Literal["approve", "redo_video", "edit_conti", "discard"]
+    reviewer: str
+    video_sha256: str
+    publish_at: NotRequired[str]  # ISO 8601, 시간대 포함
+
+
+class Post(TypedDict):
+    media_id: str
+    url: str
+
+
+class State(TypedDict):
+    run_id: str  # LangGraph thread_id 로도 사용
+    status: Status
+    sources: NotRequired[list[Source]]
+    til: NotRequired[Til]
+    contis: NotRequired[list[Conti]]
+    master_revision_count: NotRequired[int]  # 마스터가 쓴 횟수. 주제 하나에 최대 3
+    selected_id: NotRequired[str]  # 고른 콘티의 candidate_id
+    reselect_count: NotRequired[int]  # HITL 1 "다 별로", 최대 2
+    video: NotRequired[Video]
+    video_retry: NotRequired[int]  # HITL 2 거절, 최대 2
+    feedback: NotRequired[str]  # 사람이 쓴 의견 (HITL 1, 2)
+    approval: NotRequired[Approval]
+    post: NotRequired[Post]
+    error: NotRequired[str]
+```
+
+## 지킬 것
+- 채널 값(시청자, 콘셉트, 금지 사항)은 State가 아니라 설정 파일에 둔다. 모든 콘티가 같은 값을 쓴다.
+- `version`과 `revision_count`는 다르다. 사람이 "콘티 수정"이나 "다 별로"를 고르면 `version`은 올라가지만 평가에서 걸린 횟수는 아니다. 고칠 기회를 썼는지는 `revision_count`로 본다.
+- 보류된 콘티는 기다리지 않는다. 그날은 빼고 나머지로 진행한다.
+- 통과, 탈락, 보류한 콘티는 점수와 이유까지 모두 **DB에 저장**한다. 코드가 다시 꺼내 쓸 때 본다.
+- AI를 부를 때마다 입력, 답, 점수를 **Langfuse에 기록**한다. 왜 떨어졌는지 사람이 볼 때 쓴다.
+- 키나 개인정보가 든 내용은 둘 다 가리고 남긴다.
+- 보관한 통과 콘티는 여러 날에 걸쳐 쓰므로 State가 아니라 DB에 둔다. 쓰기 전에 TIL 버전이 그대로인지 확인한다.
+- 마스터라고 통과 기준을 낮추지 않는다. 마스터 콘티가 60점 미만이거나 내용이 틀리면 자동으로 고치지 않고 사람이 확인한다.
+- 마스터에게는 앞의 세 콘티와 평가 의견을 주지 않는다. 다른 화자의 말투가 섞이지 않게 TIL부터 새로 쓴다.
+- 셋 다 60점 미만이면(내용이 틀려 탈락한 것 포함) 마스터를 부르지 않는다. 콘티는 DB에만 남기고 그 주제는 끝낸다.
+- 콘티 3개를 동시에 만들 거면 `contis`를 합치는 규칙(reducer)이 필요하다. 없으면 LangGraph가 동시에 쓰기 오류를 낸다.
+- TIL, 페르소나, 템플릿 버전이 모두 같으면 다시 평가하지 않는다. 하나라도 바뀌면 다시 평가한다.
+- 장면 길이(초)는 콘티에 적지 않는다. `render`에서 음성을 만든 뒤 잰다.
+- 영상, 음성 파일은 state에 넣지 않고 **경로만** 넣는다.
+- 토큰, API 키는 state에 넣지 않는다 (state는 DB에 저장된다).
+- `interrupt`가 있는 노드에서는 외부에 쓰지 않는다. 재개하면 노드가 처음부터 다시 실행된다.
+- 게시 전에 `approval.video_sha256`과 `video.sha256`이 같은지 확인한다.
+
+## 팀이 정하는 순서
+1. State 키 이름과 타입
+2. 가짜 값을 돌려주는 빈 노드 12개를 만들어 그래프 연결
+3. 승인, 거절, 게시 실패 경로가 도는지 테스트
+4. 노드를 나눠 맡아 실제 코드로 교체
+
+## 정할 것
+- "콘티 수정" 뒤에 통과하면 바로 영상으로 갈지, 다시 선택할지
+- 사람이 요청해서 고친 콘티가 평가에서 떨어지면 어떻게 할지 (고칠 기회를 새로 줄지, 바로 사람에게 다시 보여 줄지)
+- 호출 실패 때 몇 번까지 다시 부를지
+- 마스터의 캐릭터와 목소리 (실제 인물 목소리 복제는 하지 않는다)
+- 보관한 통과 콘티를 며칠까지 쓸지
