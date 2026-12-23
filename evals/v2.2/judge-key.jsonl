@@ -6,3 +6,4 @@
 {"id": "B0", "judge_line": 6, "task": "도커", "expected": {"parts": [35, 25, 20, 10, 10], "total": 100, "failed": [], "location": [], "action": "HUMAN"}}
 {"id": "B1", "judge_line": 7, "task": "도커", "expected": {"parts": [35, 25, 15, 10, 10], "total": 95, "failed": ["Q3"], "location": ["s2"], "action": "STOP"}}
 {"id": "B2", "judge_line": 8, "task": "도커", "expected": {"parts": [20, 15, 20, 10, 10], "total": 75, "failed": ["Q1"], "location": ["s3.subtitle"], "action": "STOP"}}
+{"id": "A4-KEEP", "judge_line": 9, "task": "예약", "expected": {"parts": [35, 25, 20, 10, 10], "total": 100, "failed": [], "location": [], "action": "HUMAN"}}
