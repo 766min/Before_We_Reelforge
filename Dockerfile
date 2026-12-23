@@ -25,4 +25,4 @@ COPY --from=builder --chown=app:app /app /app
 ENV PATH="/app/.venv/bin:$PATH"
 USER app
 
-CMD ["python", "-c", "import reelforge; print('reelforge import ok')"]
+CMD ["python", "-c", "import common.config, storyboard.pilot; print('reelforge import ok')"]
