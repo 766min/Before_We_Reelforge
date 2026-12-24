@@ -15,7 +15,7 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow  # type: ignore[import-untyped]
 
-from adapters.mcp_call import call, read_approved, run
+from adapters.mcp_call import call, is_id, read_approved, run
 from common.config import require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.private_folder import make_private_folder, others_allowed
@@ -75,6 +75,7 @@ def connect() -> Client[Any]:
 
 
 _FOLDER = "application/vnd.google-apps.folder"
+_MAX_PAGES = 20  # 이름까지 지정해 찾으므로 이보다 많으면 정상이 아니다
 
 
 class DriveFiles:
@@ -137,13 +138,20 @@ async def _find(client: Client[Any], parent: str, title: str, *, is_folder: bool
     query = {"query": f"parentId = '{parent}' and title = '{quoted}'"}
     files: list[dict[str, Any]] = []
     page: dict[str, Any] = {}
+    seen = set()
     # Drive는 많이 요청해도 5개씩만 준다. 끝까지 봐야 없는지, 하나뿐인지 알 수 있다
-    while True:
+    for _ in range(_MAX_PAGES):
         data = await call(client, "search_files", query | {"excludeContentSnippets": True} | page)
         files += data.get("files", [])
-        if not data.get("nextPageToken"):
+        token = data.get("nextPageToken")
+        if not token:
             break
-        page = {"pageToken": data["nextPageToken"]}
+        if token in seen:
+            raise ManualRequiredError(f"Drive 검색이 같은 페이지를 반복합니다: {title}")
+        seen.add(token)
+        page = {"pageToken": token}
+    else:
+        raise ManualRequiredError(f"Drive 검색 결과가 너무 많아 끝까지 보지 못했습니다: {title}")
     found = [
         file
         for file in files
@@ -153,7 +161,11 @@ async def _find(client: Client[Any], parent: str, title: str, *, is_folder: bool
     ]
     if len(found) > 1:
         raise ManualRequiredError(f"Drive에 같은 이름이 여러 개 있습니다: {title}")
-    return str(found[0]["id"]) if found else None
+    if not found:
+        return None
+    if not is_id(found[0].get("id")):
+        raise ManualRequiredError(f"Drive에 있지만 ID를 알 수 없습니다: {title}")
+    return str(found[0]["id"])
 
 
 async def _create(client: Client[Any], parent: str, title: str, content: dict[str, Any]) -> str:
@@ -165,7 +177,7 @@ async def _create(client: Client[Any], parent: str, title: str, content: dict[st
         unsure=True,
         timeout=300,
     )
-    if not isinstance(data.get("id"), str):
+    if not is_id(data.get("id")):
         raise ManualRequiredError(f"Drive에 저장됐는지 확인하세요: {title}")
     return str(data["id"])
 

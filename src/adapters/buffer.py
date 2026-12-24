@@ -11,7 +11,7 @@ import httpx
 from fastmcp import Client
 from fastmcp.client.auth import BearerAuth
 
-from adapters.mcp_call import call, read_approved, run
+from adapters.mcp_call import call, is_id, read_approved, run
 from common.config import require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.publisher import PostResult
@@ -57,7 +57,7 @@ class BufferPublisher:
                     },
                     unsure=True,
                 )
-                if isinstance(post.get("id"), str):
+                if is_id(post.get("id")):
                     return str(post["id"])
             except ManualRequiredError:
                 pass
@@ -114,8 +114,9 @@ async def _find_post(
     )
     try:
         posts = [edge["node"] for edge in data["edges"]]
+        complete = data["pageInfo"]["hasNextPage"] is False
         found = [
-            str(post["id"])
+            post.get("id")
             for post in posts
             if post["text"].strip() == caption.strip()
             and datetime.fromisoformat(post["dueAt"]).replace(microsecond=0) == due
@@ -123,9 +124,13 @@ async def _find_post(
         ]
     except (AttributeError, KeyError, TypeError, ValueError):
         raise FatalError("Buffer 게시물 목록 형식이 예상과 다릅니다.") from None
-    if len(found) > 1:
-        raise ManualRequiredError("Buffer에 같은 예약이 여러 개 있습니다.")
-    return found[0] if found else None
+    if not complete or len(found) > 1:
+        raise ManualRequiredError("Buffer에 같은 예약이 하나뿐인지 확인할 수 없습니다.")
+    if not found:
+        return None
+    if not is_id(found[0]):
+        raise ManualRequiredError("Buffer에 같은 예약이 있지만 게시물 ID를 알 수 없습니다.")
+    return str(found[0])
 
 
 async def _upload(client: Client[Any], name: str, content: bytes) -> str:
@@ -139,10 +144,12 @@ async def _upload(client: Client[Any], name: str, content: bytes) -> str:
         },
     )
     try:
-        asset_id, url = str(asset["id"]), str(asset["upload"]["url"])
+        asset_id, url = asset["id"], str(asset["upload"]["url"])
         address = urlsplit(url)
     except (KeyError, TypeError, ValueError):
         raise FatalError("Buffer 업로드 응답 형식이 예상과 다릅니다.") from None
+    if not is_id(asset_id):
+        raise FatalError("Buffer 업로드 응답에 쓸 수 있는 영상 자산 ID가 없습니다.")
     if address.scheme != "https" or address.hostname != "uploads.buffer.com":
         raise FatalError("Buffer가 아닌 주소로는 영상을 올리지 않습니다.")
     try:
@@ -157,7 +164,7 @@ async def _upload(client: Client[Any], name: str, content: bytes) -> str:
     if status != "ready":
         # shortcut: 처리를 기다리지 않는다. 처리 중 응답이 자주 오면 list_assets로 기다린다
         raise RetryableError("Buffer가 영상을 아직 쓸 수 없습니다.")
-    return asset_id
+    return str(asset_id)
 
 
 async def _read(client: Client[Any], tool: str, arguments: dict[str, Any]) -> dict[str, Any]:

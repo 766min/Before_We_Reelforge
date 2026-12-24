@@ -83,6 +83,11 @@ async def call(
     return data
 
 
+def is_id(value: object) -> bool:
+    """외부 서비스가 준 ID로 쓸 수 있는지 본다. null을 str()로 바꾸면 'None'이 ID가 된다."""
+    return isinstance(value, str) and bool(value.strip())
+
+
 def read_approved(video: Path, sha256: str) -> bytes:
     """승인된 영상인지 해시로 확인하고 읽는다."""
     try:
