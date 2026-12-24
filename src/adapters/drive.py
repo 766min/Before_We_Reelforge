@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +13,12 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow  # type: ignore[import-untyped]
 
-from common.config import optional, require
+from common.config import require
 from common.exceptions import FatalError, ReelforgeError, RetryableError
+from common.private_folder import make_private_folder
 
+# 로그인 토큰을 함께 보내므로 설정으로 바꿀 수 없게 고정한다
+URL = "https://drivemcp.googleapis.com/mcp/v1"
 SCOPES = [
     "https://www.googleapis.com/auth/drive.readonly",
     "https://www.googleapis.com/auth/drive.file",
@@ -22,10 +26,16 @@ SCOPES = [
 
 
 def _save(path: Path, credentials: Credentials) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # 갱신 토큰이 들어 있어 처음부터 본인만 읽을 수 있게 만든다
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as file:
-        file.write(credentials.to_json().encode())  # type: ignore[no-untyped-call]
+    make_private_folder(path.parent)
+    # 새 파일로 바꿔치기해 원래 파일의 넓은 권한이 남지 않게 한다. Windows는 폴더 권한을 물려받는다
+    handle, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(handle, "wb") as file:
+            file.write(credentials.to_json().encode())  # type: ignore[no-untyped-call]
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
 
 
 def login() -> None:
@@ -52,8 +62,7 @@ def access_token() -> str:
 
 
 def connect() -> Client[Any]:
-    url = optional("DRIVE_MCP_URL", "https://drivemcp.googleapis.com/mcp/v1")
-    return Client(url, auth=BearerAuth(access_token()))
+    return Client(URL, auth=BearerAuth(access_token()))
 
 
 async def check() -> int:

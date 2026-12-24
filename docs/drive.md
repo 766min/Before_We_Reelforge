@@ -9,9 +9,10 @@ Google이 운영하는 Drive MCP 서버에 각자 로그인해서 연결합니�
 | 이름 | 필수 | 뜻 |
 |---|---|---|
 | `DRIVE_CREDENTIALS_PATH` | 예 | OAuth 클라이언트 파일. `secrets/google.json` |
-| `DRIVE_TOKEN_PATH` | 예 | 로그인하면 생기는 토큰 파일. `secrets/token.json`. 직접 만들거나 서로 복사하지 않습니다. |
+| `DRIVE_TOKEN_PATH` | 예 | 로그인하면 생기는 토큰 파일. `secrets/drive/token.json`. 직접 만들거나 서로 복사하지 않습니다. |
 | `DRIVE_ROOT_FOLDER_ID` | 예 | 프로젝트 폴더 주소에서 `/folders/` 뒤의 값 |
-| `DRIVE_MCP_URL` | 아니요 | 비우면 `https://drivemcp.googleapis.com/mcp/v1` |
+
+로그인 토큰이 다른 곳으로 가지 않도록 서버 주소는 `https://drivemcp.googleapis.com/mcp/v1`로 코드에 고정했습니다.
 
 Google Cloud 담당자는 Google Drive API와 Drive MCP API를 켜고, 클라이언트에서 "Use this client for an AI-powered agent"를 선택합니다. 앱이 테스트 상태면 로그인할 계정을 테스트 사용자로 등록합니다.
 
@@ -33,5 +34,7 @@ uv run python -m adapters.drive
 ## 권한
 - `drive.readonly`: 로그인한 계정이 볼 수 있는 **모든** 파일을 읽습니다. 폴더 ID를 적어도 권한이 그 폴더로 줄어들지 않습니다.
 - `drive.file`: 이 앱이 만든 파일만 만들고 고칩니다. 사람이 만든 파일을 고치거나 옮기는 일은 거절될 수 있습니다.
+
+토큰은 본인만 읽을 수 있게 저장합니다. Windows에서는 파일이 폴더의 접근 권한을 물려받으므로, 폴더를 본인 전용으로 만들고 이미 있는 폴더는 접근 권한을 검사합니다. "다른 사용자도 열 수 있습니다"가 나오면 `DRIVE_TOKEN_PATH`를 아직 없는 폴더로 바꿉니다.
 
 토큰이 새면 Google 계정에서 앱 접근을 철회합니다. 파일을 지우는 것만으로는 토큰이 폐기되지 않습니다.
