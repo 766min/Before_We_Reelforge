@@ -41,7 +41,7 @@ async def check() -> str:
     try:
         async with asyncio.timeout(30), client:
             channel = await _read(client, "get_channel", {"channelId": channel_id})
-            await _read(
+            posts = await _read(
                 client,
                 "list_posts",
                 {"organizationId": organization_id, "channelIds": [channel_id], "first": 1},
@@ -51,6 +51,9 @@ async def check() -> str:
     except Exception as error:
         # 원래 문구에 키가 섞일 수 있어 종류만 남긴다
         raise RetryableError(f"Buffer MCP 호출 실패: {type(error).__name__}") from None
+    # 게시물이 없으면 빈 목록이 온다. 목록 자체가 없으면 조회한 것으로 보지 않는다
+    if not isinstance(posts.get("edges"), list):
+        raise FatalError("Buffer list_posts 응답에 게시물 목록이 없어 확인할 수 없습니다.")
     # 값이 없거나 모르는 값이면 게시할 수 있다고 보지 않는다
     if channel.get("service") != "instagram":
         raise FatalError("BUFFER_CHANNEL_ID가 Instagram 채널이 아닙니다.")

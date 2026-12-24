@@ -19,7 +19,10 @@ def buffer_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BUFFER_ORGANIZATION_ID", "organization-fake")
 
 
-def _fake_buffer(monkeypatch: pytest.MonkeyPatch, channel: Any) -> None:
+EMPTY_POSTS: dict[str, Any] = {"edges": [], "pageInfo": {}}
+
+
+def _fake_buffer(monkeypatch: pytest.MonkeyPatch, channel: Any, posts: Any = EMPTY_POSTS) -> None:
     """읽기 도구 두 개만 둔다. 확인 코드가 다른 도구를 부르면 실패한다."""
     server = FastMCP("fake-buffer")
 
@@ -31,12 +34,19 @@ def _fake_buffer(monkeypatch: pytest.MonkeyPatch, channel: Any) -> None:
 
     @server.tool()
     def list_posts(organizationId: str, channelIds: list[str], first: int) -> str:
-        return json.dumps({"edges": [], "pageInfo": {}})
+        return json.dumps(posts)
 
     monkeypatch.setattr(buffer, "connect", lambda: Client(server))
 
 
-def test_business_channel_is_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("posts", [{}, {"pageInfo": {}}, {"edges": None}, {"edges": {}}])
+def test_missing_post_list_is_not_ready(monkeypatch: pytest.MonkeyPatch, posts: Any) -> None:
+    _fake_buffer(monkeypatch, CHANNEL, posts)
+    with pytest.raises(FatalError, match="게시물 목록"):
+        asyncio.run(buffer.check())
+
+
+def test_business_channel_without_posts_is_ready(monkeypatch: pytest.MonkeyPatch) -> None:
     _fake_buffer(monkeypatch, CHANNEL)
     assert asyncio.run(buffer.check()) == "business"
 
