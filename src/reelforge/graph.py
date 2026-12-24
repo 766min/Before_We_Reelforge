@@ -98,7 +98,7 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
         }
 
     passed = [key for key, decision in decisions.items() if decision == "PASS"]
-    if len(passed) == 1:
+    if len(passed) == 1 and not (general and _replaces_edited(s, passed[0])):
         return {
             **done,
             "eligible_ids": passed,
@@ -116,6 +116,16 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
         return {**done, "master_revision_count": 1, "next_action": "NEW_MASTER"}
     override = [key for key in decisions if can_override(s, key) is True]
     return {**done, "override_ids": override, "next_action": "HUMAN_REVIEW_REQUIRED"}
+
+
+def _replaces_edited(s: State, key: str) -> bool:
+    """고친 콘티가 떨어져 다른 후보만 남았는지. 고르지 않은 콘티로 제작하지 않게 다시 묻는다."""
+    closed = s.get("closed_selections", [])
+    if not closed:
+        return False
+    results = s["results"]
+    edited = results[closed[-1]["selected_id"]]["candidate_id"]
+    return results[key]["candidate_id"] != edited
 
 
 def _decision(s: State, key: str, row: Result, judge: Judge) -> Decision:

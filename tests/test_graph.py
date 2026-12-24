@@ -484,15 +484,37 @@ def test_used_approval_is_refused_when_the_same_terms_come_back() -> None:
     assert run.calls.count("B01") == 1
 
 
+def test_failed_edit_asks_before_using_another_storyboard() -> None:
+    run = Run((80, (80, 59), 59)).start()
+    run.resume(run.answer(decision="select", selected_id="b@1", role="USER"))
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.waiting["stage"], run.waiting["choices"]) == ("H01", ["a@1"])
+    assert run.waiting["admin_only"] is False
+    assert run.calls.count("M01") == 1
+    (closed,) = run.state["closed_selections"]
+    assert (closed["selected_id"], closed["basis"]) == ("b@1", "HUMAN_CHOICE")
+    assert (closed["selected_by"], closed["role"]) == ("u1", "USER")
+    run.resume(run.answer(decision="select", selected_id="a@1", role="USER"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("a@1", "HUMAN_CHOICE")
+    finish(run)
+
+
 def test_automatic_selection_clears_the_previous_person() -> None:
     run = Run((80, (80, 59), 59)).start()
     run.resume(run.answer(decision="select", selected_id="b@1", role="USER"))
     run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
-    assert (run.state["selected_id"], run.state["basis"]) == ("a@1", "SINGLE_PASS")
+    run.resume(run.answer(decision="select", selected_id="a@1", role="USER"))
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("a@2", "SINGLE_PASS")
     assert (run.state["selected_by"], run.state["role"]) == (None, None)
-    (closed,) = run.state["closed_selections"]
-    assert (closed["selected_id"], closed["basis"]) == ("b@1", "HUMAN_CHOICE")
-    assert (closed["selected_by"], closed["role"]) == ("u1", "USER")
+    finish(run)
+
+
+def test_failed_edit_without_another_pass_uses_the_master() -> None:
+    run = Run(((80, 59), 59, 58)).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("m@1", "SINGLE_PASS")
+    finish(run)
 
 
 def test_regeneration_request_is_not_a_selection() -> None:
