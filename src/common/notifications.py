@@ -4,7 +4,6 @@ import logging
 from collections.abc import Mapping
 from enum import StrEnum
 
-from common.logger import mask
 from ports.notifier import Notifier
 
 logger = logging.getLogger(__name__)
@@ -36,6 +35,6 @@ def notify(
     ]
     text = "\n\n".join(filter(None, [alert, "\n".join(lines), f"`실행 ID: {run_id}`"]))
     try:
-        notifier.send(mask(text))
+        notifier.send(text)
     except Exception:
         logger.warning("알림 전송 실패: 실행 ID %s, %s", run_id, alert.name, exc_info=True)

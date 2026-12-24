@@ -7,12 +7,14 @@ from fastmcp import Client
 
 from common.config import optional
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
+from common.logger import mask
 
 
 class SlackNotifier:
     """ports.notifier.Notifier를 Slack MCP로 채운다."""
 
     def send(self, text: str) -> None:
+        text = mask(text)  # MCP 서버는 우리 키를 몰라서 넘기기 전에 가린다
         # asyncio.run은 비동기 코드 안에서 못 불러서 다른 스레드에서 돌린다
         with ThreadPoolExecutor(1) as pool:
             pool.submit(asyncio.run, self._send(text)).result()

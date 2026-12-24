@@ -56,17 +56,34 @@ def test_sends_once_from_async_code(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(sent) == 1
 
 
-def test_server_hides_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
-    """notify를 거치지 않고 도구를 바로 불러도 가려져야 한다."""
-    monkeypatch.setenv("SOME_KEY", "fake<value>1234")
+def test_hides_keys_the_server_does_not_know(monkeypatch: pytest.MonkeyPatch) -> None:
     sent = []
 
     def reply(request: httpx.Request) -> httpx.Response:
         sent.append(json.loads(request.content))
         return httpx.Response(200)
 
-    _fake_slack(monkeypatch, reply).send("fake<value>1234 fake@example.com 010-0000-0000")
-    assert sent == [{"text": "*** *** ***"}]
+    notifier = _fake_slack(monkeypatch, reply)
+    monkeypatch.setenv("SOME_KEY", "fake<value>1234")
+    monkeypatch.setattr("mcp_server.tools.slack.mask", lambda text: text)
+    notifier.send("fake<value>1234")
+    assert sent == [{"text": "***"}]
+
+
+def test_server_hides_secrets_when_called_directly(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200)
+
+    async def call() -> None:
+        async with Client(mcp) as client:
+            await client.call_tool("send_slack_message", {"text": "fake@example.com 010-0000-0000"})
+
+    _fake_slack(monkeypatch, reply)
+    asyncio.run(call())
+    assert sent == [{"text": "*** ***"}]
 
 
 @pytest.mark.parametrize(

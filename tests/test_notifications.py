@@ -28,13 +28,6 @@ def test_message_shows_details_in_order() -> None:
     ]
 
 
-def test_message_hides_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("SOME_KEY", "fake-value-1234")
-    notifier = FakeNotifier()
-    notify(notifier, "run-1", Alert.FAILED, {"이유": "fake-value-1234 fake@example.com"})
-    assert "이유: *** ***\n" in notifier.sent[0]
-
-
 @pytest.mark.parametrize("error", [RetryableError("느림"), RuntimeError("예상 못 한 오류")])
 def test_send_failure_only_logs(caplog: pytest.LogCaptureFixture, error: Exception) -> None:
     notify(FakeNotifier(error), "run-1", Alert.FAILED)
