@@ -7,6 +7,7 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
 from common.config import require
+from common.logger import mask
 
 
 def register_slack_tools(mcp: FastMCP) -> None:
@@ -15,7 +16,7 @@ def register_slack_tools(mcp: FastMCP) -> None:
         """Slack Incoming Webhook으로 메시지 한 건을 보낸다."""
         url = require("SLACK_WEBHOOK_URL")
         # AI가 쓴 글에 <!channel>이 섞여도 전체 호출이 되지 않게 한다
-        body = {"text": html.escape(text, quote=False)}
+        body = {"text": html.escape(mask(text), quote=False)}
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 response = await client.post(url, json=body)

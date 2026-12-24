@@ -51,6 +51,19 @@ def test_sends_once_from_async_code(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(sent) == 1
 
 
+def test_server_hides_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """notify를 거치지 않고 도구를 바로 불러도 가려져야 한다."""
+    monkeypatch.setenv("SOME_KEY", "fake<value>1234")
+    sent = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200)
+
+    _fake_slack(monkeypatch, reply).send("fake<value>1234 fake@example.com 010-0000-0000")
+    assert sent == [{"text": "*** *** ***"}]
+
+
 @pytest.mark.parametrize(
     ("status", "expected"),
     [(429, RetryableError), (500, RetryableError), (403, FatalError)],
