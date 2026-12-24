@@ -2,7 +2,7 @@
 
 2026-12-24 · 파일럿 V1 · 통합 설계 `project-architecture.md` · 실행 그래프 `graph-design.md`
 
-기존 V1의 노드 번호를 유지한 구현 전 설계다. 아래 필드명과 저장 방식은 제안이다. 실제 저장소의 공통 스키마와 맞출 때 의미와 전이 조건을 보존한다.
+기존 V1의 노드 번호를 유지한다. 필드명은 `src/reelforge/state.py`를 따르고, 저장 방식은 제안이다. 실제 저장소의 공통 스키마와 맞출 때 의미와 전이 조건을 보존한다.
 
 ## 확정된 판단 기준
 
@@ -19,8 +19,8 @@
 | 실행 | run_id, dedup_key, topic_id, config_rev, status | 실행 시점 설정을 고정한다. 시각 설정 변경과 게시 예약 변경을 구분한다. |
 | 자료 | source_refs, draft_ref, evidence_refs, normalized_ref | 원문과 초안을 유지하고 채택본만 생성 단계에 전달한다. |
 | 후보 | candidate_id, revision, persona_ref, evaluation_id, score, verdict | 후보와 버전별로 병렬 결과를 합친다. 재시도 횟수와 내용 수정 횟수를 분리한다. |
-| 결정 | eligible_ids, selected_id, selection_reason, reviewer, decided_at | 자동·복수 선택·관리자 예외를 구분하고 선택한 버전을 기록한다. |
-| 영상 | preview_ref, preview_sha256, qc, approval_digest | 승인 전후 파일과 승인 대상을 대조한다. |
+| 결정 | eligible_ids, selected_id, selection_reason, selected_by, selector_role, selected_at, override_reason, production | 자동·복수 선택·관리자 예외를 구분하고 선택한 버전을 기록한다. |
+| 영상 | video_id, video_version, preview_ref, preview_sha256, qc, approval_digest, reviewer, decided_at | 승인 전후 파일과 승인 대상을 대조한다. |
 | 외부 작업 | drive_id, notion_id, buffer_post_id, verification_ref, permalink | 성공한 단계의 외부 ID를 재개 시 재사용한다. |
 
 ## 노드별 읽기와 쓰기 제안
@@ -39,7 +39,7 @@
 | H01 콘티 선택 | 후보·점수·근거, 선택 허용 범위 | selected_id와 결정 기록. 미달작 지정은 관리자만 허용 |
 | M01 음성 | 선택 대본, 화자 | audio_refs, timings |
 | M02 시각 자료 | 장면, timings | visual_refs, timeline |
-| M03 렌더링 | 음성, 화면, 타임라인 | preview_ref, preview_sha256, qc |
+| M03 렌더링 | 음성, 화면, 타임라인 | video_id, video_version, preview_ref, preview_sha256, qc와 게시안(caption, channel_id, publish_at) |
 | H02 영상 확인 | 검수본, 자막·음성, 캡션, 대상, 예약안 | 승인 기록 또는 반려 사유. 미승인 시 예약 금지 |
 | S01 영상 저장 | 승인 기록, 영상 해시 | drive_id, asset_ref |
 | S02 발행 카드 | 선택 버전, asset_ref, 게시 계획 | notion_id, 기록 상태 |
@@ -80,77 +80,19 @@
 
 **미결정** — 공통 타입과 체크포인트 형식, HOLD 분기와 재평가 상한의 변경 여부(합의 전까지 `evals/v2` 유지), 재개 권한과 반려 후 수정 범위. 저장 구조 `data-storage-schema.md`와 함께 확정한다.
 
-## state.py 뼈대 제안
+## state.py
 
-입력 시 실행 ID, 중복 키, 설정 버전, 주제, 원문 참조를 요구한다. 나머지는 해당 단계가 끝날 때 추가한다. 필드가 없으면 아직 산출되지 않았다는 뜻이다. 빈 평가 집합을 전원 미달로 해석하지 않는다.
+코드는 [`src/reelforge/state.py`](../../src/reelforge/state.py)에 있다. 입력 시 실행 ID, 중복 키, 설정 버전, 주제, 원문 참조를 요구한다. 나머지는 해당 단계가 끝날 때 추가한다. 필드가 없으면 아직 산출되지 않았다는 뜻이다. 빈 평가 집합을 전원 미달로 해석하지 않는다.
 
-~~~python
-from typing import Annotated, Literal, TypedDict
+뼈대에 없던 값은 다음과 같다.
 
-
-class Result(TypedDict):
-    candidate_id: str
-    revision: int
-    score: int | None
-    verdict: Literal["SCORED", "HOLD", "VERIFY_TIL", "ERROR"]
-    evaluation_id: str
-
-
-def merge_results(left: dict[str, Result], right: dict[str, Result]):
-    merged = left.copy()
-    for key, row in right.items():
-        if key in merged and merged[key] != row:
-            raise ValueError("동일 평가 키에 상충하는 결과")
-        merged[key] = row
-    return merged
-
-
-class Input(TypedDict):
-    run_id: str
-    dedup_key: str
-    config_rev: str
-    topic_id: str
-    source_refs: list[str]
-
-
-class State(Input, total=False):
-    intake: Literal["NEW", "SKIP"]
-    draft_ref: str
-    evidence_refs: list[str]
-    normalized_ref: str
-    review_log: list[str]
-    til_status: Literal["READY", "HOLD", "REJECT", "SKIP"]
-    phase: Literal["GENERAL", "MASTER"]
-    expected: list[str]
-    candidates: dict[str, str]
-    results: Annotated[dict[str, Result], merge_results]
-    eligible_ids: list[str]
-    next_action: Literal[
-        "PRODUCTION_CHECK",
-        "HUMAN_SELECT",
-        "NEW_MASTER",
-        "HUMAN_REVIEW_REQUIRED",
-        "CHECK_INPUT",
-        "VERIFY_TIL",
-    ]
-    selected_id: str
-    selection_reason: Literal["AUTO", "HUMAN", "ADMIN"]
-    reviewer: str
-    decided_at: str
-    audio_refs: list[str]
-    visual_refs: list[str]
-    preview_ref: str
-    preview_sha256: str
-    qc: bool
-    approval_digest: str
-    drive_id: str
-    notion_id: str
-    buffer_post_id: str
-    cleanup_verified: bool
-    publication: Literal["PENDING", "PUBLISHED", "UNKNOWN", "FAILED"]
-    verification_ref: str
-    permalink: str
-~~~
+| 값 | 쓰임 |
+|---|---|
+| selected_by, selector_role, selected_at, override_reason | 콘티를 고른 사람, 역할, 시각, 미달작을 고른 이유. reviewer와 decided_at은 H02 영상 확인에만 쓴다 |
+| production | 제작 인계 검증 결과. PRODUCE 또는 BLOCK |
+| video_id, video_version, caption, channel_id, publish_at | 승인 대상을 묶는 값. M03이 끝날 때까지 채운다 |
+| reject_reason, answer_error | 영상 반려 이유, 사람의 응답을 받아들이지 않은 이유 |
+| next_check_at | V01이 정하는 다음 조회 시각 |
 
 ### 병렬 병합과 복구
 

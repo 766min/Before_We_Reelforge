@@ -96,141 +96,39 @@ E02는 일반과 마스터 단계를 구별한다. 일반 후보를 모두 평�
 
 **미합의** — 마스터 미달 후 관리자 지정과 제작 허용의 관계는 미결정이다. 기존 인계 검증을 통과하지 못하면 M01로 진행하지 않는다.
 
-## graph.py 뼈대 제안
+## graph.py
 
-START는 회차별 진입점이다. P04 내부에서 화자별 생성을 병렬 처리하고 E01 내부에서 후보별 평가를 병렬 실행한다. E02는 해당 회차가 끝나면 한 번 호출한다. 아래 예시는 현행 상한 안에서 수정과 재평가를 마친 각 단계의 최종 평가만 집계한다. 수정 루프는 생략했다.
+코드는 [`src/reelforge/graph.py`](../../src/reelforge/graph.py), 경로별 테스트는 [`tests/test_graph.py`](../../tests/test_graph.py)에 있다. START는 회차별 진입점이다. P04 내부에서 화자별 생성을 병렬 처리하고 E01 내부에서 후보별 평가를 병렬 실행한다. E02는 해당 회차가 끝나면 한 번 호출한다. 현행 상한 안에서 수정과 재평가를 마친 각 단계의 최종 평가만 집계한다. 수정 루프는 아직 없다.
 
-~~~python
-from langgraph.graph import START, END, StateGraph
-from langgraph.types import Command, interrupt
-from .state import State
+뼈대와 달라진 점은 다음과 같다.
 
+- 제작 인계 검증을 `CHECK` 노드로 두고 결과를 production에 남긴다. 통과하지 못한 콘티는 관리자가 골라도 BLOCK이다.
+- H01과 H02의 응답 검증을 그래프 안에 두었다. 잘못된 응답은 answer_error에 이유를 남기고 다시 묻는다.
+- 품질 검사를 통과하지 못한 영상은 승인할 수 없고 반려만 할 수 있다.
+- S02 뒤에 승인 해시를 다시 비교한다. 영상, 문구, 채널, 게시 시각이 바뀌었으면 H02로 돌아가고, 다시 승인하면 S01부터 돈다. S01과 S02는 이미 있는 외부 ID를 다시 써야 한다.
+- B01이 buffer_post_id를 남기지 못하면 X01로 간다.
+- 예약 유지(PENDING)는 `LATER`에서 멈춘다. 재개하면 V01이 다시 조회한다.
 
-def aggregate(s: State, final_pass):
-    keys = s["expected"]
-    rows = s.get("results", {})
-    count = {"GENERAL": 3, "MASTER": 1}[s["phase"]]
-    if len(keys) != count or len(set(keys)) != count:
-        raise ValueError("집계 대상 확인 필요")
-    verdicts = [rows[key]["verdict"] if key in rows else None for key in keys]
-    if "VERIFY_TIL" in verdicts:
-        return {"eligible_ids": [], "next_action": "VERIFY_TIL"}
-    if None in verdicts or "ERROR" in verdicts:
-        raise ValueError("미완료 평가")
-    passed = []
-    for key in keys:
-        row = rows[key]
-        if row["verdict"] == "HOLD":
-            continue
-        score = row["score"]
-        if type(score) is not int or not 0 <= score <= 100:
-            raise ValueError("점수 확인 필요")
-        passed_check = final_pass(s, key, row)
-        if type(passed_check) is not bool:
-            raise ValueError("최종 평가 확인 필요")
-        if passed_check and score >= 80:
-            passed.append(key)
-    if set(verdicts) == {"HOLD"}:
-        return {"eligible_ids": [], "next_action": "CHECK_INPUT"}
-    if len(passed) == 1:
-        return {
-            "eligible_ids": passed,
-            "next_action": "PRODUCTION_CHECK",
-            "selected_id": passed[0],
-            "selection_reason": "AUTO",
-        }
-    if passed:
-        action = "HUMAN_SELECT"
-    else:
-        action = "NEW_MASTER" if s["phase"] == "GENERAL" else "HUMAN_REVIEW_REQUIRED"
-    return {"eligible_ids": passed, "next_action": action}
+`run_status`는 실행 기록의 status를 구한다.
 
-
-def route(s: State):
-    return {
-        "PRODUCTION_CHECK": "handoff",
-        "HUMAN_SELECT": "H01",
-        "HUMAN_REVIEW_REQUIRED": "H01",
-        "NEW_MASTER": "P05",
-        "CHECK_INPUT": END,
-        "VERIFY_TIL": END,
-    }[s["next_action"]]
-
-
-def build_graph(nodes, validate, checkpointer, final_pass, can_produce):
-    graph = StateGraph(State)
-    for name in "A01 P01 P02 P04 P05 E01 M01 M02 M03 S01 S02 B01 V01 F01 X01 C01".split():
-        graph.add_node(name, nodes[name])
-    graph.add_node("E02", lambda s: aggregate(s, final_pass))
-
-    def select(s):
-        answer = interrupt(
-            {
-                "stage": "H01",
-                "run": s["run_id"],
-                "eligible": s["eligible_ids"],
-                "targets": s["expected"],
-            }
-        )
-        return validate("H01", s, answer)
-
-    def approve(s):
-        answer = interrupt(
-            {
-                "stage": "H02",
-                "run": s["run_id"],
-                "hash": s["preview_sha256"],
-                "preview": s["preview_ref"],
-            }
-        )
-        return validate("H02", s, answer)
-
-    graph.add_node("H01", select)
-    graph.add_node("H02", approve)
-    for chain in (
-        [START, "A01"],
-        ["P01", "P02"],
-        ["P04", "E01", "E02"],
-        ["P05", "E01"],
-        ["M01", "M02", "M03", "H02"],
-        ["S01", "S02", "B01", "V01"],
-        ["F01", END],
-        ["C01", END],
-    ):
-        for a, b in zip(chain, chain[1:]):
-            graph.add_edge(a, b)
-    graph.add_conditional_edges("A01", lambda s: "P01" if s["intake"] == "NEW" else END)
-    graph.add_conditional_edges(
-        "P02", lambda s: "P04" if s["til_status"] == "READY" and s.get("normalized_ref") else END
-    )
-
-    def handoff(s):
-        return "M01" if can_produce(s) is True else END
-
-    def after_evaluation(s):
-        next_step = route(s)
-        return handoff(s) if next_step == "handoff" else next_step
-
-    graph.add_conditional_edges("E02", after_evaluation, ["M01", "P05", "H01", END])
-    graph.add_conditional_edges("H01", handoff, ["M01", END])
-    graph.add_conditional_edges(
-        "H02", lambda s: "S01" if s.get("approval_digest") and s["qc"] else END
-    )
-    graph.add_conditional_edges(
-        "V01", lambda s: "F01" if s["publication"] == "PUBLISHED" else "X01"
-    )
-    graph.add_conditional_edges("X01", lambda s: "C01" if s.get("cleanup_verified") else END)
-    return graph.compile(checkpointer=checkpointer)
-~~~
+| 값 | 뜻 |
+|---|---|
+| RUNNING | 진행 중 |
+| WAITING | 사람의 응답이나 다음 조회 시각을 기다림 |
+| FAILED | 노드에서 오류가 나 멈춤. 원인을 고친 뒤 이어서 실행 |
+| PUBLISHED | 게시와 기록을 마침 |
+| MANUAL | 예약이나 게시 결과를 몰라 사람이 확인해야 함 |
+| STOPPED | 입력 없음, 보류, 제작 차단, 반려, 정리 완료로 끝남 |
 
 ### 연결 조건과 재개
 
-- final_pass와 can_produce는 기존 판정 확인 위치를 보여 주는 예시 인자다. 실제 호출 방식은 미합의다. 전자는 평가 ID와 대상 버전을 대조한 후 필수 조건을 충족한 최종 PASS만 참으로 반환한다. 수정 대기·미완료·불일치는 예외로 집계를 중단한다. 후자는 자동 선정과 H01 모두에서 위 제작 인계 검증을 확인한다.
+- final_pass와 can_produce는 밖에서 받는 함수다. 평가 저장소와 연결하는 방식은 미합의다. 전자는 평가 ID와 대상 버전을 대조한 후 필수 조건을 충족한 최종 PASS만 참으로 반환한다. 수정 대기·미완료·불일치는 예외로 집계를 중단한다. 후자는 자동 선정과 H01 모두에서 위 제작 인계 검증을 확인한다.
 - P02의 READY와 normalized_ref는 진입 전제다. P04·P05 호출 전 state-design.md의 승인 판본과 입력 대조를 완료한다.
 
-- nodes는 노드 ID를 키로 받고 State에서 변경 필드만 반환하는 함수 사전이다. 노드별 입력과 출력은 state-design.md를 따른다. validate와 영속 checkpointer는 구현 시 주입한다.
-- H01은 선택 가능한 버전과 인증된 역할을 서버에서 재검증한다. 마스터 미달 시 관리자만 허용한다. H02는 현재 영상·캡션·채널·예약안과 검토자를 대조한다. 반려 시 approval_digest를 빈 문자열로 초기화하고 반려 사유를 기록한다. B01도 예약 직전 승인 대상이 같은지 검증한다.
-- 같은 thread_id로 아래처럼 재개한다. interrupt 이전 코드는 재실행될 수 있으므로 외부 쓰기를 두지 않는다. 동시 검토와 중복 응답은 요청 ID와 대상 버전으로 차단한다.
+- nodes는 노드 ID를 키로 받고 State에서 변경 필드만 반환하는 함수 사전이다. 노드별 입력과 출력은 state-design.md를 따른다. checkpointer도 밖에서 받는다. 테스트는 메모리에 저장하고, 운영에서 쓸 영속 저장소는 아직 연결하지 않았다.
+- 응답에는 요청에 담긴 request_id를 그대로 돌려보낸다. reviewer와 role은 화면이 보낸 값을 믿지 말고 서버가 로그인 정보로 채운다.
+- H01은 선택 가능한 버전과 역할을 다시 확인한다. 마스터 미달 시 관리자만 허용한다. H02는 현재 영상·캡션·채널·예약안과 검토자를 대조한다. 반려 시 approval_digest를 빈 문자열로 초기화하고 반려 사유를 기록한다. B01도 예약 직전 승인 대상이 같은지 검증한다.
+- 같은 thread_id로 아래처럼 재개한다. interrupt 이전 코드는 재실행될 수 있으므로 외부 쓰기를 두지 않는다. 중복 응답은 request_id로 차단한다. 같은 실행에 두 응답이 동시에 들어오는 경우는 그래프가 막지 못하므로 호출하는 쪽에서 실행별로 하나씩 처리한다.
 
 ~~~python
 config = {"configurable": {"thread_id": run_id}}
