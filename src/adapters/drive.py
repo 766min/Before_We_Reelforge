@@ -1,6 +1,8 @@
 """Google Drive MCP 연결. 로그인은 사람이 한 번 하고, 그 뒤에는 저장한 토큰을 갱신해 쓴다."""
 
 import asyncio
+import base64
+import hashlib
 import os
 import tempfile
 from pathlib import Path
@@ -13,9 +15,11 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow  # type: ignore[import-untyped]
 
+from adapters.mcp_call import call, read_approved, run
 from common.config import require
-from common.exceptions import FatalError, ReelforgeError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.private_folder import make_private_folder, others_allowed
+from ports.files import Sharing
 
 # 로그인 토큰을 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://drivemcp.googleapis.com/mcp/v1"
@@ -68,6 +72,102 @@ def access_token() -> str:
 
 def connect() -> Client[Any]:
     return Client(URL, auth=BearerAuth(access_token()))
+
+
+_FOLDER = "application/vnd.google-apps.folder"
+
+
+class DriveFiles:
+    """ports.files.FileStore를 Drive MCP로 채운다."""
+
+    def read_til(self, file_id: str, sha256: str, sharing: Sharing) -> str:
+        if sharing == "FORBIDDEN":
+            raise FatalError("외부 공유가 금지된 원문입니다.")
+        if sharing != "ALLOWED":
+            raise ManualRequiredError("원문의 외부 공유 허용 여부를 먼저 정해야 합니다.")
+        content = run(connect, lambda client: _download(client, file_id))
+        if hashlib.sha256(content).hexdigest() != sha256:
+            raise FatalError("TIL 내용이 저장할 때와 다릅니다.")
+        try:
+            return content.decode("utf-8")
+        except UnicodeDecodeError:
+            raise FatalError("TIL이 UTF-8 글이 아닙니다.") from None
+
+    def save_video(self, video: Path, sha256: str, run_id: str, version: int) -> str:
+        content = read_approved(video, sha256)
+        root = require("DRIVE_ROOT_FOLDER_ID")
+
+        async def work(client: Client[Any]) -> str:
+            folder = root
+            for title in ("05_media", "pending", run_id):
+                found = await _find(client, folder, title, is_folder=True)
+                folder = found or await _create(client, folder, title, {"contentMimeType": _FOLDER})
+            title = f"video-v{version:03}.mp4"
+            file_id = await _find(client, folder, title, is_folder=False)
+            created = file_id is None
+            if file_id is None:
+                file_id = await _create(
+                    client,
+                    folder,
+                    title,
+                    {
+                        "base64Content": base64.b64encode(content).decode(),
+                        "contentMimeType": "video/mp4",
+                        "disableConversionToGoogleType": True,
+                    },
+                )
+            # 방금 만든 파일은 검색에 늦게 보일 수 있어, 확인이 끊겨도 자동으로 다시 만들지 않는다
+            stored = await _download(client, file_id, unsure=created)
+            if hashlib.sha256(stored).hexdigest() != sha256:
+                raise FatalError(
+                    "Drive의 같은 영상 버전에 다른 내용이 있습니다. 덮어쓰지 않습니다."
+                )
+            return file_id
+
+        return run(connect, work)
+
+
+async def _find(client: Client[Any], parent: str, title: str, *, is_folder: bool) -> str | None:
+    quoted = title.replace("\\", "\\\\").replace("'", "\\'")
+    data = await call(
+        client,
+        "search_files",
+        {"query": f"parentId = '{parent}' and title = '{quoted}'", "excludeContentSnippets": True},
+    )
+    found = [
+        file
+        for file in data.get("files", [])
+        if file.get("title") == title
+        and not file.get("trashed")
+        and (file.get("mimeType") == _FOLDER) == is_folder
+    ]
+    if len(found) > 1:
+        raise ManualRequiredError(f"Drive에 같은 이름이 여러 개 있습니다: {title}")
+    return str(found[0]["id"]) if found else None
+
+
+async def _create(client: Client[Any], parent: str, title: str, content: dict[str, Any]) -> str:
+    # 만들어졌는데 응답만 잃었을 수 있어 자동으로 다시 만들지 않는다
+    data = await call(
+        client,
+        "create_file",
+        {"parentId": parent, "title": title} | content,
+        unsure=True,
+        timeout=300,
+    )
+    if not isinstance(data.get("id"), str):
+        raise ManualRequiredError(f"Drive에 저장됐는지 확인하세요: {title}")
+    return str(data["id"])
+
+
+async def _download(client: Client[Any], file_id: str, *, unsure: bool = False) -> bytes:
+    data = await call(
+        client, "download_file_content", {"fileId": file_id}, unsure=unsure, timeout=300
+    )
+    try:
+        return base64.b64decode(data["content"], validate=True)
+    except (KeyError, TypeError, ValueError):
+        raise FatalError("Drive 파일 응답 형식이 예상과 다릅니다.") from None
 
 
 async def check() -> int:

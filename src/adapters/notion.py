@@ -14,9 +14,11 @@ from key_value.aio.stores.filetree import (
     FileTreeV1KeySanitizationStrategy,
 )
 
+from adapters.mcp_call import call, run
 from common.config import optional, require
-from common.exceptions import FatalError, ReelforgeError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.private_folder import make_private_folder
+from ports.records import Database, Key
 
 # 로그인 토큰을 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://mcp.notion.com/mcp"
@@ -145,6 +147,87 @@ def connect(login: bool = False) -> Client[Any]:
         callback_port=8976,  # 처음 등록한 주소로만 돌아올 수 있어 포트를 고정한다
     )
     return Client(URL, auth=auth)
+
+
+class NotionRecords:
+    """ports.records.RecordStore를 Notion MCP로 채운다."""
+
+    def find(self, database: Database, key: Key) -> dict[str, Any] | None:
+        query = _query(database, key)
+        return run(connect, lambda client: _find(client, query, key))
+
+    def set_status(self, database: Database, key: Key, column: str, value: str) -> None:
+        kind, *options = COLUMNS[_env_name(database)].get(column, "없음").split()
+        if kind not in ("select", "status") or value not in options:
+            raise FatalError(f"{database}의 {column}에 넣을 수 없는 값입니다: {value}")
+        query = _query(database, key)
+
+        async def work(client: Client[Any]) -> None:
+            row = await _find(client, query, key)
+            if row is None:
+                raise FatalError(f"{database}에서 상태를 바꿀 행을 찾지 못했습니다.")
+            if row.get(column) == value:
+                return
+            # 같은 값을 다시 넣어도 결과가 같아, 응답을 잃으면 다시 해도 된다
+            await call(
+                client,
+                "notion-update-page",
+                {
+                    "page_id": row["url"],
+                    "command": "update_properties",
+                    "properties": {column: value},
+                },
+            )
+            row = await _find(client, query, key)
+            if row is None or row.get(column) != value:
+                raise ManualRequiredError(f"{database}의 {column}이 바뀌었는지 확인하세요.")
+
+        run(connect, work)
+
+
+def _env_name(database: Database) -> str:
+    return f"NOTION_{database.upper()}_DATA_SOURCE_ID"
+
+
+def _query(database: Database, key: Key) -> dict[str, Any]:
+    name = _env_name(database)
+    if not key:
+        raise FatalError("찾을 행의 컬럼 값이 없습니다.")
+    filters = []
+    for column, value in key.items():
+        kind = COLUMNS[name].get(column, "없음").split()[0]
+        if kind not in ("title", "text", "number"):
+            raise FatalError(f"{database}의 {column}으로는 행을 찾을 수 없습니다.")
+        filters.append(
+            {
+                "type": "property",
+                "property": column,
+                "propertyType": kind,
+                "operator": "number_equals" if kind == "number" else "string_is",
+                "value": {"type": "exact", "value": value},
+            }
+        )
+    return {
+        "mode": "rows",
+        "data_source_url": f"collection://{require(name).removeprefix('collection://')}",
+        "filter": {"type": "group", "operator": "and", "filters": filters},
+        "limit": 2,
+    }
+
+
+async def _find(client: Client[Any], query: dict[str, Any], key: Key) -> dict[str, Any] | None:
+    rows = (await call(client, "notion-query-data-sources", {"data": query})).get("results")
+    if not isinstance(rows, list):
+        raise FatalError("Notion 조회 응답 형식이 예상과 다릅니다.")
+    if len(rows) > 1:
+        raise ManualRequiredError("Notion에 같은 ID와 버전의 행이 여러 개 있습니다.")
+    if not rows:
+        return None
+    row: dict[str, Any] = rows[0]
+    # 필터가 무시되면 엉뚱한 행을 고칠 수 있어 받은 값도 대조한다
+    if "url" not in row or any(str(row.get(name)) != str(value) for name, value in key.items()):
+        raise FatalError("Notion이 돌려준 행이 찾는 행과 다릅니다.")
+    return row
 
 
 def _same_id(value: str) -> str:

@@ -2,13 +2,19 @@
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
+import httpx
 from fastmcp import Client
 from fastmcp.client.auth import BearerAuth
 
+from adapters.mcp_call import call, read_approved, run
 from common.config import require
-from common.exceptions import FatalError, ReelforgeError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
+from ports.publisher import PostResult
 
 # 계정 전체 권한의 키를 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://mcp.buffer.com/mcp"
@@ -16,6 +22,134 @@ URL = "https://mcp.buffer.com/mcp"
 
 def connect() -> Client[Any]:
     return Client(URL, auth=BearerAuth(require("BUFFER_API_KEY")))
+
+
+class BufferPublisher:
+    """ports.publisher.Publisher를 Buffer MCP로 채운다."""
+
+    def schedule(
+        self, video: Path, sha256: str, caption: str, channel_id: str, publish_at: datetime
+    ) -> str:
+        if publish_at.tzinfo is None or publish_at <= datetime.now(UTC):
+            raise FatalError("게시 시각은 시간대가 있는 미래 시각이어야 합니다.")
+        due = publish_at.astimezone(UTC).replace(microsecond=0)
+        content = read_approved(video, sha256)
+        if not 0 < len(content) <= 100 * 1024 * 1024:
+            raise FatalError("Buffer에는 100MB 이하 영상만 올릴 수 있습니다.")
+
+        async def work(client: Client[Any]) -> str:
+            if existing := await _find_post(client, channel_id, caption, due):
+                # 영상까지 같은지는 Buffer에서 알 수 없어 이 예약을 그대로 쓰지 않는다
+                raise ManualRequiredError(f"같은 문구와 시각의 게시물이 이미 있습니다: {existing}")
+            asset_id = await _upload(client, video.name, content)
+            try:
+                post = await call(
+                    client,
+                    "create_post",
+                    {
+                        "channelId": channel_id,
+                        "schedulingType": "automatic",
+                        "mode": "customScheduled",
+                        "dueAt": _iso(due),
+                        "text": caption,
+                        "assets": [{"video": {"id": asset_id}}],
+                        "metadata": {"instagram": {"type": "reel", "shouldShareToFeed": True}},
+                    },
+                    unsure=True,
+                )
+                if isinstance(post.get("id"), str):
+                    return str(post["id"])
+                raise ManualRequiredError("Buffer 예약 응답에 게시물 ID가 없습니다.")
+            except ManualRequiredError as unknown:
+                # 다시 보내지 않고 조회만 한다. 보내기 전에는 없었으므로 찾으면 방금 만든 것이다
+                try:
+                    found = await _find_post(client, channel_id, caption, due)
+                except ReelforgeError:
+                    found = None
+                if found:
+                    return found
+                raise unknown from None
+
+        return run(connect, work)
+
+    def result(self, post_id: str) -> PostResult:
+        post = run(connect, lambda client: call(client, "get_post", {"postId": post_id}))
+        if post.get("id") != post_id:
+            raise FatalError("Buffer가 다른 게시물을 돌려줬습니다.")
+        url = post.get("externalLink")
+        match post.get("status"):
+            case "scheduled" | "sending":
+                return PostResult("SCHEDULED", None)
+            case "sent":
+                return PostResult("PUBLISHED", url if isinstance(url, str) else None)
+            case "error":
+                return PostResult("FAILED", None)
+        return PostResult("UNKNOWN", None)
+
+
+def _iso(moment: datetime) -> str:
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+async def _find_post(
+    client: Client[Any], channel_id: str, caption: str, due: datetime
+) -> str | None:
+    minute = timedelta(minutes=1)
+    data = await call(
+        client,
+        "list_posts",
+        {
+            "organizationId": require("BUFFER_ORGANIZATION_ID"),
+            "channelIds": [channel_id],
+            "dueAt": {"start": _iso(due - minute), "end": _iso(due + minute)},
+            "first": 100,
+        },
+    )
+    try:
+        posts = [edge["node"] for edge in data["edges"]]
+        found = [
+            str(post["id"])
+            for post in posts
+            if post["text"].strip() == caption.strip()
+            and datetime.fromisoformat(post["dueAt"]).replace(microsecond=0) == due
+        ]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise FatalError("Buffer 게시물 목록 형식이 예상과 다릅니다.") from None
+    if len(found) > 1:
+        raise ManualRequiredError("Buffer에 같은 예약이 여러 개 있습니다.")
+    return found[0] if found else None
+
+
+async def _upload(client: Client[Any], name: str, content: bytes) -> str:
+    """영상을 올리고 자산 ID를 돌려준다. 아직 게시물이 없어 실패하면 다시 해도 된다."""
+    asset = await call(
+        client,
+        "upload_asset",
+        {
+            "organizationId": require("BUFFER_ORGANIZATION_ID"),
+            "file": {"name": name, "size": len(content)},
+        },
+    )
+    try:
+        asset_id, url = str(asset["id"]), str(asset["upload"]["url"])
+        address = urlsplit(url)
+    except (KeyError, TypeError, ValueError):
+        raise FatalError("Buffer 업로드 응답 형식이 예상과 다릅니다.") from None
+    if address.scheme != "https" or address.hostname != "uploads.buffer.com":
+        raise FatalError("Buffer가 아닌 주소로는 영상을 올리지 않습니다.")
+    try:
+        async with httpx.AsyncClient(timeout=300) as http:
+            response = await http.put(url, content=content)
+            status = response.json().get("status") if response.is_success else None
+    except (httpx.HTTPError, AttributeError, ValueError) as error:
+        # 업로드 주소가 곧 권한이라 원래 문구를 남기지 않는다
+        raise RetryableError(f"Buffer 영상 업로드 실패: {type(error).__name__}") from None
+    if 400 <= response.status_code < 500 and response.status_code != 429:
+        raise FatalError(f"Buffer가 영상을 거절했습니다: HTTP {response.status_code}")
+    if status != "ready":
+        # shortcut: 처리를 기다리지 않는다. 처리 중 응답이 자주 오면 list_assets로 기다린다
+        raise RetryableError("Buffer가 영상을 아직 쓸 수 없습니다.")
+    return asset_id
 
 
 async def _read(client: Client[Any], tool: str, arguments: dict[str, Any]) -> dict[str, Any]:

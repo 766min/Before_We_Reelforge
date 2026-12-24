@@ -1,0 +1,94 @@
+"""외부 MCP 도구를 부르고, 실패를 다시 해도 되는지에 따라 공통 예외로 바꾼다."""
+
+import asyncio
+import hashlib
+import json
+import re
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from fastmcp import Client
+
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
+
+_TRY_LATER = re.compile(r"\b(429|50[0234])\b|rate.?limit|unavailable|timed? ?out", re.IGNORECASE)
+
+
+def run[T](connect: Callable[[], Client[Any]], work: Callable[[Client[Any]], Awaitable[T]]) -> T:
+    """연결 한 번으로 work를 실행한다. 비동기 코드 안에서도 부를 수 있다."""
+
+    async def session() -> T:
+        done: list[T] = []
+        failure: ReelforgeError | None = None
+        try:
+            async with asyncio.timeout(30) as limit, connect() as client:
+                limit.reschedule(None)  # 연결까지만 센다. 도구마다 제한 시간이 따로 있다
+                try:
+                    done.append(await work(client))
+                except ReelforgeError as error:
+                    failure = error
+                except Exception as error:
+                    # 요청을 보낸 뒤일 수 있어 다시 해도 된다고 하지 않는다
+                    failure = ManualRequiredError(f"예상하지 못한 오류: {type(error).__name__}")
+        except ReelforgeError:
+            raise
+        except Exception as error:
+            # 일을 마치고 연결을 닫다가 난 오류는 결과를 바꾸지 않는다
+            if not done and failure is None:
+                raise RetryableError(f"MCP 연결 실패: {type(error).__name__}") from None
+        if failure is not None:
+            raise failure from None
+        return done[0]
+
+    # asyncio.run은 비동기 코드 안에서 못 불러서 다른 스레드에서 돌린다
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(asyncio.run, session()).result()
+
+
+async def call(
+    client: Client[Any],
+    tool: str,
+    arguments: dict[str, Any],
+    *,
+    unsure: bool = False,
+    timeout: float = 60,
+) -> dict[str, Any]:
+    """도구를 한 번 부른다. unsure면 두 번 하면 안 되는 일이라 모든 실패를 사람에게 넘긴다.
+
+    서버가 준 문구에는 키나 본문이 섞일 수 있어 예외에 넣지 않는다.
+    """
+    try:
+        async with asyncio.timeout(timeout):
+            result = await client.call_tool(tool, arguments, raise_on_error=False)
+    except (Exception, asyncio.CancelledError) as error:
+        kind = ManualRequiredError if unsure else RetryableError
+        raise kind(f"{tool} 응답을 받지 못했습니다: {type(error).__name__}") from None
+    text = getattr(result.content[0], "text", "") if result.content else ""
+    if result.is_error:
+        if unsure:
+            raise ManualRequiredError(f"{tool} 요청이 실패했습니다. 처리됐는지 확인하세요.")
+        raise (RetryableError if _TRY_LATER.search(text) else FatalError)(
+            f"{tool} 요청이 거절됐습니다."
+        )
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise (ManualRequiredError if unsure else FatalError)(
+            f"{tool} 응답 형식이 예상과 다릅니다."
+        )
+    return data
+
+
+def read_approved(video: Path, sha256: str) -> bytes:
+    """승인된 영상인지 해시로 확인하고 읽는다."""
+    try:
+        content = video.read_bytes()
+    except OSError as error:
+        raise FatalError(f"영상 파일을 읽지 못했습니다: {type(error).__name__}") from None
+    if hashlib.sha256(content).hexdigest() != sha256:
+        raise FatalError("영상 내용이 승인할 때와 다릅니다. 다시 승인받으세요.")
+    return content
