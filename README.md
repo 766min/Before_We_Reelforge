@@ -14,6 +14,7 @@ TIL 원문과 정제본을 대조한 뒤 콘티를 평가합니다. 일반 후�
 
 개발 환경 검사와 브랜치·PR 규칙은 [기여 안내](CONTRIBUTING.md)를 참고하세요.
 Slack 알림을 켜고 보내는 방법은 [Slack 알림](docs/slack.md)에 있습니다.
+프롬프트를 고치고 Langfuse에 등록하는 방법은 [프롬프트 관리](docs/prompts.md)에 있습니다.
 
 ### Scoring one pilot storyboard
 
