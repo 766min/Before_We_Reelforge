@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from hashlib import sha256
 from itertools import pairwise
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
@@ -15,7 +15,7 @@ from langgraph.types import StateSnapshot, interrupt
 from common.exceptions import ManualRequiredError
 
 from .evaluation.scoring import Decision
-from .state import Result, State
+from .state import Result, Selection, State
 
 type Update = dict[str, Any]
 type Node = Callable[[State], Update]
@@ -101,6 +101,9 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
             "selected_id": passed[0],
             "basis": "SINGLE_PASS",
             "selected_at": _now(),
+            "selected_by": None,
+            "role": None,
+            "override_reason": "",
         }
     if passed:
         return {**done, "eligible_ids": passed, "next_action": "HUMAN_SELECT"}
@@ -167,9 +170,8 @@ def select(s: State) -> Update:
         "answer_error": "",
         "decision": answer["decision"],
         "feedback": answer.get("feedback", ""),
-        "selected_by": answer["reviewer_id"],
-        "role": answer["role"],
-        "selected_at": _now(),
+        "reviewer_id": answer["reviewer_id"],
+        "reviewed_at": _now(),
     }
     if answer["decision"] == "regenerate":
         update |= {"to_revise": s["expected"], "reselect_count": reselects + 1}
@@ -177,6 +179,9 @@ def select(s: State) -> Update:
         update |= {
             "selected_id": answer["selected_id"],
             "basis": "ADMIN_OVERRIDE" if admin_only else "HUMAN_CHOICE",
+            "selected_by": answer["reviewer_id"],
+            "role": answer["role"],
+            "selected_at": update["reviewed_at"],
             "override_reason": answer["feedback"] if admin_only else "",
         }
     return update
@@ -186,7 +191,8 @@ def review(s: State) -> Update:
     """H02. 요청 번호에 승인 해시가 들어 있어 다른 영상을 보고 보낸 답은 걸러진다."""
     digest = approval_digest(s)
     retries = s.get("video_retry", 0)
-    request_id = f"{digest}:{retries}"
+    round_ = s.get("review_round", 0)
+    request_id = f"{digest}:{round_}"
     can_retry = retries < MAX_VIDEO_RETRIES
     answer = interrupt(
         {
@@ -219,11 +225,24 @@ def review(s: State) -> Update:
         "approval_digest": digest if answer["decision"] == "approve" else "",
         "reviewer_id": answer["reviewer_id"],
         "reviewed_at": _now(),
+        "review_round": round_ + 1,
     }
     if answer["decision"] in ("redo_video", "edit_conti"):
         update["video_retry"] = retries + 1
     if answer["decision"] == "edit_conti":
-        update |= {"to_revise": [s["selected_id"]], "selected_id": ""}
+        closed: Selection = {
+            "selected_id": s["selected_id"],
+            "basis": s["basis"],
+            "selected_by": s["selected_by"],
+            "role": s["role"],
+            "selected_at": s["selected_at"],
+            "override_reason": s["override_reason"],
+        }
+        update |= {
+            "to_revise": [s["selected_id"]],
+            "selected_id": "",
+            "closed_selections": [*s.get("closed_selections", []), closed],
+        }
     return update
 
 
@@ -231,6 +250,23 @@ def wait_for_check(s: State) -> Update:
     """LATER. 스케줄러가 next_check_at에 재개하면 V01이 다시 조회한다."""
     interrupt({"stage": "V01", "next_check_at": s.get("next_check_at", "")})
     return {}
+
+
+def _unknown_if_manual(node: Node) -> Node:
+    """예약이나 게시 결과를 모르면 재개할 때 그 노드를 다시 부르지 않도록 X01로 보낸다."""
+
+    def run(s: State) -> Update:
+        try:
+            return node(s)
+        except ManualRequiredError as error:
+            return {"publication": "UNKNOWN", "publication_error": str(error)}
+
+    return run
+
+
+def _can_clean(s: State) -> bool:
+    # X01이 게시되지 않은 것을 확인해 FAILED로 바꾸기 전에는 지우지 않는다
+    return s.get("cleanup_verified") is True and s.get("publication") == "FAILED"
 
 
 def _answer_error(answer: object, request_id: str, decisions: tuple[str, ...]) -> str:
@@ -269,6 +305,11 @@ def _after_review(s: State) -> str:
     return after.get(s["decision"], END)
 
 
+def _after_booking(s: State) -> str:
+    booked = s.get("buffer_post_id") and s.get("publication") != "UNKNOWN"
+    return "V01" if booked else "X01"
+
+
 def build_graph(
     nodes: Mapping[str, Node],
     *,
@@ -301,6 +342,8 @@ def build_graph(
         "CHECK": check,
         "H02": review,
         "LATER": wait_for_check,
+        "B01": _unknown_if_manual(nodes["B01"]),
+        "V01": _unknown_if_manual(nodes["V01"]),
     }
     # LangGraph 타입은 인자 이름까지 state로 고정해 Callable을 받지 않는다
     every: dict[str, Any] = {**nodes, **own}
@@ -350,10 +393,10 @@ def build_graph(
         *("B01", "H02"),
     )
     # 예약됐는지 모르면 다시 예약하지 않고 사람이 확인한다
-    branch("B01", lambda s: "V01" if s.get("buffer_post_id") else "X01", "V01", "X01")
+    branch("B01", _after_booking, "V01", "X01")
     after_check = {"PUBLISHED": "F01", "PENDING": "LATER"}
     branch("V01", lambda s: after_check.get(s["publication"], "X01"), "F01", "LATER", "X01")
-    branch("X01", lambda s: "C01" if s.get("cleanup_verified") is True else END, "C01", END)
+    branch("X01", lambda s: "C01" if _can_clean(s) else END, "C01", END)
     return graph.compile(checkpointer=checkpointer)
 
 
@@ -363,8 +406,11 @@ def run_status(snapshot: StateSnapshot) -> RunStatus:
     if snapshot.interrupts:
         waiting: dict[str, RunStatus] = {"H01": "PENDING_SELECT", "H02": "PENDING_APPROVAL"}
         return waiting.get(snapshot.interrupts[0].value["stage"], "SCHEDULED")
-    if any(task.error for task in snapshot.tasks):
-        return "FAILED"
+    errors = [task.error for task in snapshot.tasks if task.error]
+    if errors:
+        # DB에서 다시 읽으면 예외가 아니라 repr 문자열로 온다
+        manual = any("ManualRequiredError(" in f"{error!r}" for error in errors)
+        return "MANUAL_REQUIRED" if manual else "FAILED"
     if snapshot.next:
         if s.get("approval_digest"):
             return "PUBLISHING"
@@ -372,6 +418,6 @@ def run_status(snapshot: StateSnapshot) -> RunStatus:
     if s.get("publication") == "PUBLISHED":
         return "PUBLISHED"
     if s.get("approval_digest"):
-        return "COMPENSATED" if s.get("cleanup_verified") else "MANUAL_REQUIRED"
+        return "COMPENSATED" if _can_clean(cast(State, s)) else "MANUAL_REQUIRED"
     held = s.get("next_action") in ("CHECK_INPUT", "VERIFY_TIL") or s.get("til_status") == "HOLD"
     return "HELD" if held or s.get("production") == "BLOCK" else "DISCARDED"

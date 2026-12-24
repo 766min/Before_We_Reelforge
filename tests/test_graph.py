@@ -312,7 +312,7 @@ def test_unfinished_evaluation_is_not_a_failure(missing: Score) -> None:
     run = Run((59, 55, missing))
     with pytest.raises(ManualRequiredError):
         run.start()
-    assert run.status == "FAILED"
+    assert run.status == "MANUAL_REQUIRED"
     assert "P05" not in run.calls
 
 
@@ -471,6 +471,36 @@ def test_change_after_approval_needs_a_new_approval() -> None:
     assert run.status == "PUBLISHED"
 
 
+def test_used_approval_is_refused_when_the_same_terms_come_back() -> None:
+    captions = iter(["B", "문구", "문구"])
+    run = Run(S02=lambda s: {"notion_id": "notion", "caption": next(captions)}).start()
+    first = run.answer(decision="approve")
+    run.resume(first)  # A 승인 후 B로 바뀜
+    run.approve()  # B 승인 후 다시 A로 바뀜
+    assert run.waiting["caption"] == "문구"
+    run.resume(first)
+    assert run.waiting["error"] and "B01" not in run.calls
+    run.approve()
+    assert run.calls.count("B01") == 1
+
+
+def test_automatic_selection_clears_the_previous_person() -> None:
+    run = Run((80, (80, 59), 59)).start()
+    run.resume(run.answer(decision="select", selected_id="b@1", role="USER"))
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("a@1", "SINGLE_PASS")
+    assert (run.state["selected_by"], run.state["role"]) == (None, None)
+    (closed,) = run.state["closed_selections"]
+    assert (closed["selected_id"], closed["basis"]) == ("b@1", "HUMAN_CHOICE")
+    assert (closed["selected_by"], closed["role"]) == ("u1", "USER")
+
+
+def test_regeneration_request_is_not_a_selection() -> None:
+    run = Run(((80, 80), (80, 59), 59)).start()
+    run.resume(run.answer(decision="regenerate", role="USER"))
+    assert (run.state["selected_id"], run.state["selected_by"]) == ("a@2", None)
+
+
 def test_waits_until_published() -> None:
     answers = iter(["PENDING", "PENDING", "PUBLISHED"])
     run = Run(V01=lambda s: {"publication": next(answers), "next_check_at": "later"}).start()
@@ -496,6 +526,31 @@ def test_unclear_booking_is_not_booked_again() -> None:
     run.approve()
     assert run.calls[-2:] == ["B01", "X01"]
     assert run.status == "MANUAL_REQUIRED"
+
+
+def unknown(s: State) -> Update:
+    raise ManualRequiredError("결과를 알 수 없습니다.")
+
+
+@pytest.mark.parametrize("name", ["B01", "V01"])
+def test_unknown_result_error_is_not_retried(name: str) -> None:
+    nodes: Any = {name: unknown, "X01": lambda s: {"cleanup_verified": True}}
+    run = Run(**nodes).start()
+    run.approve()
+    assert run.status == "MANUAL_REQUIRED"
+    assert run.state["publication_error"] == "결과를 알 수 없습니다."
+    before = list(run.calls)
+    run.app.invoke(None, run.config)
+    assert run.calls == before  # 예약과 조회를 다시 부르지 않는다
+    assert run.calls.count("B01") == 1 and "C01" not in run.calls
+
+
+def test_unknown_save_needs_a_person() -> None:
+    run = Run(S01=unknown).start()
+    with pytest.raises(ManualRequiredError):
+        run.approve()
+    assert run.status == "MANUAL_REQUIRED"
+    assert "B01" not in run.calls
 
 
 def test_cleans_up_only_when_verified() -> None:

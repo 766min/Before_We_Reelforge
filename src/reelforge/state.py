@@ -22,6 +22,15 @@ def merge_results(left: dict[str, Result], right: dict[str, Result]) -> dict[str
     return merged
 
 
+class Selection(TypedDict):
+    selected_id: str
+    basis: Literal["SINGLE_PASS", "HUMAN_CHOICE", "ADMIN_OVERRIDE"]
+    selected_by: str | None
+    role: Literal["USER", "ADMIN"] | None
+    selected_at: str
+    override_reason: str
+
+
 class Input(TypedDict):
     run_id: str
     dedup_key: str
@@ -71,13 +80,18 @@ class State(Input, total=False):
     answer_error: str
     reselect_count: int
     video_retry: int
+    # H02에서 답을 받은 횟수. 같은 영상을 다시 물어도 요청 번호가 달라진다
+    review_round: int
 
     selected_id: str
     basis: Literal["SINGLE_PASS", "HUMAN_CHOICE", "ADMIN_OVERRIDE"]
-    selected_by: str
-    role: Literal["USER", "ADMIN"]
+    # 자동으로 뽑혔으면 None이다
+    selected_by: str | None
+    role: Literal["USER", "ADMIN"] | None
     selected_at: str
     override_reason: str
+    # 콘티 수정으로 끝난 이전 선정. 지우거나 고치지 않는다
+    closed_selections: list[Selection]
     production: Literal["PRODUCE", "BLOCK"]
 
     audio_refs: list[str]
@@ -99,6 +113,7 @@ class State(Input, total=False):
     notion_id: str
     buffer_post_id: str
     publication: Literal["PENDING", "PUBLISHED", "UNKNOWN", "FAILED"]
+    publication_error: str
     next_check_at: str
     verification_ref: str
     permalink: str
