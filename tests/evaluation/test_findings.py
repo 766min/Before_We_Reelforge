@@ -1,6 +1,7 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -12,7 +13,7 @@ EVENT = ev.EvaluationEvent(TIL, "ev1", "judge")
 
 
 def til_sources(line: int) -> list[dict[str, str]]:
-    lines = (DATA / "til/evidence-input.jsonl").read_text().splitlines()
+    lines = (DATA / "til/evidence-input.jsonl").read_text(encoding="utf-8").splitlines()
     sources: list[dict[str, str]] = json.loads(lines[line - 1])["draft"]["sources"]
     return sources
 
@@ -48,27 +49,56 @@ BOARD = ev.StoryboardIdentity("run", "pilot", 1, "volume@1", "p", "t", "v2", "s"
 PILOT = replace(EVENT, target=BOARD)
 
 
-def test_scene_fields_use_only_registered_refs() -> None:
-    line = (DATA / "storyboard/pilot-input.jsonl").read_text().splitlines()[15]  # V9
-    row = json.loads(line)
+def pilot_scene(line: int, scene_id: str) -> tuple[tuple[ev.Evidence, ...], dict[str, Any]]:
+    lines = (DATA / "storyboard/pilot-input.jsonl").read_text(encoding="utf-8").splitlines()
+    row = json.loads(lines[line - 1])
     evidence = tuple(ev.Evidence(BOARD, k, v) for k, v in row["context"]["sources"].items())
-    scenes = {s["id"]: tuple(s["refs"]) for s in row["candidate"]["scenes"]}
-    visual = ev.Finding(
+    scene = next(s for s in row["candidate"]["scenes"] if s["id"] == scene_id)
+    return evidence, scene
+
+
+@pytest.mark.parametrize(
+    ("line", "field", "wrong_value"),
+    [
+        pytest.param(8, "visual.right", "named volume 파일: 없어짐", id="V1"),
+        pytest.param(9, "screen", "양쪽 모두 없어짐을 표시한다.", id="V2"),
+    ],
+)
+def test_pilot_preserves_the_field_that_reverses_the_result(
+    line: int, field: str, wrong_value: str
+) -> None:
+    evidence, scene = pilot_scene(line, "s4")
+    value = scene["visual"]["right"] if field == "visual.right" else scene["screen"]
+    assert value == wrong_value
+    issue = ev.Finding(
         "F1",
-        ev.FindingLocation("visual", "s4"),
+        ev.FindingLocation(field, scene["id"]),
         "conflict",
         "high",
-        "Files disappear",
+        value,
         "Show retained files",
-        scenes["s4"],
+        tuple(scene["refs"]),
     )
-    screen = replace(visual, finding_id="F2", location=ev.FindingLocation("screen", "s4"))
-    record = ev.EvaluationFindings(PILOT, evidence, (visual, screen))
-    assert {issue.location.field for issue in record.findings} == {"screen", "visual"}
-    assert not hasattr(record, "verdict")
-    invalid = replace(visual, location=ev.FindingLocation("refs", "s5"), evidence_refs=scenes["s5"])
+    record = ev.EvaluationFindings(PILOT, evidence, (issue,))
+    (saved,) = record.findings
+    assert (saved.location.scene_id, saved.location.field) == ("s4", field)
+    assert saved.evidence_refs == ("volume@1#3", "volume@1#4")
+
+
+def test_v9_rejects_unregistered_scene_evidence() -> None:
+    evidence, scene = pilot_scene(16, "s5")
+    assert scene["refs"] == ["volume@9#6"]
+    issue = ev.Finding(
+        "F1",
+        ev.FindingLocation("refs", scene["id"]),
+        "reference",
+        "high",
+        "Unknown revision",
+        "Check the source version",
+        tuple(scene["refs"]),
+    )
     with pytest.raises(ValueError):
-        ev.EvaluationFindings(PILOT, evidence, (invalid,))
+        ev.EvaluationFindings(PILOT, evidence, (issue,))
 
 
 def test_til_rejects_scene_and_duplicate_findings() -> None:
@@ -87,7 +117,7 @@ def test_til_rejects_scene_and_duplicate_findings() -> None:
         ev.EvaluationFindings(EVENT, (source,), (issue, issue))
     with pytest.raises(ValueError):
         ev.EvaluationFindings(
-            EVENT, (source,), (replace(issue, location=ev.FindingLocation("visual", 3)),)
+            EVENT, (source,), (replace(issue, location=ev.FindingLocation("visual", "s3")),)
         )
     for refs in ((), ("E01", "E01"), (" ",)):
         with pytest.raises(ValueError):
@@ -97,7 +127,7 @@ def test_til_rejects_scene_and_duplicate_findings() -> None:
 def test_requests_track_required_and_optional_edits_separately() -> None:
     note = ev.Finding(
         "F1",
-        ev.FindingLocation("subtitle", 3),
+        ev.FindingLocation("subtitle", "s3"),
         "length",
         "warn",
         "Hard to read",
@@ -109,7 +139,7 @@ def test_requests_track_required_and_optional_edits_separately() -> None:
     fix = ev.ImprovementRequest("R2", "F2", "Keep the file visible", True)
     conflict = ev.Finding(
         "F2",
-        ev.FindingLocation("visual", 3),
+        ev.FindingLocation("visual", "s3"),
         "conflict",
         "high",
         "File disappears",
@@ -119,6 +149,8 @@ def test_requests_track_required_and_optional_edits_separately() -> None:
     record = ev.EvaluationFindings(
         PILOT, (ev.Evidence(BOARD, "E01", "File remains"),), (note, conflict), (edit, fix)
     )
+    assert {f.finding_id for f in record.findings} == {"F1", "F2"}
+    assert not hasattr(record, "verdict")
     assert {r.request_id: r.required for r in record.requests} == {"R1": False, "R2": True}
     assert replace(record, requests=()).findings == record.findings
     with pytest.raises(ValueError):
@@ -163,3 +195,39 @@ def test_optional_evidence_still_rejects_unknown_refs() -> None:
     )
     with pytest.raises(ValueError):
         ev.EvaluationFindings(EVENT, (), (note,))
+
+
+@pytest.mark.parametrize(
+    "scene_id", [3, 0, -1, True, "", "3", "s", "s0", "s01", "s-1", "S1", "s1.2", "s１", "s1\n"]
+)
+def test_rejects_noncanonical_scene_ids(scene_id: object) -> None:
+    with pytest.raises(ValueError):
+        ev.FindingLocation("visual", scene_id)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("scene_id", [None, "s1", "s10"])
+def test_preserves_optional_scene_id(scene_id: str | None) -> None:
+    assert ev.FindingLocation("screen", scene_id).scene_id == scene_id
+
+
+def test_two_requests_for_one_finding_keep_distinct_ids() -> None:
+    issue = ev.Finding(
+        "F1",
+        ev.FindingLocation("visual.right", "s4"),
+        "conflict",
+        "high",
+        "File disappears",
+        "Show the retained file",
+        ("E01",),
+    )
+    requests = (
+        ev.ImprovementRequest("R1", "F1", "Restore the file", True),
+        ev.ImprovementRequest("R2", "F1", "Highlight the volume", False),
+    )
+    record = ev.EvaluationFindings(
+        PILOT, (ev.Evidence(BOARD, "E01", "File remains"),), (issue,), requests
+    )
+    assert {r.request_id: (r.finding_id, r.required) for r in record.requests} == {
+        "R1": ("F1", True),
+        "R2": ("F1", False),
+    }

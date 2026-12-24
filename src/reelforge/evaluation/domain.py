@@ -95,12 +95,14 @@ def _refs(values: tuple[str, ...], required: bool) -> None:
 @dataclass(frozen=True)
 class FindingLocation:
     field: str
-    scene_id: str | int | None = None
+    scene_id: str | None = None
 
     def __post_init__(self) -> None:
         _identifier(self.field, "field")
-        if self.scene_id is not None and type(self.scene_id) is not int:
-            _identifier(self.scene_id, "scene_id")
+        if self.scene_id is not None and (
+            not isinstance(self.scene_id, str) or not re.fullmatch(r"s[1-9][0-9]*", self.scene_id)
+        ):
+            raise ValueError("Invalid scene_id")
 
 
 @dataclass(frozen=True)
