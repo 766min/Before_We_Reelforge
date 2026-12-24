@@ -15,6 +15,38 @@ TIL 원문과 정제본을 대조한 뒤 콘티를 평가합니다. 일반 후�
 개발 환경 검사와 브랜치·PR 규칙은 [기여 안내](CONTRIBUTING.md)를 참고하세요.
 Slack 알림을 켜고 보내는 방법은 [Slack 알림](docs/slack.md)에 있습니다.
 
+### Independent persona evaluation
+
+Use the validated generation input and the dictionary from `storyboard.pilot.to_saved`.
+Supply the identity of the adopted TIL and the exact candidate, persona and template
+versions. The caller selects the matching persona guide and TIL source text.
+Only send `packet.payload()` to the judge. It includes the current render and
+source material and omits the generation answer, previous draft and feedback.
+
+```python
+from reelforge.evaluation.persona import IndependentInput, evaluate
+
+packet = IndependentInput(target, generation_input, saved)
+judge_input = packet.payload()
+# Collect EvaluationFindings, area scores, gate answers and flags for this snapshot.
+result = evaluate(
+    packet,
+    report,
+    areas,
+    gates,
+    evidence_points=5,
+    fabricated_experience=False,
+    fact_reversal=False,
+)
+print(result.content_sha256, result.score.decision, result.warnings)
+```
+
+Unknown references and invalid highlights fail before scoring. The judge assesses
+meaning, including whether a scene without references is purely a question.
+Length warnings never change the decision. Run
+`uv run --locked pytest -q tests/evaluation/test_persona.py` for working examples
+using the pilot, practice and boundary fixtures.
+
 ### Scoring one pilot storyboard
 
 Pass all five area scores as pairs so duplicate names remain detectable.
