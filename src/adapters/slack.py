@@ -1,6 +1,7 @@
 """MCP 서버의 Slack 도구로 알림을 보낸다."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 
 from fastmcp import Client
 
@@ -12,7 +13,9 @@ class SlackNotifier:
     """ports.notifier.Notifier를 Slack MCP로 채운다."""
 
     def send(self, text: str) -> None:
-        asyncio.run(self._send(text))
+        # asyncio.run은 비동기 코드 안에서 못 불러서 다른 스레드에서 돌린다
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(asyncio.run, self._send(text)).result()
 
     async def _send(self, text: str) -> None:
         url = optional("MCP_SERVER_URL", "http://127.0.0.1:8000/mcp")
