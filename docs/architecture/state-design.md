@@ -34,7 +34,7 @@
 | P02 원문 대조 | 초안, 근거, 중복 정보 | review_log, 판정, 채택 시 normalized_ref. 부족한 입력도 한 번 개선 |
 | P04 일반 콘티 | 채택본, 세 화자, 수정 시 평가 의견 | 화자별 후보 버전. 수정은 해당 후보만 갱신 |
 | E01 독립 평가 | 후보 버전, 근거, 평가 기준 | 대상 버전별 점수·판정·사유. 호출 실패는 0점으로 처리하지 않음 |
-| E02 집계 | 최신 평가, 예상 후보 목록, 마스터 실행 여부 | eligible_ids, 다음 경로. 단독 통과 시 selected_id |
+| E02 집계 | 최신 평가, 예상 후보 목록, 마스터 실행 여부 | eligible_ids, next_action. 단독 통과 시 selected_id |
 | P05 마스터 | 채택본, 근거, 마스터 설정 | 새 후보와 마스터 시도 이력. E01에서 다시 평가 |
 | H01 콘티 선택 | 후보·점수·근거, 선택 허용 범위 | selected_id와 결정 기록. 미달작 지정은 관리자만 허용 |
 | M01 음성 | 선택 대본, 화자 | audio_refs, timings |
@@ -65,9 +65,9 @@
 
 ## E02 평가 결과 해석
 
-`SCORED`는 채점 완료 표시다. evaluation_id로 해당 실행·후보 버전과 승인 til_version에 묶인 평가 결과를 확인한다. PASS와 필수 조건을 점수만으로 재구성하지 않는다. HOLD·오류·미완료는 최종 탈락으로 집계하지 않는다.
+`SCORED`는 채점 완료 표시다. evaluation_id로 해당 실행·후보 버전과 승인 til_version에 묶인 평가 결과를 확인한다. PASS와 필수 조건을 점수만으로 재구성하지 않는다. 개별 자료 부족은 `HOLD`, 공통 근거 충돌은 `VERIFY_TIL`, 기술 실패는 `ERROR`로 구분하며 셋 모두 score는 비운다. 분기 순서는 `graph-design.md`의 「보류·오류·근거 충돌 분기」를 따른다.
 
-**미합의** — 판본 대조를 P02 출력과 P04 입력 중 어디에서 맡을지, 평가 결과를 어떤 방식으로 연결할지, 관리자 미달작 지정 후 제작 가능 여부는 별도 합의가 필요하다. 기존 Result와 State 타입은 유지한다.
+**미합의** — 판본 대조를 P02 출력과 P04 입력 중 어디에서 맡을지, 평가 결과를 어떤 방식으로 연결할지, 관리자 미달작 지정 후 제작 가능 여부는 별도 합의가 필요하다.
 
 ## 중단과 재개 제안
 
@@ -78,7 +78,7 @@
 - H01·H02는 실행 ID, 결정 단계, 대상 버전을 저장하고 대기한다. 다른 버전의 승인이나 중복 응답으로 다음 단계를 두 번 실행하지 않는다.
 - Slack에는 실행·이벤트·대상 버전별 전송 결과를 남긴다. 알림 실패를 콘텐츠 제작 실패와 구분한다.
 
-**미결정** — 공통 타입과 체크포인트 형식, HOLD 처리, 재평가 상한, 재개 권한과 반려 후 수정 범위. 저장 구조 `data-storage-schema.md`와 함께 확정한다.
+**미결정** — 공통 타입과 체크포인트 형식, HOLD 분기와 재평가 상한의 변경 여부(합의 전까지 `evals/v2` 유지), 재개 권한과 반려 후 수정 범위. 저장 구조 `data-storage-schema.md`와 함께 확정한다.
 
 ## state.py 뼈대 제안
 
@@ -91,8 +91,8 @@ from typing import Annotated, Literal, TypedDict
 class Result(TypedDict):
     candidate_id: str
     revision: int
-    score: float | None
-    verdict: Literal["SCORED", "HOLD", "ERROR"]
+    score: int | None
+    verdict: Literal["SCORED", "HOLD", "VERIFY_TIL", "ERROR"]
     evaluation_id: str
 
 
@@ -125,6 +125,14 @@ class State(Input, total=False):
     candidates: dict[str, str]
     results: Annotated[dict[str, Result], merge_results]
     eligible_ids: list[str]
+    next_action: Literal[
+        "PRODUCTION_CHECK",
+        "HUMAN_SELECT",
+        "NEW_MASTER",
+        "HUMAN_REVIEW_REQUIRED",
+        "CHECK_INPUT",
+        "VERIFY_TIL",
+    ]
     selected_id: str
     selection_reason: Literal["AUTO", "HUMAN", "ADMIN"]
     reviewer: str

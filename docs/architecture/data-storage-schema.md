@@ -199,7 +199,7 @@ Notion Relation은 SQL FK와 달리 유일성·참조 무결성을 강제하지 
 | Prompt Version | Text | 생성·평가 프롬프트 버전 참조 |
 | Rubric Version | Text | 평가 정책 버전 |
 | Evaluation Score | Number | 채점된 경우에만 기록 |
-| Verdict | Select | PASS / EXCLUDE / REJECT / HOLD / INVALID |
+| Verdict | Select | PASS / REVISE / EXCLUDE / REJECT / HOLD / INVALID |
 | Evaluation Reason | Text | 평가 사유 요약 |
 | Langfuse Trace ID | Text | 상세 평가 trace |
 | Langfuse URL | URL | 상세 조회 링크 |
@@ -210,7 +210,7 @@ Notion Relation은 SQL FK와 달리 유일성·참조 무결성을 강제하지 
 | Sync Status | Select | PENDING / PROCESSING / SYNCED / FAILED / UNKNOWN |
 | Created At | Created time | 등록 시각 |
 
-Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 채택되어 공유 가능하며 P04 전달이 허용된** `Documents`의 정확한 버전을 가리킨다. `Evaluation Score`, `Verdict` 등 기존 컬럼은 **콘티 E01** 요약이며 P02 TIL 사실 판정/정제본 채택을 대신하지 않는다. 콘티 수정·재평가가 향후 합의되더라도 `Candidate ID`는 유지하고 `Version`을 올린 별도 콘티 행을 만들며 `Langfuse Trace ID`와 평가 이력은 버전별로 연결한다. **현재 V1의 R01 폐기·후보당 E01 1회는 변경하지 않는다.**
+Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 채택되어 공유 가능하며 P04 전달이 허용된** `Documents`의 정확한 버전을 가리킨다. `Evaluation Score`, `Verdict` 등 기존 컬럼은 **콘티 E01** 요약이며 P02 TIL 사실 판정/정제본 채택을 대신하지 않는다. 콘티를 수정·재평가하면 `Candidate ID`는 유지하고 `Version`을 올린 별도 콘티 행을 만들며 `Langfuse Trace ID`와 평가 이력은 버전별로 연결한다. 이전 V1의 R01 폐기·후보당 E01 1회는 과거 계약이다. **팀 합의 전까지 `evals/v2/evaluation.yaml`과 #18에 따라 일반 후보는 수정 1회와 유효 평가 최대 2회, 마스터는 유효 평가 최대 3회를 적용하고 각 평가 이력을 모두 보존한다.** HOLD와 기술 재시도는 횟수에서 제외하되 기록은 남긴다.
 
 **선정 기록** — 80점은 통과 하한에 포함한다. 기존 평가의 최종 PASS와 필수 조건 충족을 함께 확인한다. 단독 통과는 자동 선정, 복수 통과는 사람 선택으로 기록한다. 일반 후보 최종 통과가 없으면 마스터를 평가한다. 관리자가 미달작을 지정해도 원판정과 제작 인계 결과는 별도로 보존한다.
 
@@ -337,11 +337,11 @@ Notion 페이지 ID, Drive 파일 ID, Buffer 영상·예약 ID는 external_resou
 | facts → sources | 본문 표의 ref와 text만 전달한다. 각 사실의 EV 연결은 표와 evidence_refs에서 원문 위치까지 추적한다. |
 | til_version | run_manifests.normalized_ref와 review_records로 채택본을 찾고 Documents의 Document ID·Version 및 Source TIL 관계로 판본을 확인한다. 최신본으로 대체하지 않는다. |
 
-fact ref는 같은 승인 판본의 `논리ID@버전#번호`로 1부터 순서대로 부여한다. 개정 시 해당 판본 기준으로 재발급한다. 파일 해시와 평가 fixture의 내용 해시는 계산 대상이 다르다.
+fact ref는 같은 승인 판본의 `document_id@version#번호`로 1부터 순서대로 부여한다. 개정 시 해당 판본 기준으로 재발급한다. 파일 해시와 평가 fixture의 내용 해시는 계산 대상이 다르다.
 
 **호환성 검토 중** — V2.1 패키지는 2.0과 2.1을 허용한다. [BEF-44 제안](https://github.com/766min/Before_We_Reelforge/pull/55)은 Frontmatter와 Manifest 루트 및 documents[]에 2.2를 추가하고 schema_version 1.0을 유지한다. 운영 적용은 담당자 검토 후 결정한다.
 
-**미합의** — document_id를 논리 ID로 직접 쓰는 방안은 후보이다. 예를 들어 TIL-DOC-001의 채택 버전이 2라면 이 방안에서 til_version은 TIL-DOC-001@2다. draft_ref나 원문 revision으로 대체하지 않는다.
+**공통 스키마 제안** — document_id와 version을 결합한다. 예를 들어 TIL-DOC-001의 채택 버전이 2라면 til_version은 TIL-DOC-001@2다. 실제 저장 판본과의 연결은 BEF-34에서 검증한다. draft_ref나 원문 revision으로 대체하지 않는다.
 
 ### 5.2 출처·참조 무결성: 읽기/쓰기 시 체크리스트
 
@@ -363,7 +363,7 @@ fact ref는 같은 승인 판본의 `논리ID@버전#번호`로 1부터 순서�
 | H01 | 관리자는 마스터 미달 후 최종 선택을 할 수 있다. | 대상 후보 버전, 결정자, 당시 역할, 사유, 결정 시각을 기록한다. |
 | H02 | 사람이 확인한 영상만 이용자가 예약한다. | 영상 해시·캡션·채널·예약안과 승인 기록을 연결한다. 승인 대상 변경 시 기존 승인으로 예약하지 않는다. |
 
-**제안** — PostgreSQL에 자동 실행 시각과 시간대, 설정 버전을 저장한다. APScheduler는 시작 시 저장된 설정을 읽고 UI에서 변경한 값이 저장되면 다음 실행부터 반영한다. 저장 후 적용에 실패하면 적용 결과를 기록하고 재시도한다. 물리 컬럼과 갱신 방식은 BEF-28에서 협의한다.
+**제안** — [공통 스키마](../schema.md)의 app_settings에 scan_cron을 저장하고 Asia/Seoul 기준으로 해석한다. 설정이 없을 때만 SCAN_CRON을 기본값으로 쓰는 방안과 설정 버전 관리는 협의 중이다. APScheduler는 시작 시 저장된 설정을 읽고 UI에서 변경한 값이 저장되면 다음 실행부터 반영한다. 저장 후 적용에 실패하면 적용 결과를 기록하고 재시도한다. 물리 컬럼과 갱신 방식은 BEF-28에서 협의한다.
 
 ### 6.2 동기화 순서 제안
 
@@ -378,7 +378,7 @@ fact ref는 같은 승인 판본의 `논리ID@버전#번호`로 1부터 순서�
 |---|---|---|
 | 예약 결과 불명 | 작업 키, Buffer ID, 채널, 시각 | 외부 상태를 먼저 조회하고 불명확하면 수동 확인한다. 중복 예약하지 않는다. |
 | 게시 성공 후 Notion 실패 | 게시 ID, 확인 시각, 링크, 행 ID | 기록만 갱신한다. 게시물을 삭제하거나 재게시하지 않는다. |
-| Slack 전송 실패 | 실행 ID, 이벤트 종류, 대상 버전, 전송 결과 | 실패한 알림만 재시도한다. 전사 공지는 게시 확인과 링크 확보 후 발송한다. |
+| Slack 전송 실패 | 실행 ID, 이벤트 종류, 대상 버전, 전송 결과 | 연결 실패와 429만 재시도한다. 응답 유실·전송 후 시간 초과·5xx는 수동 확인하고 자동 재전송을 막는다. 전사 공지는 게시 확인과 링크 확보 후 발송한다. |
 
 알림 대상 이벤트는 콘티 확정, 영상 완성, 성공·실패와 실패 원인, 관리자 검토 요청, 게시 후 전사 공지다. 오류 요약에서 인증 정보와 원문 본문은 제외한다.
 
@@ -438,7 +438,7 @@ tests/evaluation/
 ## 8. 미결정 사항
 
 - **실행** — 기본 시각과 선택지, 마감 후 제출 회차, 수동 실행, 유효 입력 0건 알림.
-- **검토** — 복수 통과 시 선택자 범위, 관리자 재처리 권한, 일반 후보와 마스터 재평가 한도, HOLD 처리.
+- **검토** — 복수 통과 시 선택자 범위, 관리자 재처리 권한, 일반 후보와 마스터 재평가 한도 및 HOLD 분기의 변경 여부(합의 전까지 `evals/v2` 유지).
 - **저장** — PostgreSQL 컬럼·체크포인트, Notion 상태 매핑과 직접 편집 충돌 처리, 승인 전 외부 저장, 반려본 보존 기간.
 - **연동** — Buffer·Instagram 권한과 예약 화면, Slack 채널·수신자, 재시도 한도 및 수동 복구 담당.
 

@@ -22,6 +22,8 @@ flowchart TD
   E02 -->|일반 2편 이상 통과| H01[사람이 한 편 선택 H01]
   E02 -->|일반 0편 통과| P05[마스터 신규 작성 P05]
   P05 --> E01
+  E02 -->|공통 근거 충돌| VERIFY[TIL 근거 확인 VERIFY_TIL]
+  E02 -->|평가 대상 전부 보류| INPUT[입력 확인 CHECK_INPUT]
   E02 -->|마스터 통과| PICK
   E02 -->|마스터 최종 미달| ADMIN[관리자 지정 H01]
   H01 --> PICK
@@ -55,6 +57,20 @@ E02는 일반과 마스터 단계를 구별한다. 일반 후보를 모두 평�
 | 79 / 75 / 60 | 최종 79 | 관리자 H01 지정 → 현행 인계 조건 미충족으로 제작 차단 |
 | 79 / 75 / 응답 없음 | 대기 | 집계 미완료. 미달로 간주하지 않음 |
 
+### 보류·오류·근거 충돌 분기
+
+팀이 새 정책을 확정하기 전까지 `evals/v2/workflow/selection.yaml`의 분기를 그대로 따른다. 아래 순서로 먼저 맞는 조건을 적용한다. #41에서는 행마다 테스트를 따로 둔다.
+
+| 순서 | 일반 후보 판정 | v2 사례 | next_action과 경로 |
+|---|---|---|---|
+| 1 | 공통 근거 충돌이 하나라도 있음 | S08 | VERIFY_TIL. 다른 후보가 통과했어도 집계를 멈추고 TIL 근거를 확인 |
+| 2 | 기술 실패 또는 수정 대기가 남음 | S05, S10 | FINISH_ORDINARY. 예시 코드는 예외로 중단하고 남은 평가를 끝낸 뒤 다시 집계 |
+| 3 | 전부 HOLD | S07 | CHECK_INPUT. 마스터를 만들지 않고 입력 자료를 확인 |
+| 4 | 일부 HOLD, 나머지 중 한 편 통과 | S09 | PRODUCTION_CHECK. 통과작을 자동 선정 |
+| 5 | 일부 HOLD, 나머지 전부 미달 | S06 | NEW_MASTER. P05로 진행 |
+
+마스터 한 편이 HOLD이면 3번과 같이 자료를 확인한다. 최종 미달로 세거나 H01로 보내지 않는다.
+
 ## 예외 처리와 재시작 제안
 
 > **원문** · `v1-workflow.md` 2절 B01·V01·F01·C01·X01 · `flow-nodes-state.md` (팀 초안 v16, 커밋 `53a081b`) 「지킬 것」 · `2026-12-24-meeting.md` 4절 · `2026-12-23-integration-wbs.md` 2절. 반려 후 재개 지점은 제안이다.
@@ -62,13 +78,15 @@ E02는 일반과 마스터 단계를 구별한다. 일반 후보를 모두 평�
 | 상황 | 처리와 재개 지점 |
 |---|---|
 | TIL 한 건 또는 근거 부족 | P02에서 원문 안에서 한 번 개선한다. 여전히 근거가 없으면 채택하지 않는다. |
-| 후보 수정 | 해당 P04 결과만 새 버전으로 만들고 E01 재평가 후 E02에서 최신 결과를 합친다. |
+| 후보 수정 | 해당 P04 결과만 새 버전으로 만들고 E01 재평가 후 E02에서 최신 결과를 합친다. 횟수는 아래 평가·수정 상한을 따른다. |
 | 영상 반려 | 영상만 수정하면 해당 제작 단계부터, 대본을 바꾸면 평가부터 다시 거친다. 기존 H02 승인을 승계하지 않는다. |
 | 예약 응답 유실 | 외부 ID와 채널을 조회한다. 예약 존재 여부가 불명확하면 X01에서 확인하고 자동 재예약하지 않는다. |
 | 게시 전 중단 | 미게시와 활성 예약 부재가 모두 확인된 경우에만 C01에서 이번 실행의 생성 자원을 역순 정리한다. 원문과 기존 자원은 보존한다. |
 | 게시 후 기록·공지 실패 | F01에서 실패한 기록 또는 공지만 복구한다. 게시물을 지우거나 재게시하지 않는다. 링크 미수신 시 조회 후 공지한다. |
 
-**미결정** — 팀 v16 초안 `flow-nodes-state.md` (팀 초안 v16, 커밋 `53a081b`)의 마스터 최대 3회와 통합 검토 `2026-12-23-integration-wbs.md`의 일반 후보 1회 수정은 검토 기준이다. 횟수와 HOLD 처리, 복수 통과 선택자, 관리자 선택 대상 범위, 조회 간격과 중단 한도는 확정 전이다.
+**현행 평가·수정 상한** — `evals/v2/evaluation.yaml`과 #18을 기준으로 일반 후보는 수정 1회와 유효 평가 최대 2회, 마스터는 유효 평가 최대 3회다. HOLD와 기술 재시도는 횟수에서 제외한다. 후보당 E01을 한 번만 실행하던 이전 V1 규칙은 과거 계약이며 적용하지 않는다. 팀이 정책을 바꾸기로 합의하면 관련 문서와 fixture 버전을 함께 갱신한다.
+
+**미결정** — 위 상한과 HOLD 분기의 변경 여부, 복수 통과 선택자, 관리자 선택 대상 범위, 조회 간격과 중단 한도는 확정 전이다.
 
 ## 평가와 제작 인계의 경계
 
@@ -80,7 +98,7 @@ E02는 일반과 마스터 단계를 구별한다. 일반 후보를 모두 평�
 
 ## graph.py 뼈대 제안
 
-START는 회차별 진입점이다. P04 내부에서 화자별 생성을 병렬 처리하고 E01 내부에서 후보별 평가를 병렬 실행한다. E02는 해당 회차가 끝나면 한 번 호출한다. 일반 후보 수정 및 마스터 재평가 한도는 미확정이므로 아래 예시는 각 단계의 최종 평가만 집계한다.
+START는 회차별 진입점이다. P04 내부에서 화자별 생성을 병렬 처리하고 E01 내부에서 후보별 평가를 병렬 실행한다. E02는 해당 회차가 끝나면 한 번 호출한다. 아래 예시는 현행 상한 안에서 수정과 재평가를 마친 각 단계의 최종 평가만 집계한다. 수정 루프는 생략했다.
 
 ~~~python
 from langgraph.graph import START, END, StateGraph
@@ -94,11 +112,16 @@ def aggregate(s: State, final_pass):
     count = {"GENERAL": 3, "MASTER": 1}[s["phase"]]
     if len(keys) != count or len(set(keys)) != count:
         raise ValueError("집계 대상 확인 필요")
+    verdicts = [rows[key]["verdict"] if key in rows else None for key in keys]
+    if "VERIFY_TIL" in verdicts:
+        return {"eligible_ids": [], "next_action": "VERIFY_TIL"}
+    if None in verdicts or "ERROR" in verdicts:
+        raise ValueError("미완료 평가")
     passed = []
     for key in keys:
-        row = rows.get(key)
-        if not row or row["verdict"] != "SCORED":
-            raise ValueError("미완료 또는 보류 평가")
+        row = rows[key]
+        if row["verdict"] == "HOLD":
+            continue
         score = row["score"]
         if type(score) is not int or not 0 <= score <= 100:
             raise ValueError("점수 확인 필요")
@@ -107,19 +130,31 @@ def aggregate(s: State, final_pass):
             raise ValueError("최종 평가 확인 필요")
         if passed_check and score >= 80:
             passed.append(key)
-    patch = {"eligible_ids": passed}
+    if set(verdicts) == {"HOLD"}:
+        return {"eligible_ids": [], "next_action": "CHECK_INPUT"}
     if len(passed) == 1:
-        patch.update(selected_id=passed[0], selection_reason="AUTO")
-    return patch
+        return {
+            "eligible_ids": passed,
+            "next_action": "PRODUCTION_CHECK",
+            "selected_id": passed[0],
+            "selection_reason": "AUTO",
+        }
+    if passed:
+        action = "HUMAN_SELECT"
+    else:
+        action = "NEW_MASTER" if s["phase"] == "GENERAL" else "HUMAN_REVIEW_REQUIRED"
+    return {"eligible_ids": passed, "next_action": action}
 
 
 def route(s: State):
-    n = len(s["eligible_ids"])
-    if n == 1:
-        return "handoff"
-    if n == 0 and s["phase"] == "GENERAL":
-        return "P05"
-    return "H01"
+    return {
+        "PRODUCTION_CHECK": "handoff",
+        "HUMAN_SELECT": "H01",
+        "HUMAN_REVIEW_REQUIRED": "H01",
+        "NEW_MASTER": "P05",
+        "CHECK_INPUT": END,
+        "VERIFY_TIL": END,
+    }[s["next_action"]]
 
 
 def build_graph(nodes, validate, checkpointer, final_pass, can_produce):
@@ -190,7 +225,7 @@ def build_graph(nodes, validate, checkpointer, final_pass, can_produce):
 
 ### 연결 조건과 재개
 
-- final_pass와 can_produce는 기존 판정 확인 위치를 보여 주는 예시 인자다. 실제 호출 방식은 미합의다. 전자는 평가 ID와 대상 버전을 대조한 후 필수 조건을 충족한 최종 PASS만 참으로 반환한다. 미완료·불일치는 집계를 중단한다. 후자는 자동 선정과 H01 모두에서 위 제작 인계 검증을 확인한다.
+- final_pass와 can_produce는 기존 판정 확인 위치를 보여 주는 예시 인자다. 실제 호출 방식은 미합의다. 전자는 평가 ID와 대상 버전을 대조한 후 필수 조건을 충족한 최종 PASS만 참으로 반환한다. 수정 대기·미완료·불일치는 예외로 집계를 중단한다. 후자는 자동 선정과 H01 모두에서 위 제작 인계 검증을 확인한다.
 - P02의 READY와 normalized_ref는 진입 전제다. P04·P05 호출 전 state-design.md의 승인 판본과 입력 대조를 완료한다.
 
 - nodes는 노드 ID를 키로 받고 State에서 변경 필드만 반환하는 함수 사전이다. 노드별 입력과 출력은 state-design.md를 따른다. validate와 영속 checkpointer는 구현 시 주입한다.
@@ -205,4 +240,4 @@ app.invoke(Command(resume=answer), config=config)
 ~~~
 
 - V01은 예약 유지 중 다음 조회 시각까지 중단하고 스케줄러가 재개한다. 확인된 게시 또는 조회 한도 도달 후 반환한다. 미확인 예약을 B01로 되돌리지 않는다. X01은 미게시·활성 예약 부재·정리 권한을 모두 확인한 경우만 cleanup_verified를 참으로 설정한다.
-- 입력 부재, 미채택, 반려 시 END로 현재 실행을 마치고 사유를 보존한다. 집계 예외는 실행을 중단해 조사하고 누락된 평가를 복구한 뒤 재개한다. 기술 재시도와 내용 수정은 별도 집계한다.
+- 입력 부재, 미채택, 반려 시 END로 현재 실행을 마치고 사유를 보존한다. VERIFY_TIL과 CHECK_INPUT도 END로 마치되 next_action을 남긴다. 확인 후 재개 지점은 미결정이다. 집계 예외는 실행을 중단해 조사하고 누락된 평가를 복구한 뒤 재개한다. 기술 재시도와 내용 수정은 별도 집계한다.
