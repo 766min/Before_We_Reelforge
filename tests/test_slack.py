@@ -3,10 +3,12 @@ import json
 import logging
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+import yaml  # type: ignore[import-untyped]
 from fastmcp import Client
 
 from adapters.slack import SlackNotifier
@@ -125,3 +127,10 @@ def test_webhook_url_is_not_logged(
     output = "".join(capfd.readouterr())
     assert "send_slack_message" in output
     assert "services/fake" not in output + str(caught.value)
+
+
+def test_mcp_container_gets_only_what_it_needs() -> None:
+    compose = Path(__file__).parents[1] / "compose.yml"
+    service = yaml.safe_load(compose.read_text(encoding="utf-8"))["services"]["mcp"]
+    assert "env_file" not in service
+    assert set(service["environment"]) == {"SLACK_WEBHOOK_URL", "LOG_LEVEL", "MCP_HOST", "MCP_PORT"}
