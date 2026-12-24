@@ -1,0 +1,228 @@
+"""Notion MCP 연결. 로그인은 사람이 한 번 하고, 그 뒤에는 저장한 토큰을 갱신해 쓴다."""
+
+import asyncio
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from fastmcp import Client
+from fastmcp.client.auth import OAuth
+from key_value.aio.stores.filetree import (
+    FileTreeStore,
+    FileTreeV1CollectionSanitizationStrategy,
+    FileTreeV1KeySanitizationStrategy,
+)
+
+from common.config import optional, require
+from common.exceptions import FatalError, ReelforgeError, RetryableError
+from common.private_folder import make_private_folder
+
+# 로그인 토큰을 함께 보내므로 설정으로 바꿀 수 없게 고정한다
+URL = "https://mcp.notion.com/mcp"
+
+# docs/architecture/data-storage-schema.md 3절의 컬럼.
+# 값은 `형식 선택지...` 또는 `relation 연결할 DB`다.
+# 선택지가 없는 select는 값 목록이 정해지지 않은 컬럼이다
+COLUMNS = {
+    "NOTION_DOCUMENTS_DATA_SOURCE_ID": {
+        "Title": "title",
+        "Document ID": "text",
+        "Drive File ID": "text",
+        "Content Hash": "text",
+        "Review Reason": "text",
+        "Version": "number",
+        "Drive URL": "url",
+        "Author": "person",
+        "Created At": "created_time",
+        "Updated At": "last_edited_time",
+        "Type": "select RAW NORMALIZED",
+        "Category": "select",
+        "Keywords": "multi_select",
+        "Review Status": "select READY REJECT HOLD SKIP",
+        "Version Status": "select DRAFT ACTIVE SUPERSEDED",
+        "Source Documents": "relation NOTION_DOCUMENTS_DATA_SOURCE_ID",
+        "Previous Version": "relation NOTION_DOCUMENTS_DATA_SOURCE_ID",
+    },
+    "NOTION_PERSONAS_DATA_SOURCE_ID": {
+        "Name": "title",
+        "Persona ID": "text",
+        "Drive File ID": "text",
+        "Content Hash": "text",
+        "Voice ID": "text",
+        "Version": "number",
+        "Drive URL": "url",
+        "Owner": "person",
+        "Created At": "created_time",
+        "Role": "select COMMON INDIVIDUAL",
+        "Status": "select DRAFT ACTIVE SUPERSEDED",
+        "Previous Version": "relation NOTION_PERSONAS_DATA_SOURCE_ID",
+    },
+    "NOTION_STORYBOARDS_DATA_SOURCE_ID": {
+        "Title": "title",
+        "Candidate ID": "text",
+        "Run ID": "text",
+        "Drive File ID": "text",
+        "Content Hash": "text",
+        "Template Version": "text",
+        "Prompt Version": "text",
+        "Rubric Version": "text",
+        "Evaluation Reason": "text",
+        "Langfuse Trace ID": "text",
+        "Review Comment": "text",
+        "Version": "number",
+        "Evaluation Score": "number",
+        "Drive URL": "url",
+        "Langfuse URL": "url",
+        "Reviewer": "person",
+        "Reviewed At": "date",
+        "Created At": "created_time",
+        "Mode": "select pilot",
+        "Verdict": "select PASS REVISE EXCLUDE HOLD",
+        "Selection Status": "select PENDING SELECTED NOT_SELECTED REJECTED",
+        "Sync Status": "select PENDING PROCESSING SYNCED FAILED UNKNOWN",
+        "Source TIL": "relation NOTION_DOCUMENTS_DATA_SOURCE_ID",
+        "Persona": "relation NOTION_PERSONAS_DATA_SOURCE_ID",
+    },
+    "NOTION_PUBLICATIONS_DATA_SOURCE_ID": {
+        "Title": "title",
+        "Publication ID": "text",
+        "Run ID": "text",
+        "Video ID": "text",
+        "Drive File ID": "text",
+        "Drive Folder ID": "text",
+        "Video Hash": "text",
+        "Review Comment": "text",
+        "Caption": "text",
+        "Buffer Channel ID": "text",
+        "Buffer Asset ID": "text",
+        "Buffer Post ID": "text",
+        "Error Summary": "text",
+        "Video Version": "number",
+        "Video URL": "url",
+        "Instagram URL": "url",
+        "Reviewed By": "person",
+        "Scheduled At": "date",
+        "Reviewed At": "date",
+        "Synced At": "date",
+        "Retain Until": "date",
+        "Published At": "date",
+        "Created At": "created_time",
+        "Review Decision": "select PENDING APPROVED REJECTED",
+        "Channel": "select",
+        "Sync Status": "select PENDING PROCESSING SYNCED FAILED UNKNOWN",
+        "Storage Status": "select PENDING APPROVED REJECTED TRASHED UNKNOWN",
+        "Publish Status": (
+            "status NOT_STARTED READY_TO_SCHEDULE SCHEDULED PUBLISHED CANCELLED FAILED UNKNOWN"
+        ),
+        "Storyboard": "relation NOTION_STORYBOARDS_DATA_SOURCE_ID",
+        "Previous Version": "relation NOTION_PUBLICATIONS_DATA_SOURCE_ID",
+    },
+}
+DATA_SOURCES = tuple(COLUMNS)
+
+
+class _SavedLogin(OAuth):
+    """저장한 로그인만 쓴다. 실행 중인 노드가 브라우저를 열고 기다리지 않게 한다."""
+
+    async def redirect_handler(self, authorization_url: str) -> None:
+        raise FatalError("Notion 로그인이 필요합니다. `python -m adapters.notion`을 실행하세요.")
+
+
+def connect(login: bool = False) -> Client[Any]:
+    folder = Path(optional("NOTION_TOKEN_DIR", "secrets/notion"))
+    # 갱신 토큰이 들어 있어 본인만 열 수 있게 한다
+    make_private_folder(folder)
+    folder.chmod(0o700)
+    auth = (OAuth if login else _SavedLogin)(
+        client_name="ReelForge",
+        token_storage=FileTreeStore(
+            data_directory=folder,
+            # 저장 키가 https://로 시작해서 파일 이름에 쓸 수 있게 바꾼다
+            key_sanitization_strategy=FileTreeV1KeySanitizationStrategy(folder),
+            collection_sanitization_strategy=FileTreeV1CollectionSanitizationStrategy(folder),
+        ),
+        callback_port=8976,  # 처음 등록한 주소로만 돌아올 수 있어 포트를 고정한다
+    )
+    return Client(URL, auth=auth)
+
+
+def _same_id(value: str) -> str:
+    """하이픈이 있든 없든 같은 ID로 비교한다."""
+    return value.removeprefix("collection://").replace("-", "").lower()
+
+
+def _read_columns(text: str, name: str, ids: dict[str, str]) -> dict[str, set[str]]:
+    """notion-fetch 응답에서 컬럼마다 형식과 선택지(또는 연결한 DB)를 꺼낸다."""
+    names = {_same_id(source_id): db for db, source_id in ids.items()}
+    state = re.search(
+        r"<data-source-state>(.*?)</data-source-state>", json.loads(text)["text"], re.DOTALL
+    )
+    if state is None:
+        raise ValueError
+    source = json.loads(state[1])
+    if _same_id(source["url"]) != _same_id(ids[name]):
+        raise FatalError(f"{name}로 요청했는데 다른 DB가 응답했습니다. ID를 확인하세요.")
+    columns = {}
+    for title, column in source["schema"].items():
+        found = {column["type"]}
+        if column["type"] == "relation":
+            found.add(names.get(_same_id(column["dataSourceUrl"]), "다른 DB"))
+        for options in [column.get("options", []), *column.get("groups", {}).values()]:
+            found |= {option["name"] for option in options}
+        columns[title] = found
+    return columns
+
+
+def _differences(name: str, actual: dict[str, set[str]]) -> list[str]:
+    """문서와 다른 컬럼. 사람이 더 만든 컬럼은 문제 삼지 않는다."""
+    wrong = []
+    for column, spec in COLUMNS[name].items():
+        expected = set(spec.split())
+        found = actual.get(column, set())
+        undecided = spec in ("select", "multi_select")
+        if not (expected <= found if undecided else expected == found):
+            wrong.append(column)
+    return wrong
+
+
+async def check(login: bool = False) -> None:
+    """네 DB의 컬럼이 문서와 같은지 본다. 읽기만 한다."""
+    ids = {name: require(name) for name in DATA_SOURCES}
+    if len({_same_id(source_id) for source_id in ids.values()}) < len(ids):
+        raise FatalError("NOTION_ 데이터 소스 ID가 서로 같습니다. DB마다 다른 ID를 넣으세요.")
+    client = connect(login)
+    try:
+        async with asyncio.timeout(300 if login else 60), client:
+            for name, source_id in ids.items():
+                result = await client.call_tool(
+                    "notion-fetch", {"id": f"collection://{source_id}"}, raise_on_error=False
+                )
+                if result.is_error:
+                    raise FatalError(f"{name}를 읽지 못했습니다. ID와 공유 권한을 확인하세요.")
+                content: Any = result.content[0] if result.content else None
+                try:
+                    actual = _read_columns(content.text, name, ids)
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    raise FatalError(
+                        f"{name}의 응답 형식이 예상과 달라 컬럼을 확인하지 못했습니다."
+                    ) from None
+                if wrong := _differences(name, actual):
+                    raise FatalError(f"{name}의 컬럼이 문서와 다릅니다: {', '.join(wrong)}")
+    except ReelforgeError:
+        raise
+    except Exception as error:
+        # 원래 문구에 토큰이 섞일 수 있어 종류만 남긴다
+        raise RetryableError(f"Notion MCP 호출 실패: {type(error).__name__}") from None
+
+
+def main() -> None:
+    try:
+        asyncio.run(check(login=True))
+    except ReelforgeError as error:
+        raise SystemExit(str(error)) from None
+    print(f"Notion 연결 확인: DB {len(DATA_SOURCES)}개의 컬럼이 문서와 같음")
+
+
+if __name__ == "__main__":
+    main()
