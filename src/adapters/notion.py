@@ -149,6 +149,15 @@ def connect(login: bool = False) -> Client[Any]:
     return Client(URL, auth=auth)
 
 
+# 행 하나가 판본 하나다. 상태는 이 두 컬럼으로 정확한 판본을 가리킬 때만 바꾼다
+_IDENTITY: dict[Database, tuple[str, str]] = {
+    "Documents": ("Document ID", "Version"),
+    "Personas": ("Persona ID", "Version"),
+    "Storyboards": ("Candidate ID", "Version"),
+    "Publications": ("Video ID", "Video Version"),
+}
+
+
 class NotionRecords:
     """ports.records.RecordStore를 Notion MCP로 채운다."""
 
@@ -160,6 +169,14 @@ class NotionRecords:
         kind, *options = COLUMNS[_env_name(database)].get(column, "없음").split()
         if kind not in ("select", "status") or value not in options:
             raise FatalError(f"{database}의 {column}에 넣을 수 없는 값입니다: {value}")
+        id_column, version_column = _IDENTITY[database]
+        logical_id, version = key.get(id_column), key.get(version_column)
+        if (
+            len(key) != 2
+            or not (isinstance(logical_id, str) and logical_id.strip())
+            or not (type(version) is int and version >= 1)
+        ):
+            raise FatalError(f"상태를 바꾸려면 {id_column}와 {version_column}을 넘겨야 합니다.")
         query = _query(database, key)
 
         async def work(client: Client[Any]) -> None:
@@ -216,11 +233,12 @@ def _query(database: Database, key: Key) -> dict[str, Any]:
 
 
 async def _find(client: Client[Any], query: dict[str, Any], key: Key) -> dict[str, Any] | None:
-    rows = (await call(client, "notion-query-data-sources", {"data": query})).get("results")
-    if not isinstance(rows, list):
+    data = await call(client, "notion-query-data-sources", {"data": query})
+    rows, has_more = data.get("results"), data.get("has_more")
+    if not isinstance(rows, list) or not isinstance(has_more, bool):
         raise FatalError("Notion 조회 응답 형식이 예상과 다릅니다.")
-    if len(rows) > 1:
-        raise ManualRequiredError("Notion에 같은 ID와 버전의 행이 여러 개 있습니다.")
+    if len(rows) > 1 or has_more:
+        raise ManualRequiredError("Notion에 조건이 같은 행이 여러 개 있습니다.")
     if not rows:
         return None
     row: dict[str, Any] = rows[0]

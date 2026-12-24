@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -38,7 +39,12 @@ class FakeDrive:
         self.files: list[dict[str, Any]] = []
         self.calls: list[str] = []
         self.lose: str = ""  # 이 도구는 일을 마친 뒤 응답을 잃는다
-        server = FastMCP("fake-drive")
+        monkeypatch.setenv("DRIVE_ROOT_FOLDER_ID", "root")
+        # 여러 스레드가 서버 객체 하나를 나눠 쓰면 멈춰서, 실제처럼 연결마다 따로 만든다
+        monkeypatch.setattr(drive, "connect", lambda: Client(self._server()))
+
+    def _server(self) -> FastMCP:
+        server: FastMCP = FastMCP("fake-drive")
 
         @server.tool()
         def search_files(query: str, excludeContentSnippets: bool) -> dict[str, Any]:
@@ -70,8 +76,7 @@ class FakeDrive:
             content = next(file["content"] for file in self.files if file["id"] == fileId)
             return {"content": base64.b64encode(content).decode()}
 
-        monkeypatch.setenv("DRIVE_ROOT_FOLDER_ID", "root")
-        monkeypatch.setattr(drive, "connect", lambda: Client(server))
+        return server
 
     def _maybe_lose(self, tool: str) -> None:
         if self.lose == tool:
@@ -112,9 +117,31 @@ def test_til_that_cannot_be_shared_is_not_read(
     assert fake.calls == []
 
 
+def _shared_folders(fake: FakeDrive) -> None:
+    media = fake.add("root", "05_media", drive._FOLDER)
+    fake.add(media["id"], "pending", drive._FOLDER)
+
+
+def test_two_runs_never_create_shared_folders(monkeypatch: pytest.MonkeyPatch, video: Path) -> None:
+    fake = FakeDrive(monkeypatch)
+
+    def save(run_id: str) -> str:
+        return drive.DriveFiles().save_video(video, SHA, run_id, 1)
+
+    with ThreadPoolExecutor(2) as pool:
+        for waiting in [pool.submit(save, run_id) for run_id in ("run-1", "run-2")]:
+            with pytest.raises(FatalError, match="05_media"):
+                waiting.result()
+        assert fake.files == []
+        _shared_folders(fake)
+        assert len(set(pool.map(save, ("run-1", "run-2")))) == 2
+    titles = [file["title"] for file in fake.files]
+    assert titles.count("05_media") == titles.count("pending") == 1
+
+
 def test_video_is_saved_once(monkeypatch: pytest.MonkeyPatch, video: Path) -> None:
     fake = FakeDrive(monkeypatch)
-    media = fake.add("root", "05_media", drive._FOLDER)
+    _shared_folders(fake)
     store: FileStore = drive.DriveFiles()
     first = store.save_video(video, SHA, "run-1", 1)
     assert store.save_video(video, SHA, "run-1", 1) == first
@@ -124,13 +151,14 @@ def test_video_is_saved_once(monkeypatch: pytest.MonkeyPatch, video: Path) -> No
         "run-1",
         "video-v001.mp4",
     ]
-    assert fake.files[1]["parentId"] == media["id"]
+    assert fake.files[3]["parentId"] == fake.files[2]["id"]
 
 
 def test_same_version_with_other_content_is_refused(
     monkeypatch: pytest.MonkeyPatch, video: Path
 ) -> None:
     fake = FakeDrive(monkeypatch)
+    _shared_folders(fake)
     drive.DriveFiles().save_video(video, SHA, "run-1", 1)
     video.write_bytes(b"other")
     with pytest.raises(FatalError, match="덮어쓰지"):
@@ -143,8 +171,8 @@ def test_lost_save_is_not_retried_and_is_found_later(
     monkeypatch: pytest.MonkeyPatch, video: Path, tool: str
 ) -> None:
     fake = FakeDrive(monkeypatch)
-    for number, title in enumerate(("05_media", "pending", "run-1")):
-        fake.add("root" if number == 0 else f"id-{number - 1}", title, drive._FOLDER)
+    _shared_folders(fake)
+    fake.add("id-1", "run-1", drive._FOLDER)
     fake.lose = tool
     with pytest.raises(ManualRequiredError) as caught:
         drive.DriveFiles().save_video(video, SHA, "run-1", 1)
@@ -172,12 +200,13 @@ class FakeNotion:
         self.queries: list[dict[str, Any]] = []
         self.updates: list[dict[str, Any]] = []
         self.ignore_update = False
+        self.more: dict[str, Any] = {"has_more": False}
         server = FastMCP("fake-notion")
 
         @server.tool(name="notion-query-data-sources")
         def query(data: dict[str, Any]) -> dict[str, Any]:
             self.queries.append(data)
-            return {"results": self.rows, "has_more": False}
+            return {"results": self.rows} | self.more
 
         @server.tool(name="notion-update-page")
         def update(page_id: str, command: str, properties: dict[str, Any]) -> dict[str, Any]:
@@ -237,6 +266,20 @@ def test_wrong_rows_are_not_updated(
 
 
 @pytest.mark.parametrize(
+    ("more", "expected"),
+    [({"has_more": True, "next_cursor": "c"}, ManualRequiredError), ({}, FatalError)],
+)
+def test_incomplete_result_is_not_updated(
+    monkeypatch: pytest.MonkeyPatch, more: dict[str, Any], expected: type[ReelforgeError]
+) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    fake.more = more
+    with pytest.raises(expected):
+        notion.NotionRecords().set_status("Publications", KEY, "Review Decision", "APPROVED")
+    assert fake.updates == []
+
+
+@pytest.mark.parametrize(
     ("key", "column", "value"),
     [
         (KEY, "Review Decision", "재처리"),
@@ -244,6 +287,12 @@ def test_wrong_rows_are_not_updated(
         (KEY, "없는 컬럼", "APPROVED"),
         ({}, "Review Decision", "APPROVED"),
         ({"Review Decision": "PENDING"}, "Review Decision", "APPROVED"),
+        ({"Video ID": "video-1"}, "Review Decision", "APPROVED"),
+        ({"Video Version": 2}, "Review Decision", "APPROVED"),
+        ({"Title": "제목", "Video Version": 2}, "Review Decision", "APPROVED"),
+        ({"Video ID": " ", "Video Version": 2}, "Review Decision", "APPROVED"),
+        ({"Video ID": "video-1", "Video Version": 0}, "Review Decision", "APPROVED"),
+        ({"Video ID": "video-1", "Video Version": "2"}, "Review Decision", "APPROVED"),
     ],
 )
 def test_undefined_status_or_key_never_reaches_notion(
@@ -266,6 +315,7 @@ class FakeBuffer:
         self.created = 0
         self.uploaded: list[bytes] = []
         self.fail = ""  # "lost": 예약 뒤 응답을 잃음, "refused": 예약되지 않음, "no id"
+        self.others: list[dict[str, Any]] = []  # 내 요청과 동시에 다른 실행이 만든 예약
         self.hang = False
         self.list_fails_after_create = False
         self.upload_url = "https://uploads.buffer.com/secret-fake"
@@ -296,12 +346,19 @@ class FakeBuffer:
             metadata: dict[str, Any],
         ) -> str:
             self.created += 1
+            self.posts += [{"text": text, "dueAt": dueAt} | other for other in self.others]
             assert (schedulingType, mode) == ("automatic", "customScheduled")
             assert assets == [{"video": {"id": "asset"}}]
             assert metadata["instagram"]["type"] == "reel"
             if self.fail != "refused":
                 self.posts.append(
-                    {"id": "post-1", "text": text, "dueAt": dueAt, "status": "scheduled"}
+                    {
+                        "id": "post-1",
+                        "text": text,
+                        "dueAt": dueAt,
+                        "status": "scheduled",
+                        "assets": [{"id": "asset"}],
+                    }
                 )
             if self.hang:
                 await asyncio.sleep(5)
@@ -344,6 +401,25 @@ def test_lost_answer_is_looked_up_not_resent(
     fake.fail = fail
     assert _schedule(video) == "post-1"
     assert fake.created == 1
+
+
+@pytest.mark.parametrize("asset_id", ["asset-other", None])
+def test_post_from_another_run_is_not_mine(
+    monkeypatch: pytest.MonkeyPatch, video: Path, asset_id: str | None
+) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.others = [{"id": "post-other", "assets": [{"id": asset_id}]}]
+    fake.fail = "refused"
+    with pytest.raises(ManualRequiredError, match="영상 자산 ID: asset$"):
+        _schedule(video)
+    assert fake.created == 1
+
+
+def test_mine_is_found_next_to_another_run(monkeypatch: pytest.MonkeyPatch, video: Path) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.others = [{"id": "post-other", "assets": [{"id": "asset-other"}]}]
+    fake.fail = "lost"
+    assert _schedule(video) == "post-1"
 
 
 @pytest.mark.parametrize(("fail", "list_fails"), [("refused", False), ("lost", True)])

@@ -59,16 +59,19 @@ class BufferPublisher:
                 )
                 if isinstance(post.get("id"), str):
                     return str(post["id"])
-                raise ManualRequiredError("Buffer 예약 응답에 게시물 ID가 없습니다.")
-            except ManualRequiredError as unknown:
-                # 다시 보내지 않고 조회만 한다. 보내기 전에는 없었으므로 찾으면 방금 만든 것이다
-                try:
-                    found = await _find_post(client, channel_id, caption, due)
-                except ReelforgeError:
-                    found = None
-                if found:
-                    return found
-                raise unknown from None
+            except ManualRequiredError:
+                pass
+            # 다시 보내지 않고 조회만 한다. 그사이 다른 실행이 같은 예약을 만들었을 수 있어,
+            # 이번에 올린 영상(자산 ID)이 붙은 게시물만 내 예약으로 본다
+            try:
+                found = await _find_post(client, channel_id, caption, due, asset_id)
+            except ReelforgeError:
+                found = None
+            if found:
+                return found
+            raise ManualRequiredError(
+                f"예약됐는지 알 수 없습니다. Buffer에서 확인하세요. 영상 자산 ID: {asset_id}"
+            )
 
         return run(connect, work)
 
@@ -92,7 +95,11 @@ def _iso(moment: datetime) -> str:
 
 
 async def _find_post(
-    client: Client[Any], channel_id: str, caption: str, due: datetime
+    client: Client[Any],
+    channel_id: str,
+    caption: str,
+    due: datetime,
+    asset_id: str | None = None,
 ) -> str | None:
     minute = timedelta(minutes=1)
     data = await call(
@@ -112,6 +119,7 @@ async def _find_post(
             for post in posts
             if post["text"].strip() == caption.strip()
             and datetime.fromisoformat(post["dueAt"]).replace(microsecond=0) == due
+            and (asset_id is None or asset_id in [asset["id"] for asset in post["assets"]])
         ]
     except (AttributeError, KeyError, TypeError, ValueError):
         raise FatalError("Buffer 게시물 목록 형식이 예상과 다릅니다.") from None

@@ -99,9 +99,14 @@ class DriveFiles:
 
         async def work(client: Client[Any]) -> str:
             folder = root
-            for title in ("05_media", "pending", run_id):
-                found = await _find(client, folder, title, is_folder=True)
-                folder = found or await _create(client, folder, title, {"contentMimeType": _FOLDER})
+            # 공용 폴더를 만들면 다른 실행과 동시에 두 개를 만들 수 있어, 사람이 미리 만든 것만 쓴다
+            for title in ("05_media", "pending"):
+                shared = await _find(client, folder, title, is_folder=True)
+                if shared is None:
+                    raise FatalError(f"Drive에 {title} 폴더가 없습니다. 먼저 만들어 주세요.")
+                folder = shared
+            own = await _find(client, folder, run_id, is_folder=True)
+            folder = own or await _create(client, folder, run_id, {"contentMimeType": _FOLDER})
             title = f"video-v{version:03}.mp4"
             file_id = await _find(client, folder, title, is_folder=False)
             created = file_id is None

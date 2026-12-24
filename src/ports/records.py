@@ -13,5 +13,8 @@ class RecordStore(Protocol):
         ...
 
     def set_status(self, database: Database, key: Key, column: str, value: str) -> None:
-        """상태를 바꾸고 다시 읽어 확인한다. 같은 값으로 여러 번 불러도 된다."""
+        """상태를 바꾸고 다시 읽어 확인한다. 같은 값으로 여러 번 불러도 된다.
+
+        key에는 그 DB의 ID와 버전을 함께 넣는다. 하나라도 빠지면 실패한다.
+        """
         ...

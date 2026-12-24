@@ -44,7 +44,7 @@ uv run python -m adapters.drive
 `adapters.drive.DriveFiles`가 `ports.files.FileStore`를 채웁니다.
 
 - `read_til`: 공유 허용(`ALLOWED`)인 TIL만 읽고, 저장할 때의 해시와 다르면 실패합니다. 이전 판본에서 이어진 공유 제한은 부르는 쪽이 합쳐서 넘깁니다.
-- `save_video`: 승인된 해시와 같은 영상만 `05_media/pending/{run_id}/video-vNNN.mp4`에 저장합니다. 같은 영상이 있으면 그 파일 ID를 돌려주고, 내용이 다르면 덮어쓰지 않습니다.
+- `save_video`: 승인된 해시와 같은 영상만 `05_media/pending/{run_id}/video-vNNN.mp4`에 저장합니다. `05_media`와 `pending`은 **사람이 미리 만들어 둡니다**. 없으면 만들지 않고 실패합니다. 같은 영상이 있으면 그 파일 ID를 돌려주고, 내용이 다르면 덮어쓰지 않습니다.
 - `ManualRequiredError`는 저장됐을 수도 있다는 뜻입니다. Drive를 확인한 뒤 다시 부릅니다. 같은 실행의 저장을 동시에 두 번 부르지 않습니다.
 
 **미확인:** 실제 Drive에 폴더와 파일을 만들거나 내려받아 보지 않았습니다. 사람이 만든 폴더 안에 `drive.file` 권한으로 저장할 수 있는지, 큰 영상도 올라가는지 확인해야 합니다.
