@@ -1,18 +1,26 @@
 import pytest
 
-from common.exceptions import RetryableError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from common.notifications import Alert, notify
 
 
 class FakeNotifier:
-    def __init__(self, error: Exception | None = None) -> None:
+    def __init__(self, *errors: Exception) -> None:
         self.sent: list[str] = []
-        self.error = error
+        self.errors = list(errors)
 
     def send(self, text: str) -> None:
-        if self.error:
-            raise self.error
+        if self.errors:
+            raise self.errors.pop(0)
         self.sent.append(text)
+
+
+@pytest.fixture(autouse=True)
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """실제로 기다리지 않고 기다린 시간만 적는다."""
+    waits: list[float] = []
+    monkeypatch.setattr("common.notifications.time.sleep", waits.append)
+    return waits
 
 
 def test_message_shows_details_in_order() -> None:
@@ -28,7 +36,34 @@ def test_message_shows_details_in_order() -> None:
     ]
 
 
-@pytest.mark.parametrize("error", [RetryableError("느림"), RuntimeError("예상 못 한 오류")])
-def test_send_failure_only_logs(caplog: pytest.LogCaptureFixture, error: Exception) -> None:
-    notify(FakeNotifier(error), "run-1", Alert.FAILED)
+def test_sends_again_until_connected(caplog: pytest.LogCaptureFixture, waits: list[float]) -> None:
+    notifier = FakeNotifier(RetryableError("연결 안 됨"), RetryableError("연결 안 됨"))
+    notify(notifier, "run-1", Alert.PUBLISHED)
+    assert len(notifier.sent) == 1
+    assert waits == [2, 5]
+    assert "알림 전송 실패" not in caplog.text
+
+
+def test_gives_up_after_three_tries(caplog: pytest.LogCaptureFixture) -> None:
+    notifier = FakeNotifier(*[RetryableError("연결 안 됨")] * 4)
+    notify(notifier, "run-1", Alert.FAILED)
+    assert len(notifier.errors) == 1  # 네 번째는 보내지 않는다
+    assert "알림 전송 실패: 실행 ID run-1, FAILED" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ManualRequiredError("갔는지 모름"),
+        FatalError("주소가 틀림"),
+        RuntimeError("예상 못 한 오류"),
+    ],
+)
+def test_other_failures_are_not_sent_again(
+    caplog: pytest.LogCaptureFixture, waits: list[float], error: Exception
+) -> None:
+    notifier = FakeNotifier(error)
+    notify(notifier, "run-1", Alert.FAILED)
+    assert notifier.sent == []
+    assert waits == []
     assert "알림 전송 실패: 실행 ID run-1, FAILED" in caplog.text

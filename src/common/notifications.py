@@ -1,9 +1,11 @@
 """작업 결과를 사람에게 알린다. 알림이 실패해도 본 작업은 계속한다."""
 
 import logging
+import time
 from collections.abc import Mapping
 from enum import StrEnum
 
+from common.exceptions import RetryableError
 from ports.notifier import Notifier
 
 logger = logging.getLogger(__name__)
@@ -26,6 +28,16 @@ class Alert(StrEnum):
     FAILED = "🚨 *작업이 중간에 멈췄어요*"
 
 
+def _send(notifier: Notifier, text: str) -> None:
+    """안 간 것이 확실할 때만 다시 보낸다. 갔는지 모를 때 다시 보내면 두 번 갈 수 있다."""
+    for wait in (2, 5):
+        try:
+            return notifier.send(text)
+        except RetryableError:
+            time.sleep(wait)
+    notifier.send(text)
+
+
 def notify(
     notifier: Notifier, run_id: str, alert: Alert, details: Mapping[str, str] | None = None
 ) -> None:
@@ -36,6 +48,6 @@ def notify(
     ]
     text = "\n\n".join(filter(None, [alert, "\n".join(lines), f"`실행 ID: {run_id}`"]))
     try:
-        notifier.send(text)
+        _send(notifier, text)
     except Exception:
         logger.warning("알림 전송 실패: 실행 ID %s, %s", run_id, alert.name, exc_info=True)
