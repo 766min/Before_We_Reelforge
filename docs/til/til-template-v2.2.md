@@ -42,7 +42,7 @@ updated_at: '[YYYY-MM-DD]'
 
 <!--
 Before We Reelforge | 팀 통합 TIL 템플릿
-개정일: 2026-12-24 | template_version: 2.2 | 기준: 작성 템플릿 2.1
+개정일: 2026-12-25 | template_version: 2.2 | 기준: 작성 템플릿 2.1
 검토 기준: GitHub dev의 evals/README.md, evals/v2/evaluation.yaml,
            evals/v2/til/evidence-input.jsonl, src/reelforge/evaluation/domain.py,
            docs/storyboard/파일럿_콘티_템플릿.md, src/storyboard/pilot.py,
@@ -50,6 +50,7 @@ Before We Reelforge | 팀 통합 TIL 템플릿
            데이터 저장 스키마 V1.1. 관련 PR #9, #10, #22.
 변경 핵심: 기존 원문 추적·감사 구조를 보존하고 콘티 입력의 사실 단위 ref/text,
            화면 학습 목표(visual_requirement), 승인 TIL 판본 연결을 명시한다.
+           2026-12-25: 사실 ref는 평가 전에 확정하고 평가·승인 결과는 원본 파일 밖(PostgreSQL)에 기록한다.
 template_version은 평가셋·State·문서 version과 독립적이다.
 작성 양식 개정이며 평가 정책, DB/State 계약 및 구현은 변경하지 않았다.
 
@@ -91,6 +92,7 @@ template_version은 평가셋·State·문서 version과 독립적이다.
 - schema_version은 YAML/Manifest 구조의 버전, template_version은 작성 양식 버전, version은 문서 개정 번호(원문 revision과 구분).
   신규 문서는 1. 기존 draft-1의 메타데이터 마이그레이션은 version=2 및 draft-2로 기록하며 previous_draft_ref에 기존 참조를 남긴다.
   본문·근거·메타데이터의 지속 저장 변경 시 다음 버전을 발급하며, 이전 버전의 내용/참조는 덮어쓰지 않는다.
+  평가에 넘긴 파일은 고치지 않는다. 평가·승인한 파일이 그대로인지 파일 전체의 sha256으로 확인하기 때문이다. 고칠 내용이 있으면 새 version으로 저장하고 다시 평가한다.
   동일한 재시도는 이미 발급된 버전을 재사용한다. 실제 저장소에서는 파일 ID/버전 또는 별도 불변 경로로 모든 버전을 보존한다.
   ZIP은 특정 버전 스냅샷이고 파일명 자체가 불변 버전을 보장하지 않는다.
 - 템플릿 2.2는 본문에 콘티 인계용 필드를 보완한다. YAML 필드명·필수 키·자료형은 유지한다.
@@ -98,7 +100,7 @@ template_version은 평가셋·State·문서 version과 독립적이다.
   대상: til-frontmatter.schema.json 및 manifest.schema.json(루트와 documents[]). schema_version은 1.0으로 유지한다.
   기존 2.0/2.1 문서와 ZIP은 보존한다. 새 문서의 manifest template_version은 실제 작성 양식과 일치시킨다.
   2.2 양식으로 실제 문서를 재작성한 경우에만 문서 version과 draft_ref를 갱신한다. 기존 문서의 자동 마이그레이션은 수행하지 않는다.
-- draft_ref 예: docker-network-address@draft-2(논리 ID). normalized_ref는 P02 READY 확정 시 저장된 승인 정제본의 실제 참조를 기록한다.
+- draft_ref 예: docker-network-address@draft-2(논리 ID). normalized_ref는 승인된 정제본의 실제 참조이며 시스템이 PostgreSQL에 기록한다. 원본 파일에서는 null로 둔다.
   두 참조는 시스템에서 저장 위치 및 정확한 버전으로 해석되어야 한다. 논리 ID를 Drive/Notion 파일 ID로 오인하지 않는다.
 - created_at, updated_at은 ISO 8601 날짜 문자열(시각 미보유 시 YYYY-MM-DD) 또는 실제 확보된 시각을 기록한다. 생성 시각을 지어내지 않는다.
 - version 변경은 스키마 이관/본문 보완 등 이유를 change_reason으로 기록한다. metadata-only 이관은 P02 승인으로 간주하지 않는다.
@@ -121,8 +123,9 @@ template_version은 평가셋·State·문서 version과 독립적이다.
 - P01 출력 draft_ref, evidence_refs, overlap은 기존 계약에 연결한다. evidence_refs 객체의 상세 내부 모양은 문서 포맷 제안이며 기존 Pydantic 타입과 매핑 확인이 필요하다.
   P01의 fallback_used는 실행 전용 상태이므로 Markdown에는 추가하지 않는다.
 - P02 출력 normalized_ref, review_log, status는 시스템만 확정한다. review_log는 V1 실행/감사 기록에 보존하고 본문 기록과 연결한다.
-  미실행 상태는 Frontmatter의 status: null, normalized_ref: null로 저장한다. null은 V1의 새로운 판정값이 아니다.
-  READY/REJECT/HOLD/SKIP 외에 임의 판정값을 만들지 않는다. READY일 때에만 normalized_ref를 채운다.
+  원본 파일의 Frontmatter는 평가·승인 뒤에도 status: null, normalized_ref: null로 둔다. null은 V1의 새로운 판정값이 아니며 실제 판정은 PostgreSQL에서 확인한다.
+  READY/REJECT/HOLD/SKIP 외에 임의 판정값을 만들지 않는다. 두 값을 채운 파일이 필요하면 배포용 사본에만 채우고, READY일 때에만 normalized_ref를 채운다.
+  사본은 원본과 해시가 다르므로 평가나 콘티 생성에 쓰지 않는다.
   사실 판정과 수정본 채택 가능 여부는 별개 기록이다. 사실 READY 단독을 V1 최종 READY로 복사하지 않는다.
   보존 실패·수정 요청 미해결·신규 오류·공유 제한 등 미해결 쟁점이 있으면 P04 전달을 차단하고 담당자에게 확인한다.
   최종 status/normalized_ref는 현행 V1 계약 및 합의된 정책으로 확정하며, 별도 채택/공유 결과의 State 매핑은 합의 필요.
@@ -179,11 +182,11 @@ template_version은 평가셋·State·문서 version과 독립적이다.
   원문 발췌나 EV 전체를 그대로 복사하지 않고, 하나의 사실 단위에 실제 지지 범위와 관련 조건/예외를 포함한다.
   확인되지 않은 가설·미확인·공유 금지 내용은 확정적 사실로 넣지 않는다. 확인된 과거 가설은 당시 추정으로 구분한다.
   각 fact의 근거 EV-xx는 작성 문서에서 추적한다. 이 연결은 감사용이며 PilotInput.Source의 새 필드가 아니다.
-- til_version은 승인되는 정제본의 논리 ID@양의 정수 버전 형식이다. 예: TIL-DOC-001@2.
+- til_version은 정제본의 논리 ID@양의 정수 버전 형식이다. 예: TIL-DOC-001@2. 시스템이 평가 전에 발급해 파일에 넣는다.
   공통 스키마 제안의 document_id@version을 사용한다. 실제 저장 판본과의 연결은 BEF-34에서 확인한다.
   topic_id@draft-N, 원문 revision, template_version, schema_version은 til_version으로 사용하지 않는다.
 - fact ref는 til_version#양의 정수 형식(예: TIL-DOC-001@2#1, TIL-DOC-001@2#2)으로 작성한다.
-  한 판본 내 1부터 순차 할당하고 중복 없이 관리한다. 모델은 사실 번호와 내용을 작성하고 시스템은 확정된 판본으로 ref를 조립·검증한다.
+  한 판본 내 1부터 순차 할당하고 중복 없이 관리한다. 모델은 사실 번호와 내용을 작성하고 시스템은 평가 전에 til_version으로 ref를 조립·검증해 파일에 넣는다. 승인할 때 바꾸지 않는다.
   다른 판본의 ref를 섞지 않는다. 개정본은 자체 버전으로 다시 발급하되 이전 판본 및 EV 연결은 보존한다.
 - 인계 시 sources는 비어 있지 않아야 하며 ref/text와 visual_requirement는 실제로 채워져 있어야 한다.
   READY는 평가·시스템이 확정한다. 실제 승인 기록의 til_version, question/answer, visual_requirement, fact 목록과 전달할 입력이 일치해야 한다.
@@ -290,20 +293,20 @@ template_version은 평가셋·State·문서 version과 독립적이다.
 - topic · [Frontmatter question과 동일한 핵심 질문]
 - answer · [앞의 한 줄 답과 동일한 검증된 답 및 성립 조건. 근거 ID는 아래 표로 연결]
 - visual_requirement · [핵심 원리·조건·결과 중 화면으로 확인해야 하는 구체적 비교 또는 차이 한 문장]
-- til_version · [시스템이 실제 정제본 논리 ID와 version을 결합하여 발급. 초안에서는 미확정]
+- til_version · [시스템이 document_id와 version을 결합하여 평가 전에 발급. 예: TIL-DOC-001@2]
 
 | ref | text | 원문 근거 ID |
 |---|---|---|
 | [시스템: til_version#1] | [사실 1: 검증된 내용과 필요한 성립 조건/한계] | [EV-01] |
 | [시스템: til_version#2] | [사실 2: 원리/조건/결과/확인된 예외 중 필요한 독립 사실] | [EV-02] |
 
-[사실 수에 따라 행을 추가하거나 줄인다. 최소 사실 수를 평가 정책으로 정하지 않는다. 승인 전에는 ref를 임시 자리표시자로 남기고, 승인된 판본의 실제 ref를 시스템이 확정한다. 각 text의 의미가 대응 EV 근거에서 확인되는지 대조한다. 근거가 부족하면 확정 사실로 쓰지 않고 미확인 범위에 남긴다. 원문 근거 ID 열은 문서 내부 추적용이며 콘티 입력 sources는 ref/text만 전달한다.]
+[사실 수에 따라 행을 추가하거나 줄인다. 최소 사실 수를 평가 정책으로 정하지 않는다. ref는 시스템이 평가 전에 이 파일의 til_version으로 확정하며, 자리표시자가 남은 파일은 평가에 넘기지 않는다. 각 text의 의미가 대응 EV 근거에서 확인되는지 대조한다. 근거가 부족하면 확정 사실로 쓰지 않고 미확인 범위에 남긴다. 원문 근거 ID 열은 문서 내부 추적용이며 콘티 입력 sources는 ref/text만 전달한다.]
 
 ## P01·P02 처리 기록 (시스템 작성)
 
 - P01 · [수정 전 원문 버전/위치 및 원문 주장·최초 통합 초안 참조] · [합친 설명과 근거 ID] · [다른 질문으로 분리한 내용과 주제 ID 또는 분리 대기 사유]
 - 과거 대본 비교(overlap) · [none / partial / full / unknown] · [비교한 대본 ID와 중복 범위 또는 비교 불가 사유]. 이번 원문끼리 겹치는 설명은 통합 대상이다.
-- P02 · [원문에 근거해 보완한 위치·변경 전후·근거 ID] · 정제본(normalized_ref) [READY일 때만 ID@버전]
+- P02 · [원문에 근거해 보완한 위치·변경 전후·근거 ID] · 정제본(normalized_ref) [원본에서는 비워 둠. 승인본 참조는 PostgreSQL에 기록]
 
 ### 통합·정정·보완 이력
 
@@ -314,6 +317,8 @@ template_version은 평가셋·State·문서 version과 독립적이다.
 [처리 유형은 문서 기록용 표기이며 사유 코드나 State 열거형을 새로 정의하는 것이 아니다. 변경하지 않은 경우 '변경 없음'을 기록한다. 새 근거가 제공되면 기존 근거와 구분하여 출처와 위치를 남긴다.]
 
 ### 정제 전후 비교 및 채택 기록 (시스템·평가 담당 작성)
+
+[원본 파일에서는 이 표를 평가 전 상태(미실시·미확정)로 둔다. 실제 결과는 PostgreSQL에 기록하고, 문서로 볼 필요가 있으면 배포용 사본에만 채운다.]
 
 [최초 판정은 수정 전 자료에서 확정된 기록을 참조한다. 수정본 단독 사실 판정과 아래 비교 검사를 분리한다. 실제 검사가 미실행이면 미실시, 자료가 부족하면 미확정으로 표시하며 통과를 가정하지 않는다. 외부에 노출할 수 없는 원문은 권한 있는 내부 위치 참조만 남긴다.]
 
@@ -333,9 +338,9 @@ template_version은 평가셋·State·문서 version과 독립적이다.
 
 [보존 항목 및 수정 요청이 여러 개면 항목별로 행을 추가한다. 같은 오류가 남으면 미해결, 다른 오류가 들어오면 신규 오류로 구분한다. 동일한 버전의 재시도는 새 개정으로 기록하지 않는다. 표는 review_log와 연결하는 감사용 표현이며 평가기의 응답 스키마·실행 상태를 새로 정하지 않는다. 단일 사실 판정에 이전 정답·수정 요청을 섞지 않는 독립 검사와 전후 비교는 평가 담당자의 책임이다.]
 
-- 처리 결과 · [미평가(null) / READY / REJECT / HOLD / SKIP] · [실제 사유 코드와 설명 또는 미발급] · [원문 위치와 근거 ID]
+- 처리 결과 · [원본은 항상 미평가(null). 배포용 사본에만 READY / REJECT / HOLD / SKIP] · [실제 사유 코드와 설명 또는 미발급] · [원문 위치와 근거 ID]
 
-<!-- 처리 결과와 normalized_ref는 P02 및 시스템이 확정한다.
+<!-- 처리 결과와 normalized_ref는 P02 및 시스템이 확정해 PostgreSQL에 기록하며, 원본 파일에는 적지 않는다.
      현행 V1의 E05·E06 즉시 반려, 판단 불가·민감정보 보류, 전체 중복 건너뜀 규칙은 기존 V1과 현행 평가/워크플로우의 합의된 계약에서 관리한다.
      작성 양식은 해당 평가 규칙을 변경하지 않는다. 검수되지 않은 초안이나 근거 미확보 상태를 READY로 표시하지 않는다. -->
 

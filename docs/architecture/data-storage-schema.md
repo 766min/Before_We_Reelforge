@@ -320,7 +320,7 @@ Notion 페이지 ID, Drive 파일 ID, Buffer 영상·예약 ID는 external_resou
 | `version`, `previous_draft_ref`, `draft_ref` | 양의 정수 / 직전 논리 참조 / 초안 논리 참조 | Notion Version과 동일; 참조는 특정 Drive 파일·버전으로 해석 |
 | `source_namespace` + `source_refs[]` | 출처 범위 + `source_id`, **문자열** `revision`, `location` | `(namespace,source_id,revision)` 원본 식별, 주장 위치 역참조 |
 | `evidence_refs[]` | `evidence_id`와 source_id/revision/location/confirmation_types | 해당 원문 버전에 존재하는 근거 위치 검증, 내용은 MD 그대로 |
-| `normalized_ref`, `status` | 미검수 때 `null`, 최종 P02는 기존 V1 판정 | 사실 READY만으로 `normalized_ref` 채우지 않음; 확정 채택본만 연결 |
+| `normalized_ref`, `status` | 원본 파일은 승인 뒤에도 `null`. 최종 P02 판정은 PostgreSQL에 기록하고 배포용 사본에만 채움 | 사실 READY만으로 `normalized_ref` 채우지 않음; 확정 채택본만 연결 |
 | `manifest.sources[]` | 원본 버전별 메타 | source_count, 중복 ID/개정, 원본 URL의 공개 범위 검증 |
 | `manifest.documents[]` | Frontmatter 전체 사본 + ZIP 상대 `path` + **sha256** | 파일 바이트 해시/문서 수/서명·참조 일치 검사; Drive 원본 식별과 별개 |
 | `next_*_sequence` | **패키지용 다음 발급 후보** | 실제 DB 원장과 대조 전 발급 금지 |
