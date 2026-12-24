@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Callable
 from functools import partial
@@ -32,6 +33,22 @@ def test_sends_without_mentioning_everyone(monkeypatch: pytest.MonkeyPatch) -> N
 
     _fake_slack(monkeypatch, reply).send("<!channel> 완료")
     assert sent == [{"text": "&lt;!channel&gt; 완료"}]
+
+
+def test_sends_once_from_async_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200)
+
+    notifier = _fake_slack(monkeypatch, reply)
+
+    async def node() -> None:
+        notifier.send("완료")
+
+    asyncio.run(node())
+    assert len(sent) == 1
 
 
 @pytest.mark.parametrize(
