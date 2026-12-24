@@ -1,5 +1,7 @@
 import asyncio
+import json
 import stat
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -19,17 +21,41 @@ def notion_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.setenv(name, name.lower())
 
 
-def _fake_notion(monkeypatch: pytest.MonkeyPatch, refused: str = "") -> list[str]:
+def _schema(name: str) -> dict[str, Any]:
+    """COLUMNS를 실제 notion-fetch 응답과 같은 모양으로 만든다."""
+    schema: dict[str, Any] = {}
+    for column, spec in notion.COLUMNS[name].items():
+        kind, *values = spec.split()
+        schema[column] = {"name": column, "type": kind}
+        options = [{"name": value} for value in values]
+        if kind == "relation":
+            schema[column]["dataSourceUrl"] = f"collection://{values[0].lower()}"
+        elif kind == "status":
+            schema[column]["groups"] = {"to_do": options[:1], "complete": options[1:]}
+        elif kind in ("select", "multi_select"):
+            schema[column]["options"] = options
+    return schema
+
+
+def _response(schema: dict[str, Any]) -> dict[str, Any]:
+    state = json.dumps({"schema": schema})
+    return {"text": f"<data-source-state>\n{state}\n</data-source-state>"}
+
+
+def _fake_notion(
+    monkeypatch: pytest.MonkeyPatch, refused: str = "", changed: dict[str, Any] | None = None
+) -> list[str]:
     """조회 도구만 둔다. 확인 코드가 다른 도구를 부르면 실패한다."""
     fetched = []
     server = FastMCP("fake-notion")
 
     @server.tool(name="notion-fetch")
-    def fetch(id: str) -> str:
+    def fetch(id: str) -> dict[str, Any]:
         if refused and refused in id:
             raise ToolError("token-fake 권한 없음")
         fetched.append(id)
-        return "ok"
+        name = id.removeprefix("collection://").upper()
+        return (changed or {}).get(name) or _response(_schema(name))
 
     monkeypatch.setattr(notion, "connect", lambda login: Client(server))
     return fetched
@@ -57,8 +83,66 @@ def test_missing_id_stops_before_connecting(monkeypatch: pytest.MonkeyPatch) -> 
     assert not fetched
 
 
+def test_same_id_twice_stops_before_connecting(monkeypatch: pytest.MonkeyPatch) -> None:
+    fetched = _fake_notion(monkeypatch)
+    monkeypatch.setenv(notion.DATA_SOURCES[0], "ab-cd")
+    monkeypatch.setenv(notion.DATA_SOURCES[1], "ABCD")
+    with pytest.raises(FatalError, match="서로 같습니다"):
+        asyncio.run(notion.check())
+    assert not fetched
+
+
+@pytest.mark.parametrize(
+    ("column", "change"),
+    [
+        ("Run ID", None),
+        ("Run ID", {"type": "number"}),
+        ("Verdict", {"options": [{"name": "PASS"}]}),
+        ("Mode", {"options": [{"name": "pilot"}, {"name": "extra"}]}),
+        ("Persona", {"dataSourceUrl": "collection://notion_documents_data_source_id"}),
+        ("Persona", {"dataSourceUrl": "collection://elsewhere"}),
+    ],
+)
+def test_column_that_differs_is_named(
+    monkeypatch: pytest.MonkeyPatch, column: str, change: dict[str, Any] | None
+) -> None:
+    name = "NOTION_STORYBOARDS_DATA_SOURCE_ID"
+    schema = _schema(name)
+    if change is None:
+        del schema[column]
+    else:
+        schema[column] |= change
+    _fake_notion(monkeypatch, changed={name: _response(schema)})
+    with pytest.raises(FatalError, match=f"{name}.*: {column}$"):
+        asyncio.run(notion.check())
+
+
+def test_undecided_options_and_extra_columns_are_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    name = "NOTION_DOCUMENTS_DATA_SOURCE_ID"
+    schema = _schema(name)
+    schema["Category"]["options"] = [{"name": "backend"}]
+    schema["메모"] = {"name": "메모", "type": "text"}
+    _fake_notion(monkeypatch, changed={name: _response(schema)})
+    asyncio.run(notion.check())
+
+
+@pytest.mark.parametrize("response", [{"text": "ok"}, {"other": "ok"}, _response([])])  # type: ignore[arg-type]
+def test_unreadable_response_is_not_success(
+    monkeypatch: pytest.MonkeyPatch, response: dict[str, Any]
+) -> None:
+    _fake_notion(monkeypatch, changed={notion.DATA_SOURCES[0]: response})
+    with pytest.raises(FatalError, match="확인하지 못했습니다"):
+        asyncio.run(notion.check())
+
+
+def test_token_goes_only_to_notion(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NOTION_MCP_URL", "https://example.com/mcp")
+    transport: Any = notion.connect().transport
+    assert transport.url == "https://mcp.notion.com/mcp"
+
+
 def test_server_down(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("NOTION_MCP_URL", "http://127.0.0.1:1/mcp")
+    monkeypatch.setattr(notion, "URL", "http://127.0.0.1:1/mcp")
     with pytest.raises(RetryableError):
         asyncio.run(notion.check())
 
@@ -78,6 +162,7 @@ def test_login_is_kept_for_the_next_run() -> None:
     assert asyncio.run(storage().get_tokens()).access_token == "token-fake"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows는 test_private_folder에서 본다")
 def test_token_folder_is_private(tmp_path: Path) -> None:
     notion.connect()
     assert stat.S_IMODE((tmp_path / "notion").stat().st_mode) == 0o700
