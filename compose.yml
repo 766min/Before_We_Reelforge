@@ -19,13 +19,26 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      mcp:
+        condition: service_started
     env_file:
       - path: .env
         required: false
     environment:
       DATABASE_URL: postgresql://postgres:postgres@db:5432/reelforge
+      MCP_SERVER_URL: http://mcp:8000/mcp
     volumes:
       - logs:/app/logs
+
+  mcp:
+    build: .
+    command: ["python", "-m", "mcp_server.server"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MCP_HOST: 0.0.0.0  # 컨테이너 안에서만 열린다. 인증이 없으니 ports를 추가하지 않는다
+      MCP_PORT: 8000
 
 volumes:
   pgdata:
