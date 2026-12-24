@@ -21,10 +21,15 @@ def register_slack_tools(mcp: FastMCP) -> None:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 response = await client.post(url, json=body)
         except httpx.HTTPError as error:
+            # 연결도 못 했으면 안 간 것이고, 그 뒤에 끊기면 갔는지 알 수 없다
+            unsent = isinstance(error, httpx.ConnectError | httpx.ConnectTimeout)
+            kind = "RetryableError" if unsent else "ManualRequiredError"
             # 예외 문구에 Webhook URL이 섞일 수 있어 종류만 남긴다
-            raise ToolError(f"RetryableError: {type(error).__name__}") from None
+            raise ToolError(f"{kind}: {type(error).__name__}") from None
         if response.status_code != 200:
-            retry = response.status_code == 429 or response.status_code >= 500
-            kind = "RetryableError" if retry else "FatalError"
+            if response.status_code == 429:
+                kind = "RetryableError"
+            else:
+                kind = "ManualRequiredError" if response.status_code >= 500 else "FatalError"
             raise ToolError(f"{kind}: HTTP {response.status_code}")
         return "sent"
