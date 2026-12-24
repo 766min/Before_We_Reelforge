@@ -110,7 +110,7 @@ template_version은 평가셋·State·문서 version과 독립적이다.
 - sources[]는 source_id, revision, contributor, filename, learning_record 및 공개 원문 URL(있는 경우)을 등록한다.
   원문 버전이 여럿이면 (source_id, revision) 단위로 등록한다. 이번 패키지는 기존 9개 버전만 등록한다.
 - documents[]는 각 Frontmatter의 전체 스냅샷 + path(패키지 루트 상대 경로) + sha256(해당 MD 파일의 전체 바이트 해시)이다.
-  path는 중복/절대경로/상위 이동 없이 실제 파일과 일치해야 한다. document_id, topic_id는 현재 패키지에서 유일하다.
+  path는 중복/절대경로/상위 이동 없이 실제 파일과 일치해야 한다. 파일 읽기 및 해시 계산 전 정규화된 경로가 패키지 내부의 일반 파일인지 확인하고 심볼릭 링크는 거부한다. document_id, topic_id는 현재 패키지에서 유일하다.
 - Frontmatter와 Manifest는 동일 데이터를 시스템이 동시 생성한다. 저장/갱신 시 해시·ID·버전·출처·근거 참조·갯수·상태를 검증한다.
   Manifest는 배포 가능한 인덱스 스냅샷이며 DB나 Notion의 상태 원장을 대체하지 않는다.
   next_*는 이 패키지 기준 다음 발급 후보로 DB의 실제 순번과 충돌 확인 후 사용한다.
@@ -180,7 +180,7 @@ template_version은 평가셋·State·문서 version과 독립적이다.
   확인되지 않은 가설·미확인·공유 금지 내용은 확정적 사실로 넣지 않는다. 확인된 과거 가설은 당시 추정으로 구분한다.
   각 fact의 근거 EV-xx는 작성 문서에서 추적한다. 이 연결은 감사용이며 PilotInput.Source의 새 필드가 아니다.
 - til_version은 승인되는 정제본의 논리 ID@양의 정수 버전 형식이다. 예: TIL-DOC-001@2.
-  실제 논리 ID와 저장 document_id 간 매핑은 State/스키마 담당자가 확인한다. 위 예는 document_id를 논리 ID로 쓰는 경우의 예다.
+  공통 스키마 제안의 document_id@version을 사용한다. 실제 저장 판본과의 연결은 BEF-34에서 확인한다.
   topic_id@draft-N, 원문 revision, template_version, schema_version은 til_version으로 사용하지 않는다.
 - fact ref는 til_version#양의 정수 형식(예: TIL-DOC-001@2#1, TIL-DOC-001@2#2)으로 작성한다.
   한 판본 내 1부터 순차 할당하고 중복 없이 관리한다. 모델은 사실 번호와 내용을 작성하고 시스템은 확정된 판본으로 ref를 조립·검증한다.
