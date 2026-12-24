@@ -10,6 +10,39 @@ TIL 원문과 정제본을 대조한 뒤 콘티를 평가합니다. 일반 후�
 
 개발 환경 검사와 브랜치·PR 규칙은 [기여 안내](CONTRIBUTING.md)를 참고하세요.
 
+### Scoring one pilot storyboard
+
+Pass all five area scores as pairs so duplicate names remain detectable.
+The facts score already includes 0, 5 or 10 evidence points. Its remaining
+components can contribute at most 25 points. Use integer scores and provide
+all nine gate answers explicitly (`YES`, `NO`, or `UNKNOWN`).
+
+```bash
+uv run --locked python - <<'PY'
+from reelforge.evaluation.scoring import score_storyboard
+
+areas = [("facts", 30), ("flow", 25), ("visual", 15), ("persona", 10), ("common", 10)]
+gates = {
+    "Q1": "YES", "Q2": "YES", "Q3": "NO", "Q4": "YES", "Q5": "YES",
+    "speaker": "YES", "evidence": "YES", "template": "YES", "screen_match": "YES",
+}
+score = score_storyboard(
+    areas, gates, evidence_points=5, fabricated_experience=False, fact_reversal=False,
+)
+print(score.total, score.decision)  # 90 REVISE
+PY
+```
+
+The example needs a visual explanation of the cause (Q3). The four gates
+beyond Q1–Q5 cover the speaker's reasoning, support for factual claims,
+required structure, and consistency across screen descriptions, visuals and subtitles.
+Confirmed fabrication or a factual reversal always yields `EXCLUDE`.
+Otherwise any `UNKNOWN` yields `HOLD` before using the provisional score.
+With complete information, scores below 60 yield `EXCLUDE`, scores from 60 to
+79 or any failed gate at 80 or above yield `REVISE`, and all gates must pass
+at 80 or above for `PASS`. Invalid scores and answers raise `ValueError`.
+Revision limits and candidate selection belong to the workflow.
+
 ### Evaluation identity
 
 Import from `reelforge.evaluation`. The domain owns immutable identities and field
