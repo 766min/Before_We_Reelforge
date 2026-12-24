@@ -41,3 +41,53 @@ event = read_evaluation(target, {
 print(event.evaluation_id, event.evaluator, event.target == target)
 PY
 ```
+
+### Evidence, findings and improvement requests
+
+Use one immutable record per evaluation event. Keep source pairs until validation
+so a duplicate cannot silently overwrite a body. This example records a claim
+that deleting the container deletes the named volume.
+
+```bash
+uv run --locked python - <<'PY'
+from reelforge.evaluation import (
+    EvaluationEvent, EvaluationFindings, Evidence, Finding, FindingLocation,
+    ImprovementRequest, TilIdentity,
+)
+
+target = TilIdentity("run-1", "volume@1", "v2")
+event = EvaluationEvent(target, "ev-1", "judge-01")
+source = Evidence(target, "volume@1#4", "The retained volume still contains the file.")
+issue = Finding(
+    "F1", FindingLocation("answer"), "contradiction", "high",
+    "The answer says the file disappears.", "Distinguish the two lifetimes.",
+    (source.ref,),
+)
+edit = ImprovementRequest("R1", "F1", "Show the file on the retained volume.", required=True)
+record = EvaluationFindings(event, (source,), (issue,), (edit,))
+print(record.requests[0])
+PY
+```
+
+- Import from `reelforge.evaluation`. Project v2 TIL `draft.sources` pairs or
+  storyboard `context.sources` into evidence for the expected target. Qualified
+  references use `til_version#positive-number`. Local IDs such as `E01` resolve
+  only inside this record. The source owner verifies provenance and the original
+  text. Bind the event to the expected target before attaching observations.
+- Use `FindingLocation("visual.right", "s4")` for a scene path and
+  `FindingLocation("screen", "s4")` for its screen description. Use a document
+  field or a whole-document path such as `"$"` without a scene for TILs.
+  The input owner checks actual paths and scene membership.
+- Findings require unique registered evidence references by default. Explicitly
+  use `evidence_required=False` and `()` for an editorial note without evidence.
+  The evaluator decides applicability, support and severity. Labels in the
+  example are illustrative. The team still needs to agree on a taxonomy.
+- A warning can stand alone. Each request points to one finding and inherits
+  its evidence through that link. Several requests can address one finding.
+  Use `required=False` for optional advice. Keep the original event and request
+  ID for revision checks. No count or severity produces a score or verdict.
+- Invalid values, duplicate IDs within each collection, mismatched evidence
+  targets and unresolved links raise `ValueError`. Missing constructor arguments
+  raise `TypeError`. Neither is a content judgment. Run
+  `uv run --locked pytest tests/evaluation/test_findings.py` for the F1, F5
+  and V9 input projections and synthetic contract cases.
