@@ -134,14 +134,19 @@ class DriveFiles:
 
 async def _find(client: Client[Any], parent: str, title: str, *, is_folder: bool) -> str | None:
     quoted = title.replace("\\", "\\\\").replace("'", "\\'")
-    data = await call(
-        client,
-        "search_files",
-        {"query": f"parentId = '{parent}' and title = '{quoted}'", "excludeContentSnippets": True},
-    )
+    query = {"query": f"parentId = '{parent}' and title = '{quoted}'"}
+    files: list[dict[str, Any]] = []
+    page: dict[str, Any] = {}
+    # Drive는 많이 요청해도 5개씩만 준다. 끝까지 봐야 없는지, 하나뿐인지 알 수 있다
+    while True:
+        data = await call(client, "search_files", query | {"excludeContentSnippets": True} | page)
+        files += data.get("files", [])
+        if not data.get("nextPageToken"):
+            break
+        page = {"pageToken": data["nextPageToken"]}
     found = [
         file
-        for file in data.get("files", [])
+        for file in files
         if file.get("title") == title
         and not file.get("trashed")
         and (file.get("mimeType") == _FOLDER) == is_folder

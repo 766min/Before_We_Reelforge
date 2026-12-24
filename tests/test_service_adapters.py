@@ -47,14 +47,19 @@ class FakeDrive:
         server: FastMCP = FastMCP("fake-drive")
 
         @server.tool()
-        def search_files(query: str, excludeContentSnippets: bool) -> dict[str, Any]:
+        def search_files(
+            query: str, excludeContentSnippets: bool, pageToken: str = "0"
+        ) -> dict[str, Any]:
             self.calls.append("search_files")
             found = [
                 {key: value for key, value in file.items() if key != "content"}
                 for file in self.files
                 if query == f"parentId = '{file['parentId']}' and title = '{file['title']}'"
             ]
-            return {"files": found} if found else {}  # 실제 서버도 없으면 files를 뺀다
+            # 실제 서버처럼 5개씩 주고, 없으면 files를 뺀다
+            start = int(pageToken)
+            page = {"files": found[start : start + 5]} if found else {}
+            return page | ({"nextPageToken": str(start + 5)} if found[start + 5 :] else {})
 
         @server.tool()
         def create_file(
@@ -152,6 +157,17 @@ def test_video_is_saved_once(monkeypatch: pytest.MonkeyPatch, video: Path) -> No
         "video-v001.mp4",
     ]
     assert fake.files[3]["parentId"] == fake.files[2]["id"]
+
+
+def test_video_on_a_later_page_is_found(monkeypatch: pytest.MonkeyPatch, video: Path) -> None:
+    fake = FakeDrive(monkeypatch)
+    _shared_folders(fake)
+    folder = fake.add("id-1", "run-1", drive._FOLDER)
+    for _ in range(5):
+        fake.add(folder["id"], "video-v001.mp4", "video/mp4")["trashed"] = True
+    saved = fake.add(folder["id"], "video-v001.mp4", "video/mp4", VIDEO)
+    assert drive.DriveFiles().save_video(video, SHA, "run-1", 1) == saved["id"]
+    assert "create_file" not in fake.calls
 
 
 def test_same_version_with_other_content_is_refused(
