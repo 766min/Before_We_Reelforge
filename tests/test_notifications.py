@@ -1,7 +1,7 @@
 import pytest
 
 from common.exceptions import RetryableError
-from common.notify import Alert, notify
+from common.notifications import Alert, notify
 
 
 class FakeNotifier:
