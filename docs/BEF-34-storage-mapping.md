@@ -8,7 +8,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 
 | 데이터 | Drive 원본 | Notion 조회·관리 | PostgreSQL 기록 또는 제안 |
 |---|---|---|---|
-| 업로드 원문 | `02_til_raw/{source_namespace}/{source_id}/{source_revision_key}/original.md` | Documents의 RAW 행. 파일 ID, 링크, 해시 | `upload_id`와 `file_number`별 저장 결과, 공유 허용, 파일 ID, 해시. 원문 키와 연결하는 방법은 미결 |
+| 업로드 원문 | `02_til_raw/{source_namespace}/{source_id}/{source_revision_key}/original.md` | Documents의 RAW 행. 파일 ID, 링크, 해시 | `upload_id`와 `file_number`별 저장 결과, 공유 결정(`sharing`), 파일 ID(`drive_file_id`), 해시(`sha256`). 원문 키와 연결하는 방법은 미결 |
 | 정제 TIL | `03_til_normalized/{category}/{document_id}/{stage}/vNNN.md` | Documents의 NORMALIZED 행. 판본별 원문·이전 판본 연결 | `document_registry`는 주제와 문서 ID, `document_versions`는 판본과 파일 ID, `document_version_requests`는 요청과 발급 결과를 연결 |
 | 페르소나 | `01_personas/{persona_id}/vNNN.md` | Personas의 ID, 판본, 담당자, 역할, 음성 ID | 실행에서 사용한 판본과 해시를 참조. 실행 전 등록 위치는 미결 |
 | 콘티 | 후보·판본별 JSON 원본과 사람이 읽을 Markdown | Storyboards의 Drive File ID는 JSON, Drive URL은 Markdown. Source TIL과 Persona는 해당 판본에 연결 | `candidate_id`와 `version`별 파일 ID·내용 해시·저장 상태. 수정 횟수는 후보 단위, 평가와 선정은 별도 기록 |
@@ -41,6 +41,23 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 
 본문의 한 줄 답, 화면 학습 목표, 사실 목록은 승인된 동일 판본에서 읽어 `answer`, `visual_requirement`, `sources`로 전달한다. 사실의 `ref`는 `document_id@version#번호` 형식이다. 검수 기록과 원문 근거 번호는 내부 추적용이다.
 
+## 원문 공유 제한과 후속 판본
+
+[공통 스키마의 TIL 평가 기록](schema.md#til-평가-기록)에 따라 정제·평가를 시작하거나 재개할 때 다음 순서로 확인한다.
+
+1. 각 원문의 `(source_namespace, source_id, revision)`으로 업로드 행 `(upload_id, file_number)`을 찾는다. 저장된 `drive_file_id`와 `sha256`이 실제 원문과 일치하는지 확인하고 해당 행의 `sharing`을 읽는다. 이 연결을 저장할 위치는 아직 미결이다.
+2. 원문 중 하나라도 `sharing`이 `FORBIDDEN` 또는 `UNKNOWN`이면 외부 AI 정제·평가와 Langfuse 전송을 호출 전에 차단한다. 원문 또는 공유 결정을 확인할 수 없을 때도 호출을 보류한다.
+3. 새 판본을 평가할 때는 원문과 모든 이전 판본의 공유 제한을 함께 확인한다. 한 번이라도 공유가 금지되면 이후 판본에 제한 표시가 빠져도 `release`는 `BLOCK`이다. 직전 두 판만 비교하는 평가 코드에는 호출 측이 누적 제한을 전달한다.
+4. 콘티 인계 직전에 최신 평가와 채택 기록을 다시 확인한다. `decision=READY`이고 `adopted=true`여도 공유 제한이 있으면 전달을 막는다. 비교한 두 판 모두 `release=CLEAR`여야 한다.
+
+### 어댑터 인계 시 검증할 사례
+
+| 입력 | 기대 결과 |
+|---|---|
+| 여러 원문 중 하나가 `FORBIDDEN` 또는 `UNKNOWN` | 두 경우를 각각 검증한다. 정제·평가 외부 AI 호출 0회, Langfuse 호출 0회 |
+| v1이 `BLOCK`이고 v2·v3에서 제한 표시가 빠짐 | v2와 v3 모두 `BLOCK`을 유지한다. v3이 READY이고 채택됐어도 콘티에 전달하지 않는다. |
+| 채택 후 재평가에서 `BLOCK`으로 변경된 판본을 체크포인트에서 재개 | 최신 평가를 다시 읽고 이전 채택 기록으로 콘티 생성을 재개하지 않는다. |
+
 ## 배포 인덱스와 저장 검증
 
 | Manifest 항목 | 대조 기준 |
@@ -58,11 +75,11 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | 구간 | 재개 시 확인할 값 |
 |---|---|
 | 실행 시작 | `thread_id`와 `run_id` 연결, 중복 키, 입력 판본, 실행 당시 설정 |
-| 정제·평가 | 원문과 승인 판본 참조, 후보별 평가 ID·버전, 보류·오류·근거 충돌, 다음 작업 |
+| 정제·평가 | 원문 키와 업로드 행의 공유 결정·파일 ID·해시, 이전 판본의 제한과 최신 평가, 후보별 평가 ID·버전, 보류·오류·근거 충돌, 다음 작업 |
 | 사람의 판단 | H01 선택 대상과 평가 ID, H02 영상 판본과 승인 해시, 요청·결정·재검수 회차 |
 | 외부 저장·예약 | 작업 키, 요청 전송 여부, 외부 ID, 확인 결과. 결과가 불명확하면 조회 또는 수동 확인 |
 
-체크포인트에는 재개에 필요한 참조만 보존한다. 파일 본문, 인증정보, 외부 서비스 응답 원문은 제외한다. 테이블 구조는 공식 체크포인터에 맡기고 업무 기록은 별도 관리한다.
+체크포인트에는 재개에 필요한 참조만 보존한다. 재개할 때는 저장된 참조로 업로드 행과 평가 기록을 다시 조회해 외부 호출 전에 공유 가능 여부를 판정한다. 파일 본문, 인증정보, 외부 서비스 응답 원문은 제외한다. 테이블 구조는 공식 체크포인터에 맡기고 업무 기록은 별도 관리한다.
 
 ## 어댑터 구현 전 확인할 사항
 
