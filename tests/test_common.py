@@ -117,6 +117,9 @@ def test_log_keeps_normal_values(monkeypatch: pytest.MonkeyPatch) -> None:
         ("/me?access_token=abc&fields=id", "/me?access_token=***&fields=id"),
         ("postgresql://user:pw@host/db", "postgresql://user:***@host/db"),
         ("https://example.com/a:b", "https://example.com/a:b"),
+        ("fake.user@example.com으로 보냄", "***으로 보냄"),
+        ("연락처 010-0000-0000", "연락처 ***"),
+        ("연락처 01000000000", "연락처 ***"),
     ],
 )
 def test_log_hides_patterns(message: str, expected: str) -> None:
