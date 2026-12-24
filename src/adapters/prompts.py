@@ -1,17 +1,22 @@
 """프롬프트 읽기와 등록. 저장소 파일이나 Langfuse에서 가져온다."""
 
 from collections.abc import Mapping
+from hashlib import sha256
+from urllib.parse import quote
 
 import httpx
 from langfuse import Langfuse
 from langfuse.api import CreateTextPromptRequest, Prompt_Text
 from langfuse.api.core import ApiError, RequestOptions
 
-from common.exceptions import FatalError, ReelforgeError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.prompt import Prompt
 
 # 재시도는 워크플로우에서만 한다. SDK가 등록을 다시 보내면 같은 글이 여러 버전으로 쌓인다
 _ONCE: RequestOptions = {"max_retries": 0, "timeout_in_seconds": 10}
+# 요청이 서버에 닿기 전에 난 오류. 등록되지 않은 것이 확실하다
+_BAD_SETTING = (httpx.UnsupportedProtocol, httpx.LocalProtocolError, httpx.InvalidURL)
+_NOT_SENT = (*_BAD_SETTING, httpx.ConnectError, httpx.ConnectTimeout)
 
 
 class BundledPrompts:
@@ -20,10 +25,14 @@ class BundledPrompts:
     def __init__(self, prompts: Mapping[str, str]) -> None:
         self._prompts = prompts
 
-    def get(self, name: str) -> Prompt:
+    def get(self, name: str, version: str | None = None) -> Prompt:
         if name not in self._prompts:
             raise FatalError(f"저장소에 없는 프롬프트입니다: {name}")
-        return Prompt(name, "local", self._prompts[name])
+        text = self._prompts[name]
+        current = f"local-{sha256(text.encode()).hexdigest()[:12]}"
+        if version not in (None, current):
+            raise FatalError(f"저장소의 프롬프트가 바뀌어 처음 버전이 없습니다: {name} {version}")
+        return Prompt(name, current, text)
 
 
 class LangfusePrompts:
@@ -37,46 +46,109 @@ class LangfusePrompts:
         self._api = client.api.prompts
         self._label = label
 
-    def get(self, name: str) -> Prompt:
-        found = self._find(name)
+    def get(self, name: str, version: str | None = None) -> Prompt:
+        found = self._find(name, version)
         if found is None:
+            wanted = self._label if version is None else f"버전 {version}"
             raise FatalError(
-                f"Langfuse에 등록한 프롬프트가 없습니다: {name} ({self._label}). "
-                "라벨과 LANGFUSE_BASE_URL을 확인하세요."
+                f"Langfuse에 등록한 프롬프트가 없습니다: {name} ({wanted}). "
+                "라벨이나 버전, LANGFUSE_BASE_URL을 확인하세요."
             )
         if not found.text.strip():
             raise FatalError(f"Langfuse 프롬프트가 비어 있습니다: {name} ({self._label})")
         return found
 
     def publish(self, name: str, text: str) -> tuple[Prompt, bool]:
-        """라벨이 가리키는 글과 다를 때만 새 버전을 만든다. 만들었으면 True를 함께 돌려준다."""
+        """라벨이 가리키는 글과 다를 때만 새 버전을 만든다. 만들었으면 True를 함께 돌려준다.
+
+        만들어졌는지 모르면 다시 보내지 않고 ManualRequiredError를 낸다.
+        """
         found = self._find(name)
         if found is not None and found.text == text:
             return found, False
         request = CreateTextPromptRequest(name=name, prompt=text, labels=[self._label])
         try:
-            created = self._api.create(request=request, request_options=_ONCE)
+            answer = self._api.create(request=request, request_options=_ONCE)
         except Exception as error:
-            raise self._failure(name, error) from None
-        return Prompt(name, str(created.version), text), True
+            if self._was_rejected(error):
+                raise self._failure(name, error) from None
+            raise self._unknown(name, "등록됐는지 알 수 없습니다") from None
+        created = self._matching(answer, name, self._label, None)
+        if created is None or created.text != text:
+            raise self._unknown(name, "등록 응답이 보낸 내용과 다릅니다")
+        self._read_back(created)
+        return created, True
 
-    def _find(self, name: str) -> Prompt | None:
+    def _read_back(self, created: Prompt) -> None:
+        number = int(created.version)
         try:
-            found = self._api.get(name, label=self._label, request_options=_ONCE)
+            answer = self._api.get(
+                quote(created.name, safe=""), version=number, request_options=_ONCE
+            )
+        except Exception:
+            answer = None
+        if self._matching(answer, created.name, self._label, number) != created:
+            raise self._unknown(
+                created.name, f"버전 {number}을 등록했지만 다시 읽어 확인하지 못했습니다"
+            )
+
+    def _find(self, name: str, version: str | None = None) -> Prompt | None:
+        label = self._label if version is None else None
+        number = None
+        if version is not None:
+            if not (version.isascii() and version.isdigit() and int(version) > 0):
+                raise FatalError(f"Langfuse 버전이 아닙니다: {name} ({version!r})")
+            number = int(version)
+        try:
+            answer = self._api.get(
+                quote(name, safe=""), version=number, label=label, request_options=_ONCE
+            )
         except Exception as error:
             if isinstance(error, ApiError) and error.status_code == 404:
                 return None
             raise self._failure(name, error) from None
-        if not isinstance(found, Prompt_Text):
+        if not isinstance(answer, Prompt_Text):
             raise FatalError(f"Langfuse 프롬프트가 text 형식이 아닙니다: {name} ({self._label})")
-        return Prompt(name, str(found.version), found.prompt)
+        found = self._matching(answer, name, label, number)
+        if found is None:
+            raise FatalError(f"Langfuse가 다른 프롬프트를 돌려줬습니다: {name} ({self._label})")
+        return found
+
+    @staticmethod
+    def _matching(
+        answer: object, name: str, label: str | None, version: int | None
+    ) -> Prompt | None:
+        """요청한 이름, 라벨, 버전의 응답일 때만 Prompt로 바꾼다."""
+        if (
+            not isinstance(answer, Prompt_Text)
+            or answer.name != name
+            or answer.version < 1
+            or (label is not None and label not in answer.labels)
+            or (version is not None and answer.version != version)
+        ):
+            return None
+        return Prompt(name, str(answer.version), answer.prompt)
+
+    @staticmethod
+    def _was_rejected(error: Exception) -> bool:
+        """등록되지 않은 것이 확실한가. 시간 초과(408)와 서버 오류는 저장한 뒤에도 올 수 있다."""
+        if isinstance(error, ApiError):
+            status = error.status_code
+            return status is not None and 400 <= status < 500 and status != 408
+        return isinstance(error, _NOT_SENT)
+
+    def _unknown(self, name: str, reason: str) -> ManualRequiredError:
+        return ManualRequiredError(
+            f"{reason}: {name} ({self._label}). "
+            "다시 등록하기 전에 Langfuse 화면에서 버전을 확인하세요."
+        )
 
     def _failure(self, name: str, error: Exception) -> ReelforgeError:
         # 원래 문구에는 서버 응답이 섞여 있어 종류와 상태 코드만 남긴다
         status = error.status_code if isinstance(error, ApiError) else None
-        # 주소 형식이 틀리면 TransportError로 오지만 다시 해도 같다
+        # 주소나 키의 형식이 틀리면 TransportError로 오지만 다시 해도 같다
         disconnected = isinstance(error, httpx.TransportError) and not isinstance(
-            error, httpx.UnsupportedProtocol
+            error, _BAD_SETTING
         )
         retryable = disconnected or (status is not None and (status in (408, 429) or status >= 500))
         kind = RetryableError if retryable else FatalError

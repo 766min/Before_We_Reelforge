@@ -5,13 +5,14 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
 from langfuse import Langfuse
 
 from adapters.prompts import BundledPrompts, LangfusePrompts
-from common.exceptions import FatalError, ReelforgeError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.prompt import Prompt
 from reelforge.prompts import get_prompt_source, main
 from storyboard.pilot import PROMPT
@@ -27,8 +28,13 @@ class Server:
     url: str = ""
     get_status: int = 200
     post_status: int = 200
+    drop_post: bool = False  # 저장한 뒤 응답 없이 끊는다
     type: str = "text"
-    prompt: Any = "글"
+    versions: dict[int, Any] = field(default_factory=lambda: {3: "글"})
+    label_version: int = 3
+    labels: list[str] = field(default_factory=lambda: ["dev"])
+    override: dict[str, Any] = field(default_factory=dict)  # 조회 응답에서 바꿀 값
+    created: dict[str, Any] = field(default_factory=dict)  # 등록 응답에서 바꿀 값
     requests: list[tuple[str, str, Any]] = field(default_factory=list)
 
     @property
@@ -52,18 +58,32 @@ def server() -> Iterator[Server]:
             self.end_headers()
             self.wfile.write(data)
 
-        def _prompt(self, kind: str, prompt: Any, version: int) -> dict[str, Any]:
-            common = {"name": NAME, "version": version, "config": {}, "labels": ["dev"], "tags": []}
-            return {**common, "type": kind, "prompt": prompt}
+        def _prompt(self, version: int, labels: list[str]) -> dict[str, Any]:
+            common = {"name": NAME, "version": version, "config": {}, "labels": labels, "tags": []}
+            return {**common, "type": state.type, "prompt": state.versions[version]}
 
         def do_GET(self) -> None:
             state.requests.append(("GET", self.path, None))
-            self._reply(state.get_status, self._prompt(state.type, state.prompt, 3))
+            query = parse_qs(urlsplit(self.path).query)
+            version = int(query.get("version", [str(state.label_version)])[0])
+            if state.get_status != 200 or version not in state.versions:
+                return self._reply(state.get_status if state.get_status != 200 else 404, {})
+            labels = query.get("label", state.labels if version == state.label_version else [])
+            self._reply(200, self._prompt(version, labels) | state.override)
 
         def do_POST(self) -> None:
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             state.requests.append(("POST", self.path, body))
-            self._reply(state.post_status, self._prompt("text", body["prompt"], 4))
+            if state.post_status in (200, 500):
+                state.versions[4] = body["prompt"]
+            if state.drop_post:
+                self.close_connection = True
+                return
+            if state.post_status != 200:
+                return self._reply(state.post_status, {})
+            state.label_version, state.labels = 4, body["labels"]
+            state.get_status = 200
+            self._reply(200, self._prompt(4, body["labels"]) | state.created)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http:
         # 끌 때 기다리는 시간을 줄인다. 기본값은 0.5초다
@@ -90,7 +110,16 @@ def _use(monkeypatch: pytest.MonkeyPatch, url: str, label: str) -> None:
 
 def test_empty_label_uses_the_bundled_file(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("REELFORGE_PROMPT_LABEL", "")
-    assert get_prompt_source().get(NAME) == Prompt(NAME, "local", PROMPT)
+    prompt = get_prompt_source().get(NAME)
+    assert (prompt.name, prompt.text) == (NAME, PROMPT)
+    assert prompt.version.startswith("local-")
+
+
+def test_bundled_version_follows_the_text() -> None:
+    old = BundledPrompts({NAME: "글"}).get(NAME)
+    assert BundledPrompts({NAME: "글"}).get(NAME, old.version) == old
+    with pytest.raises(FatalError, match=old.version):
+        BundledPrompts({NAME: "고친 글"}).get(NAME, old.version)
 
 
 def test_unknown_bundled_prompt_is_fatal() -> None:
@@ -117,8 +146,42 @@ def test_label_selects_the_langfuse_version(
 
 
 def test_braces_are_kept(server: Server) -> None:
-    server.prompt = '{"visual": {}} {{x}}\n'
-    assert _prompts(server.url).get(NAME).text == server.prompt
+    server.versions[3] = '{"visual": {}} {{x}}\n'
+    assert _prompts(server.url).get(NAME).text == server.versions[3]
+
+
+def test_resumed_run_keeps_its_version(server: Server) -> None:
+    prompts = _prompts(server.url)
+    started = prompts.get(NAME)
+    server.versions[4], server.label_version = "새 글", 4
+    assert prompts.get(NAME, started.version) == started
+    assert prompts.get(NAME).version == "4"
+
+
+@pytest.mark.parametrize("version", ["9", "local-0123456789ab", "0", ""])
+def test_missing_pinned_version_is_not_replaced(server: Server, version: str) -> None:
+    with pytest.raises(FatalError, match="버전"):
+        _prompts(server.url).get(NAME, version)
+    assert not [path for _, path, _ in server.requests if "label=" in path]
+
+
+@pytest.mark.parametrize("wrong", [{"name": "other"}, {"labels": ["prod"]}, {"version": 0}])
+def test_answer_about_another_prompt_is_fatal(server: Server, wrong: dict[str, Any]) -> None:
+    server.override = wrong
+    with pytest.raises(FatalError, match="다른 프롬프트"):
+        _prompts(server.url).get(NAME)
+
+
+def test_answer_with_another_version_is_fatal(server: Server) -> None:
+    server.override = {"version": 4}
+    with pytest.raises(FatalError, match="다른 프롬프트"):
+        _prompts(server.url).get(NAME, "3")
+
+
+def test_name_with_a_slash_is_encoded(server: Server) -> None:
+    server.override = {"name": "eval/judge"}
+    _prompts(server.url).get("eval/judge")
+    assert server.requests[0][1].startswith("/api/public/v2/prompts/eval%2Fjudge?")
 
 
 @pytest.mark.parametrize(
@@ -153,7 +216,7 @@ def test_failure_after_a_success_is_not_hidden(server: Server) -> None:
     ("kind", "body"), [("chat", [{"role": "system", "content": "a"}]), ("text", "  ")]
 )
 def test_unusable_prompt_is_fatal(server: Server, kind: str, body: Any) -> None:
-    server.type, server.prompt = kind, body
+    server.type, server.versions[3] = kind, body
     with pytest.raises(FatalError, match=NAME):
         _prompts(server.url).get(NAME)
 
@@ -169,6 +232,40 @@ def test_malformed_address_is_fatal(url: str) -> None:
         _prompts(url).get(NAME)
 
 
+def test_malformed_key_is_fatal(server: Server) -> None:
+    client = Langfuse(
+        public_key=f"{uuid4().hex}\n",
+        secret_key="fake",
+        base_url=server.url,
+        tracing_enabled=False,
+    )
+    with pytest.raises(FatalError, match="LocalProtocolError"):
+        LangfusePrompts(client, "dev").get(NAME)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://langfuse.example.com",
+        "http://localhost.example.com",
+        "http://127.0.0.1@example.com",
+        "https://",
+        "https://example.com:abc",
+        "example.com",
+    ],
+)
+def test_unsafe_address_is_rejected_before_any_call(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("연결을 만들면 안 된다")
+
+    monkeypatch.setattr("reelforge.prompts.Langfuse", fail)
+    _use(monkeypatch, url, "dev")
+    with pytest.raises(FatalError, match="LANGFUSE_BASE_URL"):
+        get_prompt_source()
+
+
 def test_publishing_the_same_text_creates_nothing(server: Server) -> None:
     assert _prompts(server.url).publish(NAME, "글") == (Prompt(NAME, "3", "글"), False)
     assert server.methods == ["GET"]
@@ -179,7 +276,8 @@ def test_publishes_a_new_or_changed_text(server: Server, status: int) -> None:
     server.get_status = status
     text = "새 글 {}"
     assert _prompts(server.url).publish(NAME, text) == (Prompt(NAME, "4", text), True)
-    method, path, body = server.requests[-1]
+    assert server.methods == ["GET", "POST", "GET"]
+    method, path, body = server.requests[1]
     assert (method, path) == ("POST", "/api/public/v2/prompts")
     assert (body["name"], body["prompt"], body["labels"]) == (NAME, text, ["dev"])
 
@@ -192,10 +290,61 @@ def test_does_not_publish_when_the_lookup_fails(server: Server, status: int) -> 
     assert server.methods == ["GET"]
 
 
-def test_failed_publish_is_sent_once(server: Server, caplog: pytest.LogCaptureFixture) -> None:
-    server.post_status = 500
-    with pytest.raises(RetryableError) as caught:
+def test_publishes_with_the_configured_label(
+    monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    _use(monkeypatch, server.url, "review")
+    main()
+    assert server.requests[1][2]["labels"] == ["review"]
+
+
+@pytest.mark.parametrize(("status", "kind"), [(400, FatalError), (429, RetryableError)])
+def test_rejected_publish_created_nothing(
+    server: Server, status: int, kind: type[ReelforgeError]
+) -> None:
+    server.post_status = status
+    with pytest.raises(kind):
         _prompts(server.url).publish(NAME, "새 글")
+    assert server.methods == ["GET", "POST"]
+
+
+@pytest.mark.parametrize(
+    "wrong", [{"prompt": "다른 글"}, {"name": "other"}, {"labels": []}, {"version": 0}]
+)
+def test_publish_answer_must_match_the_request(server: Server, wrong: dict[str, Any]) -> None:
+    server.created = wrong
+    with pytest.raises(ManualRequiredError, match=NAME):
+        _prompts(server.url).publish(NAME, "새 글")
+    assert server.methods.count("POST") == 1
+
+
+@pytest.mark.parametrize("wrong", [{"prompt": "다른 글"}, {"labels": []}, {"version": 5}])
+def test_published_version_is_read_back(
+    monkeypatch: pytest.MonkeyPatch, server: Server, wrong: dict[str, Any]
+) -> None:
+    prompts = _prompts(server.url)
+    create = prompts._api.create
+
+    def create_then_change(**kwargs: Any) -> Any:
+        created = create(**kwargs)
+        server.override = wrong
+        return created
+
+    monkeypatch.setattr(prompts._api, "create", create_then_change)
+    with pytest.raises(ManualRequiredError, match="버전 4"):
+        prompts.publish(NAME, "새 글")
+    assert server.methods.count("POST") == 1
+
+
+@pytest.mark.parametrize("dropped", [False, True])
+def test_unknown_publish_result_needs_a_person(
+    server: Server, caplog: pytest.LogCaptureFixture, dropped: bool
+) -> None:
+    # 서버는 버전 4를 저장했지만 라벨 조회에는 아직 버전 3이 나온다
+    server.post_status, server.drop_post = 500, dropped
+    with pytest.raises(ManualRequiredError, match="Langfuse 화면") as caught:
+        _prompts(server.url).publish(NAME, "새 글")
+    assert 4 in server.versions
     assert server.methods == ["GET", "POST"]
     assert "SECRETMSG" not in "".join(traceback.format_exception(caught.value)) + caplog.text
 
@@ -205,11 +354,10 @@ def test_publish_command(
 ) -> None:
     _use(monkeypatch, server.url, "dev")
     main()
-    server.prompt = PROMPT
     main()
     assert capsys.readouterr().out.splitlines() == [
         f"{NAME} 버전 4 (새로 등록)",
-        f"{NAME} 버전 3 (변경 없음)",
+        f"{NAME} 버전 4 (변경 없음)",
     ]
 
 
