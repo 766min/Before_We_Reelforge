@@ -18,6 +18,7 @@ _NOT_SECRET = {
     *("TTS_MODEL_ID", "TTS_VOICE_ID_A", "TTS_VOICE_ID_B", "TTS_VOICE_ID_C", "TTS_VOICE_ID_MS"),
     *("REVIEWER_ID", "RECOVERY_OWNER", "SLACK_CHANNEL_ID"),
     *("LOG_LEVEL", "LOG_FILE", "LLM_TIMEOUT", "DB_CONNECT_TIMEOUT"),
+    *("MCP_HOST", "MCP_PORT", "MCP_SERVER_URL"),
     "DATABASE_URL",  # 주소 속 비밀번호만 가린다 (test_log_hides_patterns)
 }
 

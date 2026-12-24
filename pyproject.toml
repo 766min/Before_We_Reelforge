@@ -9,6 +9,8 @@ authors = [
 requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.168.4",
+    "fastmcp>=4.2.11",
+    "httpx>=0.29.0",
     "langchain>=1.7.1",
     "langchain-openai>=1.8.11",
     "psycopg[binary]>=3.3.10",
@@ -21,7 +23,7 @@ requires = ["uv_build>=0.12.2,<0.13.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = ["adapters", "common", "ports", "storyboard", "reelforge"]
+module-name = ["adapters", "common", "mcp_server", "ports", "storyboard", "reelforge"]
 
 [dependency-groups]
 dev = [
