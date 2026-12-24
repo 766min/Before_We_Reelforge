@@ -1,0 +1,66 @@
+import asyncio
+import json
+from typing import Any
+
+import pytest
+from fastmcp import Client, FastMCP
+from fastmcp.exceptions import ToolError
+
+from adapters import buffer
+from common.exceptions import FatalError, RetryableError
+
+CHANNEL = {"service": "instagram", "type": "business", "isDisconnected": False, "isLocked": False}
+
+
+@pytest.fixture(autouse=True)
+def buffer_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BUFFER_API_KEY", "key-fake")
+    monkeypatch.setenv("BUFFER_CHANNEL_ID", "channel-fake")
+    monkeypatch.setenv("BUFFER_ORGANIZATION_ID", "organization-fake")
+
+
+def _fake_buffer(monkeypatch: pytest.MonkeyPatch, channel: dict[str, Any] | None) -> None:
+    """읽기 도구 두 개만 둔다. 확인 코드가 다른 도구를 부르면 실패한다."""
+    server = FastMCP("fake-buffer")
+
+    @server.tool()
+    def get_channel(channelId: str) -> str:
+        if channel is None:
+            raise ToolError("key-fake 권한 없음")
+        return json.dumps(channel)
+
+    @server.tool()
+    def list_posts(organizationId: str, channelIds: list[str], first: int) -> str:
+        return json.dumps({"edges": [], "pageInfo": {}})
+
+    monkeypatch.setattr(buffer, "connect", lambda: Client(server))
+
+
+def test_business_channel_is_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_buffer(monkeypatch, CHANNEL)
+    assert asyncio.run(buffer.check()) == "business"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"service": "threads"}, {"isDisconnected": True}, {"isLocked": True}, {"type": "profile"}],
+)
+def test_channel_that_cannot_publish(
+    monkeypatch: pytest.MonkeyPatch, change: dict[str, Any]
+) -> None:
+    _fake_buffer(monkeypatch, CHANNEL | change)
+    with pytest.raises(FatalError):
+        asyncio.run(buffer.check())
+
+
+def test_refusal_hides_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_buffer(monkeypatch, None)
+    with pytest.raises(FatalError) as caught:
+        asyncio.run(buffer.check())
+    assert "key-fake" not in str(caught.value)
+
+
+def test_server_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BUFFER_MCP_URL", "http://127.0.0.1:1/mcp")
+    with pytest.raises(RetryableError):
+        asyncio.run(buffer.check())
