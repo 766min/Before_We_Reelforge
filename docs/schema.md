@@ -20,6 +20,7 @@ TIL, 콘티, 평가, 영상, 게시 데이터를 주고받을 때 쓰는 이름�
 | 원문과 정제 TIL | Drive의 Markdown 파일 | Notion `Documents`에서 연결 | V1.1 |
 | 영상 | Drive의 MP4 파일 | Notion `Publications`에서 연결 | V1.1 |
 | 실행 상태, 확정된 승인 | PostgreSQL | Notion에 반영 | V1.1, 서인 확인 필요 |
+| 업로드 결과, 실행 시각 설정 | PostgreSQL | 이용자·관리자 화면 | 제안 |
 | 평가 상세 기록 | Langfuse | Langfuse | V1.1. 점수와 이유는 전체 플로우와 BEF-23에 따라 DB에도 남긴다 |
 
 ### 콘티 저장과 수정
@@ -36,7 +37,7 @@ Drive는 원본, PostgreSQL은 코드가 찾아보는 색인, Notion은 사람�
 | `status` | `RESERVED`, `STORED` | 예 | 버전만 등록했으면 `RESERVED`, Drive 저장까지 끝났으면 `STORED` |
 | `drive_file_id` | 문자열 | `STORED`일 때 | JSON 원본의 Drive 파일 ID |
 
-점수, 이유, 수정 횟수는 이 테이블에 넣지 않고 따로 저장한다. 탈락하거나 보류한 콘티도 남긴다.
+점수와 이유, 수정 횟수는 이 테이블에 넣지 않고 3절의 "콘티 평가 기록"과 "콘티 후보"에 저장한다. 탈락하거나 보류한 콘티도 남긴다.
 
 **Notion `Storyboards`.** V1.1의 컬럼을 그대로 쓴다.
 
@@ -71,11 +72,32 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 | 보냈다는 기록이 없음 | 새로 쓴다 |
 | 파일이나 행이 하나 있음 | 그것을 쓴다 |
 | 보낸 기록은 있는데 파일이나 행이 보이지 않음 | 외부 서비스가 같은 키나 미리 정한 ID로 중복 생성을 막아 줄 때만 같은 값으로 다시 보낸다. 아니면 새로 만들지 않고 `UNKNOWN`으로 둔다 |
+| 서비스가 요청을 분명히 거절했고, 결과를 모르는 이전 요청이 없음 | `PENDING`으로 되돌리고 다시 보낼 수 있다. 예: 요청이 너무 많아 거절됨 |
 | 두 개 이상 있거나 확인할 수 없음 | `UNKNOWN`으로 둔다 |
 
 - `UNKNOWN`은 `external_resources`의 `status` 값이다. 자동으로 다시 쓰지 않고 사람에게 알린다.
 - 찾을 수 있도록 파일과 행에 콘티 ID와 버전을 남긴다.
+- 보냈다는 기록은 자기 등록이 아직 유효할 때만 남길 수 있다. 기록에 성공한 쪽만 요청을 보낸다. 기록한 뒤 늦게 보내는 경우까지 막지는 못하므로, 이어받은 쪽은 위 표에 따라 새로 만들지 않는다.
+- 이미 있는 파일이나 행을 쓸 때는 ID와 내용이 맞는지 확인한다. 다르면 `UNKNOWN`으로 둔다.
 - Drive와 Notion이 중복 생성을 막는 기능을 제공하는지는 어댑터(BEF-36)를 만들 때 확인한다.
+
+**`external_resources`**
+
+V1.1의 컬럼에 위 규칙에 필요한 세 컬럼을 더한다.
+
+| 컬럼 | 형식 | 필수 | 근거 |
+|---|---|---|---|
+| `resource_id` | 문자열 | 예. 중복 불가 | V1.1 |
+| `run_id` | 문자열 | 7번 질문에서 확인 | V1.1 |
+| `provider`, `resource_type` | 문자열 | 예 | V1.1 |
+| `operation_key` | 문자열 | 예. 중복 불가 | V1.1 |
+| `status` | `PENDING`, `SENT`, `DONE`, `UNKNOWN` | 예 | 이름은 V1.1, 값은 제안 |
+| `claimed_by` | 문자열 | `PENDING`, `SENT`일 때 | 제안. 지금 작업하는 쪽 |
+| `claim_expires_at` | 시각 | `PENDING`, `SENT`일 때 | 제안 |
+| `sent_at` | 시각 | 요청을 보냈을 때 | 제안. 마지막으로 보낸 시각. 분명히 거절되어 `PENDING`으로 되돌릴 때만 비운다 |
+| `external_id` | 문자열 | `DONE`일 때 | V1.1 |
+| `parent_id`, `url`, `content_hash`, `version` | V1.1을 따른다 | 아니요 | V1.1 |
+| `created_at`, `updated_at` | 시각 | 예 | V1.1 |
 
 **수정할 때**
 
@@ -103,6 +125,22 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 
 ## 3. 데이터별 항목
 
+### 업로드한 파일
+
+V1은 `.md` 파일만 받는다. 화면에는 저장 여부, 들어온 파일 수, 실패 사유를 보여 준다 (12/24 회의). 파일 하나에 행 하나를 만들고, 파일 수는 같은 `upload_id`의 행을 센다.
+
+| 이름 | 형식 | 필수 | 원본 | 근거 |
+|---|---|---|---|---|
+| `upload_id`, `file_number` | 문자열, 1 이상의 정수 | 예. 둘을 묶어 중복 불가 | PostgreSQL | 제안 |
+| `file_name` | 문자열 | 예 | PostgreSQL | 제안 |
+| `status` | `PENDING`, `SAVED`, `FAILED` | 예 | PostgreSQL | 회의의 저장 여부 |
+| `failure_reason` | 문자열 | `FAILED`일 때 | PostgreSQL | 회의의 실패 사유 |
+| `sharing` | `ALLOWED`, `FORBIDDEN`, `UNKNOWN` | 예. 기본값은 `UNKNOWN` | PostgreSQL | 제안. 외부 공유를 허용했는지 |
+| `drive_file_id`, `sha256` | 문자열, 소문자 16진수 64자 | `SAVED`일 때 | Drive | 제안 |
+| `uploaded_by`, `uploaded_at` | 문자열, 시각 | 예 | PostgreSQL | 제안 |
+
+`.md`가 아닌 파일은 `FAILED`로 남기고 이유를 적는다. 저장한 파일을 아래 "원문 참조"와 연결하는 방법은 TIL 템플릿(#52)을 받은 뒤 정한다.
+
 ### 원문 참조
 
 | 이름 | 형식 | 필수 | 원본 | 근거 |
@@ -121,14 +159,70 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 | `drive_file_id` | 문자열 | 예 | Drive | V1.1 |
 | `sha256` | 소문자 16진수 64자 | 예 | Drive 파일로 계산 | V1.1 |
 
-나머지 머리말(Frontmatter) 항목은 **템플릿 확인 전**이다. TIL 템플릿 2.1과 JSON 스키마 파일을 받은 뒤 채운다.
+나머지 머리말(Frontmatter) 항목은 **템플릿 확인 전**이다. #52에서 TIL 템플릿과 JSON 스키마가 등록되면 채운다.
+
+### TIL 평가 기록
+
+[PR #53](https://github.com/766min/Before_We_Reelforge/pull/53)의 결과를 저장한다. 병합 전이라 이름이 바뀌면 여기도 고친다. 판정, 공유 허용, 채택은 서로 다른 값이라 하나로 합치지 않는다.
+
+| 이름 | 형식 | 필수 | 원본 | 근거 |
+|---|---|---|---|---|
+| `evaluation_id` | 문자열 | 예. 중복 불가 | PostgreSQL | 평가 코드 |
+| `run_id`, `rubric_version`, `evaluator` | 문자열 | 예 | PostgreSQL | 평가 코드 |
+| `document_id`, `version` | 2절의 형식 | 예 | PostgreSQL | 평가 코드의 `til_version`을 나눈 값 |
+| `decision` | `READY`, `REJECT`, `HOLD` | 예 | PostgreSQL | PR #53 |
+| `release` | `CLEAR`, `BLOCK` | 예 | PostgreSQL | PR #53 |
+| `compared_evaluation_id` | 문자열 | 이전 판과 비교했을 때 | PostgreSQL | 제안. 이전 판의 평가 |
+| `requests_resolved`, `facts_and_limits_preserved`, `new_errors`, `adopted` | 참 또는 거짓 | 이전 판과 비교했을 때 | PostgreSQL | PR #53 |
+| `created_at` | 시각 | 예 | PostgreSQL | 제안 |
+
+- 콘티에는 `adopted`가 참이고, 비교한 두 판의 `release`가 모두 `CLEAR`인 TIL만 넘긴다. `READY`만으로는 넘기지 않는다.
+- 판마다 가장 최근 평가를 쓴다. 채택한 뒤 다시 평가해 `BLOCK`이 되거나 `READY`가 아니게 되면 이전 채택은 효력이 없다.
+- 비교하는 두 판은 `run_id`, `document_id`, `rubric_version`이 같고 뒤의 `version`이 더 커야 한다. 업로드한 원문은 `document_id`가 없으므로 정제 초안과 그 뒤의 판을 비교한다.
+- **공유 제한은 뒤의 모든 판에 이어진다.** 원문이나 이전 판 중 하나라도 공유 금지면 다음 판을 평가할 때마다 함께 넘겨 `BLOCK`이 되게 한다. PR #53은 비교하는 두 판만 확인하므로 이 값은 부르는 쪽이 넘겨야 한다.
+- 원문의 `sharing`이 `ALLOWED`가 아니면 정제나 평가를 위해 외부 AI나 Langfuse로 보내기 전에 막는다.
+- 초안에 고칠 것이 없으면 비교할 다음 판이 없어 `adopted`를 정할 수 없다. 이때의 처리는 17번 질문에서 정한다.
+- 이미 처리한 글이면 평가하지 않으므로 이 기록을 만들지 않는다. PR #53은 이때 `SKIP`을 돌려준다.
 
 ### 콘티와 평가
 
-이미 코드에 있어 여기에 항목을 옮겨 적지 않는다.
+콘티 본문의 항목과 `findings`, `requests`의 안쪽 모양은 코드를 따르며 여기에 옮겨 적지 않는다.
 
 - 콘티: [`src/storyboard/pilot.py`](../src/storyboard/pilot.py)의 `SavedStoryboard`
 - 평가: [`src/reelforge/evaluation/`](../src/reelforge/evaluation/)의 `StoryboardIdentity`, `EvaluationFindings`와 `scoring.py`의 `StoryboardScore`
+
+**콘티 후보.** 수정 횟수처럼 버전이 아니라 후보 전체에 해당하는 값이다.
+
+| 이름 | 형식 | 필수 | 원본 | 근거 |
+|---|---|---|---|---|
+| `candidate_id` | 문자열 | 예. 중복 불가 | PostgreSQL | 콘티 코드 |
+| `run_id`, `speaker_id` | 문자열 | 예 | PostgreSQL | 전체 플로우 |
+| `revision_count` | 0 이상의 정수 | 예 | PostgreSQL | 전체 플로우. 평가에서 걸려 고친 횟수 |
+| `technical_retry_count` | 0 이상의 정수 | 예 | PostgreSQL | 전체 플로우. 호출 실패로 다시 부른 횟수 |
+
+`version`으로 수정 횟수를 짐작하지 않는다. 사람이 요청해 고쳐도 `version`은 오르지만 `revision_count`는 그대로다. 마스터가 쓴 횟수는 LangGraph State의 `master_revision_count`가 세고, 마스터 콘티의 `revision_count`는 올리지 않는다.
+
+**콘티 평가 기록.** 평가 한 번에 행 하나를 만든다. 통과, 탈락, 보류를 모두 남기고 고치지 않는다.
+
+| 이름 | 형식 | 필수 | 원본 | 근거 |
+|---|---|---|---|---|
+| `evaluation_id` | 문자열 | 예. 중복 불가 | PostgreSQL | 평가 코드 |
+| `run_id`, `candidate_id` | 문자열 | 예 | PostgreSQL | 평가 코드 |
+| `version` | 1 이상의 정수 | 예 | PostgreSQL | 평가 코드. `candidate_id`와 묶어 1절의 콘티를 가리킨다 |
+| `til_version`, `persona_version`, `template_version`, `rubric_version`, `selection_policy_version` | 문자열 | 예 | PostgreSQL | 평가 코드 |
+| `evaluator` | 문자열 | 예 | PostgreSQL | 평가 코드 |
+| `total` | 0~100의 정수 | 예 | PostgreSQL | 평가 코드. `HOLD`면 임시 점수다 |
+| `decision` | `PASS`, `HOLD`, `REVISE`, `EXCLUDE` | 예 | PostgreSQL | 평가 코드 |
+| `areas` | JSON. `facts`, `flow`, `visual`, `persona`, `common`의 점수 | 예 | PostgreSQL | 평가 코드 |
+| `evidence_points` | 0, 5, 10 중 하나 | 예 | PostgreSQL | 평가 코드 |
+| `gates` | JSON. 필수 조건 9개의 `YES`, `NO`, `UNKNOWN` | 예 | PostgreSQL | 평가 코드 |
+| `fabricated_experience`, `fact_reversal` | 참 또는 거짓 | 예 | PostgreSQL | 평가 코드 |
+| `findings`, `requests` | JSON 목록. 문제가 없으면 빈 목록 | 예 | PostgreSQL | 평가 코드. 점수를 깎은 이유와 고칠 점 |
+| `created_at` | 시각 | 예 | PostgreSQL | 제안 |
+
+- 근거 원문은 넣지 않는다. 대신 `findings`의 `evidence_refs`는 2절의 `{document_id}@{version}#{번호}` 형식으로 저장해 TIL을 찾을 수 있게 한다. 평가 코드는 `E01` 같은 짧은 번호도 받으므로, 저장하기 전에 바꾼다.
+- 같은 콘티 버전을 여러 번 평가했으면 가장 최근 평가를 쓴다.
+- 상세 기록은 Langfuse에 둔다.
 
 ### 콘티 선정
 
@@ -178,7 +272,7 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 | 공개 제한 정보 포함 | 막음 |
 | 자료 부족으로 보류 | 막음. 자료를 채워 다시 평가한다 |
 
-평가 코드의 `EXCLUDE`는 60점 미만일 때도, 사실 오류나 지어낸 경험일 때도 나온다. 판정값만으로는 위 표를 적용할 수 없으므로, 평가 기록에 필수 조건 9개의 답과 `fact_reversal`, `fabricated_experience` 값도 남겨야 한다. 공개 제한은 현재 채점 코드의 입력에 없어 따로 확인한다. 이 기록은 BEF-16에서 다룬다.
+평가 코드의 `EXCLUDE`는 60점 미만일 때도, 사실 오류나 지어낸 경험일 때도 나온다. 판정값만으로는 위 표를 적용할 수 없으므로, "콘티 평가 기록"의 `gates`, `fact_reversal`, `fabricated_experience`를 함께 본다. 공개 제한은 콘티 채점 코드의 입력에 없으므로 "TIL 평가 기록"의 가장 최근 `release`로 확인한다. 콘티에 새로 들어간 공개 제한 정보를 확인하는 방법은 BEF-16에서 정한다.
 
 ### 영상
 
@@ -232,6 +326,22 @@ V1.1의 `workflow_runs`를 바탕으로 한다. 여기서는 다른 데이터가
 | `status` | 문자열 | 예 | PostgreSQL | 값은 BEF-35에서 정한다 |
 | `created_at`, `updated_at` | 시각 | 예 | PostgreSQL | V1.1 |
 
+### 앱 설정
+
+실행 시각은 실행마다 달라지는 값이 아니라 앱 전체 설정이다. LangGraph State에 넣지 않고 `app_settings`에 둔다. BEF-37에서 사용한다.
+
+| 이름 | 형식 | 필수 | 원본 | 근거 |
+|---|---|---|---|---|
+| `key` | 문자열 | 예. 중복 불가 | PostgreSQL | BEF-37 |
+| `value` | 문자열 | 예 | PostgreSQL | BEF-37 |
+| `updated_by`, `updated_at` | 문자열, 시각 | 예 | PostgreSQL | 제안 |
+
+- 실행 시각의 `key`는 `scan_cron`이고 `value`는 cron 문자열이다. 이름은 제안이다.
+- 화면에서 고를 수 있는 시각만 저장한다. 선택지에 없는 값이나 잘못된 cron은 저장하기 전에 거부한다.
+- 관리자만 바꿀 수 있다.
+- 비밀번호, 키, 토큰은 넣지 않는다.
+- 이전 값의 변경 이력을 남길지는 BEF-37에서 정한다.
+
 ## 4. V1.1에서 바꿀 내용
 
 | V1.1 | 지금 | 제안 |
@@ -242,6 +352,7 @@ V1.1의 `workflow_runs`를 바탕으로 한다. 여기서는 다른 데이터가
 | 마스터 콘티도 미달일 때 미정 | 회의에서 관리자가 고르기로 했다 | `ADMIN_OVERRIDE`로 남긴다. 평가 기준과 전체 플로우는 이때 제작을 막으므로 두 문서도 맞춰야 한다 |
 | Notion에서 검수 결정을 입력 | 회의에서 UI로 바꾸고 Notion에 반영하기로 했다 | PostgreSQL에서 확정하고 Notion에 반영한다 |
 | 평가 판정에 `REVISE`가 없음 | 평가 코드와 전체 플로우는 `REVISE`를 쓴다 | 추가한다. V1.1에만 있는 `REJECT`, `INVALID`를 남길지는 BEF-34에서 정한다 |
+| TIL 평가는 새 테이블보다 `review_records`와 `execution_events`를 먼저 활용 | PR #53이 판정, 공유 허용, 채택을 따로 돌려준다 | "TIL 평가 기록"을 따로 둔다. 콘티로 넘길지를 이 값으로 판단하므로 바로 찾을 수 있어야 한다 |
 | `Mode`에 팟캐스트가 있음 | 회의에서 V2로 넘겼다 | V1은 `pilot`만 쓴다 |
 | 페르소나 ID `P00`~`P03` | 코드는 `speaker_id`를 쓰고, `P01`, `P02`는 단계 이름과 겹친다 | `speaker_id`를 쓴다 |
 
@@ -254,7 +365,7 @@ V1.1의 `workflow_runs`를 바탕으로 한다. 여기서는 다른 데이터가
 1. **ID 발급 테이블:** 없다. 테이블, 마이그레이션, 시퀀스가 하나도 없고 DB 연결 코드만 있다. 6절의 테이블을 만든다.
 2. **원문의 `revision` 복원:** 지금은 복원할 데이터가 없다. 원문 참조에 문자열로 보존한다. Notion `Source Revision` 추가 여부는 BEF-26과 BEF-34에서 정한다.
 3. **원본 위치 추적:** `run_manifests`와 `external_resources`가 아직 없다. 참조에는 문서 ID, 버전, Drive 파일 ID, 해시를 함께 남긴다.
-4. **수정 전후 평가 비교:** `review_records`와 `execution_events`가 아직 없다. 비교 방식은 BEF-15와 BEF-16에서 정한다.
+4. **수정 전후 평가 비교:** `review_records`와 `execution_events`가 아직 없다. TIL의 전후 비교 결과는 3절의 "TIL 평가 기록"에 남긴다. 콘티의 전후 비교 방식은 BEF-15와 BEF-16에서 정한다.
 5. **정책 충돌:** 흐름 문서는 BEF-29에서 고친다. 평가 기준(`evals/README.md`)과 다른 점은 평가 담당인 성수가 정리한다.
 6. **`Source Revision`과 `document_registry`:** `document_registry`는 만들기로 했고, 팀 승인 후 구현한다. `Source Revision`은 제안으로 둔다.
 
@@ -332,6 +443,16 @@ AI는 같은 입력에도 다른 글을 쓸 수 있다. 그래서 1절의 콘티
 | 콘티 선정 | 다른 실행의 평가로 고름 | 거절한다 |
 | 콘티 선정 | 영상 반려 후 고친 새 버전을 고름 | 이전 선정은 `CLOSED`가 되고 새 버전으로 제작한다 |
 | 관리자 예외 | 사실 오류로 제외된 콘티를 고름 | 거절한다 |
+| 관리자 예외 | 점수만 미달이고 필수 조건은 모두 충족한 콘티를 관리자가 고름 | 사유와 함께 저장한다 |
+| 콘티 평가 | 탈락하거나 보류한 콘티를 저장 | 점수와 이유가 그대로 남는다 |
+| 콘티 평가 | 사람 요청으로 새 버전을 만듦 | `version`만 오르고 `revision_count`는 그대로다 |
+| 외부 쓰기 | 등록을 잃은 쪽이 보냈다는 기록을 남기려 함 | 거절하고 요청을 보내지 않는다 |
+| TIL 전달 | `READY`이고 채택됐지만 공유가 `BLOCK` | 콘티로 넘기지 않는다 |
+| TIL 전달 | v1은 공유 금지, v2와 v3에서는 제한 표시가 빠짐 | v3도 `BLOCK`이고 콘티로 넘기지 않는다 |
+| TIL 전달 | 채택한 판을 다시 평가해 `BLOCK`이 나옴 | 콘티로 넘기지 않는다 |
+| 외부 쓰기 | Notion이 요청이 많다며 분명히 거절 | 잠시 뒤 다시 보내고 행은 하나만 생긴다 |
+| 업로드 | `.md`가 아닌 파일이 섞여 있음 | 그 파일만 `FAILED`로 남기고 이유를 보여 준다 |
+| 앱 설정 | 선택지에 없는 시각을 저장 | 거부하고 이전 값을 유지한다 |
 | 게시 승인 | 승인 후 같은 Drive 파일 ID의 내용이 바뀜 | 예약을 막고 다시 승인받게 한다 |
 
 ## 8. 확인이 필요한 내용
@@ -344,10 +465,15 @@ AI는 같은 입력에도 다른 글을 쓸 수 있다. 그래서 1절의 콘티
 | 4 | TIL ID를 2절의 형식으로 하는가? | 그렇게 한다. 현재 콘티와 평가 코드의 검사를 통과한다 | 민지, 서인 |
 | 5 | 영상 테이블을 PostgreSQL에도 두는가? | 추천 없음 | 전원 |
 | 6 | 재검수 회차를 어느 컬럼에 남기는가? | `review_records`에 `review_round`를 추가한다 | 서인 |
-| 7 | 실행 전에 있는 페르소나 페이지도 `external_resources`에 넣는가? V1.1에서는 실행 하나에 반드시 연결된다 | 추천 없음 | 서인 |
+| 7 | 실행 전에 생기는 페르소나 페이지와 업로드 파일도 `external_resources`에 넣는가? V1.1에서는 실행 하나에 반드시 연결된다 | 추천 없음 | 서인 |
 | 8 | 콘티 쪽 스키마 변경점 약 3개는 무엇인가? | 받은 뒤 반영한다 | 서인 |
-| 9 | TIL 템플릿 2.1, JSON 스키마 2개, `v1-workflow.md`는 어디에 있는가? | 받은 뒤 3절을 채운다 | 전원 |
+| 9 | TIL 템플릿, JSON 스키마 2개와 `v1-workflow.md`를 언제 받을 수 있는가? | #52와 #51(BEF-43)에서 등록되면 3절과 승인 규칙을 다시 대조한다 | 서인 |
 | 10 | 통과한 콘티가 2개 이상일 때 관리자만 고르는가, 이용자도 고르는가? | 정할 때까지 `role`은 둘 다 허용한다 | 전원 |
 | 11 | UI의 "재처리"를 어느 상태값으로 남기는가? 3절의 네 상태에는 없다 | 추천 없음 | 서인 |
 | 12 | 관리자가 예외로 고를 수 있는 범위를 점수 미달로 한정하는가? 필수 조건이 미달인 콘티도 막는가? | 둘 다 그렇게 한다 | 전원 |
 | 13 | `external_resources`는 어느 이슈에서 만드는가? 콘티와 TIL의 외부 쓰기 규칙에 필요하지만 담당 이슈가 없다 | 6절의 테이블과 함께 새 이슈로 만든다 | 전원 |
+| 14 | BEF-36에 콘티 저장을 추가해도 되는가? 지금은 Drive의 TIL 조회와 영상 저장, Notion의 행 조회와 상태값 변경만 있어 콘티를 저장할 이슈가 없다. 업로드 원문과 정제 TIL의 Drive 저장, `Documents` 행 만들기도 없다 | Drive의 콘티 JSON·Markdown 저장과 JSON 조회, Notion의 콘티 행 만들기를 추가한다. 원문과 TIL 저장도 함께 정한다 | 서인 |
+| 15 | 실행 시각을 `app_settings`에 cron으로 저장하는가? 어느 시간대로 해석하는가? | `scan_cron`으로 저장하고 한국 시간으로 해석한다. 저장한 값이 없을 때 `.env`의 `SCAN_CRON`을 쓸지도 정한다 | 서인 |
+| 16 | 업로드 결과 테이블은 어느 이슈에서 만드는가? | 이용자 화면 이슈(BEF-39)에서 만든다 | 전원 |
+| 17 | 정제 초안에 고칠 것이 없으면 어떻게 채택하는가? PR #53은 다음 판이 있어야 채택을 정한다 | `READY`이고 `CLEAR`면 사람이 확인해 채택한다 | 성수 |
+| 18 | 원문의 공유 허용 여부는 누가 언제 정하는가? `UNKNOWN`이면 외부 AI로 정제할 수 없다 | 올리는 사람이 업로드 화면에서 고른다 | 전원 |
