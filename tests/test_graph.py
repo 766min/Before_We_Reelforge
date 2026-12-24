@@ -545,12 +545,77 @@ def test_unknown_result_error_is_not_retried(name: str) -> None:
     assert run.calls.count("B01") == 1 and "C01" not in run.calls
 
 
-def test_unknown_save_needs_a_person() -> None:
+def confirmed(run: Run, **values: object) -> dict[str, object]:
+    return run.answer(decision="done", role="ADMIN", feedback="직접 확인", **values)
+
+
+def test_unknown_save_is_not_repeated_until_confirmed() -> None:
     run = Run(S01=unknown).start()
-    with pytest.raises(ManualRequiredError):
-        run.approve()
-    assert run.status == "MANUAL_REQUIRED"
-    assert "B01" not in run.calls
+    run.approve()
+    good = confirmed(run, drive_file_id="found", sha256=run.state["preview_sha256"])
+    run.app.invoke(None, run.config)  # 일반 재개
+    run.resume("check")  # 스케줄러 재개
+    for bad in (
+        {**good, "request_id": "other"},
+        {**good, "role": "USER"},
+        {**good, "feedback": ""},
+        {**good, "drive_file_id": ""},
+        {**good, "sha256": "f" * 64},
+    ):
+        run.resume(bad)
+        assert run.waiting["stage"] == "CONFIRM" and run.waiting["error"]
+        assert run.status == "MANUAL_REQUIRED"
+    assert run.calls.count("S01") == 1 and "S02" not in run.calls
+    run.resume(good)
+    assert run.state["drive_file_id"] == "found"
+    assert run.calls.count("S01") == 1
+    assert run.status == "PUBLISHED"
+
+
+def test_saves_again_only_after_confirming_nothing_was_saved() -> None:
+    run = Run(S01=unknown).start()
+    run.approve()
+    answer = run.answer(decision="not_done", role="ADMIN", feedback="파일 없음")
+    run.resume(answer)
+    assert run.calls.count("S01") == 2
+    run.resume(answer)  # 같은 확인을 두 번 쓰지 않는다
+    assert run.calls.count("S01") == 2 and run.waiting["error"]
+
+
+@pytest.mark.parametrize(
+    ("name", "found", "status"),
+    [("S02", {"notion_id": "row"}, "PUBLISHED"), ("F01", {}, "PUBLISHED")],
+)
+def test_other_unknown_writes_wait_too(name: str, found: Update, status: str) -> None:
+    nodes: Any = {name: unknown}
+    run = Run(**nodes).start()
+    run.approve()
+    run.app.invoke(None, run.config)
+    assert (run.status, run.calls.count(name)) == ("MANUAL_REQUIRED", 1)
+    run.resume(confirmed(run, **found))
+    assert (run.status, run.calls.count(name)) == (status, 1)
+
+
+def test_unknown_cleanup_waits_too() -> None:
+    run = Run(
+        V01=lambda s: {"publication": "FAILED"},
+        X01=lambda s: {"cleanup_verified": True},
+        C01=unknown,
+    ).start()
+    run.approve()
+    run.app.invoke(None, run.config)
+    assert (run.status, run.calls.count("C01")) == ("MANUAL_REQUIRED", 1)
+    run.resume(confirmed(run))
+    assert (run.status, run.calls.count("C01")) == ("COMPENSATED", 1)
+
+
+def test_confirmed_card_still_checks_the_approval() -> None:
+    run = Run(S02=unknown).start()
+    run.approve()
+    run.app.update_state(run.config, {"caption": "바뀐 문구", "unconfirmed": "S02"}, as_node="S02")
+    run.app.invoke(None, run.config)
+    run.resume(confirmed(run, notion_id="row"))
+    assert run.waiting["stage"] == "H02" and "B01" not in run.calls
 
 
 def test_cleans_up_only_when_verified() -> None:

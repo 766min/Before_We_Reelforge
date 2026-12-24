@@ -80,7 +80,7 @@ class State(Input, total=False):
     answer_error: str
     reselect_count: int
     video_retry: int
-    # H02에서 답을 받은 횟수. 같은 영상을 다시 물어도 요청 번호가 달라진다
+    # H02와 CONFIRM에서 답을 받은 횟수. 같은 것을 다시 물어도 요청 번호가 달라진다
     review_round: int
 
     selected_id: str
@@ -109,6 +109,9 @@ class State(Input, total=False):
     reviewer_id: str
     reviewed_at: str
 
+    # 결과를 모르는 외부 쓰기 노드와 그 이유. 비어 있으면 없다
+    unconfirmed: str
+    unconfirmed_error: str
     drive_file_id: str
     notion_id: str
     buffer_post_id: str

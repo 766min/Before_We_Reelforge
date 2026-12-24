@@ -90,10 +90,11 @@
 |---|---|
 | to_revise, revision_counts, master_revision_count | 새 버전으로 고칠 키, 평가에서 걸려 고친 횟수, 마스터가 쓴 횟수 |
 | decision, feedback, answer_error | 사람이 고른 것과 의견, 응답을 받아들이지 않은 이유 |
-| reselect_count, video_retry, review_round | H01에서 다시 생성한 횟수, H02에서 반려해 다시 만든 횟수, H02에서 답을 받은 횟수 |
+| reselect_count, video_retry, review_round | H01에서 다시 생성한 횟수, H02에서 반려해 다시 만든 횟수, H02와 CONFIRM에서 답을 받은 횟수 |
 | override_ids | 관리자가 예외로 고를 수 있는 마스터 콘티 |
 | basis, selected_by, role, selected_at, override_reason | 콘티 선정 기록. 이름과 값은 `schema.md` 3절을 따른다 |
 | closed_selections | 콘티 수정으로 끝난 이전 선정 |
+| unconfirmed, unconfirmed_error | 결과를 모르는 저장·기록·정리 노드와 그 이유 |
 | publication_error | 예약이나 게시 결과를 모르는 이유 |
 | production | 제작 인계 검증 결과. PRODUCE 또는 BLOCK |
 | video_id, video_version, caption, channel_id, publish_at | 승인 대상을 묶는 값. M03이 끝날 때까지 채운다 |

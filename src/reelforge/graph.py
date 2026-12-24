@@ -3,6 +3,7 @@
 import json
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from functools import partial
 from hashlib import sha256
 from itertools import pairwise
 from typing import Any, Literal, cast
@@ -10,7 +11,7 @@ from typing import Any, Literal, cast
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import StateSnapshot, interrupt
+from langgraph.types import Command, StateSnapshot, interrupt
 
 from common.exceptions import ManualRequiredError
 
@@ -19,6 +20,7 @@ from .state import Result, Selection, State
 
 type Update = dict[str, Any]
 type Node = Callable[[State], Update]
+type OwnNode = Callable[[State], Update | Command[str]]
 type Judge = Callable[[State, str, Result], Decision]
 type RunStatus = Literal[
     "DRAFT",
@@ -40,6 +42,8 @@ NODES = (
     *("S01", "S02", "B01", "V01", "F01", "X01", "C01"),
 )
 PASS_SCORE = 80
+# 결과를 모르면 다시 부르면 안 되는 노드와, 됐다고 확인할 때 필요한 외부 ID
+CONFIRM_IDS = {"S01": "drive_file_id", "S02": "notion_id", "F01": "", "C01": ""}
 # evals/v2/evaluation.yaml의 상한. 마스터는 처음 쓴 것까지 센다
 MAX_REVISIONS = 1
 MAX_MASTER_WRITES = 3
@@ -264,6 +268,76 @@ def _unknown_if_manual(node: Node) -> Node:
     return run
 
 
+def _confirm_if_manual(name: str, node: Node) -> Node:
+    """실패로 두면 재개할 때 또 쓰므로, 정상으로 끝내고 CONFIRM에서 기다리게 한다."""
+
+    def run(s: State) -> Update:
+        try:
+            return {**node(s), "unconfirmed": ""}
+        except ManualRequiredError as error:
+            return {"unconfirmed": name, "unconfirmed_error": str(error)}
+
+    return run
+
+
+def confirm(s: State) -> Command[str]:
+    """CONFIRM. 관리자가 외부 서비스를 직접 확인한 결과로만 이어 간다."""
+    name = s["unconfirmed"]
+    round_ = s.get("review_round", 0)
+    request_id = f"{s['run_id']}:{name}:{round_}"
+    answer = interrupt(
+        {
+            "stage": "CONFIRM",
+            "request_id": request_id,
+            "node": name,
+            "reason": s["unconfirmed_error"],
+            "needs": CONFIRM_IDS[name],
+            "error": s.get("answer_error", ""),
+        }
+    )
+    error = _answer_error(answer, request_id, ("done", "not_done"))
+    needs = CONFIRM_IDS[name]
+    if not error:
+        if answer.get("role") != "ADMIN":
+            error = "확인할 권한이 없습니다."
+        elif not _filled(answer.get("feedback")):
+            error = "무엇을 보고 확인했는지 필요합니다."
+        elif answer["decision"] == "done":
+            if needs and not _filled(answer.get(needs)):
+                error = f"확인한 {needs}가 필요합니다."
+            elif name == "S01" and answer.get("sha256") != s["preview_sha256"]:
+                error = "저장된 파일이 승인한 영상과 다릅니다."
+    if error:
+        return Command(update={"answer_error": error}, goto="CONFIRM")
+    update: Update = {
+        "answer_error": "",
+        "unconfirmed": "",
+        "unconfirmed_error": "",
+        "feedback": answer["feedback"],
+        "reviewer_id": answer["reviewer_id"],
+        "reviewed_at": _now(),
+        "review_round": round_ + 1,
+    }
+    if answer["decision"] == "not_done":
+        return Command(update=update, goto=name)
+    if needs:
+        update[needs] = answer[needs]
+    return Command(update=update, goto=_after_write(name, s))
+
+
+def _after_write(name: str, s: State) -> str:
+    if name == "S01":
+        return "S02"
+    if name == "S02":
+        # 승인한 뒤 영상이나 게시 조건이 바뀌었으면 다시 승인받는다
+        return "B01" if s["approval_digest"] == approval_digest(s) else "H02"
+    return END
+
+
+def _after_write_or_confirm(name: str, s: State) -> str:
+    return "CONFIRM" if s["unconfirmed"] else _after_write(name, s)
+
+
 def _can_clean(s: State) -> bool:
     # X01이 게시되지 않은 것을 확인해 FAILED로 바꾸기 전에는 지우지 않는다
     return s.get("cleanup_verified") is True and s.get("publication") == "FAILED"
@@ -336,7 +410,7 @@ def build_graph(
         return {"production": "PRODUCE" if allowed else "BLOCK"}
 
     graph = StateGraph(State)
-    own: dict[str, Node] = {
+    own: dict[str, OwnNode] = {
         "E02": evaluate,
         "H01": select,
         "CHECK": check,
@@ -344,6 +418,8 @@ def build_graph(
         "LATER": wait_for_check,
         "B01": _unknown_if_manual(nodes["B01"]),
         "V01": _unknown_if_manual(nodes["V01"]),
+        "CONFIRM": confirm,
+        **{name: _confirm_if_manual(name, nodes[name]) for name in CONFIRM_IDS},
     }
     # LangGraph 타입은 인자 이름까지 state로 고정해 Callable을 받지 않는다
     every: dict[str, Any] = {**nodes, **own}
@@ -355,10 +431,7 @@ def build_graph(
         ("P04", "E01", "E02"),
         ("P05", "E01"),
         ("M01", "M02", "M03", "H02"),
-        ("S01", "S02"),
         ("LATER", "V01"),
-        ("F01", END),
-        ("C01", END),
     ):
         for a, b in pairwise(chain):
             graph.add_edge(a, b)
@@ -386,12 +459,8 @@ def build_graph(
     branch("H01", _after_select, "H01", "CHECK", "P04", END)
     branch("CHECK", lambda s: "M01" if s["production"] == "PRODUCE" else END, "M01", END)
     branch("H02", _after_review, "H02", "S01", "CHECK", "P04", "P05", END)
-    # 승인한 뒤 영상이나 게시 조건이 바뀌었으면 다시 승인받는다
-    branch(
-        "S02",
-        lambda s: "B01" if s["approval_digest"] == approval_digest(s) else "H02",
-        *("B01", "H02"),
-    )
+    for name, after in (("S01", ["S02"]), ("S02", ["B01", "H02"]), ("F01", [END]), ("C01", [END])):
+        branch(name, partial(_after_write_or_confirm, name), "CONFIRM", *after)
     # 예약됐는지 모르면 다시 예약하지 않고 사람이 확인한다
     branch("B01", _after_booking, "V01", "X01")
     after_check = {"PUBLISHED": "F01", "PENDING": "LATER"}
@@ -404,7 +473,11 @@ def run_status(snapshot: StateSnapshot) -> RunStatus:
     """실행 기록에 남길 상태. 이름은 docs/storyboard/flow-nodes-state.md를 따른다."""
     s = snapshot.values
     if snapshot.interrupts:
-        waiting: dict[str, RunStatus] = {"H01": "PENDING_SELECT", "H02": "PENDING_APPROVAL"}
+        waiting: dict[str, RunStatus] = {
+            "H01": "PENDING_SELECT",
+            "H02": "PENDING_APPROVAL",
+            "CONFIRM": "MANUAL_REQUIRED",
+        }
         return waiting.get(snapshot.interrupts[0].value["stage"], "SCHEDULED")
     errors = [task.error for task in snapshot.tasks if task.error]
     if errors:
