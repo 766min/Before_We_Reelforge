@@ -19,7 +19,7 @@ def buffer_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BUFFER_ORGANIZATION_ID", "organization-fake")
 
 
-def _fake_buffer(monkeypatch: pytest.MonkeyPatch, channel: dict[str, Any] | None) -> None:
+def _fake_buffer(monkeypatch: pytest.MonkeyPatch, channel: Any) -> None:
     """읽기 도구 두 개만 둔다. 확인 코드가 다른 도구를 부르면 실패한다."""
     server = FastMCP("fake-buffer")
 
@@ -43,7 +43,16 @@ def test_business_channel_is_ready(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize(
     "change",
-    [{"service": "threads"}, {"isDisconnected": True}, {"isLocked": True}, {"type": "profile"}],
+    [
+        {"service": "threads"},
+        {"isDisconnected": True},
+        {"isDisconnected": None},
+        {"isLocked": True},
+        {"isLocked": "false"},
+        {"type": "profile"},
+        {"type": None},
+        {"type": "unknown"},
+    ],
 )
 def test_channel_that_cannot_publish(
     monkeypatch: pytest.MonkeyPatch, change: dict[str, Any]
@@ -51,6 +60,25 @@ def test_channel_that_cannot_publish(
     _fake_buffer(monkeypatch, CHANNEL | change)
     with pytest.raises(FatalError):
         asyncio.run(buffer.check())
+
+
+@pytest.mark.parametrize("field", CHANNEL)
+def test_missing_field_is_not_ready(monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+    _fake_buffer(monkeypatch, {key: value for key, value in CHANNEL.items() if key != field})
+    with pytest.raises(FatalError):
+        asyncio.run(buffer.check())
+
+
+def test_unexpected_response_is_not_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_buffer(monkeypatch, ["business"])
+    with pytest.raises(FatalError, match="형식"):
+        asyncio.run(buffer.check())
+
+
+def test_key_goes_only_to_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BUFFER_MCP_URL", "https://example.com/mcp")
+    transport: Any = buffer.connect().transport
+    assert transport.url == "https://mcp.buffer.com/mcp"
 
 
 def test_refusal_hides_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -61,6 +89,6 @@ def test_refusal_hides_key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_server_down(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("BUFFER_MCP_URL", "http://127.0.0.1:1/mcp")
+    monkeypatch.setattr(buffer, "URL", "http://127.0.0.1:1/mcp")
     with pytest.raises(RetryableError):
         asyncio.run(buffer.check())

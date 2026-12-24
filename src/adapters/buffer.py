@@ -7,13 +7,15 @@ from typing import Any
 from fastmcp import Client
 from fastmcp.client.auth import BearerAuth
 
-from common.config import optional, require
+from common.config import require
 from common.exceptions import FatalError, ReelforgeError, RetryableError
+
+# 계정 전체 권한의 키를 함께 보내므로 설정으로 바꿀 수 없게 고정한다
+URL = "https://mcp.buffer.com/mcp"
 
 
 def connect() -> Client[Any]:
-    url = optional("BUFFER_MCP_URL", "https://mcp.buffer.com/mcp")
-    return Client(url, auth=BearerAuth(require("BUFFER_API_KEY")))
+    return Client(URL, auth=BearerAuth(require("BUFFER_API_KEY")))
 
 
 async def _read(client: Client[Any], tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -21,8 +23,13 @@ async def _read(client: Client[Any], tool: str, arguments: dict[str, Any]) -> di
     if result.is_error:
         raise FatalError(f"Buffer가 {tool} 요청을 거절했습니다. .env의 BUFFER_ 값을 확인하세요.")
     # 첫 칸이 결과이고, 둘째 칸은 남은 호출 한도다
-    content: Any = result.content[0]
-    data: dict[str, Any] = json.loads(content.text)
+    content: Any = result.content[0] if result.content else None
+    try:
+        data = json.loads(content.text)
+    except (AttributeError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        raise FatalError(f"Buffer {tool} 응답 형식이 예상과 달라 확인할 수 없습니다.")
     return data
 
 
@@ -44,13 +51,14 @@ async def check() -> str:
     except Exception as error:
         # 원래 문구에 키가 섞일 수 있어 종류만 남긴다
         raise RetryableError(f"Buffer MCP 호출 실패: {type(error).__name__}") from None
-    if channel["service"] != "instagram":
+    # 값이 없거나 모르는 값이면 게시할 수 있다고 보지 않는다
+    if channel.get("service") != "instagram":
         raise FatalError("BUFFER_CHANNEL_ID가 Instagram 채널이 아닙니다.")
-    if channel["isDisconnected"] or channel["isLocked"]:
-        raise FatalError("Instagram 연결이 끊겼거나 잠겼습니다. Buffer에서 다시 연결하세요.")
-    if channel["type"] == "profile":
-        raise FatalError("개인 계정은 자동 게시할 수 없습니다. 프로페셔널 계정으로 바꾸세요.")
-    return str(channel["type"])
+    if channel.get("isDisconnected") is not False or channel.get("isLocked") is not False:
+        raise FatalError("Instagram 연결이 정상인지 확인되지 않습니다. Buffer에서 다시 연결하세요.")
+    if channel.get("type") != "business":
+        raise FatalError("비즈니스 계정으로 확인되지 않아 자동 게시할 수 없습니다.")
+    return "business"
 
 
 def main() -> None:

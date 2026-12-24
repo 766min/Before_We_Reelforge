@@ -10,14 +10,15 @@ Buffer가 운영하는 MCP 서버로 Instagram에 예약 게시합니다.
 | `BUFFER_API_KEY` | 예 | Buffer의 Settings → API에서 만든 키. 계정 전체에 접근하므로 공유하거나 커밋하지 않습니다. |
 | `BUFFER_ORGANIZATION_ID` | 예 | 조직 ID |
 | `BUFFER_CHANNEL_ID` | 예 | 게시할 Instagram 채널 ID |
-| `BUFFER_MCP_URL` | 아니요 | 비우면 `https://mcp.buffer.com/mcp` |
+
+키가 다른 곳으로 가지 않도록 서버 주소는 `https://mcp.buffer.com/mcp`로 코드에 고정했습니다.
 
 ## 연결 확인
 ```bash
 uv run python -m adapters.buffer
 ```
 
-채널과 게시물을 읽기만 합니다. 예약하거나 지우지 않습니다.
+채널과 게시물을 읽기만 합니다. 예약하거나 지우지 않습니다. 연결된 Instagram **비즈니스** 계정일 때만 통과하고, 응답에 값이 없거나 모르는 값이면 실패합니다.
 
 ## 확인 결과 (2026-12-24)
 
