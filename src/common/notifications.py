@@ -19,6 +19,7 @@ class Alert(StrEnum):
         "인스타그램에서 답이 안 왔어요. 두 번 올라갈 수 있으니 확인하기 전에 다시 올리지 마세요."
     )
     CHECK_RECORD = "👀 *노션에 직접 기록해 주세요*\n인스타그램에는 올라갔는데 기록하지 못했어요."
+    STORYBOARD_SELECTED = "📝 *콘티가 정해졌어요*"
     SCHEDULED = "📅 *게시가 예약됐어요*"
     PUBLISHED = "🎉 *인스타그램에 올라갔어요*"
     PUBLISH_FAILED = "🚨 *인스타그램에 올리지 못했어요*"

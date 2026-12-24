@@ -64,6 +64,7 @@ notify(
 | `CHECK_TIL` | TIL끼리 결론이 다르거나 자료가 부족함 | 제목, 이유, TIL |
 | `SELECT_STORYBOARD` | 통과한 콘티가 2개 이상 | 후보 1, 후보 2 |
 | `CHECK_STORYBOARD` | 마스터 콘티도 통과하지 못함 | 제목, 이유 |
+| `STORYBOARD_SELECTED` | 제작할 콘티가 자동으로 또는 사람의 선택으로 정해짐 | 제목, 콘티 |
 | `CHECK_VIDEO` | 영상이 완성돼 사람의 승인이 필요함 | 제목, 영상 |
 | `SCHEDULED` | 승인 뒤 게시 시간이 정해짐 | 제목, 예약, 영상 |
 | `PUBLISHED` | 게시 성공 | 제목, 릴스 |
