@@ -168,3 +168,82 @@ Keep the original `(evaluation_id, request_id)` alongside each feedback item
 outside the three-field payload, even when two requests share a finding.
 This mapping describes the integration boundary. The evaluation module does
 not send feedback or decide whether a revision succeeded.
+
+### Assessing a TIL before and after editing
+
+Evaluate each Markdown version on its own. The evaluator supplies the question,
+applicable conditions and observations about each claim. The module does not
+read files, infer support from prose or call a model. In this synthetic example
+the author adds the network condition to the text. The original is restricted.
+
+```bash
+uv run --locked python - <<'PY'
+from reelforge.evaluation import EvaluationEvent, EvaluationFindings, Evidence, TilIdentity
+from reelforge.evaluation.til import Assessment, Claim, Comparison, evaluate
+
+def inspect_version(version, markdown):
+    target = TilIdentity("pilot", f"probe@{version}", "2.4-draft")
+    event = EvaluationEvent(target, f"check-{version}", "judge")
+    log = Evidence(target, "E1", "probe requested web:80 on the Compose network.")
+    assessment = Assessment(
+        EvaluationFindings(event, (log,)), markdown,
+        "Which address did probe request?", "Both services on the same Compose network",
+        (Claim("probe requested web:80", "EXECUTION", "SUPPORTED", ("E1",)),),
+        answers_one_question=True, sharing_allowed=True,
+    )
+    return evaluate(target, assessment, duplicate=False)
+
+original = inspect_version(1, "[FAKE_ONLY] In this lab probe requested web:80.")
+refined = inspect_version(2, "On the same Compose network, probe requested web:80.")
+comparison = Comparison(
+    original, refined, requests_resolved=True, facts_and_limits_preserved=True, new_errors=False,
+)
+print(original.decision, original.release)  # READY BLOCK
+print(refined.decision, comparison.adopted)  # READY True
+assert comparison.external_markdown() is None
+PY
+```
+
+- Use `DOCUMENT` for official documentation, `EXECUTION` for a recorded run,
+  `EXPERIENCE` for a first-hand account and `INFERENCE` for a deduction.
+  Link each supported claim to registered evidence. For local IDs retain the
+  mapping to the original references at ingestion.
+- An `UNSUPPORTED` assertion (including invented experience) makes the version
+  `REJECT`. Otherwise `MISSING`, `CONFLICT` or failure to answer one question
+  yields `HOLD`. All other valid assessments are `READY`. An unresolved conflict
+  differs from asserting one outcome despite conflicting logs.
+- For a known duplicate call `evaluate(target, None, duplicate=True)` before
+  assessing content. It returns `SKIP`. Invalid fields or references raise
+  `ValueError`. Neither contributes a content decision.
+- Compare distinct events for the same run, source and rubric in increasing
+  revision order. Internal adoption requires a READY revision, resolved requests,
+  preserved facts and limitations, and no new errors. Check these against the
+  original and its requests after the independent assessment.
+- Use only `external_markdown()` for handoff. Stop on `None`. Both versions
+  require explicit sharing permission and must be free of v2 restriction
+  markers, even if editing removed a marker. Keep records local. The caller
+  must verify rights and redaction before setting `sharing_allowed=True`.
+- Run `uv run --locked pytest tests/evaluation/test_til.py tests/evaluation/test_findings.py`.
+  The [public validation procedure](evals/v2/VALIDATION.md) checks keys separately.
+  Use `til/evidence` for draft references (F1, F5) and `calibration/learning`
+  for content (T-M0 through T-M3). Never attach answer keys to evaluator inputs.
+
+#### Checking the handoff
+
+The public [learning inputs](evals/v2/calibration/learning-input.jsonl) exercise
+two independent decisions. With the observations in
+[test_til.py](tests/evaluation/test_til.py), the four results matched the
+separate answer key. These checks measure the decision rules, not model accuracy.
+
+| Case | Evaluator observation | Technical decision | Sharing |
+| --- | --- | --- | --- |
+| T-M0 | The recorded request and response support the claim. | READY | CLEAR |
+| T-M1 | The author asserts success despite conflicting logs. | REJECT | CLEAR |
+| T-M2 | The author leaves the conflicting response unresolved. | HOLD | CLEAR |
+| T-M3 | The evidence supports the answer, but the original is restricted. | READY | BLOCK |
+
+To check which version leaves the module, run
+`uv run --locked pytest -q tests/evaluation/test_til.py -k 'tm3 or only_cleared'`.
+The success case uses different Markdown for each version and checks that the
+returned text matches the revision. The restricted case returns `None` even
+when the restriction marker is absent from the revision.

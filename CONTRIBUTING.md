@@ -45,6 +45,15 @@ uv run mypy
 uv run pytest
 ```
 
+### 텍스트 파일 인코딩
+
+운영체제의 기본 인코딩에 따라 한글이 깨지지 않도록 프로젝트의 텍스트 파일은 UTF-8로 읽고 씁니다.
+예를 들어 평가 자료는 `path.read_text(encoding="utf-8")`로 읽습니다.
+
+- 로컬과 CI의 전체 pytest가 `src/`와 `tests/`의 Python 파일에서 인스턴스 호출 `path.read_text()`, `path.write_text()`, 내장 `open()` 형태의 호출을 검사합니다. 인코딩을 생략하거나 `None`을 직접 넘기면 파일과 줄 번호가 표시됩니다. `open(path, "rb")`처럼 바이너리 모드를 문자열로 지정하는 경우는 제외합니다.
+- 이 검사만 실행하려면 `uv run --locked pytest -q tests/test_text_encoding.py`를 사용합니다. `Path.read_text(path)`처럼 클래스로 직접 호출하면 누락을 놓칠 수 있습니다. 호출 이름과 인자 위치로 검사하므로 같은 이름의 다른 메서드에서 오탐이 생길 수 있고, 별칭이나 변수의 실제 값은 추적하지 않습니다.
+- 실행 중 기본 인코딩에 의존하는 호출도 확인하려면 `uv run --locked python -X warn_default_encoding -m pytest -W error::EncodingWarning`을 실행합니다.
+
 ## 보안
 - `.env`, 키, 토큰을 커밋하지 않습니다. 필요한 값은 `.env.example` 에 이름만 적습니다.
 - 로그, 스크린샷, 시험 증빙에 키와 개인정보가 없어야 합니다.
