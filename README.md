@@ -17,35 +17,69 @@ Slack 알림을 켜고 보내는 방법은 [Slack 알림](docs/slack.md)에 있�
 
 ### Independent persona evaluation
 
-Use the validated generation input and the dictionary from `storyboard.pilot.to_saved`.
-Supply the identity of the adopted TIL and the exact candidate, persona and template
-versions. The caller selects the matching persona guide and TIL source text.
-Only send `packet.payload()` to the judge. It includes the current render and
-source material and omits the generation answer, previous draft and feedback.
+Bind each response to the request created **before** dispatch. Use the adopted
+TIL and matching persona guide. Send only `packet.payload()` to the judge. It
+includes the current render, source material, guide, channel, visual requirement
+and registered aliases. It omits the generation answer, previous draft and feedback.
 
-```python
-from reelforge.evaluation.persona import IndependentInput, evaluate
+This runnable example uses an in-memory ledger and synthetic judge answers.
+The single short scene deliberately triggers warnings without affecting the score.
 
-packet = IndependentInput(target, generation_input, saved)
-judge_input = packet.payload()
-# Collect EvaluationFindings, area scores, gate answers and flags for this snapshot.
-result = evaluate(
-    packet,
-    report,
-    areas,
-    gates,
-    evidence_points=5,
-    fabricated_experience=False,
-    fact_reversal=False,
+```bash
+uv run --locked python - <<'PY'
+from storyboard import pilot
+from reelforge.evaluation import EvaluationFindings, Evidence, StoryboardIdentity
+from reelforge.evaluation.persona import IndependentInput, PersonaEvent, evaluate
+
+source = pilot.Source(ref="volume@1#1", text="A retained volume keeps its data.")
+generation = pilot.PilotInput(
+    topic="What survives deletion?", answer="The retained volume.",
+    visual_requirement="Show the retained file.",
+    persona=pilot.Persona(speaker_id="dev", guide="Explain the cause."),
+    sources=[source],
 )
-print(result.content_sha256, result.score.decision, result.warnings)
+board = pilot.Storyboard(
+    status="OK", hook_type="question", title=generation.topic, caption=source.text,
+    scenes=[pilot.TitleCardScene(
+        narration=source.text, subtitle="Retain the volume", screen="File remains",
+        evidence_refs=[source.ref], visual_type="title_card", visual=pilot.EmptyVisual(),
+    )],
+)
+saved = pilot.to_saved(board, candidate_id="c1", version=1, speaker_id="dev",
+                       persona_version="dev@1")
+target = StoryboardIdentity("run1", "c1", 1, "volume@1", "dev@1",
+                            saved["template_version"], "v2", "policy1")
+packet = IndependentInput(target, generation, saved, aliases=(("E01", source.ref),))
+ledger = {packet.request_id: packet.request}
+dispatch = (packet.request, packet.payload())
+# The application carries the original request alongside the judge call.
+original, payload = dispatch
+event = PersonaEvent(target, "ev1", "judge1", original)
+report = EvaluationFindings(event, (Evidence(target, "E01", source.text),))
+areas = [("facts", 35), ("flow", 25), ("visual", 20), ("persona", 10), ("common", 10)]
+gates = dict.fromkeys("Q1 Q2 Q3 Q4 Q5 speaker evidence template screen_match".split(), "YES")
+result = evaluate(
+    packet, report, areas, gates, expected=ledger[original.request_id],
+    evidence_points=10, fabricated_experience=False, fact_reversal=False,
+)
+assert result.report.evidence[0].ref == source.ref
+assert result.score.decision == "PASS" and result.warnings
+print(result.score.decision, result.warnings)
+PY
 ```
 
-Unknown references and invalid highlights fail before scoring. The judge assesses
-meaning, including whether a scene without references is purely a question.
-Length warnings never change the decision. Run
-`uv run --locked pytest -q tests/evaluation/test_persona.py` for working examples
-using the pilot, practice and boundary fixtures.
+`evaluate` requires a `PersonaEvent` and an independently retrieved `expected`
+request. Compare the original request ID, full input hash (including the target)
+and saved storyboard checksum before accepting a result. Never reconstruct the
+original request from the latest candidate or use the response as the ledger.
+The caller owns persistence, retries and source provenance. No database is opened.
+
+Unknown references and invalid highlights fail validation. Use
+`Observation(target, "board:s1.screen", "File remains")` for an exact storyboard
+quote. Keep observations separate from TIL references when exporting feedback.
+The judge assesses meaning, including whether an uncited scene is purely a
+question. Run `uv run --locked pytest -q tests/evaluation/test_persona.py` for
+pilot, practice, boundary and replay cases.
 
 ### Scoring one pilot storyboard
 
@@ -159,7 +193,9 @@ PY
 - Import from `reelforge.evaluation`. Project v2 TIL `draft.sources` pairs or
   storyboard `context.sources` into evidence for the expected target. Qualified
   references use `til_version#positive-number`. Local IDs such as `E01` resolve
-  only inside this record. The source owner verifies provenance and the original
+  only inside this record. For independent persona evaluation, register aliases
+  before dispatch. The result normalizes both evidence and finding references.
+  The source owner verifies provenance and the original
   text. Bind the event to the expected target before attaching observations.
 - Use `FindingLocation("visual.right", "s4")` for a scene path and
   `FindingLocation("screen", "s4")` for its screen description. Use a document

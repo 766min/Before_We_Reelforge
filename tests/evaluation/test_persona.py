@@ -6,7 +6,7 @@ import pytest
 import yaml  # type: ignore[import-untyped]
 
 from reelforge.evaluation import EvaluationEvent, EvaluationFindings, StoryboardIdentity
-from reelforge.evaluation.persona import IndependentInput, evaluate
+from reelforge.evaluation.persona import IndependentInput, Observation, PersonaEvent, evaluate
 from storyboard import pilot
 
 V2 = Path(__file__).resolve().parents[2] / "evals/v2"
@@ -79,12 +79,13 @@ def test_only_current_render_and_context(suite: str) -> None:
 def test_semantic_reversal_is_an_observation(line: int) -> None:
     target, source, saved = example(line=line)
     packet = IndependentInput(target, source, saved)
-    report = EvaluationFindings(EvaluationEvent(target, "e", "judge"), ())
+    report = EvaluationFindings(PersonaEvent(target, "e", "judge", packet.request), ())
     result = evaluate(
         packet,
         report,
         FULL,
         GATES,
+        expected=packet.request,
         evidence_points=10,
         fabricated_experience=False,
         fact_reversal=line != 1,
@@ -149,9 +150,10 @@ def test_revision_is_private_and_report_must_match() -> None:
     with pytest.raises(ValueError, match="target"):
         evaluate(
             packet,
-            EvaluationFindings(EvaluationEvent(target, "e", "judge"), ()),
+            EvaluationFindings(PersonaEvent(target, "e", "judge", packet.request), ()),
             FULL,
             GATES,
+            expected=packet.request,
             evidence_points=10,
             fabricated_experience=False,
             fact_reversal=False,
@@ -164,11 +166,13 @@ def test_short_board_and_subtitles_only_warn(size: int) -> None:
     saved["scenes"] = saved["scenes"][:1]
     saved["scenes"][0]["subtitle"] = "가 " * size
     saved["content_sha256"] = pilot._content_sha256(saved)
+    packet = IndependentInput(target, source, saved)
     result = evaluate(
-        IndependentInput(target, source, saved),
-        EvaluationFindings(EvaluationEvent(target, "e", "judge"), ()),
+        packet,
+        EvaluationFindings(PersonaEvent(target, "e", "judge", packet.request), ()),
         FULL,
         GATES,
+        expected=packet.request,
         evidence_points=10,
         fabricated_experience=False,
         fact_reversal=False,
@@ -198,8 +202,10 @@ def test_result_evidence_and_location(field: str, text_changed: bool) -> None:
         "show retained files",
         (ref.ref,),
     )
-    report = EvaluationFindings(EvaluationEvent(target, "e", "judge"), (evidence,), (finding,))
     packet = IndependentInput(target, source, saved)
+    report = EvaluationFindings(
+        PersonaEvent(target, "e", "judge", packet.request), (evidence,), (finding,)
+    )
     if text_changed or field.endswith("missing"):
         with pytest.raises(ValueError, match="evidence|location"):
             evaluate(
@@ -207,6 +213,7 @@ def test_result_evidence_and_location(field: str, text_changed: bool) -> None:
                 report,
                 FULL,
                 GATES,
+                expected=packet.request,
                 evidence_points=10,
                 fabricated_experience=False,
                 fact_reversal=True,
@@ -218,6 +225,7 @@ def test_result_evidence_and_location(field: str, text_changed: bool) -> None:
                 report,
                 FULL,
                 GATES,
+                expected=packet.request,
                 evidence_points=10,
                 fabricated_experience=False,
                 fact_reversal=True,
@@ -231,7 +239,7 @@ def test_whole_board_location() -> None:
 
     target, source, saved = example()
     packet = IndependentInput(target, source, saved)
-    event = EvaluationEvent(target, "e", "judge")
+    event = PersonaEvent(target, "e", "judge", packet.request)
     issue = Finding("F", FindingLocation("$"), "flow", "low", "two topics", "choose one", (), False)
     report = EvaluationFindings(event, (), (issue,))
     assert (
@@ -240,6 +248,7 @@ def test_whole_board_location() -> None:
             report,
             FULL,
             GATES,
+            expected=packet.request,
             evidence_points=10,
             fabricated_experience=False,
             fact_reversal=False,
@@ -251,14 +260,158 @@ def test_whole_board_location() -> None:
 def test_duplicate_gate_list_is_not_a_mapping() -> None:
     target, source, saved = example()
     packet = IndependentInput(target, source, saved)
-    report = EvaluationFindings(EvaluationEvent(target, "e", "judge"), ())
+    report = EvaluationFindings(PersonaEvent(target, "e", "judge", packet.request), ())
     with pytest.raises(ValueError):
         evaluate(
             packet,
             report,
             FULL,
             [("Q1", "NO"), *GATES.items()],  # type: ignore[arg-type]
+            expected=packet.request,
             evidence_points=10,
             fabricated_experience=False,
             fact_reversal=False,
         )
+
+
+def test_cannot_replay_pass_on_different_valid_board() -> None:
+    target, source, saved = example()
+    original = IndependentInput(target, source, saved)
+    report = EvaluationFindings(PersonaEvent(original.target, "e", "judge", original.request), ())
+    saved["title"] = "Different title"
+    saved["content_sha256"] = pilot._content_sha256(saved)
+    other = IndependentInput(target, source, saved, request_id=original.request_id)
+    with pytest.raises(ValueError):
+        evaluate(
+            other,
+            report,
+            FULL,
+            GATES,
+            expected=other.request,
+            evidence_points=10,
+            fabricated_experience=False,
+            fact_reversal=False,
+        )
+
+
+def test_unregistered_short_reference() -> None:
+    from reelforge.evaluation import Evidence
+
+    target, source, saved = example()
+    packet = IndependentInput(target, source, saved)
+    report = EvaluationFindings(
+        PersonaEvent(target, "e", "judge", packet.request), (Evidence(target, "E01", "fake"),)
+    )
+    with pytest.raises(ValueError):
+        evaluate(
+            packet,
+            report,
+            FULL,
+            GATES,
+            expected=packet.request,
+            evidence_points=10,
+            fabricated_experience=False,
+            fact_reversal=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "change", ["source", "guide", "visual", "aliases", "request_id", "ledger", "content", "unbound"]
+)
+def test_input_and_recorded_request_must_both_match(change: str) -> None:
+    target, source, saved = example()
+    first = IndependentInput(target, source, saved)
+    from dataclasses import replace
+
+    if change == "source":
+        source.sources[0].text = "Different text"
+    elif change == "guide":
+        source.persona.guide = "Other persona"
+    elif change == "visual":
+        source.visual_requirement = "Other requirement"
+    next_input = IndependentInput(
+        target,
+        source,
+        saved,
+        request_id="another" if change == "request_id" else first.request_id,
+        aliases=(("E01", source.sources[0].ref),) if change == "aliases" else (),
+    )
+    event: EvaluationEvent = PersonaEvent(target, "e", "judge", first.request)
+    expected = next_input.request
+    if change == "ledger":
+        expected = replace(expected, input_sha256="0" * 64)
+    elif change == "content":
+        expected = replace(expected, content_sha256="0" * 64)
+    elif change == "unbound":
+        event = EvaluationEvent(target, "e", "judge")
+    with pytest.raises(ValueError, match="request"):
+        evaluate(
+            next_input,
+            EvaluationFindings(event, ()),
+            FULL,
+            GATES,
+            expected=expected,
+            evidence_points=10,
+            fabricated_experience=False,
+            fact_reversal=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "case", ["alias", "unknown", "wrong", "duplicate", "observation", "fake", "spoof"]
+)
+def test_source_aliases_and_observations(case: str) -> None:
+    from reelforge.evaluation import Evidence, Finding, FindingLocation
+
+    target, source, saved = example()
+    ref = source.sources[0]
+    aliases = (("E01", ref.ref),)
+    if case in ("unknown", "duplicate"):
+        with pytest.raises(ValueError, match="alias"):
+            IndependentInput(
+                target,
+                source,
+                saved,
+                aliases=aliases * 2 if case == "duplicate" else (("E01", "volume@1#999"),),
+            )
+        return
+    packet = IndependentInput(target, source, saved, aliases=aliases)
+    item = Evidence(target, "E01", ref.text if case != "wrong" else source.sources[1].text)
+    if case in ("observation", "fake", "spoof"):
+        kind = Evidence if case == "spoof" else Observation
+        item = kind(
+            target, "board:s1.screen", "fake" if case == "fake" else saved["scenes"][0]["screen"]
+        )
+    finding = Finding(
+        "f", FindingLocation("screen", "s1"), "flow", "low", "detail", "fix", (item.ref,)
+    )
+    report = EvaluationFindings(
+        PersonaEvent(target, "e", "judge", packet.request), (item,), (finding,)
+    )
+    if case in ("wrong", "fake", "spoof"):
+        with pytest.raises(ValueError):
+            evaluate(
+                packet,
+                report,
+                FULL,
+                GATES,
+                expected=packet.request,
+                evidence_points=10,
+                fabricated_experience=False,
+                fact_reversal=False,
+            )
+        return
+    result = evaluate(
+        packet,
+        report,
+        FULL,
+        GATES,
+        expected=packet.request,
+        evidence_points=10,
+        fabricated_experience=False,
+        fact_reversal=False,
+    )
+    canonical = ref.ref if case == "alias" else "board:s1.screen"
+    assert result.report.findings[0].evidence_refs == (canonical,)
+    assert result.report.evidence[0].ref == canonical
+    assert isinstance(result.report.evidence[0], Observation) == (case == "observation")
