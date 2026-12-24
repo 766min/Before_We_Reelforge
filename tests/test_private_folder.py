@@ -19,6 +19,14 @@ def test_new_folder_is_private(tmp_path: Path) -> None:
     assert stat.S_IMODE(folder.stat().st_mode) == 0o700
 
 
+@posix
+def test_shared_folder_is_refused_and_left_alone(tmp_path: Path) -> None:
+    tmp_path.chmod(0o777)
+    with pytest.raises(FatalError, match="다른 사용자"):
+        make_private_folder(tmp_path)
+    assert stat.S_IMODE(tmp_path.stat().st_mode) == 0o777
+
+
 @windows
 def test_new_windows_folder_passes_every_time(tmp_path: Path) -> None:
     folder = tmp_path / "secrets" / "drive"

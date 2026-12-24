@@ -1,6 +1,7 @@
 import asyncio
 import json
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ def token(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
         "expiry": "2020-01-01T00:00:00Z",
     }
     path.write_text(json.dumps(saved), encoding="utf-8")
+    path.chmod(0o600)
     monkeypatch.setenv("DRIVE_TOKEN_PATH", str(path))
     monkeypatch.setenv("DRIVE_ROOT_FOLDER_ID", "root-fake")
     return path
@@ -35,11 +37,33 @@ def test_expired_token_is_refreshed_and_saved(monkeypatch: pytest.MonkeyPatch, t
         self.token = "new-fake"
 
     monkeypatch.setattr(Credentials, "refresh", refresh)
-    token.chmod(0o644)
     assert drive.access_token() == "new-fake"
     assert json.loads(token.read_text(encoding="utf-8"))["token"] == "new-fake"
-    if sys.platform != "win32":
-        assert stat.S_IMODE(token.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("target", ["file", "folder"])
+def test_valid_token_others_can_open_is_not_used(
+    monkeypatch: pytest.MonkeyPatch, token: Path, target: str
+) -> None:
+    saved = json.loads(token.read_text(encoding="utf-8")) | {"expiry": "2999-01-01T00:00:00Z"}
+    token.write_text(json.dumps(saved), encoding="utf-8")
+    assert drive.access_token() == "old-fake"  # 권한만 좁으면 그대로 쓰는 유효한 토큰이다
+
+    shared = token if target == "file" else token.parent
+    if sys.platform == "win32":
+        # S-1-1-0은 Everyone이다
+        subprocess.run(["icacls", str(shared), "/grant", "*S-1-1-0:R"], check=True)
+    else:
+        shared.chmod(0o644 if target == "file" else 0o777)
+
+    def used(*_: object, **__: object) -> None:
+        pytest.fail("안전하지 않은 토큰으로 연결을 시작했다")
+
+    monkeypatch.setattr(Credentials, "from_authorized_user_file", used)
+    monkeypatch.setattr(drive, "Client", used)
+    with pytest.raises(FatalError, match="다른 사용자") as caught:
+        asyncio.run(drive.check())
+    assert "old-fake" not in str(caught.value)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows는 test_private_folder에서 본다")
@@ -47,6 +71,10 @@ def test_saved_token_is_private(tmp_path: Path) -> None:
     path = tmp_path / "secrets" / "token.json"
     drive._save(path, Credentials("fake"))  # type: ignore[no-untyped-call]
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    path.chmod(0o644)
+    drive._save(path, Credentials("new-fake"))  # type: ignore[no-untyped-call]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert json.loads(path.read_text(encoding="utf-8"))["token"] == "new-fake"
 
 
 @pytest.mark.parametrize(

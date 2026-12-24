@@ -15,7 +15,7 @@ from google_auth_oauthlib.flow import InstalledAppFlow  # type: ignore[import-un
 
 from common.config import require
 from common.exceptions import FatalError, ReelforgeError, RetryableError
-from common.private_folder import make_private_folder
+from common.private_folder import make_private_folder, others_allowed
 
 # 로그인 토큰을 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://drivemcp.googleapis.com/mcp/v1"
@@ -50,6 +50,11 @@ def access_token() -> str:
     again = "토큰 파일을 지우고 `python -m adapters.drive`로 다시 로그인하세요."
     # 원래 문구에 토큰이 섞일 수 있어 from None으로 끊는다
     try:
+        if others_allowed(path) or others_allowed(path.parent):
+            raise FatalError(
+                "Drive 토큰을 다른 사용자도 열거나 바꿀 수 있어 쓰지 않습니다. 토큰 파일을 지우고 "
+                "DRIVE_TOKEN_PATH를 새 폴더로 바꾼 뒤 `python -m adapters.drive`로 로그인하세요."
+            )
         credentials = Credentials.from_authorized_user_file(str(path), SCOPES)  # type: ignore[no-untyped-call]
         if not credentials.valid:
             credentials.refresh(Request())

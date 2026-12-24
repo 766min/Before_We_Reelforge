@@ -7,15 +7,12 @@ from common.exceptions import FatalError
 
 
 def make_private_folder(folder: Path) -> None:
-    """폴더를 만든다. 이미 있는데 다른 사용자도 열 수 있으면 Windows에서는 멈춘다.
-
-    Windows는 파일별 0600이 통하지 않아, 파일이 물려받는 폴더의 접근 권한(ACL)을 본다.
-    """
+    """폴더를 만든다. 이미 있는 폴더가 안전하지 않으면 권한을 바꾸지 않고 멈춘다."""
     # Python 3.13은 Windows에서도 0700을 본인 전용 ACL로 바꿔 준다
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if sys.platform == "win32" and _others_allowed(folder):
+    if others_allowed(folder):
         raise FatalError(
-            f"{folder} 폴더를 다른 사용자도 열 수 있습니다. 새 폴더 경로로 바꿔 다시 실행하세요."
+            f"{folder} 폴더를 다른 사용자도 쓸 수 있습니다. 새 폴더 경로로 바꿔 다시 실행하세요."
         )
 
 
@@ -27,9 +24,10 @@ if sys.platform == "win32":
     # SYSTEM, Administrators, 소유자. 관리자는 어차피 막을 수 없다
     _TRUSTED = {"S-1-5-18", "S-1-5-32-544", "S-1-3-4", "S-1-3-0"}
 
-    def _others_allowed(folder: Path) -> bool:
+    def others_allowed(path: Path) -> bool:
+        """본인과 관리자 말고도 접근할 수 있는지 본다. 0600이 통하지 않아 ACL을 읽는다."""
         acl = win32security.GetNamedSecurityInfo(
-            str(folder), win32security.SE_FILE_OBJECT, win32security.DACL_SECURITY_INFORMATION
+            str(path), win32security.SE_FILE_OBJECT, win32security.DACL_SECURITY_INFORMATION
         ).GetSecurityDescriptorDacl()
         if acl is None:  # ACL이 없으면 누구나 열 수 있다
             return True
@@ -44,3 +42,9 @@ if sys.platform == "win32":
             and win32security.ConvertSidToStringSid(entry[-1]) not in trusted
             for entry in entries
         )
+
+else:
+
+    def others_allowed(path: Path) -> bool:
+        """다른 사용자가 파일을 읽거나, 폴더 안의 파일을 바꿔치기할 수 있는지 본다."""
+        return bool(path.stat().st_mode & (0o022 if path.is_dir() else 0o077))
