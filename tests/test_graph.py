@@ -510,6 +510,17 @@ def test_automatic_selection_clears_the_previous_person() -> None:
     finish(run)
 
 
+def test_single_pass_after_regeneration_is_automatic_even_after_an_edit() -> None:
+    run = Run(((80, 59), (80, 90), 59)).start()
+    run.resume(run.answer(decision="select", selected_id="a@1", role="USER"))
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.waiting["stage"], run.waiting["choices"]) == ("H01", ["b@1"])
+    run.resume(run.answer(decision="regenerate", role="USER"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("b@2", "SINGLE_PASS")
+    assert run.state["selected_by"] is None
+    finish(run)
+
+
 def test_failed_edit_without_another_pass_uses_the_master() -> None:
     run = Run(((80, 59), 59, 58)).start()
     run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))

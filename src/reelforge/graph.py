@@ -120,11 +120,11 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
 
 def _replaces_edited(s: State, key: str) -> bool:
     """고친 콘티가 떨어져 다른 후보만 남았는지. 고르지 않은 콘티로 제작하지 않게 다시 묻는다."""
-    closed = s.get("closed_selections", [])
-    if not closed:
+    # 이력만 보면 세 편을 새로 만든 뒤에도 다시 묻게 된다
+    if s.get("decision") != "edit_conti":
         return False
     results = s["results"]
-    edited = results[closed[-1]["selected_id"]]["candidate_id"]
+    edited = results[s["closed_selections"][-1]["selected_id"]]["candidate_id"]
     return results[key]["candidate_id"] != edited
 
 
