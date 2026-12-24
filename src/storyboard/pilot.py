@@ -258,14 +258,25 @@ def validate_saved(raw: dict[str, Any]) -> SavedStoryboard:
     return saved
 
 
-def has_place(saved: dict[str, Any], location: str) -> bool:
-    """전체, title, s5, s5.visual.code처럼 콘티에 실제로 있는 곳 하나를 가리키는지 본다."""
+def place_value(saved: dict[str, Any], location: str) -> object:
+    """Resolve feedback paths, with one-based indices only for flow steps."""
     here: Any = {"전체": None, **{key: saved[key] for key in ("hook_type", "title", "caption")}}
     here |= {scene["scene_id"]: scene for scene in saved["scenes"]}
-    for key in location.split("."):
+    parts = location.split(".")
+    for index, key in enumerate(parts):
+        if isinstance(here, list) and index == 3 and parts[1:3] == ["visual", "steps"]:
+            here = {str(n): step for n, step in enumerate(here, start=1)}
         if not isinstance(here, dict) or key not in here:
-            return False
+            raise ValueError("Unknown storyboard location")
         here = here[key]
+    return here
+
+
+def has_place(saved: dict[str, Any], location: str) -> bool:
+    try:
+        place_value(saved, location)
+    except ValueError:
+        return False
     return True
 
 

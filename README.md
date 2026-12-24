@@ -49,7 +49,7 @@ saved = pilot.to_saved(board, candidate_id="c1", version=1, speaker_id="dev",
                        persona_version="dev@1")
 target = StoryboardIdentity("run1", "c1", 1, "volume@1", "dev@1",
                             saved["template_version"], "v2", "policy1")
-packet = IndependentInput(target, generation, saved, aliases=(("E01", source.ref),))
+packet = IndependentInput(target, generation, saved, author="writer1", aliases=(("E01", source.ref),))
 ledger = {packet.request_id: packet.request}
 dispatch = (packet.request, packet.payload())
 # The application carries the original request alongside the judge call.
@@ -74,9 +74,22 @@ and saved storyboard checksum before accepting a result. Never reconstruct the
 original request from the latest candidate or use the response as the ledger.
 The caller owns persistence, retries and source provenance. No database is opened.
 
+Supply the actual writer's canonical ID as the required keyword `author`.
+Use the same ID namespace for `evaluator`. E01 rejects a match before scoring.
+The persona's `speaker_id` identifies a voice and cannot establish authorship.
+The input hash binds the author without adding an author field to the judge's
+payload. Create a fresh request for any evaluation started before this change.
+
+If a report cites both `E01` and its registered source `volume@1#1`, each
+quote must match the current source. The result retains the first occurrence
+of each canonical ID in the evidence list and within each finding. Repeating
+the exact same raw ID remains invalid.
+
 Unknown references and invalid highlights fail validation. Use
 `Observation(target, "board:s1.screen", "File remains")` for an exact storyboard
-quote. Keep observations separate from TIL references when exporting feedback.
+quote. For a flow diagram, `board:s2.visual.steps.1` quotes the first step.
+Use `s2.visual.steps.1` in feedback. Only flow steps accept list indices.
+Keep observations separate from TIL references when exporting feedback.
 The judge assesses meaning, including whether an uncited scene is purely a
 question. Run `uv run --locked pytest -q tests/evaluation/test_persona.py` for
 pilot, practice, boundary and replay cases.

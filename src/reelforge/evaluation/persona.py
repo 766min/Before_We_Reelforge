@@ -45,12 +45,14 @@ class IndependentInput:
     target: StoryboardIdentity
     source: InitVar[pilot.PilotInput]
     saved: InitVar[dict[str, Any]]
+    author: str = field(kw_only=True)
     request_id: str = field(default_factory=lambda: uuid4().hex, kw_only=True)
     aliases: tuple[tuple[str, str], ...] = field(default=(), kw_only=True)
     request: Request = field(init=False)
     _snapshot: str = field(init=False)
 
     def __post_init__(self, source: pilot.PilotInput, saved: dict[str, Any]) -> None:
+        _identifier(self.author, "author")
         _identifier(self.request_id, "request_id")
         data = _snapshot(self.target, source, saved)
         sources = {item["ref"] for item in data["context"]["sources"]}
@@ -67,7 +69,11 @@ class IndependentInput:
             aliases[name] = ref
         data["aliases"] = aliases
         snapshot = json.dumps(data, sort_keys=True, separators=(",", ":"))
-        identity = json.dumps(asdict(self.target), sort_keys=True, separators=(",", ":"))
+        identity = json.dumps(
+            {"target": asdict(self.target), "author": self.author},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
         digest = hashlib.sha256((identity + "\n" + snapshot).encode("utf-8")).hexdigest()
         object.__setattr__(self, "_snapshot", snapshot)
         object.__setattr__(
@@ -133,32 +139,28 @@ class Result:
 def _resolve_evidence(report: EvaluationFindings, data: dict[str, Any]) -> EvaluationFindings:
     saved = data["storyboard"]
     sources = {s["ref"]: s["text"] for s in data["context"]["sources"]}
-    fields = {key: saved[key] for key in ("title", "caption", "hook_type")}
-    fields.update({scene["scene_id"]: scene for scene in saved["scenes"]})
+    canonical: dict[str, Evidence] = {}
     resolved: dict[str, str] = {}
     for item in report.evidence:
         if isinstance(item, Observation):
             path = item.ref.removeprefix("board:")
-            if path == item.ref or not pilot.has_place(saved, path):
+            if path == item.ref:
                 raise ValueError("Unknown observation location")
-            value: Any = fields
-            for key in path.split("."):
-                if not isinstance(value, dict) or key not in value:
-                    raise ValueError("Unknown observation location")
-                value = value[key]
+            value = pilot.place_value(saved, path)
             if value != item.text:
                 raise ValueError("Mismatched observation text")
-            resolved[item.ref] = item.ref
+            ref = item.ref
         else:
             ref = data["aliases"].get(item.ref, item.ref)
             if sources.get(ref) != item.text:
                 raise ValueError("Mismatched source evidence")
-            resolved[item.ref] = ref
+        resolved[item.ref] = ref
+        canonical.setdefault(ref, replace(item, ref=ref))
     return replace(
         report,
-        evidence=tuple(replace(item, ref=resolved[item.ref]) for item in report.evidence),
+        evidence=tuple(canonical.values()),
         findings=tuple(
-            replace(f, evidence_refs=tuple(resolved[r] for r in f.evidence_refs))
+            replace(f, evidence_refs=tuple(dict.fromkeys(resolved[r] for r in f.evidence_refs)))
             for f in report.findings
         ),
     )
@@ -183,6 +185,8 @@ def evaluate(
         or report.event.request != expected
     ):
         raise ValueError("Evaluation request or input mismatch")
+    if report.event.evaluator == packet.author:
+        raise ValueError("The author cannot evaluate their own storyboard")
     data = packet.payload()
     report = _resolve_evidence(report, data)
     saved = data["storyboard"]
