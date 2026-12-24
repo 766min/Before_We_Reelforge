@@ -11,7 +11,7 @@ DATA = Path(__file__).resolve().parents[2] / "evals/v2"
 
 
 def learning(line: int) -> dict[str, Any]:
-    rows = (DATA / "calibration/learning-input.jsonl").read_text().splitlines()
+    rows = (DATA / "calibration/learning-input.jsonl").read_text(encoding="utf-8").splitlines()
     return dict(json.loads(rows[line - 1])["input"])
 
 
