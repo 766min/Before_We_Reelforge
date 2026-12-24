@@ -1,0 +1,36 @@
+"""MCP 서버의 Slack 도구로 알림을 보낸다."""
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+
+from fastmcp import Client
+
+from common.config import optional
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
+
+
+class SlackNotifier:
+    """ports.notifier.Notifier를 Slack MCP로 채운다."""
+
+    def send(self, text: str) -> None:
+        # asyncio.run은 비동기 코드 안에서 못 불러서 다른 스레드에서 돌린다
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(asyncio.run, self._send(text)).result()
+
+    async def _send(self, text: str) -> None:
+        url = optional("MCP_SERVER_URL", "http://127.0.0.1:8000/mcp")
+        kind: type[ReelforgeError] = RetryableError
+        try:
+            async with asyncio.timeout(15), Client(url) as client:
+                kind = ManualRequiredError  # 여기부터 끊기면 Slack에 갔는지 알 수 없다
+                result = await client.call_tool(
+                    "send_slack_message", {"text": text}, raise_on_error=False
+                )
+        except Exception as error:
+            raise kind(f"MCP 서버 호출 실패: {type(error).__name__}") from None
+        if result.is_error:
+            # MCP를 건너면 예외 종류가 사라져서, 서버가 문구에 적은 이름으로 되살린다
+            content = str(result.content)
+            kinds = (RetryableError, ManualRequiredError)
+            kind = next((k for k in kinds if k.__name__ in content), FatalError)
+            raise kind("Slack 알림 전송 실패")
