@@ -13,7 +13,7 @@
 | 프로젝트 | 기존 프로젝트의 목표에 필요한 일이면 지정합니다. 맞는 것이 없으면 비워 두고, 같은 목표의 이슈가 3개 이상이면 팀과 정해 새로 만듭니다. |
 | 마일스톤 | 프로젝트가 있을 때, 이 이슈가 끝나야 도달하는 단계 1개. 맞는 것이 없으면 팀과 정한 뒤 만듭니다. 프로젝트가 없으면 비워 둡니다. |
 | 종류 라벨 | 1개: `Feature`(새 기능과 그 검증), `Improvement`(기존 기능 개선, 구조 정리), `Bug`(잘못된 동작), `Chore`(설정, CI, Docker, 의존성), `Docs`(문서만 수정) |
-| 영역 라벨 | 1개, 꼭 필요하면 2개: `area:evaluation`(평가), `area:storyboard`(콘티), `area:video`(영상), `area:slack`(슬랙), `area:mcp`(Drive, Notion, Buffer MCP 및 외부 서비스 연동), `area:common`(공통 모듈, AI와 DB 연결), `area:infra`(CI, Docker, 배포) |
+| 영역 라벨 | 1개, 꼭 필요하면 2개: `area:evaluation`(평가), `area:storyboard`(콘티), `area:video`(영상), `area:mcp`(Drive, Notion, Buffer, Slack MCP 및 외부 서비스 연동·알림·어댑터), `area:common`(공통 모듈, AI와 DB 연결), `area:infra`(CI, Docker, 배포) |
 | 담당자 | 끝까지 책임질 1명. 본인과 합의한 경우에만 지정하고, 아니면 비워 둡니다. |
 | 완료 기준 | 확인할 수 있는 문장으로 본문에 적습니다. |
 | 선행 이슈 | 먼저 끝나야 할 이슈가 있으면 `blocked by` 로 연결합니다. |
