@@ -10,6 +10,56 @@ TIL 원문과 정제본을 대조한 뒤 콘티를 평가합니다. 일반 후�
 
 개발 환경 검사와 브랜치·PR 규칙은 [기여 안내](CONTRIBUTING.md)를 참고하세요.
 
+### Scoring one pilot storyboard
+
+Pass all five area scores as pairs so duplicate names remain detectable.
+The facts score already includes 0, 5 or 10 evidence points. Its remaining
+components can contribute at most 25 points. Use integer scores and provide
+all nine gate answers explicitly (`YES`, `NO`, or `UNKNOWN`).
+
+```bash
+uv run --locked python - <<'PY'
+from reelforge.evaluation.scoring import score_storyboard
+
+areas = [("facts", 30), ("flow", 25), ("visual", 15), ("persona", 10), ("common", 10)]
+gates = {
+    "Q1": "YES", "Q2": "YES", "Q3": "NO", "Q4": "YES", "Q5": "YES",
+    "speaker": "YES", "evidence": "YES", "template": "YES", "screen_match": "YES",
+}
+score = score_storyboard(
+    areas, gates, evidence_points=5, fabricated_experience=False, fact_reversal=False,
+)
+print(score.total, score.decision)  # 90 REVISE
+PY
+```
+
+The example needs a visual explanation of the cause (Q3). The four gates
+beyond Q1–Q5 cover the speaker's reasoning, support for factual claims,
+required structure, and consistency across screen descriptions, visuals and subtitles.
+
+The caller checks the claims, visuals and sources before calling `score_storyboard`.
+The function receives those judgments as flags and gate answers. These examples
+use a synthetic total of 90 to show how the same score can lead to different decisions.
+
+| v2 case | What the caller found | Input | Decision |
+| --- | --- | --- | --- |
+| EVD10 | The claim that every HTTP 400 means a missing email contradicts `http@1#4`, which says the status alone cannot identify the field. | `fact_reversal=True`, Q1 `NO` | `EXCLUDE` |
+| V1 | The visual shows a file disappearing even though the retained volume preserves it. | `fact_reversal=True`, screen_match `NO` | `EXCLUDE` |
+| D5 | The caption invents a first-hand experiment. | `fabricated_experience=True`, Q1 `NO` | `EXCLUDE` |
+| V7 | The statement is correct, but its citation covers a different storage location. | Both flags false, evidence `NO` | `REVISE` |
+
+A generalization that contradicts an explicit source limit is a factual reversal.
+Marking only Q1 as `NO` would incorrectly send EVD10 for revision.
+Confirmed fabrication or a factual reversal always yields `EXCLUDE`.
+Otherwise any `UNKNOWN` yields `HOLD`. As in [O14](evals/v2/workflow/ordinary.yaml),
+keep the total provisional, exclude it from candidate selection and count neither
+a valid evaluation nor a revision until the missing material can be assessed.
+
+With complete information, scores below 60 yield `EXCLUDE`, scores from 60 to
+79 or any failed gate at 80 or above yield `REVISE`, and all gates must pass
+at 80 or above for `PASS`. Invalid scores and answers raise `ValueError`.
+Revision limits and candidate selection belong to the workflow.
+
 ### Evaluation identity
 
 Import from `reelforge.evaluation`. The domain owns immutable identities and field
