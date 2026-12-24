@@ -37,8 +37,48 @@ docker compose run --rm --build app python -c "from adapters.slack import SlackN
 docker compose down
 ```
 
+## 상황별 알림 보내기
+작업 결과를 알릴 때는 `send` 대신 `notify`를 부릅니다. 문구와 모양은 `src/common/notifications.py`에서 관리합니다.
+
+```python
+from adapters.slack import SlackNotifier
+from common.notifications import Alert, notify
+
+notify(
+    SlackNotifier(),
+    "run-12",
+    Alert.CHECK_VIDEO,
+    {"제목": "콘티 제목", "영상": "https://example.com/video"},
+)
+```
+
+- 네 번째 값은 메시지에 보일 줄입니다. 넣은 순서대로 보이고, 넣지 않은 값은 나오지 않습니다.
+- `예약`으로 넣은 값만 ⏰와 함께 눈에 띄게 보입니다. 예: `{"예약": "12월 25일 (금) 18:00"}`
+- 링크는 팀원이 열 수 있는 `https://` 주소로 넣습니다. 서버 안의 파일 위치는 Slack에서 열리지 않습니다.
+- 전송에 실패해도 예외를 내지 않고 로그만 남깁니다. 본 작업은 계속됩니다.
+
+아직 `notify`를 부르는 작업은 없습니다. 각 단계를 만들 때 아래 상황에 맞춰 넣습니다.
+
+| `Alert` | 언제 | 넣을 값 |
+|---|---|---|
+| `CHECK_TIL` | TIL끼리 결론이 다르거나 자료가 부족함 | 제목, 이유, TIL |
+| `SELECT_STORYBOARD` | 통과한 콘티가 2개 이상 | 후보 1, 후보 2 |
+| `CHECK_STORYBOARD` | 마스터 콘티도 통과하지 못함 | 제목, 이유 |
+| `CHECK_VIDEO` | 영상이 완성돼 사람의 승인이 필요함 | 제목, 영상 |
+| `SCHEDULED` | 승인 뒤 게시 시간이 정해짐 | 제목, 예약, 영상 |
+| `PUBLISHED` | 게시 성공 | 제목, 릴스 |
+| `PUBLISH_FAILED` | 게시 실패 | 제목, 이유, 영상 |
+| `CHECK_POST` | 게시됐는지 확인되지 않음 | 제목, 영상 |
+| `CHECK_RECORD` | 게시했지만 Notion에 기록하지 못함 | 제목, 릴스 |
+| `FAILED` | 그 밖의 이유로 작업이 멈춤 | 제목, 이유 |
+
+LangGraph에서 사람을 기다리는 노드(`interrupt`)는 답을 받으면 처음부터 다시 실행됩니다. 알림이 두 번 가지 않게 바로 앞 노드의 끝에서 부릅니다.
+
+### 가려지는 값
+키, 토큰, 이메일, 휴대폰 번호는 `***`로 바뀌어 전송됩니다. 사람 이름이나 글의 내용은 가려지지 않으니 TIL 원문을 그대로 넣지 않습니다.
+
 ## 전송에 실패하면
-`send`는 이유에 따라 다른 예외를 냅니다.
+`send`를 직접 부르면 이유에 따라 다른 예외를 냅니다.
 
 | 예외 | 언제 | 확인할 것 |
 |---|---|---|
@@ -48,4 +88,4 @@ docker compose down
 ## 주의할 것
 - MCP 서버에는 인증이 없습니다. `compose.yml`의 `mcp`에 `ports`를 추가하지 않습니다.
 - Slack이 메시지를 받았는데 응답이 늦으면 실패로 보입니다. 다시 보내면 같은 메시지가 두 번 갈 수 있습니다.
-- `send`는 전송이 끝날 때까지 기다립니다. 비동기 코드에서는 `await asyncio.to_thread(notifier.send, text)`로 불러야 다른 작업이 멈추지 않습니다.
+- `send`와 `notify`는 전송이 끝날 때까지 기다립니다. 비동기 코드에서는 `await asyncio.to_thread(notify, ...)`로 불러야 다른 작업이 멈추지 않습니다.
