@@ -113,3 +113,16 @@ uv run python -m adapters.notion
 
 ## 아직 확인하지 않은 것
 시험용 행의 상태를 바꾸고 다시 읽는 일은 하지 않았습니다. 지금까지의 확인은 읽기뿐입니다.
+
+## 코드에서 쓰기
+`adapters.notion.NotionRecords`가 `ports.records.RecordStore`를 채웁니다.
+
+```python
+key = {"Video ID": "video-1", "Video Version": 2}
+NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
+```
+
+- 상태를 바꿀 때는 ID와 버전을 함께 넘깁니다. Documents는 `Document ID`, Personas는 `Persona ID`, Storyboards는 `Candidate ID`와 `Version`이고, Publications는 `Video ID`와 `Video Version`입니다.
+- 같은 행이 여러 개거나 결과가 더 남아 있으면 고치지 않고 `ManualRequiredError`를 냅니다.
+- 위 표에 있는 선택지만 넣을 수 있고, 바꾼 뒤 다시 읽어 확인합니다.
+- 네 DB에 행이 없어 실제 행의 값 형식은 **미확인**입니다. 예상과 다르면 고치지 않고 실패합니다.

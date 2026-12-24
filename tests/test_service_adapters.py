@@ -1,0 +1,664 @@
+"""Drive, Notion, Buffer 어댑터. 가짜 서버만 쓰고 실제 서비스는 부르지 않는다."""
+
+import asyncio
+import base64
+import hashlib
+import json
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastmcp import Client, FastMCP
+from fastmcp.exceptions import ToolError
+
+from adapters import buffer, drive, mcp_call, notion
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
+from ports.files import FileStore, Sharing
+from ports.publisher import PostResult, Publisher
+from ports.records import RecordStore
+
+VIDEO = b"video-fake"
+SHA = hashlib.sha256(VIDEO).hexdigest()
+
+
+@pytest.fixture
+def video(tmp_path: Path) -> Path:
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(VIDEO)
+    return path
+
+
+class FakeDrive:
+    """create_file, search_files, download_file_content만 있는 Drive."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.files: list[dict[str, Any]] = []
+        self.calls: list[str] = []
+        self.next_token: Callable[[str], str] | None = None  # 끝나지 않는 페이지
+        self.new_id: Any = "정상"
+        self.lose: str = ""  # 이 도구는 일을 마친 뒤 응답을 잃는다
+        monkeypatch.setenv("DRIVE_ROOT_FOLDER_ID", "root")
+        # 여러 스레드가 서버 객체 하나를 나눠 쓰면 멈춰서, 실제처럼 연결마다 따로 만든다
+        monkeypatch.setattr(drive, "connect", lambda: Client(self._server()))
+
+    def _server(self) -> FastMCP:
+        server: FastMCP = FastMCP("fake-drive")
+
+        @server.tool()
+        def search_files(
+            query: str, excludeContentSnippets: bool, pageToken: str = "0"
+        ) -> dict[str, Any]:
+            self.calls.append("search_files")
+            found = [
+                {key: value for key, value in file.items() if key != "content"}
+                for file in self.files
+                if query == f"parentId = '{file['parentId']}' and title = '{file['title']}'"
+            ]
+            # 실제 서버처럼 5개씩 주고, 없으면 files를 뺀다
+            if self.next_token:
+                return {"files": [], "nextPageToken": self.next_token(pageToken)}
+            start = int(pageToken)
+            page = {"files": found[start : start + 5]} if found else {}
+            return page | ({"nextPageToken": str(start + 5)} if found[start + 5 :] else {})
+
+        @server.tool()
+        def create_file(
+            parentId: str,
+            title: str,
+            contentMimeType: str,
+            base64Content: str = "",
+            disableConversionToGoogleType: bool = False,
+        ) -> dict[str, Any]:
+            self.calls.append("create_file")
+            file = self.add(parentId, title, contentMimeType, base64.b64decode(base64Content))
+            self._maybe_lose("create_file")
+            return {"id": file["id"] if self.new_id == "정상" else self.new_id}
+
+        @server.tool()
+        def download_file_content(fileId: str) -> dict[str, Any]:
+            self.calls.append("download_file_content")
+            self._maybe_lose("download_file_content")
+            content = next(file["content"] for file in self.files if file["id"] == fileId)
+            return {"content": base64.b64encode(content).decode()}
+
+        return server
+
+    def _maybe_lose(self, tool: str) -> None:
+        if self.lose == tool:
+            raise ToolError("token-fake 503")
+
+    def add(self, parent: str, title: str, kind: str, content: bytes = b"") -> dict[str, Any]:
+        file = {
+            "id": f"id-{len(self.files)}",
+            "parentId": parent,
+            "title": title,
+            "mimeType": kind,
+            "content": content,
+        }
+        self.files.append(file)
+        return file
+
+
+def test_til_is_read_when_shared_and_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeDrive(monkeypatch)
+    text = "# 배운 것"
+    file = fake.add("root", "v001.md", "text/markdown", text.encode())
+    store: FileStore = drive.DriveFiles()
+    sha256 = hashlib.sha256(text.encode()).hexdigest()
+    assert store.read_til(file["id"], sha256, "ALLOWED") == text
+    with pytest.raises(FatalError, match="다릅니다"):
+        store.read_til(file["id"], SHA, "ALLOWED")
+
+
+@pytest.mark.parametrize(
+    ("sharing", "expected"), [("FORBIDDEN", FatalError), ("UNKNOWN", ManualRequiredError)]
+)
+def test_til_that_cannot_be_shared_is_not_read(
+    monkeypatch: pytest.MonkeyPatch, sharing: Sharing, expected: type[ReelforgeError]
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    with pytest.raises(expected):
+        drive.DriveFiles().read_til("id-0", SHA, sharing)
+    assert fake.calls == []
+
+
+def _shared_folders(fake: FakeDrive) -> None:
+    media = fake.add("root", "05_media", drive._FOLDER)
+    fake.add(media["id"], "pending", drive._FOLDER)
+
+
+def test_two_runs_never_create_shared_folders(monkeypatch: pytest.MonkeyPatch, video: Path) -> None:
+    fake = FakeDrive(monkeypatch)
+
+    def save(run_id: str) -> str:
+        return drive.DriveFiles().save_video(video, SHA, run_id, 1)
+
+    with ThreadPoolExecutor(2) as pool:
+        for waiting in [pool.submit(save, run_id) for run_id in ("run-1", "run-2")]:
+            with pytest.raises(FatalError, match="05_media"):
+                waiting.result()
+        assert fake.files == []
+        _shared_folders(fake)
+        assert len(set(pool.map(save, ("run-1", "run-2")))) == 2
+    titles = [file["title"] for file in fake.files]
+    assert titles.count("05_media") == titles.count("pending") == 1
+
+
+def test_video_is_saved_once(monkeypatch: pytest.MonkeyPatch, video: Path) -> None:
+    fake = FakeDrive(monkeypatch)
+    _shared_folders(fake)
+    store: FileStore = drive.DriveFiles()
+    first = store.save_video(video, SHA, "run-1", 1)
+    assert store.save_video(video, SHA, "run-1", 1) == first
+    assert [file["title"] for file in fake.files] == [
+        "05_media",
+        "pending",
+        "run-1",
+        "video-v001.mp4",
+    ]
+    assert fake.files[3]["parentId"] == fake.files[2]["id"]
+
+
+def test_video_on_a_later_page_is_found(monkeypatch: pytest.MonkeyPatch, video: Path) -> None:
+    fake = FakeDrive(monkeypatch)
+    _shared_folders(fake)
+    folder = fake.add("id-1", "run-1", drive._FOLDER)
+    for _ in range(5):
+        fake.add(folder["id"], "video-v001.mp4", "video/mp4")["trashed"] = True
+    saved = fake.add(folder["id"], "video-v001.mp4", "video/mp4", VIDEO)
+    assert drive.DriveFiles().save_video(video, SHA, "run-1", 1) == saved["id"]
+    assert "create_file" not in fake.calls
+
+
+@pytest.mark.parametrize(
+    ("next_token", "calls"),
+    [(lambda token: "same", 2), (lambda token: str(int(token) + 1), drive._MAX_PAGES)],
+)
+def test_endless_pages_stop_without_creating(
+    monkeypatch: pytest.MonkeyPatch, video: Path, next_token: Callable[[str], str], calls: int
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    fake.next_token = next_token
+    with pytest.raises(ManualRequiredError):
+        drive.DriveFiles().save_video(video, SHA, "run-1", 1)
+    assert fake.calls == ["search_files"] * calls
+
+
+BAD_IDS = ["", " ", None, 7]
+
+
+@pytest.mark.parametrize("bad", BAD_IDS)
+def test_bad_drive_id_is_not_success(
+    monkeypatch: pytest.MonkeyPatch, video: Path, bad: Any
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    _shared_folders(fake)
+    fake.new_id = bad
+    with pytest.raises(ManualRequiredError):
+        drive.DriveFiles().save_video(video, SHA, "run-1", 1)
+    fake.files[-1]["id"] = bad
+    with pytest.raises(ManualRequiredError, match="ID를 알 수 없습니다"):
+        drive.DriveFiles().save_video(video, SHA, "run-1", 1)
+    assert fake.calls.count("create_file") == 1
+
+
+def test_same_version_with_other_content_is_refused(
+    monkeypatch: pytest.MonkeyPatch, video: Path
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    _shared_folders(fake)
+    drive.DriveFiles().save_video(video, SHA, "run-1", 1)
+    video.write_bytes(b"other")
+    with pytest.raises(FatalError, match="덮어쓰지"):
+        drive.DriveFiles().save_video(video, hashlib.sha256(b"other").hexdigest(), "run-1", 1)
+    assert fake.files[-1]["content"] == VIDEO
+
+
+@pytest.mark.parametrize("tool", ["create_file", "download_file_content"])
+def test_lost_save_is_not_retried_and_is_found_later(
+    monkeypatch: pytest.MonkeyPatch, video: Path, tool: str
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    _shared_folders(fake)
+    fake.add("id-1", "run-1", drive._FOLDER)
+    fake.lose = tool
+    with pytest.raises(ManualRequiredError) as caught:
+        drive.DriveFiles().save_video(video, SHA, "run-1", 1)
+    assert "token-fake" not in str(caught.value)
+    assert fake.calls.count("create_file") == 1
+    fake.lose = ""
+    assert drive.DriveFiles().save_video(video, SHA, "run-1", 1) == "id-3"
+    assert fake.calls.count("create_file") == 1
+
+
+def test_changed_video_is_not_sent_anywhere(monkeypatch: pytest.MonkeyPatch, video: Path) -> None:
+    fake = FakeDrive(monkeypatch)
+    video.write_bytes(b"changed")
+    with pytest.raises(FatalError, match="승인"):
+        drive.DriveFiles().save_video(video, SHA, "run-1", 1)
+    assert fake.calls == []
+
+
+KEY: dict[str, str | int] = {"Video ID": "video-1", "Video Version": 2}
+
+
+class FakeNotion:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *rows: dict[str, Any]) -> None:
+        self.rows = list(rows)
+        self.queries: list[dict[str, Any]] = []
+        self.updates: list[dict[str, Any]] = []
+        self.ignore_update = False
+        self.more: dict[str, Any] = {"has_more": False}
+        server = FastMCP("fake-notion")
+
+        @server.tool(name="notion-query-data-sources")
+        def query(data: dict[str, Any]) -> dict[str, Any]:
+            self.queries.append(data)
+            return {"results": self.rows} | self.more
+
+        @server.tool(name="notion-update-page")
+        def update(page_id: str, command: str, properties: dict[str, Any]) -> dict[str, Any]:
+            self.updates.append(properties)
+            if not self.ignore_update:
+                self.rows[0] |= properties
+            return {"page_id": page_id}
+
+        monkeypatch.setenv("NOTION_PUBLICATIONS_DATA_SOURCE_ID", "publications-fake")
+        monkeypatch.setattr(notion, "connect", lambda: Client(server))
+
+
+def _row(**changed: Any) -> dict[str, Any]:
+    return {"url": "https://example.com/p", "Review Decision": "PENDING"} | KEY | changed
+
+
+def test_status_change_is_read_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    store: RecordStore = notion.NotionRecords()
+    store.set_status("Publications", KEY, "Review Decision", "APPROVED")
+    store.set_status("Publications", KEY, "Review Decision", "APPROVED")
+    assert fake.updates == [{"Review Decision": "APPROVED"}]
+    row = store.find("Publications", KEY)
+    assert row is not None and row["Review Decision"] == "APPROVED"
+    assert fake.queries[0]["data_source_url"] == "collection://publications-fake"
+    assert [
+        (item["property"], item["propertyType"], item["operator"], item["value"]["value"])
+        for item in fake.queries[0]["filter"]["filters"]
+    ] == [
+        ("Video ID", "text", "string_is", "video-1"),
+        ("Video Version", "number", "number_equals", 2),
+    ]
+
+
+def test_status_that_did_not_change_needs_a_person(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    fake.ignore_update = True
+    with pytest.raises(ManualRequiredError):
+        notion.NotionRecords().set_status("Publications", KEY, "Review Decision", "APPROVED")
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        ([], FatalError),
+        ([_row(), _row()], ManualRequiredError),
+        ([_row(**{"Video Version": 1})], FatalError),
+    ],
+)
+def test_wrong_rows_are_not_updated(
+    monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, Any]], expected: type[ReelforgeError]
+) -> None:
+    fake = FakeNotion(monkeypatch, *rows)
+    with pytest.raises(expected):
+        notion.NotionRecords().set_status("Publications", KEY, "Review Decision", "APPROVED")
+    assert fake.updates == []
+
+
+@pytest.mark.parametrize(
+    ("more", "expected"),
+    [({"has_more": True, "next_cursor": "c"}, ManualRequiredError), ({}, FatalError)],
+)
+def test_incomplete_result_is_not_updated(
+    monkeypatch: pytest.MonkeyPatch, more: dict[str, Any], expected: type[ReelforgeError]
+) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    fake.more = more
+    with pytest.raises(expected):
+        notion.NotionRecords().set_status("Publications", KEY, "Review Decision", "APPROVED")
+    assert fake.updates == []
+
+
+@pytest.mark.parametrize(
+    ("key", "column", "value"),
+    [
+        (KEY, "Review Decision", "재처리"),
+        (KEY, "Caption", "APPROVED"),
+        (KEY, "없는 컬럼", "APPROVED"),
+        ({}, "Review Decision", "APPROVED"),
+        ({"Review Decision": "PENDING"}, "Review Decision", "APPROVED"),
+        ({"Video ID": "video-1"}, "Review Decision", "APPROVED"),
+        ({"Video Version": 2}, "Review Decision", "APPROVED"),
+        ({"Title": "제목", "Video Version": 2}, "Review Decision", "APPROVED"),
+        ({"Video ID": " ", "Video Version": 2}, "Review Decision", "APPROVED"),
+        ({"Video ID": "video-1", "Video Version": 0}, "Review Decision", "APPROVED"),
+        ({"Video ID": "video-1", "Video Version": "2"}, "Review Decision", "APPROVED"),
+    ],
+)
+def test_undefined_status_or_key_never_reaches_notion(
+    monkeypatch: pytest.MonkeyPatch, key: dict[str, str | int], column: str, value: str
+) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    with pytest.raises(FatalError):
+        notion.NotionRecords().set_status("Publications", key, column, value)
+    assert fake.queries == fake.updates == []
+
+
+def test_missing_row_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeNotion(monkeypatch)
+    assert notion.NotionRecords().find("Publications", KEY) is None
+
+
+class FakeBuffer:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.posts: list[dict[str, Any]] = []
+        self.created = 0
+        self.uploaded: list[bytes] = []
+        self.fail = ""  # "lost": 예약 뒤 응답을 잃음, "refused": 예약되지 않음, "no id"
+        self.others: list[dict[str, Any]] = []  # 내 요청과 동시에 다른 실행이 만든 예약
+        self.hang = False
+        self.list_fails_after_create = False
+        self.asset_id: Any = "asset"
+        self.post_id: Any = "post-1"
+        self.more = False
+        self.upload_url = "https://uploads.buffer.com/secret-fake"
+        self.upload_reply = httpx.Response(200, json={"id": "asset", "status": "ready"})
+        server = FastMCP("fake-buffer")
+
+        @server.tool()
+        def list_posts(
+            organizationId: str, channelIds: list[str], dueAt: dict[str, str], first: int
+        ) -> str:
+            if self.created and self.list_fails_after_create:
+                raise ToolError("key-fake 503")
+            return json.dumps(
+                {
+                    "edges": [{"node": post} for post in self.posts],
+                    "pageInfo": {"hasNextPage": self.more},
+                }
+            )
+
+        @server.tool()
+        def upload_asset(organizationId: str, file: dict[str, Any]) -> str:
+            assert file == {"name": "clip.mp4", "size": len(VIDEO)}
+            return json.dumps({"id": self.asset_id, "upload": {"url": self.upload_url}})
+
+        @server.tool()
+        async def create_post(
+            channelId: str,
+            schedulingType: str,
+            mode: str,
+            dueAt: str,
+            text: str,
+            assets: list[dict[str, Any]],
+            metadata: dict[str, Any],
+        ) -> str:
+            self.created += 1
+            self.posts += [{"text": text, "dueAt": dueAt} | other for other in self.others]
+            assert (schedulingType, mode) == ("automatic", "customScheduled")
+            assert assets == [{"video": {"id": "asset"}}]
+            assert metadata["instagram"]["type"] == "reel"
+            if self.fail != "refused":
+                self.posts.append(
+                    {
+                        "id": self.post_id,
+                        "text": text,
+                        "dueAt": dueAt,
+                        "status": "scheduled",
+                        "assets": [{"id": "asset"}],
+                    }
+                )
+            if self.hang:
+                await asyncio.sleep(5)
+            if self.fail in ("lost", "refused"):
+                raise ToolError("key-fake 429")
+            return json.dumps({} if self.fail == "no id" else {"id": self.post_id})
+
+        @server.tool()
+        def get_post(postId: str) -> str:
+            return json.dumps(self.posts[0])
+
+        def put(request: httpx.Request) -> httpx.Response:
+            self.uploaded.append(request.content)
+            return self.upload_reply
+
+        monkeypatch.setenv("BUFFER_ORGANIZATION_ID", "organization-fake")
+        monkeypatch.setattr(buffer, "connect", lambda: Client(server))
+        client = partial(httpx.AsyncClient, transport=httpx.MockTransport(put))
+        monkeypatch.setattr("adapters.buffer.httpx.AsyncClient", client)
+
+
+def _schedule(video: Path, when: datetime | None = None) -> str:
+    publisher: Publisher = buffer.BufferPublisher()
+    when = when or datetime(2999, 1, 1, 9, tzinfo=UTC)
+    return publisher.schedule(video, SHA, "문구", "channel-fake", when)
+
+
+def test_approved_video_is_scheduled(monkeypatch: pytest.MonkeyPatch, video: Path) -> None:
+    fake = FakeBuffer(monkeypatch)
+    assert _schedule(video) == "post-1"
+    assert fake.uploaded == [VIDEO]
+    assert fake.posts[0]["dueAt"] == "2999-01-01T09:00:00Z"
+
+
+@pytest.mark.parametrize("fail", ["lost", "no id"])
+def test_lost_answer_is_looked_up_not_resent(
+    monkeypatch: pytest.MonkeyPatch, video: Path, fail: str
+) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.fail = fail
+    assert _schedule(video) == "post-1"
+    assert fake.created == 1
+
+
+@pytest.mark.parametrize("bad", BAD_IDS)
+def test_bad_asset_id_is_never_scheduled(
+    monkeypatch: pytest.MonkeyPatch, video: Path, bad: Any
+) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.asset_id = bad
+    with pytest.raises(FatalError, match="자산 ID"):
+        _schedule(video)
+    assert fake.uploaded == [] and fake.created == 0
+
+
+@pytest.mark.parametrize("bad", BAD_IDS)
+@pytest.mark.parametrize("fail", ["", "lost"])
+def test_bad_post_id_is_not_success(
+    monkeypatch: pytest.MonkeyPatch, video: Path, bad: Any, fail: str
+) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.post_id, fake.fail = bad, fail
+    with pytest.raises(ManualRequiredError, match="자산 ID: asset$"):
+        _schedule(video)
+    # 다시 불러도 이미 있는 예약으로 보고 멈춘다
+    with pytest.raises(ManualRequiredError, match="게시물 ID를 알 수 없습니다"):
+        _schedule(video)
+    assert fake.created == 1
+
+
+def test_bad_id_in_answer_is_recovered_by_lookup(
+    monkeypatch: pytest.MonkeyPatch, video: Path
+) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.post_id, fake.fail = "", "refused"
+    fake.others = [{"id": "post-real", "assets": [{"id": "asset"}]}]
+    assert _schedule(video) == "post-real"
+
+
+def test_incomplete_post_list_is_not_scheduled(
+    monkeypatch: pytest.MonkeyPatch, video: Path
+) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.more = True
+    with pytest.raises(ManualRequiredError):
+        _schedule(video)
+    assert fake.uploaded == [] and fake.created == 0
+
+
+@pytest.mark.parametrize("asset_id", ["asset-other", None])
+def test_post_from_another_run_is_not_mine(
+    monkeypatch: pytest.MonkeyPatch, video: Path, asset_id: str | None
+) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.others = [{"id": "post-other", "assets": [{"id": asset_id}]}]
+    fake.fail = "refused"
+    with pytest.raises(ManualRequiredError, match="영상 자산 ID: asset$"):
+        _schedule(video)
+    assert fake.created == 1
+
+
+def test_mine_is_found_next_to_another_run(monkeypatch: pytest.MonkeyPatch, video: Path) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.others = [{"id": "post-other", "assets": [{"id": "asset-other"}]}]
+    fake.fail = "lost"
+    assert _schedule(video) == "post-1"
+
+
+@pytest.mark.parametrize(("fail", "list_fails"), [("refused", False), ("lost", True)])
+def test_unknown_schedule_needs_a_person(
+    monkeypatch: pytest.MonkeyPatch, video: Path, fail: str, list_fails: bool
+) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.fail, fake.list_fails_after_create = fail, list_fails
+    with pytest.raises(ManualRequiredError) as caught:
+        _schedule(video)
+    assert fake.created == 1
+    assert "key-fake" not in str(caught.value)
+
+
+def test_timeout_after_sending_is_not_retryable(
+    monkeypatch: pytest.MonkeyPatch, video: Path
+) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.hang, fake.list_fails_after_create = True, True
+
+    async def quick(*args: Any, **options: Any) -> dict[str, Any]:
+        options["timeout"] = 0.3
+        return await mcp_call.call(*args, **options)
+
+    monkeypatch.setattr(buffer, "call", quick)
+    with pytest.raises(ManualRequiredError):
+        _schedule(video)
+    assert fake.created == 1
+
+
+def test_existing_schedule_is_not_duplicated(monkeypatch: pytest.MonkeyPatch, video: Path) -> None:
+    fake = FakeBuffer(monkeypatch)
+    _schedule(video)
+    with pytest.raises(ManualRequiredError, match="post-1"):
+        _schedule(video)
+    assert fake.created == 1
+
+
+def test_changed_video_or_bad_time_is_not_scheduled(
+    monkeypatch: pytest.MonkeyPatch, video: Path
+) -> None:
+    fake = FakeBuffer(monkeypatch)
+    for when in (datetime(2999, 1, 1), datetime.now(UTC) - timedelta(minutes=1)):
+        with pytest.raises(FatalError, match="시각"):
+            _schedule(video, when)
+    video.write_bytes(b"changed")
+    with pytest.raises(FatalError, match="승인"):
+        _schedule(video)
+    assert fake.uploaded == [] and fake.created == 0
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (httpx.Response(500), RetryableError),
+        (httpx.Response(429), RetryableError),
+        (httpx.Response(403), FatalError),
+        (httpx.Response(200, json={"status": "processing"}), RetryableError),
+    ],
+)
+def test_failed_upload_creates_no_post(
+    monkeypatch: pytest.MonkeyPatch,
+    video: Path,
+    reply: httpx.Response,
+    expected: type[ReelforgeError],
+) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.upload_reply = reply
+    with pytest.raises(expected) as caught:
+        _schedule(video)
+    assert "secret-fake" not in str(caught.value)
+    assert fake.created == 0
+
+
+@pytest.mark.parametrize(
+    "url", ["https://example.com/x", "http://uploads.buffer.com/x", "https://uploads.buffer.com.x"]
+)
+def test_video_goes_only_to_buffer(monkeypatch: pytest.MonkeyPatch, video: Path, url: str) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.upload_url = url
+    with pytest.raises(FatalError, match="주소"):
+        _schedule(video)
+    assert fake.uploaded == []
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("scheduled", PostResult("SCHEDULED", None)),
+        ("sending", PostResult("SCHEDULED", None)),
+        ("sent", PostResult("PUBLISHED", "https://example.com/reel")),
+        ("error", PostResult("FAILED", None)),
+        ("needs_approval", PostResult("UNKNOWN", None)),
+    ],
+)
+def test_post_result(monkeypatch: pytest.MonkeyPatch, status: str, expected: PostResult) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.posts = [{"id": "post-1", "status": status, "externalLink": "https://example.com/reel"}]
+    assert buffer.BufferPublisher().result("post-1") == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("key-fake 429", RetryableError), ("503 unavailable", RetryableError), ("없음", FatalError)],
+)
+def test_refusal_is_sorted_without_server_text(text: str, expected: type[ReelforgeError]) -> None:
+    server = FastMCP("fake")
+
+    @server.tool()
+    def read() -> None:
+        raise ToolError(text)
+
+    with pytest.raises(expected) as caught:
+        mcp_call.run(lambda: Client(server), lambda client: mcp_call.call(client, "read", {}))
+    assert text not in str(caught.value)
+
+
+def test_connection_failure_is_retryable_but_later_surprise_is_not() -> None:
+    down: Any = Client("http://127.0.0.1:1/mcp")
+    with pytest.raises(RetryableError):
+        mcp_call.run(lambda: down, lambda client: mcp_call.call(client, "read", {}))
+
+    async def broken(client: Any) -> None:
+        raise KeyError("응답을 처리하다 난 오류")
+
+    with pytest.raises(ManualRequiredError):
+        mcp_call.run(lambda: Client(FastMCP("fake")), broken)
+
+
+def test_works_inside_async_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeNotion(monkeypatch, _row())
+
+    async def node() -> dict[str, Any] | None:
+        return notion.NotionRecords().find("Publications", KEY)
+
+    assert asyncio.run(node()) is not None
