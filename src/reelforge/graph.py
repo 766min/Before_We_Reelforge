@@ -302,9 +302,10 @@ def build_graph(
         "H02": review,
         "LATER": wait_for_check,
     }
-    for name, node in {**nodes, **own}.items():
-        # LangGraph 타입은 인자 이름까지 state로 고정해 Callable을 받지 않는다
-        graph.add_node(name, node)  # type: ignore[call-overload]
+    # LangGraph 타입은 인자 이름까지 state로 고정해 Callable을 받지 않는다
+    every: dict[str, Any] = {**nodes, **own}
+    for name, node in every.items():
+        graph.add_node(name, node)
     for chain in (
         (START, "A01"),
         ("P01", "P02"),
