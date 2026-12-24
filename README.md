@@ -2,6 +2,10 @@
 
 개발자가 오늘 배운 내용을 기록한 글(TIL)을 검증하고, 같은 질문을 여러 개발자가 각자의 방식으로 설명하는 학습용 릴스를 만드는 프로젝트입니다.
 
+## Architecture
+
+[프로젝트 아키텍처 및 상세 설계 문서](docs/architecture/README.md)
+
 ## 평가 기준 v2
 
 [팀 평가 기준과 실제 사례](evals/README.md) · [통합 정책 및 데이터 목록](evals/v2/evaluation.yaml) · [검증 절차](evals/v2/VALIDATION.md)

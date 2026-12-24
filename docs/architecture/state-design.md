@@ -1,0 +1,152 @@
+# Before We ReelForge | 노드별 상태 계약
+
+2026-12-24 · 파일럿 V1 · 통합 설계 `project-architecture.md` · 실행 그래프 `graph-design.md`
+
+기존 V1의 노드 번호를 유지한 구현 전 설계다. 아래 필드명과 저장 방식은 제안이다. 실제 저장소의 공통 스키마와 맞출 때 의미와 전이 조건을 보존한다.
+
+## 확정된 판단 기준
+
+> **원문** · `2026-12-24-meeting.md` 1절 「콘티 선정과 사람 검토」와 4절. 회의록 3절에 남았던 경계값은 12/24 서인의 후속 답변 “80점 포함이야”로 확정했다.
+
+80점은 통과 하한에 포함한다. 기존 평가의 최종 PASS와 필수 조건 충족을 함께 확인한다. 한 편은 자동 선정하고 여러 편이면 사람이 고른다. 최종 통과작이 없으면 마스터를 평가한다. 관리자 지정은 평가 판정이나 영상 승인을 대체하지 않는다.
+
+## 상태의 소유 범위 제안
+
+> **원문** · `v1-workflow.md` 2절 · `reelforge-data-storage-schema-v1.1.md` 4·5절 · `2026-12-23-integration-wbs.md` 2절. 필드 묶음과 명칭은 통합안이다.
+
+| 단위 | 보존할 값 | 변경 규칙 |
+|---|---|---|
+| 실행 | run_id, dedup_key, topic_id, config_rev, status | 실행 시점 설정을 고정한다. 시각 설정 변경과 게시 예약 변경을 구분한다. |
+| 자료 | source_refs, draft_ref, evidence_refs, normalized_ref | 원문과 초안을 유지하고 채택본만 생성 단계에 전달한다. |
+| 후보 | candidate_id, revision, persona_ref, evaluation_id, score, verdict | 후보와 버전별로 병렬 결과를 합친다. 재시도 횟수와 내용 수정 횟수를 분리한다. |
+| 결정 | eligible_ids, selected_id, selection_reason, reviewer, decided_at | 자동·복수 선택·관리자 예외를 구분하고 선택한 버전을 기록한다. |
+| 영상 | preview_ref, preview_sha256, qc, approval_digest | 승인 전후 파일과 승인 대상을 대조한다. |
+| 외부 작업 | drive_id, notion_id, buffer_post_id, verification_ref, permalink | 성공한 단계의 외부 ID를 재개 시 재사용한다. |
+
+## 노드별 읽기와 쓰기 제안
+
+> **원문** · `v1-workflow.md` 2절의 노드 계약 · `2026-12-24-meeting.md` 4절의 P02·마스터 분기 변경 · `2026-12-23-integration-wbs.md` 2절의 후보 수정과 재평가.
+
+| 노드 | 읽는 값 | 남기는 값과 조건 |
+|---|---|---|
+| A01 실행 등록 | 회차, 주제, 입력 참조, 설정 | run_id, dedup_key. 중복 실행은 사유를 기록하고 종료 |
+| P01 수집·통합 | source_refs, topic_id | draft_ref, evidence_refs, overlap. 부분 중복은 근거를 유지해 통합 |
+| P02 원문 대조 | 초안, 근거, 중복 정보 | review_log, 판정, 채택 시 normalized_ref. 부족한 입력도 한 번 개선 |
+| P04 일반 콘티 | 채택본, 세 화자, 수정 시 평가 의견 | 화자별 후보 버전. 수정은 해당 후보만 갱신 |
+| E01 독립 평가 | 후보 버전, 근거, 평가 기준 | 대상 버전별 점수·판정·사유. 호출 실패는 0점으로 처리하지 않음 |
+| E02 집계 | 최신 평가, 예상 후보 목록, 마스터 실행 여부 | eligible_ids, 다음 경로. 단독 통과 시 selected_id |
+| P05 마스터 | 채택본, 근거, 마스터 설정 | 새 후보와 마스터 시도 이력. E01에서 다시 평가 |
+| H01 콘티 선택 | 후보·점수·근거, 선택 허용 범위 | selected_id와 결정 기록. 미달작 지정은 관리자만 허용 |
+| M01 음성 | 선택 대본, 화자 | audio_refs, timings |
+| M02 시각 자료 | 장면, timings | visual_refs, timeline |
+| M03 렌더링 | 음성, 화면, 타임라인 | preview_ref, preview_sha256, qc |
+| H02 영상 확인 | 검수본, 자막·음성, 캡션, 대상, 예약안 | 승인 기록 또는 반려 사유. 미승인 시 예약 금지 |
+| S01 영상 저장 | 승인 기록, 영상 해시 | drive_id, asset_ref |
+| S02 발행 카드 | 선택 버전, asset_ref, 게시 계획 | notion_id, 기록 상태 |
+| B01 예약 | 승인 대상, 예약 시각, 채널 | buffer_post_id 또는 결과 불명 기록 |
+| V01 게시 검증 | 예약 ID, 채널, 예정 시각 | verification_ref, 실제 게시 상태, 다음 조회 시각, 링크 |
+| F01 결과 기록 | 검증 결과, Notion 행, 링크 | published_at, 기록·전사 공지 결과 |
+| C01 정리 | 생성 자원 목록, 미게시 및 예약 부재 증거 | 정리 내역과 남은 자원 |
+| X01 수동 복구 | 중단 단계, 오류, 외부 ID | 조사 결과와 재개 가능한 지점 |
+
+## P02에서 P04·P05로 전달하는 값
+
+`til-template-v2.2.md`의 인계 규칙과 `docs/storyboard/flow-nodes-state.md`의 Til 초안을 대조한 표다. 기존 State의 normalized_ref로 채택본을 조회한다. 아래 명칭은 변환 관계이며 State 필드 추가를 뜻하지 않는다.
+
+| 채택본 / Til 초안 | PilotInput 및 검증 |
+|---|---|
+| question | topic으로 전달한다. title이나 topic_id는 쓰지 않는다. |
+| 한 줄 답 / answer | answer에 검증된 결론과 성립 조건을 유지한다. |
+| visual_requirement | 같은 이름으로 전달하고 공백과 누락을 확인한다. |
+| facts | 비어 있지 않은 sources 목록으로 변환한다. Source에는 ref와 text만 넣는다. EV는 원문 감사용이다. |
+| Til.version | 승인 기록의 til_version과 대조한다. PilotInput 최상위에 추가하지 않는다. |
+
+인계 전 모든 ref의 판본이 승인 기록과 일치하고 번호가 1부터 중복·누락 없이 이어지는지 확인한다. 질문·답·화면 목표와 사실별 ref/text를 채택본과 대조한다. pilot.py의 형식·중복 검사와 missing()만으로는 혼합 판본이나 승인 여부를 검증할 수 없다.
+
+## E02 평가 결과 해석
+
+`SCORED`는 채점 완료 표시다. evaluation_id로 해당 실행·후보 버전과 승인 til_version에 묶인 평가 결과를 확인한다. PASS와 필수 조건을 점수만으로 재구성하지 않는다. HOLD·오류·미완료는 최종 탈락으로 집계하지 않는다.
+
+**미합의** — 판본 대조를 P02 출력과 P04 입력 중 어디에서 맡을지, 평가 결과를 어떤 방식으로 연결할지, 관리자 미달작 지정 후 제작 가능 여부는 별도 합의가 필요하다. 기존 Result와 State 타입은 유지한다.
+
+## 중단과 재개 제안
+
+> **원문** · `v1-workflow.md` 2절 H01·H02와 5절 시연 검증 · `flow-nodes-state.md` (팀 초안 v16, 커밋 `53a081b`) 「지킬 것」. 늦은 응답과 알림 중복 처리 방식은 이 문서의 제안이다.
+
+- P02의 READY·HOLD·REJECT·SKIP은 자료 판정이다. READY와 채택본 참조가 모두 있어야 P04로 간다. 유효 입력이 없는 경우와 한 건이 부족한 경우를 구분한다.
+- E02는 진행 중인 평가가 끝날 때까지 기다린다. 이전 버전의 늦은 응답은 이력으로만 남긴다. 마스터 평가 결과는 일반 후보 수에 다시 합산하지 않는다.
+- H01·H02는 실행 ID, 결정 단계, 대상 버전을 저장하고 대기한다. 다른 버전의 승인이나 중복 응답으로 다음 단계를 두 번 실행하지 않는다.
+- Slack에는 실행·이벤트·대상 버전별 전송 결과를 남긴다. 알림 실패를 콘텐츠 제작 실패와 구분한다.
+
+**미결정** — 공통 타입과 체크포인트 형식, HOLD 처리, 재평가 상한, 재개 권한과 반려 후 수정 범위. 저장 구조 `data-storage-schema.md`와 함께 확정한다.
+
+## state.py 뼈대 제안
+
+입력 시 실행 ID, 중복 키, 설정 버전, 주제, 원문 참조를 요구한다. 나머지는 해당 단계가 끝날 때 추가한다. 필드가 없으면 아직 산출되지 않았다는 뜻이다. 빈 평가 집합을 전원 미달로 해석하지 않는다.
+
+~~~python
+from typing import Annotated, Literal, TypedDict
+
+
+class Result(TypedDict):
+    candidate_id: str
+    revision: int
+    score: float | None
+    verdict: Literal["SCORED", "HOLD", "ERROR"]
+    evaluation_id: str
+
+
+def merge_results(left: dict[str, Result], right: dict[str, Result]):
+    merged = left.copy()
+    for key, row in right.items():
+        if key in merged and merged[key] != row:
+            raise ValueError("동일 평가 키에 상충하는 결과")
+        merged[key] = row
+    return merged
+
+
+class Input(TypedDict):
+    run_id: str
+    dedup_key: str
+    config_rev: str
+    topic_id: str
+    source_refs: list[str]
+
+
+class State(Input, total=False):
+    intake: Literal["NEW", "SKIP"]
+    draft_ref: str
+    evidence_refs: list[str]
+    normalized_ref: str
+    review_log: list[str]
+    til_status: Literal["READY", "HOLD", "REJECT", "SKIP"]
+    phase: Literal["GENERAL", "MASTER"]
+    expected: list[str]
+    candidates: dict[str, str]
+    results: Annotated[dict[str, Result], merge_results]
+    eligible_ids: list[str]
+    selected_id: str
+    selection_reason: Literal["AUTO", "HUMAN", "ADMIN"]
+    reviewer: str
+    decided_at: str
+    audio_refs: list[str]
+    visual_refs: list[str]
+    preview_ref: str
+    preview_sha256: str
+    qc: bool
+    approval_digest: str
+    drive_id: str
+    notion_id: str
+    buffer_post_id: str
+    cleanup_verified: bool
+    publication: Literal["PENDING", "PUBLISHED", "UNKNOWN", "FAILED"]
+    verification_ref: str
+    permalink: str
+~~~
+
+### 병렬 병합과 복구
+
+- P04와 P05가 후보 버전과 평가 회차별 고유 키를 발급한다. candidates는 키에서 대본 참조로, expected는 이번 집계에 포함할 키 목록으로 연결한다. P05 진입 시 phase와 expected를 교체한다.
+- E01 작업자는 자신의 results 조각만 반환한다. 최초 병합의 기본값은 빈 사전이다. 같은 응답의 재전달은 허용하고 상충하는 값은 수동 확인한다. 새 회차에는 새 키를 쓴다.
+- Result는 라우팅용 요약이다. 공통 평가 모델의 원본 판정과 평가 ID를 보존하고, 유효한 최종 점수만 SCORED로 변환한다. TypedDict는 런타임 검증을 하지 않으므로 어댑터에서 키와 평가 대상·버전·점수 범위를 확인한다.
+- thread_id로 실행을 구분한다. H01·H02 직전에는 대상 버전과 검토 요청을, 외부 호출 이후에는 확인된 ID를 체크포인트에 남긴다. 대용량 파일과 인증 정보는 포함하지 않는다.
