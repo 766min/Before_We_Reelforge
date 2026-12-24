@@ -2,7 +2,9 @@
 <!-- 무엇을 왜 바꿨는지 2~3줄 -->
 
 ## 🔗 연결된 이슈
-BEF-
+<!-- 일부만 끝났다면 Fixes, Closes 대신 둘 다 Refs 를 쓴다 -->
+Fixes BEF-
+Closes #
 
 ## 🧪 시험 방법과 결과
 <!-- 실행한 명령과 결과. 예: uv run pytest -> 12 passed -->
