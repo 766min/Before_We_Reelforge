@@ -42,10 +42,10 @@ docker compose down
 
 | 예외 | 언제 | 확인할 것 |
 |---|---|---|
-| `RetryableError` | MCP 서버에 연결하지 못함, 시간 초과, Slack의 429나 5xx 응답 | MCP 서버가 켜져 있는지 |
+| `RetryableError` | MCP 서버나 Slack에 연결하지 못함, Slack의 429 응답 | MCP 서버가 켜져 있는지. 429면 잠시 뒤에 다시 보냅니다. |
+| `ManualRequiredError` | 보낸 뒤 답을 받지 못함, Slack의 5xx 응답 | Slack 채널에 메시지가 왔는지. 자동으로 다시 보내지 않습니다. |
 | `FatalError` | Slack의 다른 오류 응답, `SLACK_WEBHOOK_URL`이 비어 있음 | `.env`의 Webhook 주소 |
 
 ## 주의할 것
 - MCP 서버에는 인증이 없습니다. `compose.yml`의 `mcp`에 `ports`를 추가하지 않습니다.
-- Slack이 메시지를 받았는데 응답이 늦으면 실패로 보입니다. 다시 보내면 같은 메시지가 두 번 갈 수 있습니다.
 - `send`는 전송이 끝날 때까지 기다립니다. 비동기 코드에서는 `await asyncio.to_thread(notifier.send, text)`로 불러야 다른 작업이 멈추지 않습니다.

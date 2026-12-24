@@ -1,14 +1,17 @@
 import asyncio
 import json
+import logging
 from collections.abc import Callable
 from functools import partial
+from typing import Any
 
 import httpx
 import pytest
 from fastmcp import Client
 
 from adapters.slack import SlackNotifier
-from common.exceptions import FatalError, ReelforgeError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
+from common.logger import setup_logging
 from mcp_server.server import mcp
 from ports.notifier import Notifier
 
@@ -53,7 +56,7 @@ def test_sends_once_from_async_code(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize(
     ("status", "expected"),
-    [(429, RetryableError), (500, RetryableError), (403, FatalError)],
+    [(429, RetryableError), (500, ManualRequiredError), (403, FatalError)],
 )
 def test_slack_refuses(
     monkeypatch: pytest.MonkeyPatch, status: int, expected: type[ReelforgeError]
@@ -62,15 +65,63 @@ def test_slack_refuses(
         _fake_slack(monkeypatch, lambda request: httpx.Response(status)).send("완료")
 
 
-def test_slack_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (httpx.ConnectError("연결 안 됨"), RetryableError),
+        (httpx.ConnectTimeout("연결 안 됨"), RetryableError),
+        (httpx.ReadTimeout("보냈는데 답이 없음"), ManualRequiredError),
+    ],
+)
+def test_slack_no_response(
+    monkeypatch: pytest.MonkeyPatch, error: httpx.HTTPError, expected: type[ReelforgeError]
+) -> None:
     def reply(request: httpx.Request) -> httpx.Response:
-        raise httpx.ReadTimeout("느림")
+        raise error
 
-    with pytest.raises(RetryableError):
+    with pytest.raises(expected):
         _fake_slack(monkeypatch, reply).send("완료")
+
+
+def test_mcp_response_lost_after_sending(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Slack에는 갔는데 MCP의 답만 잃으면 다시 보내도 되는 오류로 알리지 않는다."""
+    sent = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200)
+
+    class LosesResponse(Client[Any]):
+        async def call_tool(self, *args: Any, **kwargs: Any) -> Any:
+            await super().call_tool(*args, **kwargs)
+            raise ConnectionError("답을 못 받음")
+
+    notifier = _fake_slack(monkeypatch, reply)
+    monkeypatch.setattr("adapters.slack.Client", lambda url: LosesResponse(mcp))
+    with pytest.raises(ManualRequiredError):
+        notifier.send("완료")
+    assert len(sent) == 1
 
 
 def test_mcp_server_down(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MCP_SERVER_URL", "http://127.0.0.1:1/mcp")
     with pytest.raises(RetryableError):
         SlackNotifier().send("완료")
+
+
+def test_webhook_url_is_not_logged(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    def reply(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout(f"{request.url} 응답 없음")
+
+    monkeypatch.setattr(logging.root, "handlers", [])  # 끝나면 pytest의 설정으로 되돌아간다
+    monkeypatch.setattr(logging.root, "level", logging.WARNING)
+    monkeypatch.setenv("LOG_FILE", "")
+    notifier = _fake_slack(monkeypatch, reply)
+    setup_logging("DEBUG")
+    with pytest.raises(ManualRequiredError) as caught:
+        notifier.send("완료")
+    output = "".join(capfd.readouterr())
+    assert "send_slack_message" in output
+    assert "services/fake" not in output + str(caught.value)
