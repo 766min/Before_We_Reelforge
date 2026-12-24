@@ -8,58 +8,96 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from common.exceptions import ManualRequiredError, RetryableError
-from reelforge.graph import NODES, Node, Update, build_graph, run_status
+from reelforge.evaluation.scoring import Decision
+from reelforge.graph import NODES, Node, Update, aggregate, build_graph, run_status
 from reelforge.state import Result, State, merge_results
 
+VIDEO: Update = {
+    "video_id": "video",
+    "video_version": 1,
+    "preview_ref": "preview",
+    "preview_sha256": "0" * 64,
+    "qc": True,
+    "caption": "문구",
+    "channel_id": "channel",
+    "publish_at": "2026-12-25T09:00:00+09:00",
+}
+
 type Score = int | str | None
+type Scores = Score | tuple[Score, ...]
 
 
 def result(key: str, value: int | str) -> Result:
-    """숫자는 점수, 글자는 HOLD 같은 판정이다."""
-    row: dict[str, Any] = {"candidate_id": key, "revision": 1, "evaluation_id": f"ev-{key}"}
+    """숫자는 점수, 글자는 HOLD 같은 판정이다. 키는 후보@버전이다."""
+    name, _, version = key.partition("@")
+    row: dict[str, Any] = {"candidate_id": name, "revision": int(version or 1)}
+    row["evaluation_id"] = f"ev-{key}"
     if isinstance(value, int):
         return {**row, "score": value, "verdict": "SCORED"}  # type: ignore[typeddict-item]
     return {**row, "score": None, "verdict": value}  # type: ignore[typeddict-item]
 
 
+def new_version(key: str) -> str:
+    name, _, version = key.partition("@")
+    return f"{name}@{int(version) + 1}"
+
+
 class Run:
-    """가짜 노드로 만든 실행 하나. calls에 노드가 돈 순서가 남는다."""
+    """가짜 노드로 만든 실행 하나. calls에 노드가 돈 순서가 남는다.
+
+    점수를 여러 개 주면 버전 1부터 차례로 쓰고, 모자라면 마지막 점수를 다시 쓴다.
+    """
 
     def __init__(
         self,
-        general: tuple[Score, Score, Score] = (80, 79, 62),
-        master: Score = 80,
+        general: tuple[Scores, Scores, Scores] = (80, 59, 58),
+        master: Scores = 80,
         *,
         failed_gates: tuple[str, ...] = (),
+        can_override: Callable[[State, str], bool] = lambda s, key: True,
         can_produce: Callable[[State], bool] = lambda s: True,
         **nodes: Node,
     ) -> None:
         self.calls: list[str] = []
+        self.evaluated: list[str] = []
         scores = {**dict(zip(("a", "b", "c"), general, strict=True)), "m": master}
 
+        def write(first: Update) -> Node:
+            def run(s: State) -> Update:
+                revise = s.get("to_revise", [])
+                if not revise:
+                    return first
+                return {"expected": [new_version(k) if k in revise else k for k in s["expected"]]}
+
+            return run
+
         def evaluate(s: State) -> Update:
-            found = {key: scores[key] for key in s["expected"]}
-            return {"results": {k: result(k, v) for k, v in found.items() if v is not None}}
+            found = {}
+            for key in s["expected"]:
+                if key in s.get("results", {}):
+                    continue
+                name, _, version = key.partition("@")
+                values = scores[name]
+                values = values if isinstance(values, tuple) else (values,)
+                value = values[min(int(version), len(values)) - 1]
+                self.evaluated.append(key)
+                if value is not None:
+                    found[key] = result(key, value)
+            return {"results": found}
+
+        def judge(s: State, key: str, row: Result) -> Decision:
+            score = row["score"] or 0
+            if score < 60:
+                return "EXCLUDE"
+            return "REVISE" if score < 80 or key in failed_gates else "PASS"
 
         fixed: dict[str, Update] = {
             "A01": {"intake": "NEW"},
             "P01": {"draft_ref": "draft"},
             "P02": {"til_status": "READY", "normalized_ref": "TIL-DOC-001@1"},
-            "P04": {"phase": "GENERAL", "expected": ["a", "b", "c"]},
-            "P05": {"phase": "MASTER", "expected": ["m"]},
             "M01": {"audio_refs": ["audio"]},
             "M02": {"visual_refs": ["visual"]},
-            "M03": {
-                "video_id": "video",
-                "video_version": 1,
-                "preview_ref": "preview",
-                "preview_sha256": "0" * 64,
-                "qc": True,
-                "caption": "문구",
-                "channel_id": "channel",
-                "publish_at": "2026-12-25T09:00:00+09:00",
-            },
-            "S01": {"drive_id": "drive"},
+            "S01": {"drive_file_id": "drive"},
             "S02": {"notion_id": "notion"},
             "B01": {"buffer_post_id": "post"},
             "V01": {"publication": "PUBLISHED", "permalink": "https://example.com/p"},
@@ -68,8 +106,19 @@ class Run:
             "C01": {},
         }
 
+        def render(s: State) -> Update:
+            version = s.get("video_version", 0) + 1
+            return {**VIDEO, "video_version": version, "preview_sha256": f"{version:064x}"}
+
+        own: dict[str, Node] = {
+            "P04": write({"phase": "GENERAL", "expected": ["a@1", "b@1", "c@1"]}),
+            "P05": write({"phase": "MASTER", "expected": ["m@1"]}),
+            "E01": evaluate,
+            "M03": render,
+        }
+
         def fake(name: str) -> Node:
-            node = nodes.get(name) or (evaluate if name == "E01" else lambda s: fixed[name])
+            node = nodes.get(name) or own.get(name) or (lambda s: fixed[name])
 
             def run(s: State) -> Update:
                 self.calls.append(name)
@@ -79,7 +128,8 @@ class Run:
 
         self.app = build_graph(
             {name: fake(name) for name in NODES},
-            final_pass=lambda s, key, row: key not in failed_gates,
+            judge=judge,
+            can_override=can_override,
             can_produce=can_produce,
             checkpointer=InMemorySaver(),
         )
@@ -101,10 +151,10 @@ class Run:
 
     def answer(self, **values: object) -> dict[str, object]:
         """지금 기다리는 요청에 맞는 답을 만든다."""
-        return {"request_id": self.waiting["request_id"], "reviewer": "u1", **values}
+        return {"request_id": self.waiting["request_id"], "reviewer_id": "u1", **values}
 
     def approve(self) -> None:
-        self.resume(self.answer(decision="APPROVE"))
+        self.resume(self.answer(decision="approve"))
 
     @property
     def waiting(self) -> dict[str, Any]:
@@ -131,44 +181,93 @@ def finish(run: Run) -> None:
 
 
 def test_one_pass_is_selected_automatically() -> None:
-    run = Run((80, 79, 62)).start()
-    assert (run.state["selected_id"], run.state["selection_reason"]) == ("a", "AUTO")
+    run = Run((80, 59, 58)).start()
+    assert (run.state["selected_id"], run.state["basis"]) == ("a@1", "SINGLE_PASS")
     finish(run)
     assert "P05" not in run.calls
 
 
 def test_two_passes_wait_for_a_person() -> None:
-    run = Run((80, 80, 79)).start()
-    assert run.status == "WAITING"
-    assert run.waiting["stage"] == "H01"
-    assert run.waiting["choices"] == ["a", "b"]
+    run = Run((80, 80, 59)).start()
+    assert run.status == "PENDING_SELECT"
+    assert run.waiting["choices"] == ["a@1", "b@1"]
     assert "M01" not in run.calls
-    run.resume(run.answer(selected_id="b", role="USER"))
-    assert (run.state["selected_id"], run.state["selection_reason"]) == ("b", "HUMAN")
-    assert (run.state["selected_by"], run.state["selector_role"]) == ("u1", "USER")
+    run.resume(run.answer(decision="select", selected_id="b@1", role="USER"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("b@1", "HUMAN_CHOICE")
+    assert (run.state["selected_by"], run.state["role"]) == ("u1", "USER")
     finish(run)
     assert run.calls.count("P04") == 1
 
 
 def test_no_pass_makes_a_master() -> None:
-    run = Run((79, 75, 60), master=80).start()
-    assert (run.state["selected_id"], run.state["selection_reason"]) == ("m", "AUTO")
+    run = Run((59, 55, 40), master=80).start()
+    assert (run.state["selected_id"], run.state["basis"]) == ("m@1", "SINGLE_PASS")
     finish(run)
     assert run.calls.count("P05") == 1
 
 
-def test_failed_master_needs_an_admin_and_is_not_produced() -> None:
-    run = Run((79, 75, 60), master=79).start()
+def test_waits_for_the_revision_even_if_another_passed() -> None:  # S05
+    run = Run((82, (70, 85), 55)).start()
+    assert run.evaluated == ["a@1", "b@1", "c@1", "b@2"]
+    assert run.waiting["choices"] == ["a@1", "b@2"]
+
+
+def test_each_candidate_is_revised_once() -> None:  # S04
+    run = Run((79, (65, 58), 59), master=80).start()
+    assert run.evaluated == ["a@1", "b@1", "c@1", "a@2", "b@2", "m@1"]
+    assert run.state["selected_id"] == "m@1"
+
+
+def test_high_score_with_a_failed_gate_is_revised() -> None:
+    run = Run((95, 59, 58), failed_gates=("a@1",)).start()
+    assert run.state["selected_id"] == "a@2"
+
+
+@pytest.mark.parametrize(
+    ("scores", "written"),
+    [((75, 79, 80), 3), ((75, 80), 2), (80, 1)],  # W4, W1
+)
+def test_master_is_revised_until_it_passes(scores: Scores, written: int) -> None:
+    run = Run((59, 55, 40), master=scores).start()
+    assert run.state["selected_id"] == f"m@{written}"
+    assert run.state["master_revision_count"] == written
+
+
+def test_master_stops_after_three_tries() -> None:  # W5, W6
+    run = Run((59, 55, 40), master=(75, 79, 79, 85)).start()
     assert run.waiting["admin_only"] is True
-    run.resume(run.answer(selected_id="m", role="USER", reason="이유"))
+    assert run.calls.count("P05") == 3
+
+
+def test_master_below_60_goes_to_an_admin_at_once() -> None:  # W11
+    run = Run((59, 55, 40), master=(55, 85)).start()
+    assert run.waiting["admin_only"] is True
+    assert run.calls.count("P05") == 1
+
+
+def test_admin_choice_is_recorded_but_not_produced() -> None:
+    run = Run((59, 55, 40), master=79).start()
+    good = run.answer(decision="select", selected_id="m@3", role="ADMIN", feedback="이유")
+    run.resume({**good, "role": "USER"})
     assert "권한" in run.waiting["error"]
-    run.resume(run.answer(selected_id="m", role="ADMIN"))
+    run.resume({**good, "feedback": ""})
     assert "이유" in run.waiting["error"]
-    run.resume(run.answer(selected_id="m", role="ADMIN", reason="이유"))
-    assert (run.state["selection_reason"], run.state["override_reason"]) == ("ADMIN", "이유")
+    run.resume({**good, "decision": "regenerate"})
+    assert "가능한 답" in run.waiting["error"]
+    run.resume(good)
+    assert (run.state["basis"], run.state["override_reason"]) == ("ADMIN_OVERRIDE", "이유")
     assert run.state["production"] == "BLOCK"
-    assert run.status == "STOPPED"
-    assert run.calls.count("P05") == 1 and "M01" not in run.calls
+    assert run.status == "HELD"
+    assert "M01" not in run.calls
+
+
+def test_admin_cannot_choose_a_wrong_or_restricted_storyboard() -> None:
+    run = Run((59, 55, 40), master=79, can_override=lambda s, key: False).start()
+    assert run.waiting["choices"] == []
+    run.resume(run.answer(decision="select", selected_id="m@3", role="ADMIN", feedback="이유"))
+    assert "고를 수 없는" in run.waiting["error"]
+    run.resume(run.answer(decision="discard", role="ADMIN", feedback="사실 오류"))
+    assert run.status == "DISCARDED"
 
 
 @pytest.mark.parametrize(
@@ -182,27 +281,35 @@ def test_failed_master_needs_an_admin_and_is_not_produced() -> None:
 def test_stops_to_check_the_source(general: tuple[Score, Score, Score], action: str) -> None:
     run = Run(general).start()
     assert run.state["next_action"] == action
-    assert run.status == "STOPPED"
+    assert run.status == "HELD"
     assert run.calls[-1] == "E01"
 
 
 def test_some_hold_and_one_pass_is_selected() -> None:  # S09
-    assert Run(("HOLD", 80, 59)).start().state["selected_id"] == "b"
+    assert Run(("HOLD", 80, 59)).start().state["selected_id"] == "b@1"
 
 
 def test_some_hold_and_rest_failed_makes_a_master() -> None:  # S06
-    assert "P05" in Run(("HOLD", 79, 55)).start().calls
+    run = Run(("HOLD", (79, 75), 55)).start()
+    assert run.evaluated == ["a@1", "b@1", "c@1", "b@2", "m@1"]
 
 
-def test_master_on_hold_is_not_a_failure() -> None:
-    run = Run((79, 75, 60), master="HOLD").start()
+def test_master_on_hold_continues_after_the_source_is_checked() -> None:  # M11
+    run = Run((59, 55, 40), master=(75, 79, "HOLD", 80)).start()
     assert run.state["next_action"] == "CHECK_INPUT"
-    assert run.status == "STOPPED"
+    assert run.status == "HELD"
+    run.app.update_state(run.config, {"expected": ["m@4"]}, as_node="P05")
+    run.app.invoke(None, run.config)
+    # 보류는 기록에 남지만 쓴 횟수에는 들어가지 않는다
+    assert run.state["results"]["m@3"]["verdict"] == "HOLD"
+    assert run.state["master_revision_count"] == 3
+    assert run.state["selected_id"] == "m@4"
+    finish(run)
 
 
-@pytest.mark.parametrize("missing", [None, "ERROR"])  # S05, S10
+@pytest.mark.parametrize("missing", [None, "ERROR"])  # S10
 def test_unfinished_evaluation_is_not_a_failure(missing: Score) -> None:
-    run = Run((79, 75, missing))
+    run = Run((59, 55, missing))
     with pytest.raises(ManualRequiredError):
         run.start()
     assert run.status == "FAILED"
@@ -210,12 +317,12 @@ def test_unfinished_evaluation_is_not_a_failure(missing: Score) -> None:
 
 
 def test_continues_after_the_missing_evaluation_is_filled() -> None:
-    run = Run((79, 75, None))
+    run = Run((59, 55, None))
     with pytest.raises(ManualRequiredError):
         run.start()
-    run.app.update_state(run.config, {"results": {"c": result("c", 81)}}, as_node="E01")
+    run.app.update_state(run.config, {"results": {"c@1": result("c@1", 81)}}, as_node="E01")
     run.app.invoke(None, run.config)
-    assert run.state["selected_id"] == "c"
+    assert run.state["selected_id"] == "c@1"
     assert run.calls.count("P04") == 1
     finish(run)
 
@@ -223,11 +330,19 @@ def test_continues_after_the_missing_evaluation_is_filled() -> None:
 @pytest.mark.parametrize("score", [101, -1, True])
 def test_invalid_score_stops(score: int) -> None:
     with pytest.raises(ManualRequiredError):
-        Run((score, 79, 62)).start()
+        Run((score, 59, 58)).start()
 
 
-def test_high_score_with_a_failed_gate_does_not_pass() -> None:
-    assert "P05" in Run((80, 79, 62), failed_gates=("a",)).start().calls
+def test_pass_below_80_stops() -> None:  # H11
+    state: Any = {"phase": "MASTER", "expected": ["m@1"], "results": {"m@1": result("m@1", 79)}}
+    with pytest.raises(ManualRequiredError, match="판정"):
+        aggregate(state, lambda s, key, row: "PASS", lambda s, key: True)
+
+
+def test_revision_without_a_new_version_stops() -> None:
+    run = Run((70, 59, 58), P04=lambda s: {"phase": "GENERAL", "expected": ["a@1", "b@1", "c@1"]})
+    with pytest.raises(ManualRequiredError, match="새 버전"):
+        run.start()
 
 
 def test_handoff_check_can_block_production() -> None:  # H12
@@ -237,14 +352,15 @@ def test_handoff_check_can_block_production() -> None:  # H12
 
 
 def test_wrong_selection_is_asked_again() -> None:
-    run = Run((80, 80, 79)).start()
-    good = run.answer(selected_id="a", role="USER")
+    run = Run((80, 80, 59)).start()
+    good = run.answer(decision="select", selected_id="a@1", role="USER")
     for bad in (
-        "a",
+        "a@1",
         {**good, "request_id": "other"},
-        {**good, "reviewer": " "},
+        {**good, "reviewer_id": " "},
         {**good, "role": "GUEST"},
-        {**good, "selected_id": "c"},
+        {**good, "selected_id": "c@1"},
+        {**good, "decision": "approve"},
     ):
         run.resume(bad)
         assert run.waiting["stage"] == "H01" and run.waiting["error"]
@@ -256,14 +372,31 @@ def test_wrong_selection_is_asked_again() -> None:
     assert run.calls.count("M01") == 1
 
 
+def test_regenerates_at_most_twice() -> None:
+    run = Run((80, 80, 80)).start()
+    old = run.answer(decision="regenerate", role="USER", feedback="도입이 약함")
+    run.resume(old)
+    assert run.waiting["choices"] == ["a@2", "b@2", "c@2"]
+    run.resume(old)  # 늦게 다시 온 요청은 받지 않는다
+    assert run.state["reselect_count"] == 1
+    run.resume(run.answer(decision="regenerate", role="USER"))
+    assert run.waiting["can_regenerate"] is False
+    run.resume(run.answer(decision="regenerate", role="USER"))
+    assert run.waiting["error"] and run.calls.count("P04") == 3
+    # 사람이 요청한 수정은 평가에서 걸려 고친 횟수가 아니다
+    assert not run.state.get("revision_counts")
+    run.resume(run.answer(decision="discard", role="USER"))
+    assert run.status == "DISCARDED"
+
+
 def test_wrong_approval_is_asked_again() -> None:
     run = Run().start()
-    good = run.answer(decision="APPROVE")
+    good = run.answer(decision="approve")
     for bad in (
         True,
         {**good, "request_id": "f" * 64},
         {**good, "decision": "OK"},
-        {**good, "decision": "REJECT"},
+        {**good, "decision": "discard"},
     ):
         run.resume(bad)
         assert run.waiting["stage"] == "H02" and run.waiting["error"]
@@ -274,18 +407,53 @@ def test_wrong_approval_is_asked_again() -> None:
     assert run.calls.count("B01") == 1
 
 
-def test_rejected_video_is_not_scheduled() -> None:
+def test_discarded_video_is_not_scheduled() -> None:
     run = Run().start()
-    run.resume(run.answer(decision="REJECT", reason="자막 오류"))
-    assert (run.state["reject_reason"], run.state["approval_digest"]) == ("자막 오류", "")
-    assert run.status == "STOPPED"
+    run.resume(run.answer(decision="discard", feedback="자막 오류"))
+    assert (run.state["feedback"], run.state["approval_digest"]) == ("자막 오류", "")
+    assert run.status == "DISCARDED"
     assert run.calls[-1] == "M03"
 
 
+def test_redo_video_keeps_the_storyboard() -> None:
+    run = Run().start()
+    old = run.answer(decision="approve")
+    run.resume(run.answer(decision="redo_video", feedback="자막 오류"))
+    assert run.state["selected_id"] == "a@1"
+    assert run.calls.count("M01") == 2 and run.calls.count("P04") == 1
+    run.resume(old)  # 이전 영상의 승인은 새 영상에 쓰지 않는다
+    assert run.waiting["error"] and "S01" not in run.calls
+    finish(run)
+
+
+def test_edited_storyboard_is_evaluated_again() -> None:
+    run = Run().start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert run.evaluated[-1] == "a@2"
+    assert run.state["selected_id"] == "a@2"
+    finish(run)
+
+
+def test_edited_master_is_evaluated_again() -> None:
+    run = Run((59, 55, 40)).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert run.state["selected_id"] == "m@2"
+    assert run.state["master_revision_count"] == 1
+    finish(run)
+
+
+def test_video_is_remade_at_most_twice() -> None:
+    run = Run().start()
+    for _ in range(2):
+        run.resume(run.answer(decision="redo_video", feedback="다시"))
+    assert run.waiting["can_retry"] is False
+    run.resume(run.answer(decision="edit_conti", feedback="다시"))
+    assert run.waiting["error"]
+    assert run.calls.count("M01") == 3
+
+
 def test_failed_qc_cannot_be_approved() -> None:
-    video = {"video_id": "v", "video_version": 1, "preview_ref": "p", "preview_sha256": "0" * 64}
-    post = {"caption": "문구", "channel_id": "c", "publish_at": "t"}
-    run = Run(M03=lambda s: {**video, **post, "qc": False}).start()
+    run = Run(M03=lambda s: {**VIDEO, "qc": False}).start()
     run.approve()
     assert "품질" in run.waiting["error"]
     assert "S01" not in run.calls
@@ -293,7 +461,7 @@ def test_failed_qc_cannot_be_approved() -> None:
 
 def test_change_after_approval_needs_a_new_approval() -> None:
     run = Run(S02=lambda s: {"notion_id": "notion", "caption": "바뀐 문구"}).start()
-    old = run.answer(decision="APPROVE")
+    old = run.answer(decision="approve")
     run.resume(old)
     assert run.waiting["caption"] == "바뀐 문구"
     run.resume(old)
@@ -309,7 +477,7 @@ def test_waits_until_published() -> None:
     run.approve()
     assert run.waiting == {"stage": "V01", "next_check_at": "later"}
     run.resume("check")
-    assert run.status == "WAITING"
+    assert run.status == "SCHEDULED"
     run.resume("check")
     assert run.status == "PUBLISHED"
     assert run.calls.count("V01") == 3 and run.calls.count("B01") == 1
@@ -320,14 +488,14 @@ def test_unclear_publication_goes_to_a_person(publication: str) -> None:
     run = Run(V01=lambda s: {"publication": publication}).start()
     run.approve()
     assert run.calls[-1] == "X01"
-    assert run.status == "MANUAL"
+    assert run.status == "MANUAL_REQUIRED"
 
 
 def test_unclear_booking_is_not_booked_again() -> None:
     run = Run(B01=lambda s: {"publication": "UNKNOWN"}).start()
     run.approve()
     assert run.calls[-2:] == ["B01", "X01"]
-    assert run.status == "MANUAL"
+    assert run.status == "MANUAL_REQUIRED"
 
 
 def test_cleans_up_only_when_verified() -> None:
@@ -336,7 +504,7 @@ def test_cleans_up_only_when_verified() -> None:
     ).start()
     run.approve()
     assert run.calls[-1] == "C01"
-    assert run.status == "STOPPED"
+    assert run.status == "COMPENSATED"
 
 
 def test_resumes_from_the_failed_step() -> None:
@@ -357,18 +525,18 @@ def test_resumes_from_the_failed_step() -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "update"),
+    ("name", "update", "status"),
     [
-        ("A01", {"intake": "SKIP"}),
-        ("P02", {"til_status": "HOLD"}),
-        ("P02", {"til_status": "READY"}),  # 채택본 참조가 없다
+        ("A01", {"intake": "SKIP"}, "DISCARDED"),
+        ("P02", {"til_status": "HOLD"}, "HELD"),
+        ("P02", {"til_status": "READY"}, "DISCARDED"),  # 채택본 참조가 없다
     ],
 )
-def test_ends_without_usable_input(name: str, update: Update) -> None:
+def test_ends_without_usable_input(name: str, update: Update, status: str) -> None:
     nodes: Any = {name: lambda s: update}
     run = Run(**nodes).start()
     assert run.calls[-1] == name
-    assert run.status == "STOPPED"
+    assert run.status == status
 
 
 def test_same_result_twice_is_fine_but_a_different_one_stops() -> None:
@@ -382,7 +550,8 @@ def test_missing_node_is_reported() -> None:
     with pytest.raises(ValueError, match="A01"):
         build_graph(
             {name: lambda s: {} for name in NODES if name != "A01"},
-            final_pass=lambda s, key, row: True,
+            judge=lambda s, key, row: "PASS",
+            can_override=lambda s, key: True,
             can_produce=lambda s: True,
             checkpointer=InMemorySaver(),
         )

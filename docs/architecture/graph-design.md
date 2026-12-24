@@ -18,6 +18,8 @@ flowchart TD
   P02 -->|채택| P04[세 화자 병렬 생성 P04]
   P04 --> E01[후보별 독립 평가 E01]
   E01 --> E02{집계 E02}
+  E02 -->|고칠 일반 콘티가 남음 · 1회| P04
+  E02 -->|마스터 수정 · 3회까지 작성| P05
   E02 -->|일반 1편 통과| PICK[선택 버전 확정]
   E02 -->|일반 2편 이상 통과| H01[사람이 한 편 선택 H01]
   E02 -->|일반 0편 통과| P05[마스터 신규 작성 P05]
@@ -27,12 +29,16 @@ flowchart TD
   E02 -->|마스터 통과| PICK
   E02 -->|마스터 최종 미달| ADMIN[관리자 지정 H01]
   H01 --> PICK
+  H01 -->|다시 생성 · 2회까지| P04
+  H01 -->|폐기| STOP
   ADMIN --> BLOCK[미달작 제작 허용 미합의]
   PICK --> CHECK{제작 인계 검증}
   CHECK -->|BLOCK| STOP
   CHECK -->|PRODUCE| M01[음성 M01] --> M02[시각 자료 M02] --> M03[렌더링 M03]
   M03 --> H02{사람의 영상 확인 H02}
-  H02 -->|반려| WAIT[예약 차단 · 수정 범위 확인]
+  H02 -->|영상만 다시 · 2회까지| CHECK
+  H02 -->|콘티 수정 · 2회까지| REWRITE[해당 콘티만 새 버전 P04·P05] --> E01
+  H02 -->|폐기| STOP
   H02 -->|승인| S01[영상 저장 S01] --> S02[발행 카드 S02]
   S02 --> B01[Buffer 예약 B01] --> V01{게시 조회 V01}
   V01 -->|예약 유지| LATER[다음 조회 대기] --> V01
@@ -86,7 +92,7 @@ E02는 일반과 마스터 단계를 구별한다. 일반 후보를 모두 평�
 
 **현행 평가·수정 상한** — `evals/v2/evaluation.yaml`과 #18을 기준으로 일반 후보는 수정 1회와 유효 평가 최대 2회, 마스터는 유효 평가 최대 3회다. HOLD와 기술 재시도는 횟수에서 제외한다. 후보당 E01을 한 번만 실행하던 이전 V1 규칙은 과거 계약이며 적용하지 않는다. 팀이 정책을 바꾸기로 합의하면 관련 문서와 fixture 버전을 함께 갱신한다.
 
-**미결정** — 위 상한과 HOLD 분기의 변경 여부, 복수 통과 선택자, 관리자 선택 대상 범위, 조회 간격과 중단 한도는 확정 전이다.
+**미결정** — 위 상한과 HOLD 분기의 변경 여부, 복수 통과 선택자(정할 때까지 이용자와 관리자 모두 허용), 관리자의 마스터 재작성 범위, 조회 간격과 중단 한도는 확정 전이다.
 
 ## 평가와 제작 인계의 경계
 
@@ -98,44 +104,67 @@ E02는 일반과 마스터 단계를 구별한다. 일반 후보를 모두 평�
 
 ## graph.py
 
-코드는 [`src/reelforge/graph.py`](../../src/reelforge/graph.py), 경로별 테스트는 [`tests/test_graph.py`](../../tests/test_graph.py)에 있다. START는 회차별 진입점이다. P04 내부에서 화자별 생성을 병렬 처리하고 E01 내부에서 후보별 평가를 병렬 실행한다. E02는 해당 회차가 끝나면 한 번 호출한다. 현행 상한 안에서 수정과 재평가를 마친 각 단계의 최종 평가만 집계한다. 수정 루프는 아직 없다.
+코드는 [`src/reelforge/graph.py`](../../src/reelforge/graph.py), 경로별 테스트는 [`tests/test_graph.py`](../../tests/test_graph.py)에 있다. START는 회차별 진입점이다. P04 내부에서 화자별 생성을 병렬 처리하고 E01 내부에서 후보별 평가를 병렬 실행한다. E02는 해당 회차가 끝나면 한 번 호출한다.
 
-뼈대와 달라진 점은 다음과 같다.
+### 다시 만드는 경로
+
+| 상황 | 경로 | 상한과 근거 |
+|---|---|---|
+| 일반 콘티가 REVISE | 다른 후보가 통과했어도 FINISH_ORDINARY로 P04에서 그 콘티만 고친다 | 후보당 1회. `evals/v2/evaluation.yaml` |
+| 마스터가 REVISE | REVISE_MASTER로 P05에서 고친다. EXCLUDE면 바로 H01로 간다 | 처음 쓴 것까지 3회. 같은 파일 |
+| H01에서 다시 생성 | 일반 세 편을 P04에서 새 버전으로 만든다 | 2회. `flow-nodes-state.md` |
+| H02에서 영상만 다시 | 같은 선정으로 CHECK와 M01부터 다시 한다 | 콘티 수정과 합쳐 2회. `flow-nodes-state.md` |
+| H02에서 콘티 수정 | 고른 콘티만 새 버전으로 만들어 평가하고 다시 선정한다 | 위와 같음. `schema.md` 3절 |
+
+- P04와 P05는 to_revise가 있으면 그 키만 새 버전의 키로 바꾼 expected를 돌려준다. 키가 그대로면 E02가 멈춘다. E01은 results에 없는 키만 평가한다.
+- 사람이 요청한 수정, 보류, 기술 재시도는 revision_counts와 master_revision_count에 넣지 않는다.
+- 상한을 넘으면 폐기만 받는다. H02는 승인도 받는다.
+
+### 뼈대와 달라진 점
 
 - 제작 인계 검증을 `CHECK` 노드로 두고 결과를 production에 남긴다. 통과하지 못한 콘티는 관리자가 골라도 BLOCK이다.
+- 관리자는 점수만 미달한 마스터 콘티를 고를 수 있다(`schema.md` 3절). 필수 조건, 사실, 공유에 문제가 있으면 폐기만 할 수 있다.
 - H01과 H02의 응답 검증을 그래프 안에 두었다. 잘못된 응답은 answer_error에 이유를 남기고 다시 묻는다.
-- 품질 검사를 통과하지 못한 영상은 승인할 수 없고 반려만 할 수 있다.
+- 품질 검사를 통과하지 못한 영상은 승인할 수 없다.
 - S02 뒤에 승인 해시를 다시 비교한다. 영상, 문구, 채널, 게시 시각이 바뀌었으면 H02로 돌아가고, 다시 승인하면 S01부터 돈다. S01과 S02는 이미 있는 외부 ID를 다시 써야 한다.
 - B01이 buffer_post_id를 남기지 못하면 X01로 간다.
 - 예약 유지(PENDING)는 `LATER`에서 멈춘다. 재개하면 V01이 다시 조회한다.
 
-`run_status`는 실행 기록의 status를 구한다.
+### 실행 상태
+
+`run_status`가 `workflow_runs.status`에 넣을 값을 구한다. 이름은 `flow-nodes-state.md`의 Status를 따른다.
 
 | 값 | 뜻 |
 |---|---|
-| RUNNING | 진행 중 |
-| WAITING | 사람의 응답이나 다음 조회 시각을 기다림 |
-| FAILED | 노드에서 오류가 나 멈춤. 원인을 고친 뒤 이어서 실행 |
+| DRAFT | TIL 정제부터 콘티 선정까지 진행 중 |
+| PENDING_SELECT, PENDING_APPROVAL | H01 또는 H02의 답을 기다림 |
+| RENDERING, PUBLISHING | 영상 제작 중, 승인 후 저장과 예약 진행 중 |
+| SCHEDULED | 예약했고 다음 조회 시각을 기다림 |
 | PUBLISHED | 게시와 기록을 마침 |
-| MANUAL | 예약이나 게시 결과를 몰라 사람이 확인해야 함 |
-| STOPPED | 입력 없음, 보류, 제작 차단, 반려, 정리 완료로 끝남 |
+| HELD | 자료 보류, 근거 확인, 제작 차단으로 멈춤 |
+| DISCARDED | 중복 입력, 미채택, 사람의 폐기로 끝남 |
+| FAILED | 노드에서 오류가 나 멈춤. 원인을 고친 뒤 이어서 실행 |
+| MANUAL_REQUIRED | 예약이나 게시 결과를 몰라 사람이 확인해야 함 |
+| COMPENSATED | 미게시를 확인하고 이번 실행의 자원을 정리함 |
 
 ### 연결 조건과 재개
 
-- final_pass와 can_produce는 밖에서 받는 함수다. 평가 저장소와 연결하는 방식은 미합의다. 전자는 평가 ID와 대상 버전을 대조한 후 필수 조건을 충족한 최종 PASS만 참으로 반환한다. 수정 대기·미완료·불일치는 예외로 집계를 중단한다. 후자는 자동 선정과 H01 모두에서 위 제작 인계 검증을 확인한다.
+- judge, can_override, can_produce는 밖에서 받는 함수다. 평가 저장소와 연결하는 방식은 미합의다. judge는 평가 ID와 대상 버전을 대조한 뒤 PASS, REVISE, EXCLUDE를 돌려주고 어긋나면 예외를 낸다. can_produce는 자동 선정과 H01 모두에서 위 제작 인계 검증과 콘티의 공유 판정을 확인한다.
 - P02의 READY와 normalized_ref는 진입 전제다. P04·P05 호출 전 state-design.md의 승인 판본과 입력 대조를 완료한다.
 
-- nodes는 노드 ID를 키로 받고 State에서 변경 필드만 반환하는 함수 사전이다. 노드별 입력과 출력은 state-design.md를 따른다. checkpointer도 밖에서 받는다. 테스트는 메모리에 저장하고, 운영에서 쓸 영속 저장소는 아직 연결하지 않았다.
-- 응답에는 요청에 담긴 request_id를 그대로 돌려보낸다. reviewer와 role은 화면이 보낸 값을 믿지 말고 서버가 로그인 정보로 채운다.
+- nodes는 노드 ID를 키로 받고 State에서 변경 필드만 반환하는 함수 사전이다. 노드별 입력과 출력은 state-design.md를 따른다. checkpointer는 [`src/adapters/checkpoint.py`](../../src/adapters/checkpoint.py)의 `open_run(run_id)`으로 연다. 표는 공식 PostgreSQL 체크포인터가 관리하며 배포할 때 `python -m adapters.checkpoint`를 한 번 실행해 만든다.
+- 응답에는 요청에 담긴 request_id를 그대로 돌려보낸다. reviewer_id와 role은 화면이 보낸 값을 믿지 말고 서버가 로그인 정보로 채운다.
 - H01은 선택 가능한 버전과 역할을 다시 확인한다. 마스터 미달 시 관리자만 허용한다. H02는 현재 영상·캡션·채널·예약안과 검토자를 대조한다. 반려 시 approval_digest를 빈 문자열로 초기화하고 반려 사유를 기록한다. B01도 예약 직전 승인 대상이 같은지 검증한다.
-- 같은 thread_id로 아래처럼 재개한다. interrupt 이전 코드는 재실행될 수 있으므로 외부 쓰기를 두지 않는다. 중복 응답은 request_id로 차단한다. 같은 실행에 두 응답이 동시에 들어오는 경우는 그래프가 막지 못하므로 호출하는 쪽에서 실행별로 하나씩 처리한다.
+- 같은 thread_id로 아래처럼 재개한다. interrupt 이전 코드는 재실행될 수 있으므로 외부 쓰기를 두지 않는다. 중복 응답은 request_id로 차단한다. 같은 실행을 동시에 열면 `open_run`이 RetryableError로 막는다.
 
 ~~~python
 config = {"configurable": {"thread_id": run_id}}
-app.invoke(initial_state, config=config)
+with open_run(run_id) as checkpointer:
+    build_graph(..., checkpointer=checkpointer).invoke(initial_state, config)
 # 검토 요청을 확인하고 인증된 응답을 받은 시점
-app.invoke(Command(resume=answer), config=config)
+with open_run(run_id) as checkpointer:
+    build_graph(..., checkpointer=checkpointer).invoke(Command(resume=answer), config)
 ~~~
 
 - V01은 예약 유지 중 다음 조회 시각까지 중단하고 스케줄러가 재개한다. 확인된 게시 또는 조회 한도 도달 후 반환한다. 미확인 예약을 B01로 되돌리지 않는다. X01은 미게시·활성 예약 부재·정리 권한을 모두 확인한 경우만 cleanup_verified를 참으로 설정한다.
-- 입력 부재, 미채택, 반려 시 END로 현재 실행을 마치고 사유를 보존한다. VERIFY_TIL과 CHECK_INPUT도 END로 마치되 next_action을 남긴다. 확인 후 재개 지점은 미결정이다. 집계 예외는 실행을 중단해 조사하고 누락된 평가를 복구한 뒤 재개한다. 기술 재시도와 내용 수정은 별도 집계한다.
+- 입력 부재, 미채택, 폐기 시 END로 현재 실행을 마치고 사유를 보존한다. VERIFY_TIL과 CHECK_INPUT도 END로 마치되 next_action을 남긴다. CHECK_INPUT은 자료를 확인한 뒤 새 키를 담은 expected를 P04나 P05의 결과로 넣고(`update_state(..., as_node="P05")`) 이어서 실행하면 E01부터 다시 평가한다. VERIFY_TIL 뒤의 재개 지점은 미결정이다. 집계 예외는 실행을 중단해 조사하고 누락된 평가를 복구한 뒤 재개한다. 기술 재시도와 내용 수정은 별도 집계한다.

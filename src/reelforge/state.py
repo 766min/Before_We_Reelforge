@@ -46,7 +46,16 @@ class State(Input, total=False):
     candidates: dict[str, str]
     results: Annotated[dict[str, Result], merge_results]
     eligible_ids: list[str]
+    # 점수만 미달해 관리자가 예외로 고를 수 있는 후보
+    override_ids: list[str]
+    # 비어 있지 않으면 P04나 P05가 이 키의 콘티만 새 버전으로 고친다
+    to_revise: list[str]
+    # 평가에서 걸려 고친 횟수. 사람이 요청한 수정은 세지 않는다
+    revision_counts: dict[str, int]
+    master_revision_count: int
     next_action: Literal[
+        "FINISH_ORDINARY",
+        "REVISE_MASTER",
         "PRODUCTION_CHECK",
         "HUMAN_SELECT",
         "NEW_MASTER",
@@ -55,10 +64,18 @@ class State(Input, total=False):
         "VERIFY_TIL",
     ]
 
+    # 사람이 H01이나 H02에서 고른 것과 그때 남긴 의견
+    decision: Literal["select", "regenerate", "approve", "redo_video", "edit_conti", "discard"]
+    feedback: str
+    # 사람의 응답을 받아들이지 않은 이유. 다시 물을 때 함께 보여 준다
+    answer_error: str
+    reselect_count: int
+    video_retry: int
+
     selected_id: str
-    selection_reason: Literal["AUTO", "HUMAN", "ADMIN"]
+    basis: Literal["SINGLE_PASS", "HUMAN_CHOICE", "ADMIN_OVERRIDE"]
     selected_by: str
-    selector_role: Literal["USER", "ADMIN"]
+    role: Literal["USER", "ADMIN"]
     selected_at: str
     override_reason: str
     production: Literal["PRODUCE", "BLOCK"]
@@ -75,13 +92,10 @@ class State(Input, total=False):
     channel_id: str
     publish_at: str
     approval_digest: str
-    reviewer: str
-    decided_at: str
-    reject_reason: str
-    # 사람의 응답을 받아들이지 않은 이유. 다시 물을 때 함께 보여 준다
-    answer_error: str
+    reviewer_id: str
+    reviewed_at: str
 
-    drive_id: str
+    drive_file_id: str
     notion_id: str
     buffer_post_id: str
     publication: Literal["PENDING", "PUBLISHED", "UNKNOWN", "FAILED"]
