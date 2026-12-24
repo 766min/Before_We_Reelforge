@@ -1,5 +1,6 @@
 """실행 하나가 노드 사이로 넘기는 값. 파일과 본문은 넣지 않고 참조만 둔다."""
 
+from operator import add
 from typing import Annotated, Literal, TypedDict
 
 from common.exceptions import ManualRequiredError
@@ -29,6 +30,18 @@ class Selection(TypedDict):
     role: Literal["USER", "ADMIN"] | None
     selected_at: str
     override_reason: str
+
+
+class HumanAnswer(TypedDict):
+    """사람이 답한 기록 하나. target은 콘티 키, 승인 해시, 확인한 노드 이름 중 하나다."""
+
+    stage: Literal["H01", "H02", "CONFIRM"]
+    target: str
+    decision: str
+    answered_by: str
+    role: Literal["USER", "ADMIN"] | None
+    answered_at: str
+    feedback: str
 
 
 class Input(TypedDict):
@@ -76,6 +89,8 @@ class State(Input, total=False):
     # 사람이 H01이나 H02에서 고른 것과 그때 남긴 의견
     decision: Literal["select", "regenerate", "approve", "redo_video", "edit_conti", "discard"]
     feedback: str
+    # 받아들인 답을 차례로 쌓는다. 지우거나 고치지 않는다
+    answers: Annotated[list[HumanAnswer], add]
     # 사람의 응답을 받아들이지 않은 이유. 다시 물을 때 함께 보여 준다
     answer_error: str
     reselect_count: int
@@ -105,6 +120,7 @@ class State(Input, total=False):
     caption: str
     channel_id: str
     publish_at: str
+    # 아래 셋은 H02 승인 한 건이다. 따로 바꾸지 않는다
     approval_digest: str
     reviewer_id: str
     reviewed_at: str

@@ -572,6 +572,36 @@ def test_unknown_save_is_not_repeated_until_confirmed() -> None:
     assert run.status == "PUBLISHED"
 
 
+def test_confirming_a_save_keeps_the_approver() -> None:
+    run = Run(S01=unknown).start()
+    run.resume({**run.answer(decision="approve"), "reviewer_id": "A"})
+    fields = ("approval_digest", "reviewer_id", "reviewed_at")
+    approval = [run.state[field] for field in fields]
+    found = {"drive_file_id": "found", "sha256": run.state["preview_sha256"]}
+    run.resume({**confirmed(run, **found), "reviewer_id": "B"})
+    assert run.status == "PUBLISHED"
+    assert [run.state[field] for field in fields] == approval
+    assert approval[0] and approval[1] == "A"
+    first, second = run.state["answers"]
+    assert (first["stage"], first["target"], first["answered_by"]) == ("H02", approval[0], "A")
+    assert first["answered_at"] == approval[2]
+    assert (second["stage"], second["target"], second["decision"]) == ("CONFIRM", "S01", "done")
+    assert (second["answered_by"], second["role"]) == ("B", "ADMIN")
+    assert second["feedback"] == "직접 확인" and second["answered_at"]
+
+
+def test_selecting_or_rejecting_is_not_an_approval() -> None:
+    run = Run((80, 80, 59)).start()
+    run.resume(run.answer(decision="select", selected_id="a@1", role="USER"))
+    assert "reviewer_id" not in run.state
+    run.resume(run.answer(decision="discard", feedback="자막 오류"))
+    assert (run.state["approval_digest"], run.state["reviewer_id"]) == ("", "")
+    assert [(a["stage"], a["decision"]) for a in run.state["answers"]] == [
+        ("H01", "select"),
+        ("H02", "discard"),
+    ]
+
+
 def test_saves_again_only_after_confirming_nothing_was_saved() -> None:
     run = Run(S01=unknown).start()
     run.approve()

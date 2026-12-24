@@ -129,6 +129,7 @@ E02는 일반과 마스터 단계를 구별한다. 일반 후보를 모두 평�
 - S02 뒤에 승인 해시를 다시 비교한다. 영상, 문구, 채널, 게시 시각이 바뀌었으면 H02로 돌아가고, 다시 승인하면 S01부터 돈다. S01과 S02는 이미 있는 외부 ID를 다시 써야 한다.
 - B01이 buffer_post_id를 남기지 못하거나 B01·V01이 ManualRequiredError를 내면 publication을 UNKNOWN으로 두고 X01로 간다. 재개해도 다시 예약하지 않는다. X01이 미게시를 확인해 FAILED로 바꾸고 cleanup_verified를 참으로 둔 경우에만 정리한다.
 - S01·S02·F01·C01이 ManualRequiredError를 내면 `CONFIRM`에서 멈춘다. 일반 재개로는 그 노드를 다시 부르지 않는다. 관리자가 됐다고 확인하면(done) 외부 ID를 받아 다음으로 가고, 안 됐다고 확인하면(not_done) 그 노드를 다시 부른다. S01은 저장된 파일의 해시가 승인한 영상과 같아야 한다. 응답의 sha256은 서버가 Drive 파일로 계산해 채운다.
+- approval_digest, reviewer_id, reviewed_at은 H02 승인 한 건을 뜻하며 승인할 때만 채운다. 반려하면 셋을 함께 비운다. H01·H02·CONFIRM에서 받은 답은 모두 answers에 단계, 대상, 판정, 답한 사람, 시각, 근거와 함께 쌓는다.
 - H02의 request_id는 승인 해시와 review_round를 합친 값이다. 답을 받을 때마다 회차가 올라 같은 게시 조건으로 돌아와도 이전 승인을 다시 쓸 수 없다.
 - 콘티 수정으로 끝난 선정은 closed_selections에 남기고, 자동 선정이면 selected_by와 role을 비운다.
 - 예약 유지(PENDING)는 `LATER`에서 멈춘다. 재개하면 V01이 다시 조회한다.

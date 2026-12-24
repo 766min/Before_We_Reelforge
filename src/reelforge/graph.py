@@ -16,7 +16,7 @@ from langgraph.types import Command, StateSnapshot, interrupt
 from common.exceptions import ManualRequiredError
 
 from .evaluation.scoring import Decision
-from .state import Result, Selection, State
+from .state import HumanAnswer, Result, Selection, State
 
 type Update = dict[str, Any]
 type Node = Callable[[State], Update]
@@ -42,6 +42,7 @@ NODES = (
     *("S01", "S02", "B01", "V01", "F01", "X01", "C01"),
 )
 PASS_SCORE = 80
+NOT_APPROVED = {"approval_digest": "", "reviewer_id": "", "reviewed_at": ""}
 # 결과를 모르면 다시 부르면 안 되는 노드와, 됐다고 확인할 때 필요한 외부 ID
 CONFIRM_IDS = {"S01": "drive_file_id", "S02": "notion_id", "F01": "", "C01": ""}
 # evals/v2/evaluation.yaml의 상한. 마스터는 처음 쓴 것까지 센다
@@ -174,8 +175,7 @@ def select(s: State) -> Update:
         "answer_error": "",
         "decision": answer["decision"],
         "feedback": answer.get("feedback", ""),
-        "reviewer_id": answer["reviewer_id"],
-        "reviewed_at": _now(),
+        "answers": [_record("H01", answer.get("selected_id", ""), answer)],
     }
     if answer["decision"] == "regenerate":
         update |= {"to_revise": s["expected"], "reselect_count": reselects + 1}
@@ -185,7 +185,7 @@ def select(s: State) -> Update:
             "basis": "ADMIN_OVERRIDE" if admin_only else "HUMAN_CHOICE",
             "selected_by": answer["reviewer_id"],
             "role": answer["role"],
-            "selected_at": update["reviewed_at"],
+            "selected_at": _now(),
             "override_reason": answer["feedback"] if admin_only else "",
         }
     return update
@@ -221,16 +221,22 @@ def review(s: State) -> Update:
             error = "반려 이유가 필요합니다."
     # 이전 승인이 남아 있으면 반려하거나 잘못 답해도 예약될 수 있다
     if error:
-        return {"answer_error": error, "approval_digest": ""}
+        return {**NOT_APPROVED, "answer_error": error}
+    record = _record("H02", digest, answer)
     update: Update = {
+        **NOT_APPROVED,
         "answer_error": "",
         "decision": answer["decision"],
         "feedback": answer.get("feedback", ""),
-        "approval_digest": digest if answer["decision"] == "approve" else "",
-        "reviewer_id": answer["reviewer_id"],
-        "reviewed_at": _now(),
+        "answers": [record],
         "review_round": round_ + 1,
     }
+    if answer["decision"] == "approve":
+        update |= {
+            "approval_digest": digest,
+            "reviewer_id": record["answered_by"],
+            "reviewed_at": record["answered_at"],
+        }
     if answer["decision"] in ("redo_video", "edit_conti"):
         update["video_retry"] = retries + 1
     if answer["decision"] == "edit_conti":
@@ -313,9 +319,7 @@ def confirm(s: State) -> Command[str]:
         "answer_error": "",
         "unconfirmed": "",
         "unconfirmed_error": "",
-        "feedback": answer["feedback"],
-        "reviewer_id": answer["reviewer_id"],
-        "reviewed_at": _now(),
+        "answers": [_record("CONFIRM", name, answer)],
         "review_round": round_ + 1,
     }
     if answer["decision"] == "not_done":
@@ -341,6 +345,18 @@ def _after_write_or_confirm(name: str, s: State) -> str:
 def _can_clean(s: State) -> bool:
     # X01이 게시되지 않은 것을 확인해 FAILED로 바꾸기 전에는 지우지 않는다
     return s.get("cleanup_verified") is True and s.get("publication") == "FAILED"
+
+
+def _record(stage: Literal["H01", "H02", "CONFIRM"], target: str, answer: Update) -> HumanAnswer:
+    return {
+        "stage": stage,
+        "target": target,
+        "decision": answer["decision"],
+        "answered_by": answer["reviewer_id"],
+        "role": answer.get("role"),
+        "answered_at": _now(),
+        "feedback": answer.get("feedback", ""),
+    }
 
 
 def _answer_error(answer: object, request_id: str, decisions: tuple[str, ...]) -> str:
