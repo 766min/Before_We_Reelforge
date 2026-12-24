@@ -45,7 +45,16 @@ def score_storyboard(
     fabricated_experience: bool,
     fact_reversal: bool,
 ) -> StoryboardScore:
-    """Compute the total locally so a caller cannot override the decision score."""
+    """Compute the total and decision from the caller's assessment of one storyboard.
+
+    Set fact_reversal for claims or visuals that contradict evidence, including
+    generalizations that contradict an explicit limit in the source. For a correct
+    claim with only a wrong citation, set the evidence gate to NO instead.
+    Set fabricated_experience for invented first-hand accounts.
+
+    A HOLD total is provisional. Exclude it from selection and do not count
+    the hold as a valid evaluation or a revision.
+    """
     total = total_score(areas, evidence_points=evidence_points)
     decision = _decide(
         total, gates, fabricated_experience=fabricated_experience, fact_reversal=fact_reversal

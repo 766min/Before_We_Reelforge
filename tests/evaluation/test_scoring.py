@@ -5,6 +5,7 @@ import yaml  # type: ignore[import-untyped]
 
 from reelforge.evaluation import scoring
 
+V2 = Path(__file__).resolve().parents[2] / "evals/v2"
 FULL = (("facts", 35), ("flow", 25), ("visual", 20), ("persona", 10), ("common", 10))
 
 
@@ -125,13 +126,12 @@ def test_valid_evidence_levels(facts: int, points: int) -> None:
 
 
 def test_v2_rubric_and_ordinary_first_decisions() -> None:
-    root = Path(__file__).resolve().parents[2] / "evals/v2"
-    policy = yaml.safe_load((root / "evaluation.yaml").read_text())["scoring"]
+    policy = yaml.safe_load((V2 / "evaluation.yaml").read_text(encoding="utf-8"))["scoring"]
     assert policy["weights"] == dict(FULL)
     assert (policy["revise_min"], policy["pass_min"]) == (60, 80)
     assert set(policy["evidence_points"]) == {"0", "5", "10"}
     assert len(policy["gates"]) == len(GATES)
-    rows = yaml.safe_load((root / "workflow/ordinary.yaml").read_text())
+    rows = yaml.safe_load((V2 / "workflow/ordinary.yaml").read_text(encoding="utf-8"))
     cases = {row["id"]: row for row in rows}
     for key in ("O01", "O02", "O03", "O04", "O08", "O09"):
         (event,) = cases[key]["events"]
@@ -153,3 +153,42 @@ def test_requires_explicit_boolean_flags(flag: object) -> None:
             fabricated_experience=flag,  # type: ignore[arg-type]
             fact_reversal=False,
         )
+
+
+@pytest.mark.parametrize(
+    ("suite", "case_id", "failed_gate", "reversal", "fabrication"),
+    [
+        ("practice", "EVD10", "Q1", True, False),  # Generalization contradicts http@1#4.
+        ("pilot", "V1", "screen_match", True, False),  # The visual reverses the outcome.
+        ("pilot", "D5", "Q1", False, True),  # The caption invents a first-hand test.
+        ("pilot", "V7", "evidence", False, False),  # Correct claim, wrong citation.
+    ],
+)
+def test_v2_critical_claims_and_repairable_citations(
+    suite: str, case_id: str, failed_gate: str, reversal: bool, fabrication: bool
+) -> None:
+    # Synthetic 90-point inputs isolate the caller's classification from the score.
+    result = scoring.score_storyboard(
+        (("facts", 25), *FULL[1:]),
+        YES | {failed_gate: "NO"},
+        evidence_points=0,
+        fabricated_experience=fabrication,
+        fact_reversal=reversal,
+    )
+    key = V2 / f"storyboard/{suite}-key.yaml"
+    rows = yaml.safe_load(key.read_text(encoding="utf-8"))
+    expected = next(row["expected"] for row in rows if row["id"] == case_id)
+    assert (result.total, result.decision) == (90, expected["result"])
+
+
+def test_o14_missing_material_holds_even_at_a_passing_total() -> None:
+    result = scoring.score_storyboard(
+        FULL,
+        YES | {"evidence": "UNKNOWN"},
+        evidence_points=10,
+        fabricated_experience=False,
+        fact_reversal=False,
+    )
+    rows = yaml.safe_load((V2 / "workflow/ordinary.yaml").read_text(encoding="utf-8"))
+    expected = next(row["expected"] for row in rows if row["id"] == "O14")
+    assert (result.total, result.decision) == (100, expected["action"])
