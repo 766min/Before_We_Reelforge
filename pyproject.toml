@@ -10,6 +10,7 @@ requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.168.4",
     "fastmcp>=4.2.11",
+    "google-auth-oauthlib>=1.6.0",
     "httpx>=0.29.0",
     "langchain>=1.7.1",
     "langchain-openai>=1.8.11",
