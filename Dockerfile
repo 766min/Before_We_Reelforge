@@ -27,4 +27,4 @@ RUN mkdir logs && chown app:app logs
 ENV PATH="/app/.venv/bin:$PATH"
 USER app
 
-CMD ["python", "-c", "import adapters.db, adapters.llm, adapters.slack, common.config, mcp_server.server, storyboard.pilot; print('reelforge import ok')"]
+CMD ["python", "-c", "import adapters.db, adapters.drive, adapters.llm, adapters.slack, common.config, mcp_server.server, storyboard.pilot; print('reelforge import ok')"]

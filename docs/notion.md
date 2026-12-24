@@ -1,0 +1,115 @@
+# Notion 연결
+
+Notion이 운영하는 MCP 서버로 콘티와 영상의 상태를 관리합니다.
+
+## 준비
+`.env`에 값을 넣습니다.
+
+| 이름 | 필수 | 뜻 |
+|---|---|---|
+| `NOTION_DOCUMENTS_DATA_SOURCE_ID` | 예 | TIL 원본과 정제본 |
+| `NOTION_PERSONAS_DATA_SOURCE_ID` | 예 | 페르소나 |
+| `NOTION_STORYBOARDS_DATA_SOURCE_ID` | 예 | 콘티 |
+| `NOTION_PUBLICATIONS_DATA_SOURCE_ID` | 예 | 영상과 게시 |
+| `NOTION_TOKEN_DIR` | 아니요 | 로그인하면 토큰이 저장되는 폴더. 비우면 `secrets/notion`. 커밋되지 않으며 서로 복사하지 않습니다. |
+
+- 로그인 토큰이 다른 곳으로 가지 않도록 서버 주소는 `https://mcp.notion.com/mcp`로 코드에 고정했습니다.
+- 요금제와 관계없이 쓸 수 있도록 각자 Notion 계정으로 로그인(OAuth)합니다. 그 계정이 네 DB를 볼 수 있어야 하고, 게스트 계정은 연결할 수 없습니다.
+- 일반 API용 통합(integration) 토큰으로는 이 서버에 연결되지 않습니다.
+- 데이터 소스 ID는 데이터베이스 ID나 보기(view) ID와 다릅니다.
+
+## 연결 확인
+```bash
+uv run python -m adapters.notion
+```
+
+처음에는 브라우저가 열리고, 그다음부터는 저장한 토큰을 씁니다. 네 DB를 읽기만 하고 행이나 컬럼을 바꾸지 않습니다.
+
+다른 코드에서 `connect()`를 부르면 브라우저를 열지 않습니다. 로그인이 풀렸으면 위 명령을 다시 실행합니다.
+
+토큰 폴더는 본인 전용으로 만듭니다. 이미 있는 폴더를 다른 사용자도 쓸 수 있으면 멈추므로, `NOTION_TOKEN_DIR`을 아직 없는 폴더로 바꿉니다.
+
+## 컬럼
+이름과 형식은 [데이터 저장 구조 3절](architecture/data-storage-schema.md#3-notion-db-관계)을 따릅니다.
+
+2026-12-24에 네 DB에 등록했습니다. 연결 확인 명령이 아래 표와 실제 DB의 컬럼 이름, 형식, 선택지, 연결 대상을 비교하고, 다르면 그 컬럼 이름을 알려 줍니다. 표에 없는 컬럼을 더 만든 것은 오류로 보지 않습니다.
+
+> **팀 승인 전입니다.** 승인되면 이 줄을 승인 기록 링크로 바꿉니다.
+
+### Documents (17개)
+
+| 형식 | 컬럼 | 선택지 또는 연결 대상 |
+|---|---|---|
+| title | `Title` |  |
+| text | `Document ID`, `Drive File ID`, `Content Hash`, `Review Reason` |  |
+| number | `Version` |  |
+| url | `Drive URL` |  |
+| person | `Author` |  |
+| created_time | `Created At` |  |
+| last_edited_time | `Updated At` |  |
+| select | `Type` | `RAW`, `NORMALIZED` |
+| select | `Category` | 미정 |
+| multi_select | `Keywords` | 미정 |
+| select | `Review Status` | `READY`, `REJECT`, `HOLD`, `SKIP` |
+| select | `Version Status` | `DRAFT`, `ACTIVE`, `SUPERSEDED` |
+| relation | `Source Documents`, `Previous Version` | → Documents |
+
+### Personas (12개)
+
+| 형식 | 컬럼 | 선택지 또는 연결 대상 |
+|---|---|---|
+| title | `Name` |  |
+| text | `Persona ID`, `Drive File ID`, `Content Hash`, `Voice ID` |  |
+| number | `Version` |  |
+| url | `Drive URL` |  |
+| person | `Owner` |  |
+| created_time | `Created At` |  |
+| select | `Role` | `COMMON`, `INDIVIDUAL` |
+| select | `Status` | `DRAFT`, `ACTIVE`, `SUPERSEDED` |
+| relation | `Previous Version` | → Personas |
+
+### Storyboards (24개)
+
+| 형식 | 컬럼 | 선택지 또는 연결 대상 |
+|---|---|---|
+| title | `Title` |  |
+| text | `Candidate ID`, `Run ID`, `Drive File ID`, `Content Hash`, `Template Version`, `Prompt Version`, `Rubric Version`, `Evaluation Reason`, `Langfuse Trace ID`, `Review Comment` |  |
+| number | `Version`, `Evaluation Score` |  |
+| url | `Drive URL`, `Langfuse URL` |  |
+| person | `Reviewer` |  |
+| date | `Reviewed At` |  |
+| created_time | `Created At` |  |
+| select | `Mode` | `pilot` |
+| select | `Verdict` | `PASS`, `REVISE`, `EXCLUDE`, `HOLD` |
+| select | `Selection Status` | `PENDING`, `SELECTED`, `NOT_SELECTED`, `REJECTED` |
+| select | `Sync Status` | `PENDING`, `PROCESSING`, `SYNCED`, `FAILED`, `UNKNOWN` |
+| relation | `Source TIL` | → Documents |
+| relation | `Persona` | → Personas |
+
+### Publications (30개)
+
+| 형식 | 컬럼 | 선택지 또는 연결 대상 |
+|---|---|---|
+| title | `Title` |  |
+| text | `Publication ID`, `Run ID`, `Video ID`, `Drive File ID`, `Drive Folder ID`, `Video Hash`, `Review Comment`, `Caption`, `Buffer Channel ID`, `Buffer Asset ID`, `Buffer Post ID`, `Error Summary` |  |
+| number | `Video Version` |  |
+| url | `Video URL`, `Instagram URL` |  |
+| person | `Reviewed By` |  |
+| date | `Scheduled At`, `Reviewed At`, `Synced At`, `Retain Until`, `Published At` |  |
+| created_time | `Created At` |  |
+| select | `Review Decision` | `PENDING`, `APPROVED`, `REJECTED` |
+| select | `Channel` | 미정 |
+| select | `Sync Status` | `PENDING`, `PROCESSING`, `SYNCED`, `FAILED`, `UNKNOWN` |
+| select | `Storage Status` | `PENDING`, `APPROVED`, `REJECTED`, `TRASHED`, `UNKNOWN` |
+| status | `Publish Status` | `NOT_STARTED`, `READY_TO_SCHEDULE`, `SCHEDULED`, `PUBLISHED`, `CANCELLED`, `FAILED`, `UNKNOWN` |
+| relation | `Storyboard` | → Storyboards |
+| relation | `Previous Version` | → Publications |
+
+### 아직 정하지 않은 것
+- Documents의 `Source Revision` 컬럼: 추가 여부를 BEF-34에서 정합니다. 지금은 없습니다.
+- Storyboards `Verdict`의 `REJECT`, `INVALID`: BEF-34에서 정합니다. 지금은 없습니다.
+- Publications에서 화면의 "재처리"를 나타낼 상태값: 정해지지 않았습니다.
+- `Category`, `Keywords`, `Channel`의 값 목록: 선택지 없이 만들었고, 연결 확인도 형식만 봅니다.
+
+## 아직 확인하지 않은 것
+시험용 행의 상태를 바꾸고 다시 읽는 일은 하지 않았습니다. 지금까지의 확인은 읽기뿐입니다.
