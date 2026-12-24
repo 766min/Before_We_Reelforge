@@ -27,7 +27,7 @@ uv run python -m adapters.notion
 
 다른 코드에서 `connect()`를 부르면 브라우저를 열지 않습니다. 로그인이 풀렸으면 위 명령을 다시 실행합니다.
 
-Windows에서는 파일이 폴더의 접근 권한을 물려받으므로, 폴더를 본인 전용으로 만들고 이미 있는 폴더는 접근 권한을 검사합니다. "다른 사용자도 열 수 있습니다"가 나오면 `NOTION_TOKEN_DIR`를 아직 없는 폴더로 바꿉니다.
+토큰 폴더는 본인 전용으로 만듭니다. 이미 있는 폴더를 다른 사용자도 쓸 수 있으면 멈추므로, `NOTION_TOKEN_DIR`을 아직 없는 폴더로 바꿉니다.
 
 ## 컬럼
 이름과 형식은 [데이터 저장 구조 3절](architecture/data-storage-schema.md#3-notion-db-관계)을 따릅니다.

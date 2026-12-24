@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import stat
 import sys
@@ -13,6 +14,9 @@ from mcp.shared.auth import OAuthToken
 from adapters import notion
 from common.exceptions import FatalError, RetryableError
 
+# 2026-12-24에 실제 DB에서 받은 응답이다. 기대값이 코드를 따라 바뀌지 않게 COLUMNS로 만들지 않는다
+SAVED = json.loads((Path(__file__).parent / "fixtures/notion_schema.json").read_text("utf-8"))
+
 
 @pytest.fixture(autouse=True)
 def notion_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -22,23 +26,12 @@ def notion_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 def _schema(name: str) -> dict[str, Any]:
-    """COLUMNS를 실제 notion-fetch 응답과 같은 모양으로 만든다."""
-    schema: dict[str, Any] = {}
-    for column, spec in notion.COLUMNS[name].items():
-        kind, *values = spec.split()
-        schema[column] = {"name": column, "type": kind}
-        options = [{"name": value} for value in values]
-        if kind == "relation":
-            schema[column]["dataSourceUrl"] = f"collection://{values[0].lower()}"
-        elif kind == "status":
-            schema[column]["groups"] = {"to_do": options[:1], "complete": options[1:]}
-        elif kind in ("select", "multi_select"):
-            schema[column]["options"] = options
+    schema: dict[str, Any] = copy.deepcopy(SAVED[name]["schema"])
     return schema
 
 
-def _response(schema: dict[str, Any]) -> dict[str, Any]:
-    state = json.dumps({"schema": schema})
+def _response(name: str, schema: Any) -> dict[str, Any]:
+    state = json.dumps({"schema": schema, "url": f"collection://{name.lower()}"})
     return {"text": f"<data-source-state>\n{state}\n</data-source-state>"}
 
 
@@ -55,10 +48,29 @@ def _fake_notion(
             raise ToolError("token-fake 권한 없음")
         fetched.append(id)
         name = id.removeprefix("collection://").upper()
-        return (changed or {}).get(name) or _response(_schema(name))
+        return (changed or {}).get(name) or _response(name, _schema(name))
 
     monkeypatch.setattr(notion, "connect", lambda login: Client(server))
     return fetched
+
+
+def test_columns_match_saved_schema() -> None:
+    ids = {name: name.lower() for name in SAVED}
+    saved = {
+        name: notion._read_columns(json.dumps(_response(name, _schema(name))), name, ids)
+        for name in SAVED
+    }
+    assert saved == {
+        name: {column: set(spec.split()) for column, spec in columns.items()}
+        for name, columns in notion.COLUMNS.items()
+    }
+
+
+def test_answer_from_another_database_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    name, other = notion.DATA_SOURCES[:2]
+    _fake_notion(monkeypatch, changed={name: _response(other, _schema(name))})
+    with pytest.raises(FatalError, match="다른 DB가 응답"):
+        asyncio.run(notion.check())
 
 
 def test_reads_all_four_databases(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -112,7 +124,7 @@ def test_column_that_differs_is_named(
         del schema[column]
     else:
         schema[column] |= change
-    _fake_notion(monkeypatch, changed={name: _response(schema)})
+    _fake_notion(monkeypatch, changed={name: _response(name, schema)})
     with pytest.raises(FatalError, match=f"{name}.*: {column}$"):
         asyncio.run(notion.check())
 
@@ -122,11 +134,13 @@ def test_undecided_options_and_extra_columns_are_allowed(monkeypatch: pytest.Mon
     schema = _schema(name)
     schema["Category"]["options"] = [{"name": "backend"}]
     schema["메모"] = {"name": "메모", "type": "text"}
-    _fake_notion(monkeypatch, changed={name: _response(schema)})
+    _fake_notion(monkeypatch, changed={name: _response(name, schema)})
     asyncio.run(notion.check())
 
 
-@pytest.mark.parametrize("response", [{"text": "ok"}, {"other": "ok"}, _response([])])  # type: ignore[arg-type]
+@pytest.mark.parametrize(
+    "response", [{"text": "ok"}, {"other": "ok"}, _response(notion.DATA_SOURCES[0], [])]
+)
 def test_unreadable_response_is_not_success(
     monkeypatch: pytest.MonkeyPatch, response: dict[str, Any]
 ) -> None:

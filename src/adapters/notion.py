@@ -152,22 +152,25 @@ def _same_id(value: str) -> str:
     return value.removeprefix("collection://").replace("-", "").lower()
 
 
-def _read_columns(text: str, ids: dict[str, str]) -> dict[str, set[str]]:
+def _read_columns(text: str, name: str, ids: dict[str, str]) -> dict[str, set[str]]:
     """notion-fetch 응답에서 컬럼마다 형식과 선택지(또는 연결한 DB)를 꺼낸다."""
-    names = {_same_id(source_id): name for name, source_id in ids.items()}
+    names = {_same_id(source_id): db for db, source_id in ids.items()}
     state = re.search(
         r"<data-source-state>(.*?)</data-source-state>", json.loads(text)["text"], re.DOTALL
     )
     if state is None:
         raise ValueError
+    source = json.loads(state[1])
+    if _same_id(source["url"]) != _same_id(ids[name]):
+        raise FatalError(f"{name}로 요청했는데 다른 DB가 응답했습니다. ID를 확인하세요.")
     columns = {}
-    for name, column in json.loads(state[1])["schema"].items():
+    for title, column in source["schema"].items():
         found = {column["type"]}
         if column["type"] == "relation":
             found.add(names.get(_same_id(column["dataSourceUrl"]), "다른 DB"))
         for options in [column.get("options", []), *column.get("groups", {}).values()]:
             found |= {option["name"] for option in options}
-        columns[name] = found
+        columns[title] = found
     return columns
 
 
@@ -199,7 +202,7 @@ async def check(login: bool = False) -> None:
                     raise FatalError(f"{name}를 읽지 못했습니다. ID와 공유 권한을 확인하세요.")
                 content: Any = result.content[0] if result.content else None
                 try:
-                    actual = _read_columns(content.text, ids)
+                    actual = _read_columns(content.text, name, ids)
                 except (AttributeError, KeyError, TypeError, ValueError):
                     raise FatalError(
                         f"{name}의 응답 형식이 예상과 달라 컬럼을 확인하지 못했습니다."
