@@ -23,7 +23,6 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 
 from adapters.llm import LangChainGenerator
 from adapters.mcp_call import call, run
-from adapters.tracing import tracing_callbacks
 from common.exceptions import FatalError
 
 PROVIDER_MESSAGE = "provider-echoed-request-detail"
@@ -393,6 +392,33 @@ class _State(TypedDict):
     answer: str
 
 
+def _recorders(generator: LangChainGenerator | None = None) -> Any:
+    """모델에 붙은 기록기를 꺼낸다. 그래프에 잘못 붙이는 상황을 만들 때 쓴다."""
+    generator = generator or LangChainGenerator(trace="refine-til")
+    assert generator._llm.callbacks
+    return generator._llm.callbacks
+
+
+@pytest.mark.parametrize("trace", ["generate-storyboard", None])
+@pytest.mark.parametrize("same", [True, False])
+def test_recorder_on_a_graph_does_not_add_records(langfuse: Server, trace: Any, same: bool) -> None:
+    """한 호출을 두 번 세면 비용이 두 배로 보이고, 허용하지 않은 호출까지 기록된다."""
+    generator = LangChainGenerator(trace=trace)
+    recorders = _recorders(generator if same and trace else None)
+
+    def write(state: _State) -> _State:
+        return {"answer": generator.generate("질문")}
+
+    graph = StateGraph(_State)
+    graph.add_node("write", write)
+    graph.add_edge(START, "write")
+
+    result = graph.compile().invoke({"answer": ""}, {"callbacks": recorders})
+
+    assert result == {"answer": ANSWER}
+    assert [span["name"] for span in langfuse.received()] == ([trace] if trace else [])
+
+
 def test_graph_state_errors_and_interrupts_are_not_sent(langfuse: Server) -> None:
     def write(state: _State) -> _State:
         return {"answer": LangChainGenerator(trace="generate-storyboard").generate("질문")}
@@ -416,13 +442,11 @@ def test_graph_state_errors_and_interrupts_are_not_sent(langfuse: Server) -> Non
                 {"answer": ""},
                 {
                     "configurable": {"thread_id": "t"},
-                    "callbacks": tracing_callbacks("refine-til", "LUNA"),
+                    "callbacks": _recorders(),
                 },
             )
 
-    # 그래프에 붙인 기록기도 AI 호출만 남긴다
-    names = sorted(span["name"] for span in langfuse.received())
-    assert names == ["generate-storyboard"] * 2 + ["refine-til"] * 2
+    assert [span["name"] for span in langfuse.received()] == ["generate-storyboard"] * 2
     assert [word for word in ("비공개콘티", PROVIDER_MESSAGE) if word in _sent(langfuse)] == []
 
 

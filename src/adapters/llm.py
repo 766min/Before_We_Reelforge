@@ -5,7 +5,7 @@ from typing import Literal
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
 
-from adapters.tracing import Step, tracing_callbacks
+from adapters.tracing import Step, attach_tracing
 from common.config import positive_int, require
 from common.exceptions import FatalError, RetryableError
 
@@ -36,8 +36,7 @@ class LangChainGenerator:
     ) -> None:
         """trace는 Langfuse 기록이 허용된 실행에서만 넣는다. 비우면 기록하지 않는다."""
         self._llm = get_llm(tier)
-        # invoke 설정에 넣으면 LangGraph가 넘겨주는 callback을 덮어쓴다
-        self._llm.callbacks = tracing_callbacks(trace, tier)
+        attach_tracing(self._llm, trace, tier)
 
     def generate(self, prompt: str) -> str:
         try:

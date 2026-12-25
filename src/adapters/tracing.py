@@ -9,9 +9,10 @@ import re
 from collections.abc import Callable
 from threading import Lock
 from typing import Any, Literal, get_args
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 from langfuse import Langfuse, LangfuseGeneration
@@ -27,6 +28,7 @@ _PARTS = {
     "input": ("audio", "cache_read", "cache_creation"),
     "output": ("audio", "reasoning"),
 }
+_OWNER = "langfuse_recorder"
 _log = logging.getLogger(__name__)
 _clients: dict[str, tuple[tuple[str, str, str], Langfuse]] = {}
 _lock = Lock()
@@ -41,6 +43,7 @@ class _Recorder(BaseCallbackHandler):
         self._tier = tier
         self._model = model
         self._running: dict[UUID, LangfuseGeneration] = {}
+        self.owner = uuid4().hex
 
     def on_chat_model_start(
         self,
@@ -50,6 +53,9 @@ class _Recorder(BaseCallbackHandler):
         run_id: UUID,
         **kwargs: Any,
     ) -> None:
+        # 그래프에 붙으면 다른 모델의 호출도 온다. 두 번 세거나 허용하지 않은 호출을 남기지 않는다
+        if (kwargs.get("metadata") or {}).get(_OWNER) != self.owner:
+            return
         try:
             self._running[run_id] = self._client.start_observation(
                 name=self._step,
@@ -93,20 +99,23 @@ class _Recorder(BaseCallbackHandler):
         }
 
 
-def tracing_callbacks(step: Step | None, tier: str) -> list[BaseCallbackHandler]:
-    """AI 모델에 붙일 기록기. 허용되지 않았거나 설정이 잘못되면 비어 있고 AI 호출은 계속된다."""
+def attach_tracing(model: BaseChatModel, step: Step | None, tier: str) -> None:
+    """이 모델의 호출만 기록한다. 허용되지 않았거나 설정이 잘못되면 AI 호출만 계속된다."""
     if step is None or optional("LANGFUSE_TRACING_ENABLED", "").lower() != "true":
-        return []
+        return
     try:
         if step not in get_args(Step):
             raise FatalError("목록에 없는 단계 이름입니다.")
-        return [_Recorder(_client(), step, tier, require(f"LLM_MODEL_{tier}"))]
+        recorder = _Recorder(_client(), step, tier, require(f"LLM_MODEL_{tier}"))
     except FatalError as error:
         _log.warning("Langfuse 기록을 끕니다. %s", error)
     except Exception as error:
         # 원래 문구에는 설정값이 섞일 수 있다
         _log.warning("Langfuse 기록을 끕니다. 설정을 확인하세요: %s", type(error).__name__)
-    return []
+    else:
+        # invoke 설정에 넣으면 LangGraph가 넘겨주는 callback을 덮어쓴다
+        model.callbacks = [recorder]
+        model.metadata = {**(model.metadata or {}), _OWNER: recorder.owner}
 
 
 def _client() -> Langfuse:
