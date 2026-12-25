@@ -90,7 +90,7 @@ class FakeDrive:
         elif request.method == "GET":
             step = "download" if query.get("alt") == "media" else "metadata"
         else:
-            step = "upload" if request.method == "PUT" else "create"
+            step = {"PUT": "upload", "PATCH": "change"}.get(request.method, "create")
         self.calls.append(step)
         if failed := self._fail(step):
             return failed
@@ -107,7 +107,16 @@ class FakeDrive:
             (file,) = [file for file in self.files if path == f"/drive/v3/files/{file['id']}"]
             shown = {"id": file["id"], "name": file["title"], "mimeType": file["mimeType"]}
             shown |= {"parents": [file["parentId"]], "trashed": file.get("trashed", False)}
+            shown |= {"sha256Checksum": hashlib.sha256(file["content"]).hexdigest()}
+            shown = {key: shown[key] for key in query["fields"].split(",")}
             return httpx.Response(200, json=shown | self.changed)
+        if step == "change":
+            (file,) = [file for file in self.files if path == f"/drive/v3/files/{file['id']}"]
+            if "addParents" in query:
+                assert query["removeParents"] == file["parentId"]
+                file["parentId"] = query["addParents"]
+            file |= json.loads(request.content)
+            return self._fail("changed") or httpx.Response(200, json={"id": file["id"]})
         metadata = json.loads(request.content)
         if query.get("uploadType") == "resumable":
             self.sessions[metadata["id"]] = metadata
@@ -466,6 +475,187 @@ def test_changed_video_is_not_sent_anywhere(monkeypatch: pytest.MonkeyPatch, vid
     with pytest.raises(FatalError, match="승인"):
         drive.DriveFiles().save_video(video, SHA, "run-1", 1)
     assert fake.calls == []
+
+
+def _saved_video(fake: FakeDrive, folder: str = "pending", *, target: bool = True) -> str:
+    """folder/run-1에 저장된 영상의 ID. target이면 나머지 폴더에도 run-1이 있다."""
+    media = fake.add("root", "05_media", drive._FOLDER)["id"]
+    video = ""
+    for title in ("pending", "approved", "rejected"):
+        shared = fake.add(media, title, drive._FOLDER)["id"]
+        if target or title == folder:
+            own = fake.add(shared, "run-1", drive._FOLDER)["id"]
+            if title == folder:
+                video = fake.add(own, "video-v001.mp4", "video/mp4", VIDEO)["id"]
+    return video
+
+
+def _place(fake: FakeDrive, file_id: str) -> tuple[str, str, bool]:
+    files = {file["id"]: file for file in fake.files}
+    own = files[files[file_id]["parentId"]]
+    return files[own["parentId"]]["title"], own["title"], files[file_id].get("trashed", False)
+
+
+def _move(file_id: str, folder: Any, **changed: Any) -> None:
+    values: dict[str, Any] = {"sha256": SHA, "run_id": "run-1", "version": 1} | changed
+    store: FileStore = drive.DriveFiles()
+    store.move_video(file_id, folder=folder, **values)
+
+
+def _trash(file_id: str, **changed: Any) -> None:
+    values: dict[str, Any] = {"sha256": SHA, "run_id": "run-1", "version": 1} | changed
+    store: FileStore = drive.DriveFiles()
+    store.trash_video(file_id, **values)
+
+
+@pytest.mark.parametrize("target", [True, False])
+def test_video_moves_from_pending_to_trash_once(
+    monkeypatch: pytest.MonkeyPatch, target: bool
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    file_id = _saved_video(fake, target=target)
+    for folder in ("approved", "rejected"):
+        for _ in range(2):  # 다시 불러도 한 번만 옮긴다
+            _move(file_id, folder)
+            assert _place(fake, file_id) == (folder, "run-1", False)
+    for _ in range(2):
+        _trash(file_id)
+        assert _place(fake, file_id) == ("rejected", "run-1", True)
+    assert fake.calls.count("change") == 3
+    assert [file["title"] for file in fake.files].count("run-1") == 3
+    assert next(file for file in fake.files if file["id"] == file_id)["content"] == VIDEO
+
+
+@pytest.mark.parametrize("step", ["change", "changed"])
+@pytest.mark.parametrize("answer", [httpx.ReadTimeout("token-fake"), 503])
+def test_lost_move_or_trash_answer_is_checked_before_sending_again(
+    monkeypatch: pytest.MonkeyPatch, step: str, answer: Exception | int
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    file_id = _saved_video(fake)
+    sent = 2 if step == "change" else 1  # 이미 바뀌었으면 다시 보내지 않는다
+    fake.answers[step] = [answer]
+    _move(file_id, "rejected")
+    assert fake.calls.count("change") == sent
+    fake.answers[step] = [answer]
+    _trash(file_id)
+    assert _place(fake, file_id) == ("rejected", "run-1", True)
+    assert fake.calls.count("change") == sent * 2
+
+
+@pytest.mark.parametrize(
+    ("answers", "expected"),
+    [
+        ({"change": [503, httpx.ReadTimeout("token-fake")]}, RetryableError),
+        ({"change": [429]}, RetryableError),
+        ({"change": [403]}, FatalError),
+        ({"metadata": [503]}, RetryableError),
+        ({"metadata": [404]}, FatalError),
+    ],
+)
+def test_failed_move_can_be_called_again(
+    monkeypatch: pytest.MonkeyPatch, answers: dict[str, list[Any]], expected: type[ReelforgeError]
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    file_id = _saved_video(fake)
+    fake.answers = answers
+    with pytest.raises(expected) as caught:
+        _move(file_id, "approved")
+    assert "token-fake" not in str(caught.value) and "secret-text" not in str(caught.value)
+    assert _place(fake, file_id) == ("pending", "run-1", False)
+    _move(file_id, "approved")
+    assert _place(fake, file_id) == ("approved", "run-1", False)
+
+
+def test_unfinished_move_after_making_a_folder_needs_a_person(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    file_id = _saved_video(fake, target=False)
+    fake.answers["change"] = [503, 503]
+    with pytest.raises(ManualRequiredError, match="run-1"):
+        _move(file_id, "approved")
+    _move(file_id, "approved")
+    assert _place(fake, file_id) == ("approved", "run-1", False)
+    assert fake.calls.count("create") == 1
+
+
+@pytest.mark.parametrize("changed", [{"sha256": "0" * 64}, {"version": 2}, {"run_id": "run-2"}])
+def test_other_video_is_never_moved_or_trashed(
+    monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any]
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    file_id = _saved_video(fake)
+    with pytest.raises(ManualRequiredError):
+        _move(file_id, "approved", **changed)
+    assert not {"change", "create"} & set(fake.calls)
+    fake = FakeDrive(monkeypatch)
+    file_id = _saved_video(fake, "rejected")
+    with pytest.raises(ManualRequiredError):
+        _trash(file_id, **changed)
+    assert "change" not in fake.calls
+
+
+@pytest.mark.parametrize("target", [True, False])
+def test_rejected_video_is_not_restored_and_only_rejected_is_trashed(
+    monkeypatch: pytest.MonkeyPatch, target: bool
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    file_id = _saved_video(fake, "rejected", target=target)
+    with pytest.raises(ManualRequiredError):
+        _move(file_id, "approved")
+    assert not {"change", "create"} & set(fake.calls)
+    for folder in ("pending", "approved"):
+        fake = FakeDrive(monkeypatch)
+        file_id = _saved_video(fake, folder, target=target)
+        with pytest.raises(ManualRequiredError):
+            _trash(file_id)
+        assert "change" not in fake.calls
+
+
+@pytest.mark.parametrize(
+    "shown", [{"parents": ["id-1", "id-2"]}, {"parents": None}, {"sha256Checksum": None}]
+)
+def test_video_with_unclear_state_is_not_changed(
+    monkeypatch: pytest.MonkeyPatch, shown: dict[str, Any]
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    file_id = _saved_video(fake)
+    fake.changed = shown
+    with pytest.raises(ManualRequiredError):
+        _move(file_id, "rejected")
+    assert "change" not in fake.calls
+
+
+def test_trashed_video_is_not_moved(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeDrive(monkeypatch)
+    file_id = _saved_video(fake)
+    next(file for file in fake.files if file["id"] == file_id)["trashed"] = True
+    with pytest.raises(ManualRequiredError):
+        _move(file_id, "approved")
+    assert "change" not in fake.calls
+
+
+@pytest.mark.parametrize(("file_id", "folder"), [("id-1", "pending"), (" ", "approved")])
+def test_bad_move_request_is_not_sent(
+    monkeypatch: pytest.MonkeyPatch, file_id: str, folder: str
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    with pytest.raises(FatalError):
+        _move(file_id, folder)
+    with pytest.raises(FatalError):
+        _trash(" ")
+    assert fake.calls == []
+
+
+def test_missing_shared_folder_is_not_created_when_moving(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeDrive(monkeypatch)
+    _run_folder(fake)
+    with pytest.raises(FatalError, match="approved"):
+        _move("id-9", "approved")
+    with pytest.raises(FatalError, match="rejected"):
+        _trash("id-9")
+    assert set(fake.calls) == {"search_files"}
 
 
 def _save_document(content: bytes = VIDEO, **changed: Any) -> None:

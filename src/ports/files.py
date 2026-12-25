@@ -1,10 +1,11 @@
-"""파일 저장소에 바라는 것: 승인된 내용 그대로 읽고, 문서와 영상을 한 번만 저장한다."""
+"""파일 저장소에 바라는 것: 승인된 내용 그대로 읽고, 문서와 영상을 한 번만 저장하고 옮긴다."""
 
 from pathlib import Path
 from typing import Literal, Protocol
 
 Sharing = Literal["ALLOWED", "FORBIDDEN", "UNKNOWN"]
 DocumentKind = Literal["text/markdown", "application/json"]
+VideoFolder = Literal["approved", "rejected"]
 
 
 class FileStore(Protocol):
@@ -37,4 +38,21 @@ class FileStore(Protocol):
 
     def save_video(self, video: Path, sha256: str, run_id: str, version: int) -> str:
         """영상을 저장하고 파일 ID를 돌려준다. 같은 영상이 이미 있으면 그 ID를 돌려준다."""
+        ...
+
+    def move_video(
+        self, file_id: str, sha256: str, run_id: str, version: int, folder: VideoFolder
+    ) -> None:
+        """저장한 영상을 예약하면 approved로, 폐기하면 rejected로 옮긴다. 파일 ID는 그대로다.
+
+        이미 옮겼으면 아무것도 하지 않는다. RetryableError면 이동만 다시 부른다.
+        ManualRequiredError면 사람이 확인한 뒤 같은 인자로 다시 부른다.
+        """
+        ...
+
+    def trash_video(self, file_id: str, sha256: str, run_id: str, version: int) -> None:
+        """rejected에 있는 영상만 휴지통으로 보낸다. 이미 휴지통에 있으면 아무것도 하지 않는다.
+
+        보관 기간이 지났는지는 부르는 쪽이 확인한다.
+        """
         ...
