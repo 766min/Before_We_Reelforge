@@ -10,6 +10,8 @@ from typing import Literal, Protocol
 class PostResult:
     status: Literal["SCHEDULED", "PUBLISHED", "FAILED", "UNKNOWN"]
     url: str | None  # 게시된 뒤에도 늦게 올 수 있다
+    # 실제 게시 시각. 모르면 None이고, 예약 시각이나 조회한 시각으로 채우지 않는다
+    published_at: datetime | None = None
 
 
 class Publisher(Protocol):
