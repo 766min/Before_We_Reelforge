@@ -82,12 +82,23 @@ class State(Input, total=False):
         "HUMAN_SELECT",
         "NEW_MASTER",
         "HUMAN_REVIEW_REQUIRED",
+        # 유효 평가 상한을 넘은 재평가가 왔거나, 관리자가 고치게 한 콘티가 보류돼 답을 기다린다
+        "OVER_LIMIT",
+        "EDIT_ON_HOLD",
         "CHECK_INPUT",
         "VERIFY_TIL",
     ]
 
     # 사람이 H01이나 H02에서 고른 것과 그때 남긴 의견
-    decision: Literal["select", "regenerate", "approve", "redo_video", "edit_conti", "discard"]
+    decision: Literal[
+        "select",
+        "regenerate",
+        "reevaluate",
+        "approve",
+        "redo_video",
+        "edit_conti",
+        "discard",
+    ]
     feedback: str
     # 받아들인 답을 차례로 쌓는다. 지우거나 고치지 않는다
     answers: Annotated[list[HumanAnswer], add]
@@ -105,7 +116,7 @@ class State(Input, total=False):
     role: Literal["USER", "ADMIN"] | None
     selected_at: str
     override_reason: str
-    # 콘티 수정으로 끝난 이전 선정. 지우거나 고치지 않는다
+    # 콘티 수정이나 재평가로 끝난 이전 선정. 지우거나 고치지 않는다
     closed_selections: list[Selection]
     production: Literal["PRODUCE", "BLOCK"]
 

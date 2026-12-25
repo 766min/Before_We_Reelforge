@@ -1,6 +1,7 @@
 """Google Drive 연결. 로그인은 사람이 한 번 하고, 그 뒤에는 저장한 토큰을 갱신해 쓴다.
 
-검색과 TIL 읽기는 MCP로, MCP가 거절하는 저장과 10MB가 넘는 내려받기는 일반 Drive API로 한다.
+검색과 TIL 읽기는 MCP로, MCP가 거절하는 저장과 10MB가 넘는 내려받기, 영상 이동은
+일반 Drive API로 한다.
 """
 
 import asyncio
@@ -23,7 +24,7 @@ from adapters.mcp_call import call, is_id, read_approved, run
 from common.config import require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.private_folder import make_private_folder, others_allowed
-from ports.files import DocumentKind, Sharing
+from ports.files import DocumentKind, Sharing, VideoFolder
 
 # 로그인 토큰을 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://drivemcp.googleapis.com/mcp/v1"
@@ -141,15 +142,9 @@ class DriveFiles:
         root = require("DRIVE_ROOT_FOLDER_ID")
 
         async def work(client: Client[Any]) -> str:
-            folder = root
-            # 공용 폴더를 만들면 다른 실행과 동시에 두 개를 만들 수 있어, 사람이 미리 만든 것만 쓴다
-            for title in ("05_media", "pending"):
-                shared = await _find(client, folder, title, is_folder=True)
-                if shared is None:
-                    raise FatalError(f"Drive에 {title} 폴더가 없습니다. 먼저 만들어 주세요.")
-                folder = shared
+            folder = await _shared(client, await _shared(client, root, "05_media"), "pending")
             own = await _find(client, folder, run_id, is_folder=True)
-            title = f"video-v{version:03}.mp4"
+            title = _video_name(version)
             async with api() as drive:
                 folder = own or await _create(drive, folder, run_id, _FOLDER)
                 try:
@@ -177,6 +172,153 @@ class DriveFiles:
             return file_id
 
         return run(connect, work)
+
+    def move_video(
+        self, file_id: str, sha256: str, run_id: str, version: int, folder: VideoFolder
+    ) -> None:
+        if folder not in get_args(VideoFolder) or not is_id(file_id):
+            raise FatalError("옮길 폴더와 파일 ID를 확인하세요.")
+        root = require("DRIVE_ROOT_FOLDER_ID")
+        # 예약한 뒤 폐기할 수는 있어도, 폐기한 영상을 되살리지는 않는다
+        sources = ("pending",) if folder == "approved" else ("pending", "approved")
+
+        async def work(client: Client[Any]) -> None:
+            media = await _shared(client, root, "05_media")
+            target = await _shared(client, media, folder)
+            allowed = []
+            for source in sources:
+                parent = await _shared(client, media, source)
+                if found := await _find(client, parent, run_id, is_folder=True):
+                    allowed.append(found)
+            own = await _find(client, target, run_id, is_folder=True)
+            async with api() as drive:
+                stored = await _stored_video(drive, file_id, sha256, version)
+                if own and stored == ([own], False):
+                    return
+                # 옮길 수 없는 파일이면 실행 폴더도 만들지 않는다
+                _check_place(stored, allowed)
+                new = own or await _create(drive, target, run_id, _FOLDER)
+                (old,) = stored[0]
+                try:
+                    await _change(
+                        drive,
+                        (file_id, sha256, version),
+                        allowed=[old],
+                        wanted=([new], False),
+                        query={"addParents": new, "removeParents": old},
+                        body={},
+                    )
+                except (RetryableError, ManualRequiredError) as error:
+                    if own:
+                        raise
+                    # 다시 부를 때 새 폴더가 아직 검색되지 않으면 폴더를 하나 더 만든다
+                    raise ManualRequiredError(
+                        f"실행 폴더를 만든 뒤 멈췄습니다. Drive의 {folder}에서 {run_id} 폴더가"
+                        f" 검색되는지 확인한 뒤 다시 부르세요. {error}"
+                    ) from None
+
+        run(connect, work)
+
+    def trash_video(self, file_id: str, sha256: str, run_id: str, version: int) -> None:
+        if not is_id(file_id):
+            raise FatalError("휴지통으로 보낼 파일 ID를 확인하세요.")
+        root = require("DRIVE_ROOT_FOLDER_ID")
+
+        async def work(client: Client[Any]) -> None:
+            folder = await _shared(client, await _shared(client, root, "05_media"), "rejected")
+            own = await _find(client, folder, run_id, is_folder=True)
+            if own is None:
+                raise ManualRequiredError(f"Drive의 rejected에 {run_id} 폴더가 없습니다.")
+            async with api() as drive:
+                await _change(
+                    drive,
+                    (file_id, sha256, version),
+                    allowed=[own],
+                    wanted=([own], True),
+                    query={},
+                    body={"trashed": True},
+                )
+
+        run(connect, work)
+
+
+def _video_name(version: int) -> str:
+    return f"video-v{version:03}.mp4"
+
+
+async def _shared(client: Client[Any], parent: str, title: str) -> str:
+    # 공용 폴더를 만들면 다른 실행과 동시에 두 개를 만들 수 있어, 사람이 미리 만든 것만 쓴다
+    folder = await _find(client, parent, title, is_folder=True)
+    if folder is None:
+        raise FatalError(f"Drive에 {title} 폴더가 없습니다. 먼저 만들어 주세요.")
+    return folder
+
+
+async def _stored_video(
+    drive: httpx.AsyncClient,
+    file_id: str,
+    sha256: str,
+    version: int,
+    *,
+    unknown: type[ReelforgeError] | None = None,
+) -> tuple[list[str], bool]:
+    """요청한 영상이 맞는지 확인하고, 들어 있는 폴더와 휴지통에 있는지를 돌려준다.
+
+    변경을 보낸 뒤에 확인할 때는 _read처럼 unknown을 넘긴다.
+    """
+    query = {"fields": "id,name,parents,mimeType,trashed,sha256Checksum"} | _SHARED
+    response = await _read(drive, f"drive/v3/files/{file_id}", query, "영상 확인", unknown=unknown)
+    try:
+        stored = response.json()
+        place = (stored.pop("parents"), stored.pop("trashed"))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        stored = place = None
+    wanted = {"id": file_id, "name": _video_name(version), "mimeType": "video/mp4"}
+    if place is None or stored != wanted | {"sha256Checksum": sha256}:
+        raise ManualRequiredError(
+            "Drive의 파일이 요청한 영상과 다릅니다. "
+            + ("이미 옮기거나 버렸을 수 있습니다." if unknown else "옮기거나 버리지 않습니다.")
+        )
+    return place
+
+
+def _check_place(stored: tuple[list[str], bool], allowed: list[str]) -> None:
+    if stored not in [([folder], False) for folder in allowed]:
+        raise ManualRequiredError("Drive의 영상이 예상한 폴더에 없습니다. 위치를 확인하세요.")
+
+
+async def _change(
+    drive: httpx.AsyncClient,
+    video: tuple[str, str, int],
+    *,
+    allowed: list[str],
+    wanted: tuple[list[str], bool],
+    query: dict[str, str],
+    body: dict[str, Any],
+) -> None:
+    """영상의 위치를 바꾸고 다시 읽어 확인한다. 응답을 잃어도 상태를 보고 한 번만 더 보낸다.
+
+    한 번이라도 보낸 뒤에는 이미 바뀌었을 수 있어 FatalError를 내지 않는다.
+    """
+    for sent in range(3):
+        stored = await _stored_video(drive, *video, unknown=RetryableError if sent else None)
+        if stored == wanted:
+            return
+        _check_place(stored, allowed)
+        if sent == 2:
+            break
+        try:
+            response = await drive.patch(
+                f"drive/v3/files/{video[0]}", params=query | _SHARED, json=body
+            )
+        except httpx.HTTPError:
+            continue
+        if not response.is_success and response.status_code < 500:
+            refused = _refused(response, "영상 위치 변경")
+            if sent and isinstance(refused, FatalError):
+                raise ManualRequiredError(f"{refused} 앞선 요청이 반영됐는지 확인하세요.")
+            raise refused
+    raise RetryableError("Drive 영상의 위치가 바뀌었는지 확인하지 못했습니다.")
 
 
 async def _find(client: Client[Any], parent: str, title: str, *, is_folder: bool) -> str | None:
@@ -312,10 +454,10 @@ async def _read(
     *,
     unknown: type[ReelforgeError] | None = None,
 ) -> httpx.Response:
-    """읽기 요청. 저장한 것을 확인할 때는 unknown을 넘긴다.
+    """읽기 요청. 저장하거나 바꾼 것을 확인할 때는 unknown을 넘긴다.
 
     그때는 일시 오류면 unknown을, 거절이면 ManualRequiredError를 낸다.
-    FatalError를 내면 저장되지 않은 것으로 잘못 알 수 있다.
+    FatalError를 내면 저장되거나 바뀌지 않은 것으로 잘못 알 수 있다.
     """
     try:
         response = await drive.get(path, params=query)
@@ -327,7 +469,7 @@ async def _read(
     refused = _refused(response, what)
     if unknown:
         kind = unknown if isinstance(refused, RetryableError) else ManualRequiredError
-        raise kind(f"Drive {what} 요청이 실패했습니다. 저장됐는지 확인하세요.")
+        raise kind(f"Drive {what} 요청이 실패했습니다. 앞선 요청이 반영됐는지 확인하세요.")
     raise refused
 
 

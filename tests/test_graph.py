@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 
 from common.exceptions import ManualRequiredError, RetryableError
@@ -30,7 +31,7 @@ type Scores = Score | tuple[Score, ...]
 
 def result(key: str, value: int | str) -> Result:
     """숫자는 점수, 글자는 HOLD 같은 판정이다. 키는 후보@버전이다."""
-    name, _, version = key.partition("@")
+    name, _, version = key.partition(":")[0].partition("@")
     row: dict[str, Any] = {"candidate_id": name, "revision": int(version or 1)}
     row["evaluation_id"] = f"ev-{key}"
     if isinstance(value, int):
@@ -38,15 +39,15 @@ def result(key: str, value: int | str) -> Result:
     return {**row, "score": None, "verdict": value}  # type: ignore[typeddict-item]
 
 
-def new_version(key: str) -> str:
-    name, _, version = key.partition("@")
-    return f"{name}@{int(version) + 1}"
+def new_version(row: Result) -> str:
+    return f"{row['candidate_id']}@{row['revision'] + 1}"
 
 
 class Run:
     """가짜 노드로 만든 실행 하나. calls에 노드가 돈 순서가 남는다.
 
     점수를 여러 개 주면 버전 1부터 차례로 쓰고, 모자라면 마지막 점수를 다시 쓴다.
+    refilled는 자료를 채운 뒤 같은 버전을 다시 평가할 때마다 차례로 쓴다.
     """
 
     def __init__(
@@ -54,13 +55,16 @@ class Run:
         general: tuple[Scores, Scores, Scores] = (80, 59, 58),
         master: Scores = 80,
         *,
+        refilled: tuple[int | str, ...] = (),
         failed_gates: tuple[str, ...] = (),
         can_override: Callable[[State, str], bool] = lambda s, key: True,
         can_produce: Callable[[State], bool] = lambda s: True,
+        reevaluated: Callable[[State], dict[str, Result]] = lambda s: {},
         **nodes: Node,
     ) -> None:
         self.calls: list[str] = []
         self.evaluated: list[str] = []
+        refills = iter(refilled)
         scores = {**dict(zip(("a", "b", "c"), general, strict=True)), "m": master}
 
         def write(first: Update) -> Node:
@@ -68,7 +72,10 @@ class Run:
                 revise = s.get("to_revise", [])
                 if not revise:
                     return first
-                return {"expected": [new_version(k) if k in revise else k for k in s["expected"]]}
+                rows = s["results"]
+                return {
+                    "expected": [new_version(rows[k]) if k in revise else k for k in s["expected"]]
+                }
 
             return run
 
@@ -77,11 +84,14 @@ class Run:
             for key in s["expected"]:
                 if key in s.get("results", {}):
                     continue
+                self.evaluated.append(key)
+                if ":" in key:
+                    found[key] = result(key, next(refills))
+                    continue
                 name, _, version = key.partition("@")
                 values = scores[name]
                 values = values if isinstance(values, tuple) else (values,)
                 value = values[min(int(version), len(values)) - 1]
-                self.evaluated.append(key)
                 if value is not None:
                     found[key] = result(key, value)
             return {"results": found}
@@ -132,6 +142,7 @@ class Run:
             judge=judge,
             can_override=can_override,
             can_produce=can_produce,
+            reevaluated=reevaluated,
             checkpointer=InMemorySaver(),
         )
         self.config: Any = {"configurable": {"thread_id": "run-1"}}
@@ -377,6 +388,254 @@ def test_handoff_check_can_block_production() -> None:  # H12
     run = Run(can_produce=lambda s: False).start()
     assert run.state["production"] == "BLOCK"
     assert "M01" not in run.calls
+
+
+def again(**scores: int | str) -> Callable[[State], dict[str, Result]]:
+    """제작 직전에 이 점수로 재평가된 기록을 찾는다. 이미 반영했으면 더 없다."""
+    found = {}
+    for name, score in scores.items():
+        row = result(f"{name}@1", score)
+        found[f"{name}@1#2"] = {**row, "evaluation_id": f"ev-{name}@1#2"}
+    return lambda s: {} if found.keys() <= s["results"].keys() else found  # type: ignore[return-value]
+
+
+def test_reevaluation_before_production_selects_again() -> None:
+    run = Run((95, 84, 59), reevaluated=again(a=82)).start()
+    assert (run.state["selected_id"], run.state["basis"]) == ("b@1", "TOP_SCORE")
+    assert run.state["expected"] == ["a@1#2", "b@1", "c@1"]
+    assert [old["selected_id"] for old in run.state["closed_selections"]] == ["a@1"]
+    assert run.state["results"]["a@1"]["score"] == 95  # 원래 점수는 고치지 않는다
+    assert run.calls.count("P04") == run.calls.count("M01") == 1
+    finish(run)
+
+
+def test_same_score_after_reevaluation_still_uses_the_new_record() -> None:
+    run = Run((95, 84, 59), reevaluated=again(a=95)).start()
+    assert run.state["selected_id"] == "a@1#2"
+    assert len(run.state["closed_selections"]) == 1 and run.calls.count("M01") == 1
+
+
+def test_admin_chooses_again_after_reevaluation() -> None:
+    run = Run((90, 90, 59), reevaluated=again(a=90)).start()
+    old = run.answer(decision="select", selected_id="a@1")
+    run.resume(old)
+    assert run.waiting["stage"] == "H01" and "M01" not in run.calls
+    assert run.waiting["choices"] == ["a@1#2", "b@1"] and run.state["selected_id"] == ""
+    run.resume(old)  # 이전 평가를 보고 보낸 답은 받지 않는다
+    assert run.waiting["error"] and "M01" not in run.calls
+    run.resume(run.answer(decision="select", selected_id="b@1"))
+    assert run.state["selected_id"] == "b@1" and run.calls.count("M01") == 1
+    assert run.state["closed_selections"][0]["selected_by"] == "u1"
+
+
+def test_discard_after_reevaluation_is_not_held() -> None:
+    run = Run((90, 90, 59), reevaluated=again(a=90)).start()
+    run.resume(run.answer(decision="select", selected_id="a@1"))
+    run.resume(run.answer(decision="discard"))
+    assert run.status == "DISCARDED"
+
+
+def test_second_valid_evaluation_leaves_no_revision() -> None:
+    run = Run((95, 84, 59), reevaluated=again(a=75)).start()
+    assert run.state["results"]["a@1#2"]["score"] == 75
+    assert run.state["selected_id"] == "b@1"  # 고친 적은 없지만 평가 2회를 다 썼다
+    assert not run.state.get("revision_counts") and run.calls.count("P04") == 1
+    finish(run)
+
+    run = Run((95, 59, 58), reevaluated=again(a=75)).start()
+    assert run.state["selected_id"] == "m@1" and run.calls.count("P04") == 1
+
+
+def one_by_one(*found: tuple[str, int | str]) -> Callable[[State], dict[str, Result]]:
+    """고른 콘티의 재평가가 하나씩 차례로 들어온다."""
+
+    def later(s: State) -> dict[str, Result]:
+        for turn, (key, score) in enumerate(found):
+            if f"{key}#{turn}" not in s["results"] and s["selected_id"].startswith(key):
+                row = {**result(key, score), "evaluation_id": f"ev-{turn}"}
+                return {f"{key}#{turn}": row}  # type: ignore[dict-item]
+        return {}
+
+    return later
+
+
+@pytest.mark.parametrize(
+    ("general", "master", "found", "choices"),
+    [
+        ((95, 84, 59), 80, [("a@1", 90), ("a@1", 99)], ["a@1#1", "b@1"]),
+        ((95, 84, 59), 80, [("a@1", 90), ("a@1", 70)], ["b@1"]),
+        ((95, 84, 59), 80, [("a@1", 90), ("a@1", 50)], ["b@1"]),
+        (((75, 95), 84, 59), 80, [("a@2", 99)], ["a@2#0", "b@1"]),
+        (((75, 95), 59, 58), 80, [("a@2", 70)], []),
+        ((59, 55, 40), 95, [("m@1", 90), ("m@1", 91), ("m@1", 99)], ["m@1#2"]),
+        ((59, 55, 40), 95, [("m@1", 90), ("m@1", 91), ("m@1", 70)], []),
+        ((59, 55, 40), (75, 79, 95), [("m@3", 99)], ["m@3#0"]),
+    ],
+)
+def test_valid_evaluation_over_the_limit_waits_for_an_admin(
+    general: tuple[Scores, Scores, Scores],
+    master: Scores,
+    found: list[tuple[str, int]],
+    choices: list[str],
+) -> None:
+    run = Run(general, master=master, reevaluated=one_by_one(*found)).start()
+    assert (run.waiting["stage"], run.waiting["reason"]) == ("H01", "OVER_LIMIT")
+    assert run.waiting["choices"] == choices and run.waiting["can_regenerate"] is False
+    assert run.status == "PENDING_SELECT" and run.state["selected_id"] == ""
+    calls = list(run.calls)
+    # 자동으로 고치거나 마스터를 새로 부르지 않는다
+    assert calls[-1] == "E01" and "M01" not in calls
+    # 원래 점수와 끝난 선정은 남긴다
+    assert len(run.state["closed_selections"]) == len(found)
+    assert len(run.state["results"]) == len(set(run.evaluated)) + len(found)
+
+    old = run.answer(decision="select", selected_id=choices[0] if choices else "a@1")
+    run.resume({**old, "role": "USER"})
+    assert "권한" in run.waiting["error"]
+    run.resume({**old, "decision": "regenerate"})
+    assert "가능한 답" in run.waiting["error"]
+    if not choices:
+        run.resume(old)
+        assert "고를 수 없는" in run.waiting["error"] and run.calls == calls
+        run.resume(run.answer(decision="discard"))
+        assert run.status == "DISCARDED" and run.calls == calls
+        return
+    run.resume(old)
+    run.resume(old)  # 두 번 보내도 제작은 한 번이다
+    assert run.waiting["stage"] == "H02" and run.calls.count("M01") == 1
+    assert (run.state["selected_id"], run.state["basis"]) == (choices[0], "HUMAN_CHOICE")
+    finish(run)
+
+
+@pytest.mark.parametrize(("score", "choices"), [(99, ["a@1#1", "b@1#2"]), (70, ["a@1#1"])])
+def test_reevaluation_after_choosing_over_the_limit_waits_again(
+    score: int, choices: list[str]
+) -> None:
+    found = one_by_one(("a@1", 90), ("a@1", 99), ("b@1", score))
+    run = Run((95, 84, 59), reevaluated=found).start()
+    old = run.answer(decision="select", selected_id="b@1")
+    run.resume(old)
+    # b는 아직 상한 안이지만 관리자가 고른 뒤라 자동으로 바꾸거나 고치지 않는다
+    assert (run.waiting["reason"], run.waiting["choices"]) == ("OVER_LIMIT", choices)
+    run.resume(old)
+    assert run.waiting["error"] and "M01" not in run.calls and run.calls.count("P04") == 1
+    run.resume(run.answer(decision="select", selected_id="a@1#1"))
+    assert run.calls.count("M01") == 1
+    finish(run)
+
+
+def test_hold_after_choosing_over_the_limit_waits_again() -> None:
+    found = one_by_one(("m@1", 90), ("m@1", 91), ("m@1", 99), ("m@1", "HOLD"))
+    run = Run((59, 55, 40), master=95, reevaluated=found).start()
+    run.resume(run.answer(decision="select", selected_id="m@1#2"))
+    # 후보가 모두 보류돼도 실행을 끝내지 않고 관리자에게 다시 묻는다
+    assert run.status == "PENDING_SELECT" and "M01" not in run.calls
+    assert (run.waiting["reason"], run.waiting["choices"]) == ("OVER_LIMIT", [])
+    run.resume(run.answer(decision="discard"))
+    assert run.status == "DISCARDED" and run.calls.count("P05") == 1
+
+
+def endless(key: str, score: int | str) -> Callable[[State], dict[str, Result]]:
+    """조회할 때마다 새 재평가 기록을 돌려주는 고장 난 연결."""
+
+    def later(s: State) -> dict[str, Result]:
+        turn = len(s["results"])
+        row = {**result(key, score), "evaluation_id": f"ev-{turn}"}
+        return {f"{key}#{turn}": row}  # type: ignore[dict-item]
+
+    return later
+
+
+def test_endless_reevaluation_never_starts_production() -> None:
+    run = Run((95, 84, 59), reevaluated=endless("b@1", 70)).start()
+    for _ in range(3):
+        assert run.waiting["reason"] == "OVER_LIMIT"
+        run.resume(run.answer(decision="select", selected_id="a@1"))
+    assert run.status == "PENDING_SELECT" and "M01" not in run.calls
+
+
+def test_endless_hold_stops_instead_of_looping() -> None:
+    run = Run((95, 84, 59), reevaluated=endless("b@1", "HOLD"))
+    with pytest.raises(GraphRecursionError):
+        run.start()
+    assert len(run.state["closed_selections"]) < 100 and "M01" not in run.calls
+
+
+def test_edit_after_choosing_over_the_limit_follows_the_edit_rule() -> None:
+    found = one_by_one(("a@1", 90), ("a@1", 99))
+    run = Run(((95, 82), 84, 59), reevaluated=found).start()
+    run.resume(run.answer(decision="select", selected_id="a@1#1"))
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert run.waiting["stage"] == "H02" and run.state["selected_id"] == "a@2"
+
+
+def test_hold_does_not_use_up_the_limit() -> None:
+    found = one_by_one(("a@1", "HOLD"), ("b@1", "HOLD"))
+    run = Run((95, 84, 80), reevaluated=found).start()
+    assert run.state["selected_id"] == "c@1" and run.calls.count("M01") == 1
+
+
+def test_first_valid_evaluation_after_a_hold_can_be_revised() -> None:
+    run = Run((("HOLD", 85), 84, 59), reevaluated=again(a=75)).start()
+    assert run.state["expected"] == ["a@2", "b@1", "c@1"]
+    assert run.state["selected_id"] == "a@2" and run.calls.count("P04") == 2
+
+
+@pytest.mark.parametrize(("scores", "last"), [((95, 75, 85), "m@2"), ((75, 95, 85), "m@2")])
+def test_master_reevaluation_counts_toward_three(scores: Scores, last: str) -> None:
+    def later(s: State) -> dict[str, Result]:
+        passed = [k for k, r in s["results"].items() if k[0] == "m" and r["score"] == 95]
+        if not passed or f"{passed[0]}#2" in s["results"]:
+            return {}
+        row = {**result(passed[0], 75), "evaluation_id": "ev-again"}
+        return {f"{passed[0]}#2": row}  # type: ignore[dict-item]
+
+    run = Run((59, 55, 40), master=scores, reevaluated=later).start()
+    assert run.waiting["override"] is True and run.evaluated[-1] == last
+    valid = [k for k, r in run.state["results"].items() if k[0] == "m" and r["score"]]
+    assert len(valid) == 3 and "M01" not in run.calls
+
+
+@pytest.mark.parametrize(
+    ("score", "action"), [("HOLD", "NEW_MASTER"), ("VERIFY_TIL", "VERIFY_TIL"), (59, "NEW_MASTER")]
+)
+def test_reevaluation_that_fails_is_not_produced(score: int | str, action: str) -> None:
+    run = Run((80, 59, 58), reevaluated=again(a=score), can_produce=lambda s: False).start()
+    assert run.state["next_action"] == ("PRODUCTION_CHECK" if action == "NEW_MASTER" else action)
+    assert "M01" not in run.calls and run.calls.count("P05") == (action == "NEW_MASTER")
+
+
+def test_remaking_only_the_video_keeps_the_selection() -> None:
+    late: dict[str, Result] = {}
+    run = Run((95, 84, 59), reevaluated=lambda s: late).start()
+    late |= again(a=82)({"results": {}})  # type: ignore[typeddict-item]
+    run.resume(run.answer(decision="redo_video", feedback="자막 오류"))
+    assert run.state["selected_id"] == "a@1" and run.calls.count("M01") == 2
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"x@1#2": result("x@1", 90)},
+        {"a@2": result("a@2", 90)},
+        {"a@1": result("a@1", 90)},
+        {"a@1#2": result("a@1", 90), "a@1#3": result("a@1", 91)},
+        # 이미 반영한 평가를 새 키에 담으면 재평가가 아니다
+        {"a@1#2": result("a@1", 95)},
+        {"a@1#2": result("a@1", 82)},
+        {
+            "a@1#2": {**result("a@1", 90), "evaluation_id": "ev-new"},
+            "b@1#2": {**result("b@1", 91), "evaluation_id": "ev-new"},
+        },
+        {"a@1#2": {**result("a@1", 90), "evaluation_id": ""}},
+    ],
+)
+def test_wrong_reevaluation_record_stops(wrong: dict[str, Result]) -> None:
+    run = Run((95, 84, 59), reevaluated=lambda s: wrong)
+    with pytest.raises(ManualRequiredError, match="재평가"):
+        run.start()
+    assert "M01" not in run.calls and run.status == "MANUAL_REQUIRED"
+    assert run.state["selected_id"] == "a@1"  # 다시 고르기 전에 멈춘다
 
 
 def test_wrong_selection_is_asked_again() -> None:
@@ -716,6 +975,46 @@ def test_passed_edit_is_used_whatever_the_other_scores_are(score: int) -> None:
     finish(run)
 
 
+def test_review_shows_the_scores_before_and_after_the_edit() -> None:
+    run = Run(((95, 82, 88), 90, 85)).start()
+    assert run.waiting["score_change"] is None
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert run.waiting["score_change"] == {"before": 95, "after": 82}
+    run.resume(run.answer(decision="redo_video", feedback="자막 오류"))
+    assert run.waiting["score_change"] == {"before": 95, "after": 82}
+
+
+def test_second_edit_is_compared_with_the_first_edit() -> None:
+    run = Run(((95, 82, 88), 90, 85)).start()
+    for _ in range(2):
+        run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert run.waiting["score_change"] == {"before": 82, "after": 88}
+
+
+def test_reevaluated_edit_is_used_and_compared_with_the_version_before_it() -> None:
+    def later(s: State) -> dict[str, Result]:
+        if "a@2" not in s["expected"]:
+            return {}
+        return {"a@2:again": {**result("a@2", 81), "evaluation_id": "ev-again"}}
+
+    run = Run(((95, 82), 90, 85), reevaluated=later).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("a@2:again", "HUMAN_CHOICE")
+    assert run.waiting["score_change"] == {"before": 95, "after": 81}
+
+
+def test_other_storyboards_have_no_score_change() -> None:
+    run = Run(((95, 59), 90, 85)).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    run.resume(run.answer(decision="select", selected_id="b@1"))
+    assert run.waiting["score_change"] is None
+
+    run = Run(((95, 59, 95), 90, 85)).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    run.resume(run.answer(decision="regenerate"))
+    assert run.state["selected_id"] == "a@3" and run.waiting["score_change"] is None
+
+
 def test_edit_with_a_failed_gate_is_not_used() -> None:
     run = Run(((95, 95), 90, 85), failed_gates=("a@2", "a@3")).start()
     run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
@@ -751,6 +1050,197 @@ def test_failed_edit_without_another_pass_uses_the_master() -> None:
     run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
     assert (run.state["selected_id"], run.state["basis"]) == ("m@1", "SINGLE_PASS")
     finish(run)
+
+
+def edit_on_hold(general: tuple[Scores, Scores, Scores], *refilled: int | str) -> Run:
+    """a를 고치게 했는데 고친 콘티가 보류된 실행."""
+
+    def write(s: State) -> Update:
+        if not s.get("to_revise"):
+            keys = ["a@1", "b@1", "c@1"]
+            return {
+                "phase": "GENERAL",
+                "expected": keys,
+                "candidates": {k: f"ref-{k}" for k in keys},
+            }
+        key = f"a@{s['results'][s['to_revise'][0]]['revision'] + 1}"
+        scripts = {**s["candidates"], key: f"ref-{key}"}
+        return {"expected": [key, "b@1", "c@1"], "candidates": scripts}
+
+    run = Run(general, refilled=refilled, P04=write).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체", reviewer_id="lead"))
+    assert (run.waiting["stage"], run.waiting["reason"]) == ("H01", "EDIT_ON_HOLD")
+    assert run.waiting["held_id"] == "a@2" and run.status == "PENDING_SELECT"
+    assert run.waiting["can_regenerate"] is False
+    assert run.calls.count("M01") == 1 and "P05" not in run.calls
+    return run
+
+
+def test_held_edit_is_used_after_it_is_evaluated_again() -> None:
+    run = edit_on_hold(((95, "HOLD"), 90, 85), 82)
+    assert run.waiting["choices"] == ["b@1", "c@1"]
+    old = run.answer(decision="reevaluate", feedback="근거 추가")
+    calls = list(run.calls)
+    run.resume({**old, "role": "USER"})
+    assert "권한" in run.waiting["error"] and run.calls == calls
+    run.resume(old)
+    assert run.calls[len(calls) :] == ["E01", "M01", "M02", "M03"]  # 콘티는 새로 쓰지 않는다
+    new = run.state["selected_id"]
+    assert new != "a@2" and run.state["expected"] == [new, "b@1", "c@1"]
+    assert run.state["results"][new]["revision"] == 2
+    assert run.state["results"]["a@2"]["verdict"] == "HOLD"
+    assert run.state["candidates"][new] == run.state["candidates"]["a@2"] == "ref-a@2"
+    # 다시 평가하게 한 사람이 아니라 수정을 요청한 관리자의 결정이다
+    assert (run.state["basis"], run.state["selected_by"]) == ("HUMAN_CHOICE", "lead")
+    assert run.waiting["score_change"] == {"before": 95, "after": 82}
+    assert [(a["decision"], a["target"]) for a in run.state["answers"]][-1] == ("reevaluate", "a@2")
+    run.resume(old)
+    assert run.waiting["error"] and run.calls.count("M01") == 2
+    finish(run)
+
+
+def test_held_edit_waits_again_when_it_is_held_again() -> None:
+    run = edit_on_hold(((95, "HOLD", 88), 90, 85), "HOLD", "HOLD", 75)
+    for _ in range(2):
+        old = run.answer(decision="reevaluate")
+        run.resume(old)
+        assert run.waiting["reason"] == "EDIT_ON_HOLD" and run.waiting["error"] == ""
+        assert run.waiting["held_id"] == run.state["expected"][0]
+        evaluated = len(run.evaluated)
+        run.resume(old)  # 이전 보류를 보고 보낸 답은 받지 않는다
+        assert run.waiting["error"] and len(run.evaluated) == evaluated
+    run.resume(run.answer(decision="reevaluate"))
+    # 보류는 상한을 쓰지 않아 남아 있던 고칠 기회 1회를 쓴다
+    assert run.state["selected_id"] == "a@3" and run.state["revision_counts"] == {"a": 1}
+    finish(run)
+
+
+@pytest.mark.parametrize("others", [(90, 85), (59, 58)])
+def test_held_edit_that_finally_fails_follows_the_failed_edit_rule(others: tuple[int, int]) -> None:
+    run = edit_on_hold(((95, "HOLD"), *others), 50)
+    run.resume(run.answer(decision="reevaluate"))
+    if others == (90, 85):
+        assert (run.waiting["reason"], run.waiting["held_id"]) == ("HUMAN_SELECT", "")
+        assert run.waiting["choices"] == ["b@1", "c@1"] and "P05" not in run.calls
+        run.resume(run.answer(decision="reevaluate"))
+        assert "가능한 답" in run.waiting["error"]
+    else:
+        assert run.state["selected_id"] == "m@1"
+
+
+def test_admin_uses_another_storyboard_instead_of_the_held_edit() -> None:
+    run = edit_on_hold(((95, "HOLD"), 90, 85))
+    old = run.answer(decision="select", selected_id="c@1")
+    run.resume({**old, "selected_id": "a@2"})
+    assert "고를 수 없는" in run.waiting["error"]
+    run.resume(old)
+    run.resume(old)
+    assert (run.state["selected_id"], run.state["basis"]) == ("c@1", "HUMAN_CHOICE")
+    assert run.calls.count("M01") == 2 and run.waiting["score_change"] is None
+    finish(run)
+
+
+@pytest.mark.parametrize("others", [(90, 85), (59, 58), ("HOLD", "HOLD")])
+def test_held_edit_can_be_discarded(others: tuple[Score, Score]) -> None:
+    run = edit_on_hold(((95, "HOLD"), *others))
+    assert run.waiting["choices"] == (["b@1", "c@1"] if others == (90, 85) else [])
+    calls = list(run.calls)
+    run.resume(run.answer(decision="discard"))
+    assert run.status == "DISCARDED" and run.calls == calls
+
+
+def test_edit_held_by_a_later_reevaluation_waits_too() -> None:
+    def later(s: State) -> dict[str, Result]:
+        if "a@2" not in s["expected"]:
+            return {}
+        return {"a@2:late": {**result("a@2", "HOLD"), "evaluation_id": "ev-late"}}
+
+    run = Run(((95, 82), 90, 85), refilled=(81,), reevaluated=later).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.waiting["reason"], run.waiting["held_id"]) == ("EDIT_ON_HOLD", "a@2:late")
+    run.resume(run.answer(decision="reevaluate"))
+    assert run.state["results"][run.state["selected_id"]]["score"] == 81
+
+
+def test_held_master_edit_waits_too() -> None:
+    run = Run((59, 55, 40), master=(80, "HOLD"), refilled=(85,)).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.waiting["reason"], run.waiting["held_id"]) == ("EDIT_ON_HOLD", "m@2")
+    assert run.waiting["choices"] == []
+    run.resume(run.answer(decision="reevaluate"))
+    assert run.state["master_revision_count"] == 1 and run.calls.count("P05") == 2
+    assert run.state["results"][run.state["selected_id"]]["score"] == 85
+    finish(run)
+
+
+def test_held_edit_never_reuses_an_earlier_evaluation() -> None:
+    # H01이 보류된 키에 :H01을 붙이면 앞서 통과한 기록의 키와 같아진다
+    found = iter((("m@2:late:H01", 90), ("m@2:late", "HOLD")))
+
+    def later(s: State) -> dict[str, Result]:
+        if "m@1" in s["expected"]:
+            return {}
+        return {key: result(key, value) for key, value in [next(found, ("", 0))] if key}
+
+    run = Run((59, 55, 40), master=(80, 82), refilled=(81,), reevaluated=later).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.waiting["reason"], run.waiting["held_id"]) == ("EDIT_ON_HOLD", "m@2:late")
+    evaluated = len(run.evaluated)
+    run.resume(run.answer(decision="reevaluate"))
+    assert len(run.evaluated) == evaluated + 1
+    assert run.state["results"][run.state["selected_id"]]["score"] == 81
+    assert run.state["results"]["m@2:late:H01"]["score"] == 90
+
+
+@pytest.mark.parametrize("general", [(75, 95, 82), (95, 82, 82)])
+def test_first_evaluation_of_a_held_edit_is_not_blocked(general: tuple[int, int, int]) -> None:
+    # 자동 수정이나 재평가로 2회를 다 썼어도 관리자가 고친 새 버전의 첫 점수는 세지 않는다
+    def later(s: State) -> dict[str, Result]:
+        return {"a@1:late": result("a@1:late", 90)} if "a@1" in s["expected"] else {}
+
+    if general[0] == 75:
+        run = Run(((75, 95, "HOLD"), 70, 50), refilled=(82,)).start()
+    else:
+        run = Run(((95, "HOLD"), 70, 50), refilled=(82,), reevaluated=later).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.waiting["reason"], run.waiting["held_id"]) == (
+        "EDIT_ON_HOLD",
+        run.state["expected"][0],
+    )
+    run.resume(run.answer(decision="reevaluate"))
+    assert run.state["results"][run.state["selected_id"]]["score"] == 82
+    finish(run)
+
+
+@pytest.mark.parametrize("others", [(90, 85), (59, 58)])
+def test_held_edit_is_not_evaluated_over_the_limit(others: tuple[int, int]) -> None:
+    # 고친 버전을 두 번 채점한 뒤 보류됐다. 한 번 더 채점하면 유효 평가가 3회다
+    found = iter((("a@2:second", 84), ("a@2:third", "HOLD")))
+
+    def later(s: State) -> dict[str, Result]:
+        if "a@1" in s["expected"]:
+            return {}
+        return {key: result(key, value) for key, value in [next(found, ("", 0))] if key}
+
+    run = Run(((95, 82), *others), reevaluated=later).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.waiting["reason"], run.waiting["held_id"]) == ("EDIT_ON_HOLD", "")
+    assert run.waiting["choices"] == (["b@1", "c@1"] if others == (90, 85) else [])
+    evaluated = list(run.evaluated)
+    run.resume(run.answer(decision="reevaluate"))
+    assert "가능한 답" in run.waiting["error"] and run.evaluated == evaluated
+    if others == (90, 85):
+        run.resume(run.answer(decision="select", selected_id="b@1"))
+        finish(run)
+    else:
+        run.resume(run.answer(decision="discard"))
+        assert run.status == "DISCARDED"
+
+
+def test_first_master_on_hold_after_a_failed_edit_checks_the_input() -> None:
+    run = Run(((80, 59), 59, 58), master="HOLD").start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert run.state["next_action"] == "CHECK_INPUT" and run.status == "HELD"
 
 
 def test_regeneration_request_is_not_a_selection() -> None:
@@ -961,5 +1451,6 @@ def test_missing_node_is_reported() -> None:
             judge=lambda s, key, row: "PASS",
             can_override=lambda s, key: True,
             can_produce=lambda s: True,
+            reevaluated=lambda s: {},
             checkpointer=InMemorySaver(),
         )
