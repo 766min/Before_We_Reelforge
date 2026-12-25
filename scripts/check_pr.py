@@ -42,6 +42,10 @@ _TARGET = (
 )
 CLOSING = re.compile(rf"(?<![A-Za-z0-9_])(?:{_CLOSING}){_GAP}{_TARGET}", re.IGNORECASE)
 REFS_LINE = re.compile(rf"^[^\w\n]*+refs?{_GAP}{_TARGET}", re.IGNORECASE | re.MULTILINE)
+# 코드 블록의 시작. 목록 안에서 시작할 수도 있다. 같은 줄에 백틱이 더 있으면 블록이 아니다.
+_LIST = r" {0,3}(?:(?:[-*+]|[0-9]{1,9}[.)]) {1,4})*"
+FENCE = re.compile(rf"{_LIST}(`{{3,}}(?=[^`]*$)|~{{3,}})")
+COMMENT = re.compile(rf"{_LIST}<!--")
 TAG = re.compile(r"<[^<>]*>")
 
 
@@ -128,6 +132,32 @@ def _phrase_lines(text: str) -> set[int]:
     return found
 
 
+def _example_lines(lines: list[str]) -> set[int]:
+    """코드 블록이나 주석 안이라 연결 문구로 동작하지 않을 수 있는 줄 번호."""
+    found = set()
+    fence, indent = "", 0
+    # 줄 처음에서 시작한 주석 안의 코드 기호는 글자일 뿐이다. 줄 중간의 <!-- 는 주석이
+    # 아닐 수도 있어서, 코드 블록은 그대로 따라가면서 연결 문구만 막는다.
+    comment_block = maybe_comment = False
+    for number, line in enumerate(lines, start=1):
+        if fence or comment_block or maybe_comment:
+            found.add(number)
+        if fence:
+            text = line.strip()
+            closes = len(text) >= len(fence) and not text.strip(fence[0])
+            if closes and len(line) - len(line.lstrip()) <= indent:
+                fence = ""
+        elif not comment_block and (start := FENCE.match(line)):
+            fence, indent = start[1], max(3, start.start(1))
+        elif not comment_block and COMMENT.match(line):
+            comment_block = "-->" not in line
+        elif "-->" in line:
+            comment_block = False
+        if not fence and "<!--" in line or "-->" in line:
+            maybe_comment = line.rfind("<!--") > line.rfind("-->")
+    return found
+
+
 def _read_links(body: str) -> tuple[list[int], list[int], list[str]]:
     """본문의 BEF 번호, GitHub 번호, 규칙에 어긋난 점을 돌려준다.
 
@@ -137,20 +167,16 @@ def _read_links(body: str) -> tuple[list[int], list[int], list[str]]:
     linear: dict[str, list[int]] = {"Fixes": [], "Refs": []}
     github: dict[str, list[int]] = {"Closes": [], "Refs": []}
     links, wrong = set(), set()
-    fenced = commented = False
+    example = _example_lines(body.split("\n"))
     for line_number, line in enumerate(body.split("\n"), start=1):
-        if line.lstrip().startswith(("```", "~~~")):
-            fenced = not fenced
         if link := LINK.fullmatch(line):
             links.add(line_number)
-            if fenced or commented:
+            if line_number in example:
                 wrong.add(line_number)
             if link[1]:
                 linear[link[1]].append(int(link[3]))
             else:
                 github[link[2]].append(int(link[3]))
-        if "<!--" in line or "-->" in line:
-            commented = line.rfind("<!--") > line.rfind("-->")
 
     wrong |= _phrase_lines(body) - links
 

@@ -126,6 +126,48 @@ def test_rejects_every_other_closing_form(closing: str) -> None:
     assert any("번째 줄" in e for e in body(f"Refs BEF-12\nRefs #34\n\n{closing}")), closing
 
 
+LINKS = "Fixes BEF-12\nCloses #34"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"````\n```\n{LINKS}\n````",
+        f"```\n~~~\n{LINKS}\n```",
+        f"~~~\n```\n{LINKS}\n~~~",
+        f"```\n``` python\n{LINKS}\n```",
+        f"```\n    ```\n{LINKS}\n```",
+        f"    ```\n\n```\n{LINKS}\n```",
+        f"- ```\n  예시\n  ```\n\n```\n{LINKS}\n```",
+        f"```\n{LINKS}",
+        f"<!--\n```\n-->\n```\n{LINKS}\n```",
+        f"`<!--`\n```\n-->\n{LINKS}\n```",
+        f"설명 <!-- 숨김\n{LINKS}\n-->",
+        f"- <!--\n{LINKS}\n-->",
+    ],
+)
+def test_rejects_links_that_are_only_an_example(text: str) -> None:
+    assert any("번째 줄" in error for error in body(text)), text
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        "````\n```\n````",
+        "```\n~~~\n```",
+        "```\n<!--\n```",
+        "<!--\n```\n-->",
+        "<!-- 안내 -->",
+        "```uv run pytest```",
+        "- ```\n  예시\n  ```",
+        "10. ```\n    예시\n    ```",
+        "~~~ `설명`\n예시\n~~~~",
+    ],
+)
+def test_accepts_links_after_a_finished_example(before: str) -> None:
+    assert body(f"{before}\n\n{LINKS}") == []
+
+
 @pytest.mark.parametrize(
     ("title", "expected"),
     [
