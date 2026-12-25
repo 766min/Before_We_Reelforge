@@ -578,6 +578,36 @@ def test_new_time_reuses_the_saved_file_and_card(
     assert run.status == "PUBLISHED"
 
 
+@pytest.mark.parametrize("decision", ["redo_video", "edit_conti"])
+def test_new_video_does_not_reuse_the_old_file_and_card(
+    monkeypatch: pytest.MonkeyPatch, decision: str
+) -> None:
+    monkeypatch.setattr("reelforge.graph.datetime", Clock)
+    monkeypatch.setattr(Clock, "current", Clock.current)
+
+    def render(s: State) -> Update:
+        version = s.get("video_version", 0) + 1
+        return {**VIDEO, "video_version": version, "preview_sha256": str(version) * 64}
+
+    def save_file(s: State) -> Update:
+        return {"drive_file_id": s.get("drive_file_id") or f"file-{s['video_version']}"}
+
+    def save_card(s: State) -> Update:
+        if s["video_version"] == 1:
+            Clock.current += timedelta(hours=1)
+        return {"notion_id": s.get("notion_id") or f"card-{s['video_version']}"}
+
+    run = Run(M03=render, S01=save_file, S02=save_card).start()
+    run.resume(run.answer(decision="approve", publish_at="2099-01-01T09:30:00+00:00"))
+    assert (run.state["drive_file_id"], run.state["notion_id"]) == ("file-1", "card-1")
+    run.resume(run.answer(decision=decision, feedback="다시"))
+    assert (run.waiting["stage"], run.state["video_version"]) == ("H02", 2)
+    run.approve()
+
+    assert (run.state["drive_file_id"], run.state["notion_id"]) == ("file-2", "card-2")
+    assert run.calls.count("B01") == 1 and run.status == "PUBLISHED"
+
+
 def test_planned_time_already_past_cannot_be_approved() -> None:
     late = {**VIDEO, "publish_at": "2020-01-01T09:00:00+09:00"}
     run = Run(M03=lambda s: late).start()

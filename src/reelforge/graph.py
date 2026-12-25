@@ -268,7 +268,8 @@ def review(s: State) -> Update:
             "reviewed_at": record["answered_at"],
         }
     if answer["decision"] in ("redo_video", "edit_conti"):
-        update["video_retry"] = retries + 1
+        # 옛 영상의 저장 ID가 남으면 새 영상을 저장하지 않고 옛 파일로 이어 갈 수 있다
+        update |= {"video_retry": retries + 1, "drive_file_id": "", "notion_id": ""}
     if answer["decision"] == "edit_conti":
         closed: Selection = {
             "selected_id": s["selected_id"],
