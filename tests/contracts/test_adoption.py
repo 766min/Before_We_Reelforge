@@ -4,7 +4,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from reelforge.contracts.adoption import TilAdoption
+from reelforge.contracts.adoption import OriginalComparison, TilAdoption
 from reelforge.contracts.documents import StoredTil
 from reelforge.evaluation import EvaluationEvent, EvaluationFindings, Evidence, TilIdentity, til
 
@@ -25,6 +25,9 @@ DATA: dict[str, Any] = dict(
     comparison_passed=True,
     decided_at="2026-12-25T00:00:00Z",
 )
+COMPARISON = OriginalComparison.model_validate(
+    {key: DATA[key] for key in OriginalComparison.model_fields}
+)
 TARGET = TilIdentity("run", FILE.key, "rubric")
 EVENT = EvaluationEvent(TARGET, "ev", "judge")
 READY = til.Assessment(
@@ -40,7 +43,9 @@ READY = til.Assessment(
 
 def test_first_version_and_retry() -> None:
     record = TilAdoption.model_validate(DATA)
-    assert record.matches(READY, FILE)
+    assert record.matches(
+        READY, FILE, evaluated_sha256=FILE.sha256, first=FILE, comparison=COMPARISON
+    )
     retry = TilAdoption.model_validate(
         DATA | {"adoption_id": "retry", "decided_at": "2026-12-25T00:01:00Z"}
     )
@@ -85,12 +90,72 @@ def test_invalid_adoption(change: dict[str, Any]) -> None:
 )
 def test_mandatory_checks(actor: dict[str, Any]) -> None:
     record = TilAdoption.model_validate(DATA | actor)
-    assert record.matches(READY, FILE)
-    assert not record.matches(replace(READY, sharing_allowed=False), FILE)
-    assert not record.matches(replace(READY, answers_one_question=False), FILE)
+    evidence: dict[str, Any] = dict(
+        evaluated_sha256=FILE.sha256, first=FILE, comparison=None if actor else COMPARISON
+    )
+    assert record.matches(READY, FILE, **evidence)
     assert not record.matches(
-        READY, StoredTil.model_validate(FILE.model_dump() | {"sha256": "c" * 64})
+        READY, FILE, evaluated_sha256="f" * 64, first=FILE, comparison=None if actor else COMPARISON
+    )
+    assert not record.matches(replace(READY, sharing_allowed=False), FILE, **evidence)
+    assert not record.matches(replace(READY, answers_one_question=False), FILE, **evidence)
+    assert not record.matches(
+        READY, StoredTil.model_validate(FILE.model_dump() | {"sha256": "c" * 64}), **evidence
     )
     assert not TilAdoption.model_validate(DATA | actor | {"evaluation_id": "other"}).matches(
-        READY, FILE
+        READY, FILE, **evidence
+    )
+
+
+def test_modified_file_and_adoption_cannot_replace_evaluated_hash() -> None:
+    changed = StoredTil.model_validate(FILE.model_dump() | {"sha256": "c" * 64})
+    record = TilAdoption.model_validate(DATA | {"sha256": changed.sha256})
+    changed_comparison = OriginalComparison.model_validate(
+        COMPARISON.model_dump() | {"sha256": changed.sha256}
+    )
+    assert not record.matches(
+        READY, changed, evaluated_sha256=FILE.sha256, first=changed, comparison=changed_comparison
+    )
+    assert not record.matches(
+        READY, FILE, evaluated_sha256=FILE.sha256, first=FILE, comparison=COMPARISON
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"sources": (SOURCE | {"sha256": "c" * 64},)},
+        {"version": 2},
+        {"sha256": "c" * 64},
+        {"comparison_id": "other"},
+        {"rule_version": "other"},
+        {"comparison_passed": False},
+        {"document_id": "TIL-OTHER-002"},
+    ],
+)
+def test_cannot_reuse_unrelated_comparison(change: dict[str, Any]) -> None:
+    other = OriginalComparison.model_validate(COMPARISON.model_dump() | change)
+    assert not TilAdoption.model_validate(DATA).matches(
+        READY, FILE, evaluated_sha256=FILE.sha256, first=FILE, comparison=other
+    )
+
+
+def test_later_version_still_compares_against_first_draft() -> None:
+    current = StoredTil.model_validate(FILE.model_dump() | {"version": 2, "sha256": "d" * 64})
+    record = TilAdoption.model_validate(
+        DATA | {"version": 2, "sha256": current.sha256, "evaluation_id": "ev2"}
+    )
+    target = TilIdentity("run", current.key, "rubric")
+    event = EvaluationEvent(target, "ev2", "judge")
+    assessment = replace(
+        READY, record=EvaluationFindings(event, (Evidence(target, "E1", "source"),))
+    )
+    assert record.matches(
+        assessment, current, evaluated_sha256=current.sha256, first=FILE, comparison=COMPARISON
+    )
+    assert not record.matches(
+        assessment, current, evaluated_sha256=current.sha256, first=FILE, comparison=None
+    )
+    assert not record.matches(
+        assessment, current, evaluated_sha256=current.sha256, first=current, comparison=COMPARISON
     )

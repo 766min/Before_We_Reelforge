@@ -16,6 +16,16 @@ class AdoptionSource(Contract):
     sha256: Sha256
 
 
+class OriginalComparison(DocumentRef):
+    """원문과 최초 정제본을 비교한 별도 기록의 대조 항목."""
+
+    comparison_id: Identifier
+    rule_version: Identifier
+    comparison_passed: bool | None
+    sha256: Sha256
+    sources: tuple[AdoptionSource, ...] = Field(min_length=1)
+
+
 class TilAdoption(DocumentRef):
     adoption_id: Identifier
     run_id: Identifier
@@ -56,8 +66,33 @@ class TilAdoption(DocumentRef):
             return None
         return self.run_id, self.document_id, self.version, self.evaluation_id
 
-    def matches(self, assessment: til.Assessment, current: StoredTil) -> bool:
-        """평가와 파일 대조만 담당한다. 원문 권한과 이전 판 검사는 호출자가 맡는다."""
+    def matches(
+        self,
+        assessment: til.Assessment,
+        current: StoredTil,
+        *,
+        evaluated_sha256: Sha256,
+        first: StoredTil,
+        comparison: OriginalComparison | None,
+    ) -> bool:
+        """평가 원장, 최초 정제본과 원문 비교 기록을 독립적으로 읽어 전달한다."""
+        if first.document_id != current.document_id or first.version > current.version:
+            return False
+        if first.version == current.version and first.sha256 != current.sha256:
+            return False
+        if comparison is None:
+            if self.comparison_id is not None:
+                return False
+        elif not (
+            comparison.comparison_id == self.comparison_id
+            and comparison.rule_version == self.rule_version
+            and comparison.comparison_passed is self.comparison_passed
+            and comparison.key == first.key
+            and comparison.sha256 == first.sha256
+            and len(comparison.sources) == len(self.sources)
+            and set(comparison.sources) == set(self.sources)
+        ):
+            return False
         event = assessment.record.event
         target = event.target
         return (
@@ -66,7 +101,7 @@ class TilAdoption(DocumentRef):
             and target.run_id == self.run_id
             and target.til_version == self.key == current.key
             and event.evaluation_id == self.evaluation_id
-            and current.sha256 == self.sha256
+            and current.sha256 == self.sha256 == evaluated_sha256
             and assessment.decision == "READY"
             and assessment.release == "CLEAR"
         )
