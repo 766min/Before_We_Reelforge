@@ -796,6 +796,46 @@ def test_passed_edit_is_used_whatever_the_other_scores_are(score: int) -> None:
     finish(run)
 
 
+def test_review_shows_the_scores_before_and_after_the_edit() -> None:
+    run = Run(((95, 82, 88), 90, 85)).start()
+    assert run.waiting["score_change"] is None
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert run.waiting["score_change"] == {"before": 95, "after": 82}
+    run.resume(run.answer(decision="redo_video", feedback="자막 오류"))
+    assert run.waiting["score_change"] == {"before": 95, "after": 82}
+
+
+def test_second_edit_is_compared_with_the_first_edit() -> None:
+    run = Run(((95, 82, 88), 90, 85)).start()
+    for _ in range(2):
+        run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert run.waiting["score_change"] == {"before": 82, "after": 88}
+
+
+def test_reevaluated_edit_is_used_and_compared_with_the_version_before_it() -> None:
+    def later(s: State) -> dict[str, Result]:
+        if "a@2" not in s["expected"]:
+            return {}
+        return {"a@2:again": {**result("a@2", 81), "evaluation_id": "ev-again"}}
+
+    run = Run(((95, 82), 90, 85), reevaluated=later).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("a@2:again", "HUMAN_CHOICE")
+    assert run.waiting["score_change"] == {"before": 95, "after": 81}
+
+
+def test_other_storyboards_have_no_score_change() -> None:
+    run = Run(((95, 59), 90, 85)).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    run.resume(run.answer(decision="select", selected_id="b@1"))
+    assert run.waiting["score_change"] is None
+
+    run = Run(((95, 59, 95), 90, 85)).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    run.resume(run.answer(decision="regenerate"))
+    assert run.state["selected_id"] == "a@3" and run.waiting["score_change"] is None
+
+
 def test_edit_with_a_failed_gate_is_not_used() -> None:
     run = Run(((95, 95), 90, 85), failed_gates=("a@2", "a@3")).start()
     run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))

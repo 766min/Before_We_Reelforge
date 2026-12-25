@@ -136,6 +136,20 @@ def _edited(s: State) -> str:
     return s["results"][s["closed_selections"][-1]["selected_id"]]["candidate_id"]
 
 
+def _score_change(s: State) -> dict[str, int | None] | None:
+    """관리자가 고치게 한 콘티의 수정 전후 점수. 고친 콘티가 아니면 None."""
+    asked = [a["decision"] for a in s["answers"] if a["decision"] in ("edit_conti", "regenerate")]
+    if asked[-1:] != ["edit_conti"]:
+        return None
+    now = s["results"][s["selected_id"]]
+    for closed in reversed(s["closed_selections"]):
+        before = s["results"][closed["selected_id"]]
+        # 버전이 같으면 고친 것이 아니라 재평가로 끝난 선정이다
+        if before["candidate_id"] == now["candidate_id"] and before["revision"] < now["revision"]:
+            return {"before": before["score"], "after": now["score"]}
+    return None
+
+
 def _decision(s: State, key: str, row: Result, judge: Judge) -> Decision:
     score = row["score"]
     if type(score) is not int or not 0 <= score <= 100:
@@ -225,6 +239,7 @@ def review(s: State) -> Update:
             "request_id": request_id,
             "preview_ref": s["preview_ref"],
             "qc": s["qc"],
+            "score_change": _score_change(s),
             "caption": s["caption"],
             "channel_id": s["channel_id"],
             "publish_at": s["publish_at"],
