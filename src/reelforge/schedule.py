@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 # 1분마다 도는 확인 작업이 INFO 로그를 채우지 않게 한다
 logging.getLogger("apscheduler.executors").setLevel(logging.WARNING)
 
-# 임시 선택지. 팀이 정하면 여기만 바꾼다
+# 관리자 화면에서 고를 수 있는 시각 (팀 합의, 2026-12-25)
 CHOICES = ("0 0 * * *", "0 6 * * *", "0 12 * * *", "0 18 * * *")
 DEFAULT_CRON = "0 0 * * *"
 KST = ZoneInfo("Asia/Seoul")  # 서버의 시간대를 따르지 않는다
@@ -144,7 +144,8 @@ def _allowed(cron: str) -> str:
     return cron
 
 
-class ScheduleChange(BaseModel):
+class ScheduleChange(BaseModel, extra="forbid"):
+    # scan_last_run처럼 시스템이 관리하는 값은 받지 않는다
     scan_cron: Annotated[str, AfterValidator(_allowed)]
 
 

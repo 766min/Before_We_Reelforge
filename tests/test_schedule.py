@@ -39,7 +39,7 @@ def db(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     return rows
 
 
-def _raise(error: Exception) -> Callable[..., Any]:
+def _raise(error: BaseException) -> Callable[..., Any]:
     def broken(*args: object, **kwargs: object) -> None:
         raise error
 
@@ -144,6 +144,30 @@ def test_two_processes_run_once(monkeypatch: pytest.MonkeyPatch) -> None:
     for scan in scans:
         scan.stop()
     assert runs == [1]
+
+
+def test_crash_after_recording_is_not_run_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    slots = iter(["2026-12-26T00:00:00+09:00"] * 2 + ["2026-12-27T00:00:00+09:00"])
+    monkeypatch.setattr(schedule, "_slot", lambda cron, now: next(slots))
+    crashed = ScanSchedule(_raise(SystemExit()))
+    crashed.sync()
+    with pytest.raises(SystemExit):
+        crashed._fire("0 0 * * *")
+    runs: list[int] = []
+    restarted = ScanSchedule(lambda: runs.append(1))
+    restarted.sync()
+    restarted._fire("0 0 * * *")
+    assert runs == []  # 어디까지 했는지 몰라 같은 시각은 다시 하지 않는다
+    restarted._fire("0 0 * * *")
+    assert runs == [1]  # 다음 시각에는 정상으로 실행한다
+
+
+def test_last_run_cannot_be_changed_by_an_admin(db: dict[str, str]) -> None:
+    with _client() as client:
+        body = {**SIX, "scan_last_run": "2099-01-01T00:00:00+09:00"}
+        assert client.put(URL, json=body).status_code == 422
+        assert "scan_last_run" not in client.get(URL).json()
+    assert db == {}
 
 
 def test_old_time_is_skipped_after_change_elsewhere(db: dict[str, str]) -> None:
