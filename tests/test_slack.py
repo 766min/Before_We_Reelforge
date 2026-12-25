@@ -14,6 +14,7 @@ from fastmcp import Client
 from adapters.slack import SlackNotifier
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.logger import setup_logging
+from common.notifications import Alert, notify
 from mcp_server.server import mcp
 from ports.notifier import Notifier
 
@@ -97,14 +98,16 @@ def test_slack_refuses(
         _fake_slack(monkeypatch, lambda request: httpx.Response(status)).send("완료")
 
 
-@pytest.mark.parametrize(("headers", "expected"), [({"Retry-After": "30"}, 30), ({}, 0)])
-def test_slack_tells_how_long_to_wait(
-    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], expected: int
+@pytest.mark.parametrize(("headers", "expected"), [({"Retry-After": "30"}, 30), ({}, 2)])
+def test_notify_waits_as_long_as_slack_says(
+    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], expected: float
 ) -> None:
-    notifier = _fake_slack(monkeypatch, lambda request: httpx.Response(429, headers=headers))
-    with pytest.raises(RetryableError) as caught:
-        notifier.send("완료")
-    assert caught.value.retry_after == expected
+    replies = [httpx.Response(429, headers=headers), httpx.Response(200)]
+    waits: list[float] = []
+    monkeypatch.setattr("common.notifications.time.sleep", waits.append)
+    notify(_fake_slack(monkeypatch, lambda request: replies.pop(0)), "run-1", Alert.PUBLISHED)
+    assert waits == [expected]
+    assert replies == []
 
 
 @pytest.mark.parametrize(
