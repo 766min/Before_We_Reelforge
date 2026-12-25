@@ -20,7 +20,7 @@ VIDEO: Update = {
     "qc": True,
     "caption": "문구",
     "channel_id": "channel",
-    "publish_at": "2026-12-25T09:00:00+09:00",
+    "publish_at": "2099-12-25T09:00:00+09:00",
 }
 
 type Score = int | str | None
@@ -150,11 +150,12 @@ class Run:
         self.app.invoke(Command(resume=answer), self.config)
 
     def answer(self, **values: object) -> dict[str, object]:
-        """지금 기다리는 요청에 맞는 답을 만든다."""
-        return {"request_id": self.waiting["request_id"], "reviewer_id": "u1", **values}
+        """지금 기다리는 요청에 맞는 관리자의 답을 만든다."""
+        base = {"request_id": self.waiting["request_id"], "reviewer_id": "u1", "role": "ADMIN"}
+        return {**base, **values}
 
     def approve(self) -> None:
-        self.resume(self.answer(decision="approve"))
+        self.resume(self.answer(decision="approve", role="USER"))
 
     @property
     def waiting(self) -> dict[str, Any]:
@@ -187,14 +188,31 @@ def test_one_pass_is_selected_automatically() -> None:
     assert "P05" not in run.calls
 
 
-def test_two_passes_wait_for_a_person() -> None:
+@pytest.mark.parametrize(("general", "best"), [((95, 84, 59), "a@1"), ((80, 84, 95), "c@1")])
+def test_highest_score_is_selected_automatically(
+    general: tuple[Score, Score, Score], best: str
+) -> None:
+    run = Run(general).start()
+    assert (run.state["selected_id"], run.state["basis"]) == (best, "TOP_SCORE")
+    assert (run.state["selected_by"], run.state["role"]) == (None, None)
+    finish(run)
+    assert "P05" not in run.calls
+
+
+def test_high_score_that_did_not_pass_is_not_selected() -> None:
+    run = Run((95, 84, 81), failed_gates=("a@1", "a@2")).start()
+    assert (run.state["selected_id"], run.state["basis"]) == ("b@1", "TOP_SCORE")
+    assert run.state["eligible_ids"] == ["b@1", "c@1"]
+
+
+def test_tied_top_scores_wait_for_an_admin() -> None:
     run = Run((80, 80, 59)).start()
     assert run.status == "PENDING_SELECT"
     assert run.waiting["choices"] == ["a@1", "b@1"]
     assert "M01" not in run.calls
-    run.resume(run.answer(decision="select", selected_id="b@1", role="USER"))
+    run.resume(run.answer(decision="select", selected_id="b@1"))
     assert (run.state["selected_id"], run.state["basis"]) == ("b@1", "HUMAN_CHOICE")
-    assert (run.state["selected_by"], run.state["role"]) == ("u1", "USER")
+    assert (run.state["selected_by"], run.state["role"]) == ("u1", "ADMIN")
     finish(run)
     assert run.calls.count("P04") == 1
 
@@ -209,7 +227,7 @@ def test_no_pass_makes_a_master() -> None:
 def test_waits_for_the_revision_even_if_another_passed() -> None:  # S05
     run = Run((82, (70, 85), 55)).start()
     assert run.evaluated == ["a@1", "b@1", "c@1", "b@2"]
-    assert run.waiting["choices"] == ["a@1", "b@2"]
+    assert (run.state["selected_id"], run.state["basis"]) == ("b@2", "TOP_SCORE")
 
 
 def test_each_candidate_is_revised_once() -> None:  # S04
@@ -235,13 +253,13 @@ def test_master_is_revised_until_it_passes(scores: Scores, written: int) -> None
 
 def test_master_stops_after_three_tries() -> None:  # W5, W6
     run = Run((59, 55, 40), master=(75, 79, 79, 85)).start()
-    assert run.waiting["admin_only"] is True
+    assert run.waiting["override"] is True
     assert run.calls.count("P05") == 3
 
 
 def test_master_below_60_goes_to_an_admin_at_once() -> None:  # W11
     run = Run((59, 55, 40), master=(55, 85)).start()
-    assert run.waiting["admin_only"] is True
+    assert run.waiting["override"] is True
     assert run.calls.count("P05") == 1
 
 
@@ -353,18 +371,22 @@ def test_handoff_check_can_block_production() -> None:  # H12
 
 def test_wrong_selection_is_asked_again() -> None:
     run = Run((80, 80, 59)).start()
-    good = run.answer(decision="select", selected_id="a@1", role="USER")
+    good = run.answer(decision="select", selected_id="a@1")
     for bad in (
         "a@1",
         {**good, "request_id": "other"},
         {**good, "reviewer_id": " "},
         {**good, "role": "GUEST"},
+        {**good, "role": "USER"},
+        {**good, "role": "USER", "decision": "regenerate"},
+        {**good, "role": "USER", "decision": "discard"},
         {**good, "selected_id": "c@1"},
         {**good, "decision": "approve"},
     ):
         run.resume(bad)
         assert run.waiting["stage"] == "H01" and run.waiting["error"]
         assert "selected_id" not in run.state
+    assert run.calls.count("P04") == 1
     run.resume(good)
     # 같은 선택이 두 번 와도 영상 승인으로 쓰이거나 제작이 다시 시작되지 않는다
     run.resume(good)
@@ -374,18 +396,18 @@ def test_wrong_selection_is_asked_again() -> None:
 
 def test_regenerates_at_most_twice() -> None:
     run = Run((80, 80, 80)).start()
-    old = run.answer(decision="regenerate", role="USER", feedback="도입이 약함")
+    old = run.answer(decision="regenerate", feedback="도입이 약함")
     run.resume(old)
     assert run.waiting["choices"] == ["a@2", "b@2", "c@2"]
     run.resume(old)  # 늦게 다시 온 요청은 받지 않는다
     assert run.state["reselect_count"] == 1
-    run.resume(run.answer(decision="regenerate", role="USER"))
+    run.resume(run.answer(decision="regenerate"))
     assert run.waiting["can_regenerate"] is False
-    run.resume(run.answer(decision="regenerate", role="USER"))
+    run.resume(run.answer(decision="regenerate"))
     assert run.waiting["error"] and run.calls.count("P04") == 3
     # 사람이 요청한 수정은 평가에서 걸려 고친 횟수가 아니다
     assert not run.state.get("revision_counts")
-    run.resume(run.answer(decision="discard", role="USER"))
+    run.resume(run.answer(decision="discard"))
     assert run.status == "DISCARDED"
 
 
@@ -405,6 +427,50 @@ def test_wrong_approval_is_asked_again() -> None:
     # 끝난 뒤 승인이 다시 와도 또 예약하지 않는다
     run.resume(good)
     assert run.calls.count("B01") == 1
+
+
+@pytest.mark.parametrize("decision", ["redo_video", "edit_conti", "discard"])
+@pytest.mark.parametrize("role", ["USER", None])
+def test_only_an_admin_can_reject_a_video(decision: str, role: str | None) -> None:
+    run = Run().start()
+    calls = list(run.calls)
+    run.resume(run.answer(decision=decision, role=role, feedback="의도와 다름"))
+    assert run.waiting["stage"] == "H02" and "권한" in run.waiting["error"]
+    assert run.calls == calls
+    finish(run)
+
+
+def test_approval_needs_a_known_role() -> None:
+    run = Run().start()
+    run.resume(run.answer(decision="approve", role=None))
+    assert "권한" in run.waiting["error"] and "S01" not in run.calls
+
+
+def test_approver_sets_the_publish_time() -> None:
+    booked: list[str] = []
+
+    def book(s: State) -> Update:
+        booked.append(s["publish_at"])
+        return {"buffer_post_id": "post"}
+
+    run = Run(B01=book).start()
+    before = run.waiting["request_id"]
+    good = run.answer(decision="approve", role="USER", publish_at="2099-12-31T09:00:00+09:00")
+    for bad in ("2020-01-01T09:00:00+09:00", "2099-12-31T09:00:00", "내일", "", None):
+        run.resume({**run.answer(decision="approve", role="USER"), "publish_at": bad})
+        assert "게시 시각" in run.waiting["error"] and "S01" not in run.calls
+    run.resume(good)
+    assert booked == ["2099-12-31T00:00:00+00:00"]
+    assert run.status == "PUBLISHED"
+    assert run.state["approval_digest"] == run.state["answers"][0]["target"]
+    assert not before.startswith(run.state["approval_digest"])
+
+
+def test_planned_time_already_past_cannot_be_approved() -> None:
+    late = {**VIDEO, "publish_at": "2020-01-01T09:00:00+09:00"}
+    run = Run(M03=lambda s: late).start()
+    run.approve()
+    assert "게시 시각" in run.waiting["error"] and "S01" not in run.calls
 
 
 def test_discarded_video_is_not_scheduled() -> None:
@@ -486,24 +552,39 @@ def test_used_approval_is_refused_when_the_same_terms_come_back() -> None:
 
 def test_failed_edit_asks_before_using_another_storyboard() -> None:
     run = Run((80, (80, 59), 59)).start()
-    run.resume(run.answer(decision="select", selected_id="b@1", role="USER"))
+    run.resume(run.answer(decision="select", selected_id="b@1"))
     run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
     assert (run.waiting["stage"], run.waiting["choices"]) == ("H01", ["a@1"])
-    assert run.waiting["admin_only"] is False
+    assert run.waiting["override"] is False
     assert run.calls.count("M01") == 1
     (closed,) = run.state["closed_selections"]
     assert (closed["selected_id"], closed["basis"]) == ("b@1", "HUMAN_CHOICE")
-    assert (closed["selected_by"], closed["role"]) == ("u1", "USER")
-    run.resume(run.answer(decision="select", selected_id="a@1", role="USER"))
+    assert (closed["selected_by"], closed["role"]) == ("u1", "ADMIN")
+    run.resume(run.answer(decision="select", selected_id="a@1"))
     assert (run.state["selected_id"], run.state["basis"]) == ("a@1", "HUMAN_CHOICE")
     finish(run)
 
 
+def test_edited_storyboard_is_not_replaced_by_a_higher_score() -> None:
+    run = Run(((95, 82), 90, 59)).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.waiting["stage"], run.waiting["choices"]) == ("H01", ["a@2", "b@1"])
+    run.resume(run.answer(decision="select", selected_id="a@2"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("a@2", "HUMAN_CHOICE")
+    finish(run)
+
+
+def test_edited_storyboard_with_the_top_score_is_automatic() -> None:
+    run = Run(((90, 95), 85, 59)).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("a@2", "TOP_SCORE")
+
+
 def test_automatic_selection_clears_the_previous_person() -> None:
     run = Run((80, (80, 59), 59)).start()
-    run.resume(run.answer(decision="select", selected_id="b@1", role="USER"))
+    run.resume(run.answer(decision="select", selected_id="b@1"))
     run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
-    run.resume(run.answer(decision="select", selected_id="a@1", role="USER"))
+    run.resume(run.answer(decision="select", selected_id="a@1"))
     run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
     assert (run.state["selected_id"], run.state["basis"]) == ("a@2", "SINGLE_PASS")
     assert (run.state["selected_by"], run.state["role"]) == (None, None)
@@ -512,10 +593,10 @@ def test_automatic_selection_clears_the_previous_person() -> None:
 
 def test_single_pass_after_regeneration_is_automatic_even_after_an_edit() -> None:
     run = Run(((80, 59), (80, 90), 59)).start()
-    run.resume(run.answer(decision="select", selected_id="a@1", role="USER"))
+    run.resume(run.answer(decision="select", selected_id="a@1"))
     run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
     assert (run.waiting["stage"], run.waiting["choices"]) == ("H01", ["b@1"])
-    run.resume(run.answer(decision="regenerate", role="USER"))
+    run.resume(run.answer(decision="regenerate"))
     assert (run.state["selected_id"], run.state["basis"]) == ("b@2", "SINGLE_PASS")
     assert run.state["selected_by"] is None
     finish(run)
@@ -530,7 +611,7 @@ def test_failed_edit_without_another_pass_uses_the_master() -> None:
 
 def test_regeneration_request_is_not_a_selection() -> None:
     run = Run(((80, 80), (80, 59), 59)).start()
-    run.resume(run.answer(decision="regenerate", role="USER"))
+    run.resume(run.answer(decision="regenerate"))
     assert (run.state["selected_id"], run.state["selected_by"]) == ("a@2", None)
 
 
@@ -625,7 +706,7 @@ def test_confirming_a_save_keeps_the_approver() -> None:
 
 def test_selecting_or_rejecting_is_not_an_approval() -> None:
     run = Run((80, 80, 59)).start()
-    run.resume(run.answer(decision="select", selected_id="a@1", role="USER"))
+    run.resume(run.answer(decision="select", selected_id="a@1"))
     assert "reviewer_id" not in run.state
     run.resume(run.answer(decision="discard", feedback="자막 오류"))
     assert (run.state["approval_digest"], run.state["reviewer_id"]) == ("", "")
