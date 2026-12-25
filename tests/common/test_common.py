@@ -93,7 +93,7 @@ def test_log_hides_slack_webhook(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_log_hides_every_secret_in_env_example(monkeypatch: pytest.MonkeyPatch) -> None:
-    example = Path(__file__).parents[1] / ".env.example"
+    example = Path(__file__).parents[2] / ".env.example"
     names = re.findall(r"^([A-Z0-9_]+)=", example.read_text(encoding="utf-8"), re.M)
     shown = set()
     for name in names:

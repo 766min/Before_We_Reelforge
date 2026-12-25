@@ -198,7 +198,7 @@ def test_webhook_url_is_not_logged(
 
 
 def test_mcp_container_gets_only_what_it_needs() -> None:
-    compose = Path(__file__).parents[1] / "compose.yml"
+    compose = Path(__file__).parents[2] / "compose.yml"
     service = yaml.safe_load(compose.read_text(encoding="utf-8"))["services"]["mcp"]
     assert "env_file" not in service
     assert set(service["environment"]) == {"SLACK_WEBHOOK_URL", "LOG_LEVEL", "MCP_HOST", "MCP_PORT"}
