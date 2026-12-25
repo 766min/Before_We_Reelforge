@@ -115,6 +115,18 @@ def test_til_is_read_when_shared_and_unchanged(monkeypatch: pytest.MonkeyPatch) 
         store.read_til(file["id"], SHA, "ALLOWED")
 
 
+def test_til_changed_after_saving_is_never_evaluated(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeDrive(monkeypatch)
+    saved = "---\nstatus: null\nnormalized_ref: null\n---\n재실행에서 17/19를 확인했다."
+    content_hash = hashlib.sha256(saved.encode()).hexdigest()
+    changed = saved.replace("17/19", "19/19")  # 파일 ID와 머리말은 그대로다
+    file = fake.add("root", "v001.md", "text/markdown", changed.encode())
+    evaluated: list[str] = []
+    with pytest.raises(FatalError, match="다릅니다"):
+        evaluated.append(drive.DriveFiles().read_til(file["id"], content_hash, "ALLOWED"))
+    assert evaluated == []
+
+
 @pytest.mark.parametrize(
     ("sharing", "expected"), [("FORBIDDEN", FatalError), ("UNKNOWN", ManualRequiredError)]
 )
