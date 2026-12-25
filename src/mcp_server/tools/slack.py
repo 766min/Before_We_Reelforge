@@ -7,6 +7,7 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
 from common.config import require
+from common.logger import mask
 
 
 def register_slack_tools(mcp: FastMCP) -> None:
@@ -15,7 +16,7 @@ def register_slack_tools(mcp: FastMCP) -> None:
         """Slack Incoming Webhook으로 메시지 한 건을 보낸다."""
         url = require("SLACK_WEBHOOK_URL")
         # AI가 쓴 글에 <!channel>이 섞여도 전체 호출이 되지 않게 한다
-        body = {"text": html.escape(text, quote=False)}
+        body = {"text": html.escape(mask(text), quote=False)}
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 response = await client.post(url, json=body)
@@ -27,8 +28,11 @@ def register_slack_tools(mcp: FastMCP) -> None:
             raise ToolError(f"{kind}: {type(error).__name__}") from None
         if response.status_code != 200:
             if response.status_code == 429:
-                kind = "RetryableError"
-            else:
-                kind = "ManualRequiredError" if response.status_code >= 500 else "FatalError"
+                wait = response.headers.get("Retry-After", "")
+                # 헤더 원문은 오류에 넣지 않는다. 앞의 0을 떼면 네 자리로 너무 긴지 알 수 있다
+                digits = wait.lstrip("0")[:4] if wait.isascii() and wait.isdigit() else ""
+                seconds = int(digits or 0)
+                raise ToolError(f"RetryableError: HTTP 429, Retry-After={seconds}")
+            kind = "ManualRequiredError" if response.status_code >= 500 else "FatalError"
             raise ToolError(f"{kind}: HTTP {response.status_code}")
         return "sent"

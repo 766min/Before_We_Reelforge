@@ -1,0 +1,740 @@
+"""노드는 모두 가짜 값을 돌려준다. 외부 서비스는 부르지 않는다."""
+
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+
+from common.exceptions import ManualRequiredError, RetryableError
+from reelforge.evaluation.scoring import Decision
+from reelforge.graph import NODES, Node, Update, aggregate, build_graph, run_status
+from reelforge.state import Result, State, merge_results
+
+VIDEO: Update = {
+    "video_id": "video",
+    "video_version": 1,
+    "preview_ref": "preview",
+    "preview_sha256": "0" * 64,
+    "qc": True,
+    "caption": "문구",
+    "channel_id": "channel",
+    "publish_at": "2026-12-25T09:00:00+09:00",
+}
+
+type Score = int | str | None
+type Scores = Score | tuple[Score, ...]
+
+
+def result(key: str, value: int | str) -> Result:
+    """숫자는 점수, 글자는 HOLD 같은 판정이다. 키는 후보@버전이다."""
+    name, _, version = key.partition("@")
+    row: dict[str, Any] = {"candidate_id": name, "revision": int(version or 1)}
+    row["evaluation_id"] = f"ev-{key}"
+    if isinstance(value, int):
+        return {**row, "score": value, "verdict": "SCORED"}  # type: ignore[typeddict-item]
+    return {**row, "score": None, "verdict": value}  # type: ignore[typeddict-item]
+
+
+def new_version(key: str) -> str:
+    name, _, version = key.partition("@")
+    return f"{name}@{int(version) + 1}"
+
+
+class Run:
+    """가짜 노드로 만든 실행 하나. calls에 노드가 돈 순서가 남는다.
+
+    점수를 여러 개 주면 버전 1부터 차례로 쓰고, 모자라면 마지막 점수를 다시 쓴다.
+    """
+
+    def __init__(
+        self,
+        general: tuple[Scores, Scores, Scores] = (80, 59, 58),
+        master: Scores = 80,
+        *,
+        failed_gates: tuple[str, ...] = (),
+        can_override: Callable[[State, str], bool] = lambda s, key: True,
+        can_produce: Callable[[State], bool] = lambda s: True,
+        **nodes: Node,
+    ) -> None:
+        self.calls: list[str] = []
+        self.evaluated: list[str] = []
+        scores = {**dict(zip(("a", "b", "c"), general, strict=True)), "m": master}
+
+        def write(first: Update) -> Node:
+            def run(s: State) -> Update:
+                revise = s.get("to_revise", [])
+                if not revise:
+                    return first
+                return {"expected": [new_version(k) if k in revise else k for k in s["expected"]]}
+
+            return run
+
+        def evaluate(s: State) -> Update:
+            found = {}
+            for key in s["expected"]:
+                if key in s.get("results", {}):
+                    continue
+                name, _, version = key.partition("@")
+                values = scores[name]
+                values = values if isinstance(values, tuple) else (values,)
+                value = values[min(int(version), len(values)) - 1]
+                self.evaluated.append(key)
+                if value is not None:
+                    found[key] = result(key, value)
+            return {"results": found}
+
+        def judge(s: State, key: str, row: Result) -> Decision:
+            score = row["score"] or 0
+            if score < 60:
+                return "EXCLUDE"
+            return "REVISE" if score < 80 or key in failed_gates else "PASS"
+
+        fixed: dict[str, Update] = {
+            "A01": {"intake": "NEW"},
+            "P01": {"draft_ref": "draft"},
+            "P02": {"til_status": "READY", "normalized_ref": "TIL-DOC-001@1"},
+            "M01": {"audio_refs": ["audio"]},
+            "M02": {"visual_refs": ["visual"]},
+            "S01": {"drive_file_id": "drive"},
+            "S02": {"notion_id": "notion"},
+            "B01": {"buffer_post_id": "post"},
+            "V01": {"publication": "PUBLISHED", "permalink": "https://example.com/p"},
+            "F01": {},
+            "X01": {},
+            "C01": {},
+        }
+
+        def render(s: State) -> Update:
+            version = s.get("video_version", 0) + 1
+            return {**VIDEO, "video_version": version, "preview_sha256": f"{version:064x}"}
+
+        own: dict[str, Node] = {
+            "P04": write({"phase": "GENERAL", "expected": ["a@1", "b@1", "c@1"]}),
+            "P05": write({"phase": "MASTER", "expected": ["m@1"]}),
+            "E01": evaluate,
+            "M03": render,
+        }
+
+        def fake(name: str) -> Node:
+            node = nodes.get(name) or own.get(name) or (lambda s: fixed[name])
+
+            def run(s: State) -> Update:
+                self.calls.append(name)
+                return node(s)
+
+            return run
+
+        self.app = build_graph(
+            {name: fake(name) for name in NODES},
+            judge=judge,
+            can_override=can_override,
+            can_produce=can_produce,
+            checkpointer=InMemorySaver(),
+        )
+        self.config: Any = {"configurable": {"thread_id": "run-1"}}
+
+    def start(self) -> "Run":
+        first: State = {
+            "run_id": "run-1",
+            "dedup_key": "run-1",
+            "config_rev": "1",
+            "topic_id": "topic",
+            "source_refs": ["source"],
+        }
+        self.app.invoke(first, self.config)
+        return self
+
+    def resume(self, answer: object) -> None:
+        self.app.invoke(Command(resume=answer), self.config)
+
+    def answer(self, **values: object) -> dict[str, object]:
+        """지금 기다리는 요청에 맞는 답을 만든다."""
+        return {"request_id": self.waiting["request_id"], "reviewer_id": "u1", **values}
+
+    def approve(self) -> None:
+        self.resume(self.answer(decision="approve"))
+
+    @property
+    def waiting(self) -> dict[str, Any]:
+        (request,) = self.app.get_state(self.config).interrupts
+        value: dict[str, Any] = request.value
+        return value
+
+    @property
+    def state(self) -> dict[str, Any]:
+        return self.app.get_state(self.config).values
+
+    @property
+    def status(self) -> str:
+        return run_status(self.app.get_state(self.config))
+
+
+def finish(run: Run) -> None:
+    """영상 확인에서 멈췄는지 보고 승인해 끝까지 돌린다."""
+    assert run.waiting["stage"] == "H02"
+    assert "S01" not in run.calls and "B01" not in run.calls
+    run.approve()
+    assert run.calls[-5:] == ["S01", "S02", "B01", "V01", "F01"]
+    assert run.status == "PUBLISHED"
+
+
+def test_one_pass_is_selected_automatically() -> None:
+    run = Run((80, 59, 58)).start()
+    assert (run.state["selected_id"], run.state["basis"]) == ("a@1", "SINGLE_PASS")
+    finish(run)
+    assert "P05" not in run.calls
+
+
+def test_two_passes_wait_for_a_person() -> None:
+    run = Run((80, 80, 59)).start()
+    assert run.status == "PENDING_SELECT"
+    assert run.waiting["choices"] == ["a@1", "b@1"]
+    assert "M01" not in run.calls
+    run.resume(run.answer(decision="select", selected_id="b@1", role="USER"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("b@1", "HUMAN_CHOICE")
+    assert (run.state["selected_by"], run.state["role"]) == ("u1", "USER")
+    finish(run)
+    assert run.calls.count("P04") == 1
+
+
+def test_no_pass_makes_a_master() -> None:
+    run = Run((59, 55, 40), master=80).start()
+    assert (run.state["selected_id"], run.state["basis"]) == ("m@1", "SINGLE_PASS")
+    finish(run)
+    assert run.calls.count("P05") == 1
+
+
+def test_waits_for_the_revision_even_if_another_passed() -> None:  # S05
+    run = Run((82, (70, 85), 55)).start()
+    assert run.evaluated == ["a@1", "b@1", "c@1", "b@2"]
+    assert run.waiting["choices"] == ["a@1", "b@2"]
+
+
+def test_each_candidate_is_revised_once() -> None:  # S04
+    run = Run((79, (65, 58), 59), master=80).start()
+    assert run.evaluated == ["a@1", "b@1", "c@1", "a@2", "b@2", "m@1"]
+    assert run.state["selected_id"] == "m@1"
+
+
+def test_high_score_with_a_failed_gate_is_revised() -> None:
+    run = Run((95, 59, 58), failed_gates=("a@1",)).start()
+    assert run.state["selected_id"] == "a@2"
+
+
+@pytest.mark.parametrize(
+    ("scores", "written"),
+    [((75, 79, 80), 3), ((75, 80), 2), (80, 1)],  # W4, W1
+)
+def test_master_is_revised_until_it_passes(scores: Scores, written: int) -> None:
+    run = Run((59, 55, 40), master=scores).start()
+    assert run.state["selected_id"] == f"m@{written}"
+    assert run.state["master_revision_count"] == written
+
+
+def test_master_stops_after_three_tries() -> None:  # W5, W6
+    run = Run((59, 55, 40), master=(75, 79, 79, 85)).start()
+    assert run.waiting["admin_only"] is True
+    assert run.calls.count("P05") == 3
+
+
+def test_master_below_60_goes_to_an_admin_at_once() -> None:  # W11
+    run = Run((59, 55, 40), master=(55, 85)).start()
+    assert run.waiting["admin_only"] is True
+    assert run.calls.count("P05") == 1
+
+
+def test_admin_choice_is_recorded_but_not_produced() -> None:
+    run = Run((59, 55, 40), master=79).start()
+    good = run.answer(decision="select", selected_id="m@3", role="ADMIN", feedback="이유")
+    run.resume({**good, "role": "USER"})
+    assert "권한" in run.waiting["error"]
+    run.resume({**good, "feedback": ""})
+    assert "이유" in run.waiting["error"]
+    run.resume({**good, "decision": "regenerate"})
+    assert "가능한 답" in run.waiting["error"]
+    run.resume(good)
+    assert (run.state["basis"], run.state["override_reason"]) == ("ADMIN_OVERRIDE", "이유")
+    assert run.state["production"] == "BLOCK"
+    assert run.status == "HELD"
+    assert "M01" not in run.calls
+
+
+def test_admin_cannot_choose_a_wrong_or_restricted_storyboard() -> None:
+    run = Run((59, 55, 40), master=79, can_override=lambda s, key: False).start()
+    assert run.waiting["choices"] == []
+    run.resume(run.answer(decision="select", selected_id="m@3", role="ADMIN", feedback="이유"))
+    assert "고를 수 없는" in run.waiting["error"]
+    run.resume(run.answer(decision="discard", role="ADMIN", feedback="사실 오류"))
+    assert run.status == "DISCARDED"
+
+
+@pytest.mark.parametrize(
+    ("general", "action"),
+    [
+        (("VERIFY_TIL", 80, 90), "VERIFY_TIL"),  # S08
+        (("VERIFY_TIL", None, "ERROR"), "VERIFY_TIL"),
+        (("HOLD", "HOLD", "HOLD"), "CHECK_INPUT"),  # S07
+    ],
+)
+def test_stops_to_check_the_source(general: tuple[Score, Score, Score], action: str) -> None:
+    run = Run(general).start()
+    assert run.state["next_action"] == action
+    assert run.status == "HELD"
+    assert run.calls[-1] == "E01"
+
+
+def test_some_hold_and_one_pass_is_selected() -> None:  # S09
+    assert Run(("HOLD", 80, 59)).start().state["selected_id"] == "b@1"
+
+
+def test_some_hold_and_rest_failed_makes_a_master() -> None:  # S06
+    run = Run(("HOLD", (79, 75), 55)).start()
+    assert run.evaluated == ["a@1", "b@1", "c@1", "b@2", "m@1"]
+
+
+def test_master_on_hold_continues_after_the_source_is_checked() -> None:  # M11
+    run = Run((59, 55, 40), master=(75, 79, "HOLD", 80)).start()
+    assert run.state["next_action"] == "CHECK_INPUT"
+    assert run.status == "HELD"
+    run.app.update_state(run.config, {"expected": ["m@4"]}, as_node="P05")
+    run.app.invoke(None, run.config)
+    # 보류는 기록에 남지만 쓴 횟수에는 들어가지 않는다
+    assert run.state["results"]["m@3"]["verdict"] == "HOLD"
+    assert run.state["master_revision_count"] == 3
+    assert run.state["selected_id"] == "m@4"
+    finish(run)
+
+
+@pytest.mark.parametrize("missing", [None, "ERROR"])  # S10
+def test_unfinished_evaluation_is_not_a_failure(missing: Score) -> None:
+    run = Run((59, 55, missing))
+    with pytest.raises(ManualRequiredError):
+        run.start()
+    assert run.status == "MANUAL_REQUIRED"
+    assert "P05" not in run.calls
+
+
+def test_continues_after_the_missing_evaluation_is_filled() -> None:
+    run = Run((59, 55, None))
+    with pytest.raises(ManualRequiredError):
+        run.start()
+    run.app.update_state(run.config, {"results": {"c@1": result("c@1", 81)}}, as_node="E01")
+    run.app.invoke(None, run.config)
+    assert run.state["selected_id"] == "c@1"
+    assert run.calls.count("P04") == 1
+    finish(run)
+
+
+@pytest.mark.parametrize("score", [101, -1, True])
+def test_invalid_score_stops(score: int) -> None:
+    with pytest.raises(ManualRequiredError):
+        Run((score, 59, 58)).start()
+
+
+def test_pass_below_80_stops() -> None:  # H11
+    state: Any = {"phase": "MASTER", "expected": ["m@1"], "results": {"m@1": result("m@1", 79)}}
+    with pytest.raises(ManualRequiredError, match="판정"):
+        aggregate(state, lambda s, key, row: "PASS", lambda s, key: True)
+
+
+def test_revision_without_a_new_version_stops() -> None:
+    run = Run((70, 59, 58), P04=lambda s: {"phase": "GENERAL", "expected": ["a@1", "b@1", "c@1"]})
+    with pytest.raises(ManualRequiredError, match="새 버전"):
+        run.start()
+
+
+def test_handoff_check_can_block_production() -> None:  # H12
+    run = Run(can_produce=lambda s: False).start()
+    assert run.state["production"] == "BLOCK"
+    assert "M01" not in run.calls
+
+
+def test_wrong_selection_is_asked_again() -> None:
+    run = Run((80, 80, 59)).start()
+    good = run.answer(decision="select", selected_id="a@1", role="USER")
+    for bad in (
+        "a@1",
+        {**good, "request_id": "other"},
+        {**good, "reviewer_id": " "},
+        {**good, "role": "GUEST"},
+        {**good, "selected_id": "c@1"},
+        {**good, "decision": "approve"},
+    ):
+        run.resume(bad)
+        assert run.waiting["stage"] == "H01" and run.waiting["error"]
+        assert "selected_id" not in run.state
+    run.resume(good)
+    # 같은 선택이 두 번 와도 영상 승인으로 쓰이거나 제작이 다시 시작되지 않는다
+    run.resume(good)
+    assert run.waiting["stage"] == "H02"
+    assert run.calls.count("M01") == 1
+
+
+def test_regenerates_at_most_twice() -> None:
+    run = Run((80, 80, 80)).start()
+    old = run.answer(decision="regenerate", role="USER", feedback="도입이 약함")
+    run.resume(old)
+    assert run.waiting["choices"] == ["a@2", "b@2", "c@2"]
+    run.resume(old)  # 늦게 다시 온 요청은 받지 않는다
+    assert run.state["reselect_count"] == 1
+    run.resume(run.answer(decision="regenerate", role="USER"))
+    assert run.waiting["can_regenerate"] is False
+    run.resume(run.answer(decision="regenerate", role="USER"))
+    assert run.waiting["error"] and run.calls.count("P04") == 3
+    # 사람이 요청한 수정은 평가에서 걸려 고친 횟수가 아니다
+    assert not run.state.get("revision_counts")
+    run.resume(run.answer(decision="discard", role="USER"))
+    assert run.status == "DISCARDED"
+
+
+def test_wrong_approval_is_asked_again() -> None:
+    run = Run().start()
+    good = run.answer(decision="approve")
+    for bad in (
+        True,
+        {**good, "request_id": "f" * 64},
+        {**good, "decision": "OK"},
+        {**good, "decision": "discard"},
+    ):
+        run.resume(bad)
+        assert run.waiting["stage"] == "H02" and run.waiting["error"]
+    assert "S01" not in run.calls
+    run.resume(good)
+    # 끝난 뒤 승인이 다시 와도 또 예약하지 않는다
+    run.resume(good)
+    assert run.calls.count("B01") == 1
+
+
+def test_discarded_video_is_not_scheduled() -> None:
+    run = Run().start()
+    run.resume(run.answer(decision="discard", feedback="자막 오류"))
+    assert (run.state["feedback"], run.state["approval_digest"]) == ("자막 오류", "")
+    assert run.status == "DISCARDED"
+    assert run.calls[-1] == "M03"
+
+
+def test_redo_video_keeps_the_storyboard() -> None:
+    run = Run().start()
+    old = run.answer(decision="approve")
+    run.resume(run.answer(decision="redo_video", feedback="자막 오류"))
+    assert run.state["selected_id"] == "a@1"
+    assert run.calls.count("M01") == 2 and run.calls.count("P04") == 1
+    run.resume(old)  # 이전 영상의 승인은 새 영상에 쓰지 않는다
+    assert run.waiting["error"] and "S01" not in run.calls
+    finish(run)
+
+
+def test_edited_storyboard_is_evaluated_again() -> None:
+    run = Run().start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert run.evaluated[-1] == "a@2"
+    assert run.state["selected_id"] == "a@2"
+    finish(run)
+
+
+def test_edited_master_is_evaluated_again() -> None:
+    run = Run((59, 55, 40)).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert run.state["selected_id"] == "m@2"
+    assert run.state["master_revision_count"] == 1
+    finish(run)
+
+
+def test_video_is_remade_at_most_twice() -> None:
+    run = Run().start()
+    for _ in range(2):
+        run.resume(run.answer(decision="redo_video", feedback="다시"))
+    assert run.waiting["can_retry"] is False
+    run.resume(run.answer(decision="edit_conti", feedback="다시"))
+    assert run.waiting["error"]
+    assert run.calls.count("M01") == 3
+
+
+def test_failed_qc_cannot_be_approved() -> None:
+    run = Run(M03=lambda s: {**VIDEO, "qc": False}).start()
+    run.approve()
+    assert "품질" in run.waiting["error"]
+    assert "S01" not in run.calls
+
+
+def test_change_after_approval_needs_a_new_approval() -> None:
+    run = Run(S02=lambda s: {"notion_id": "notion", "caption": "바뀐 문구"}).start()
+    old = run.answer(decision="approve")
+    run.resume(old)
+    assert run.waiting["caption"] == "바뀐 문구"
+    run.resume(old)
+    assert "B01" not in run.calls
+    run.approve()
+    assert run.calls.count("B01") == 1
+    assert run.status == "PUBLISHED"
+
+
+def test_used_approval_is_refused_when_the_same_terms_come_back() -> None:
+    captions = iter(["B", "문구", "문구"])
+    run = Run(S02=lambda s: {"notion_id": "notion", "caption": next(captions)}).start()
+    first = run.answer(decision="approve")
+    run.resume(first)  # A 승인 후 B로 바뀜
+    run.approve()  # B 승인 후 다시 A로 바뀜
+    assert run.waiting["caption"] == "문구"
+    run.resume(first)
+    assert run.waiting["error"] and "B01" not in run.calls
+    run.approve()
+    assert run.calls.count("B01") == 1
+
+
+def test_failed_edit_asks_before_using_another_storyboard() -> None:
+    run = Run((80, (80, 59), 59)).start()
+    run.resume(run.answer(decision="select", selected_id="b@1", role="USER"))
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.waiting["stage"], run.waiting["choices"]) == ("H01", ["a@1"])
+    assert run.waiting["admin_only"] is False
+    assert run.calls.count("M01") == 1
+    (closed,) = run.state["closed_selections"]
+    assert (closed["selected_id"], closed["basis"]) == ("b@1", "HUMAN_CHOICE")
+    assert (closed["selected_by"], closed["role"]) == ("u1", "USER")
+    run.resume(run.answer(decision="select", selected_id="a@1", role="USER"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("a@1", "HUMAN_CHOICE")
+    finish(run)
+
+
+def test_automatic_selection_clears_the_previous_person() -> None:
+    run = Run((80, (80, 59), 59)).start()
+    run.resume(run.answer(decision="select", selected_id="b@1", role="USER"))
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    run.resume(run.answer(decision="select", selected_id="a@1", role="USER"))
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("a@2", "SINGLE_PASS")
+    assert (run.state["selected_by"], run.state["role"]) == (None, None)
+    finish(run)
+
+
+def test_single_pass_after_regeneration_is_automatic_even_after_an_edit() -> None:
+    run = Run(((80, 59), (80, 90), 59)).start()
+    run.resume(run.answer(decision="select", selected_id="a@1", role="USER"))
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.waiting["stage"], run.waiting["choices"]) == ("H01", ["b@1"])
+    run.resume(run.answer(decision="regenerate", role="USER"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("b@2", "SINGLE_PASS")
+    assert run.state["selected_by"] is None
+    finish(run)
+
+
+def test_failed_edit_without_another_pass_uses_the_master() -> None:
+    run = Run(((80, 59), 59, 58)).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.state["selected_id"], run.state["basis"]) == ("m@1", "SINGLE_PASS")
+    finish(run)
+
+
+def test_regeneration_request_is_not_a_selection() -> None:
+    run = Run(((80, 80), (80, 59), 59)).start()
+    run.resume(run.answer(decision="regenerate", role="USER"))
+    assert (run.state["selected_id"], run.state["selected_by"]) == ("a@2", None)
+
+
+def test_waits_until_published() -> None:
+    answers = iter(["PENDING", "PENDING", "PUBLISHED"])
+    run = Run(V01=lambda s: {"publication": next(answers), "next_check_at": "later"}).start()
+    run.approve()
+    assert run.waiting == {"stage": "V01", "next_check_at": "later"}
+    run.resume("check")
+    assert run.status == "SCHEDULED"
+    run.resume("check")
+    assert run.status == "PUBLISHED"
+    assert run.calls.count("V01") == 3 and run.calls.count("B01") == 1
+
+
+@pytest.mark.parametrize("publication", ["UNKNOWN", "FAILED"])
+def test_unclear_publication_goes_to_a_person(publication: str) -> None:
+    run = Run(V01=lambda s: {"publication": publication}).start()
+    run.approve()
+    assert run.calls[-1] == "X01"
+    assert run.status == "MANUAL_REQUIRED"
+
+
+def test_unclear_booking_is_not_booked_again() -> None:
+    run = Run(B01=lambda s: {"publication": "UNKNOWN"}).start()
+    run.approve()
+    assert run.calls[-2:] == ["B01", "X01"]
+    assert run.status == "MANUAL_REQUIRED"
+
+
+def unknown(s: State) -> Update:
+    raise ManualRequiredError("결과를 알 수 없습니다.")
+
+
+@pytest.mark.parametrize("name", ["B01", "V01"])
+def test_unknown_result_error_is_not_retried(name: str) -> None:
+    nodes: Any = {name: unknown, "X01": lambda s: {"cleanup_verified": True}}
+    run = Run(**nodes).start()
+    run.approve()
+    assert run.status == "MANUAL_REQUIRED"
+    assert run.state["publication_error"] == "결과를 알 수 없습니다."
+    before = list(run.calls)
+    run.app.invoke(None, run.config)
+    assert run.calls == before  # 예약과 조회를 다시 부르지 않는다
+    assert run.calls.count("B01") == 1 and "C01" not in run.calls
+
+
+def confirmed(run: Run, **values: object) -> dict[str, object]:
+    return run.answer(decision="done", role="ADMIN", feedback="직접 확인", **values)
+
+
+def test_unknown_save_is_not_repeated_until_confirmed() -> None:
+    run = Run(S01=unknown).start()
+    run.approve()
+    good = confirmed(run, drive_file_id="found", sha256=run.state["preview_sha256"])
+    run.app.invoke(None, run.config)  # 일반 재개
+    run.resume("check")  # 스케줄러 재개
+    for bad in (
+        {**good, "request_id": "other"},
+        {**good, "role": "USER"},
+        {**good, "feedback": ""},
+        {**good, "drive_file_id": ""},
+        {**good, "sha256": "f" * 64},
+    ):
+        run.resume(bad)
+        assert run.waiting["stage"] == "CONFIRM" and run.waiting["error"]
+        assert run.status == "MANUAL_REQUIRED"
+    assert run.calls.count("S01") == 1 and "S02" not in run.calls
+    run.resume(good)
+    assert run.state["drive_file_id"] == "found"
+    assert run.calls.count("S01") == 1
+    assert run.status == "PUBLISHED"
+
+
+def test_confirming_a_save_keeps_the_approver() -> None:
+    run = Run(S01=unknown).start()
+    run.resume({**run.answer(decision="approve"), "reviewer_id": "A"})
+    fields = ("approval_digest", "reviewer_id", "reviewed_at")
+    approval = [run.state[field] for field in fields]
+    found = {"drive_file_id": "found", "sha256": run.state["preview_sha256"]}
+    run.resume({**confirmed(run, **found), "reviewer_id": "B"})
+    assert run.status == "PUBLISHED"
+    assert [run.state[field] for field in fields] == approval
+    assert approval[0] and approval[1] == "A"
+    first, second = run.state["answers"]
+    assert (first["stage"], first["target"], first["answered_by"]) == ("H02", approval[0], "A")
+    assert first["answered_at"] == approval[2]
+    assert (second["stage"], second["target"], second["decision"]) == ("CONFIRM", "S01", "done")
+    assert (second["answered_by"], second["role"]) == ("B", "ADMIN")
+    assert second["feedback"] == "직접 확인" and second["answered_at"]
+
+
+def test_selecting_or_rejecting_is_not_an_approval() -> None:
+    run = Run((80, 80, 59)).start()
+    run.resume(run.answer(decision="select", selected_id="a@1", role="USER"))
+    assert "reviewer_id" not in run.state
+    run.resume(run.answer(decision="discard", feedback="자막 오류"))
+    assert (run.state["approval_digest"], run.state["reviewer_id"]) == ("", "")
+    assert [(a["stage"], a["decision"]) for a in run.state["answers"]] == [
+        ("H01", "select"),
+        ("H02", "discard"),
+    ]
+
+
+def test_saves_again_only_after_confirming_nothing_was_saved() -> None:
+    run = Run(S01=unknown).start()
+    run.approve()
+    answer = run.answer(decision="not_done", role="ADMIN", feedback="파일 없음")
+    run.resume(answer)
+    assert run.calls.count("S01") == 2
+    run.resume(answer)  # 같은 확인을 두 번 쓰지 않는다
+    assert run.calls.count("S01") == 2 and run.waiting["error"]
+
+
+@pytest.mark.parametrize(
+    ("name", "found", "status"),
+    [("S02", {"notion_id": "row"}, "PUBLISHED"), ("F01", {}, "PUBLISHED")],
+)
+def test_other_unknown_writes_wait_too(name: str, found: Update, status: str) -> None:
+    nodes: Any = {name: unknown}
+    run = Run(**nodes).start()
+    run.approve()
+    run.app.invoke(None, run.config)
+    assert (run.status, run.calls.count(name)) == ("MANUAL_REQUIRED", 1)
+    run.resume(confirmed(run, **found))
+    assert (run.status, run.calls.count(name)) == (status, 1)
+
+
+def test_unknown_cleanup_waits_too() -> None:
+    run = Run(
+        V01=lambda s: {"publication": "FAILED"},
+        X01=lambda s: {"cleanup_verified": True},
+        C01=unknown,
+    ).start()
+    run.approve()
+    run.app.invoke(None, run.config)
+    assert (run.status, run.calls.count("C01")) == ("MANUAL_REQUIRED", 1)
+    run.resume(confirmed(run))
+    assert (run.status, run.calls.count("C01")) == ("COMPENSATED", 1)
+
+
+def test_confirmed_card_still_checks_the_approval() -> None:
+    run = Run(S02=unknown).start()
+    run.approve()
+    run.app.update_state(run.config, {"caption": "바뀐 문구", "unconfirmed": "S02"}, as_node="S02")
+    run.app.invoke(None, run.config)
+    run.resume(confirmed(run, notion_id="row"))
+    assert run.waiting["stage"] == "H02" and "B01" not in run.calls
+
+
+def test_cleans_up_only_when_verified() -> None:
+    run = Run(
+        V01=lambda s: {"publication": "FAILED"}, X01=lambda s: {"cleanup_verified": True}
+    ).start()
+    run.approve()
+    assert run.calls[-1] == "C01"
+    assert run.status == "COMPENSATED"
+
+
+def test_resumes_from_the_failed_step() -> None:
+    tries = iter([RetryableError("일시 오류"), None])
+
+    def book(s: State) -> Update:
+        if error := next(tries):
+            raise error
+        return {"buffer_post_id": "post"}
+
+    run = Run(B01=book).start()
+    with pytest.raises(RetryableError):
+        run.approve()
+    assert run.status == "FAILED"
+    run.app.invoke(None, run.config)
+    assert run.status == "PUBLISHED"
+    assert run.calls.count("S01") == 1
+
+
+@pytest.mark.parametrize(
+    ("name", "update", "status"),
+    [
+        ("A01", {"intake": "SKIP"}, "DISCARDED"),
+        ("P02", {"til_status": "HOLD"}, "HELD"),
+        ("P02", {"til_status": "READY"}, "DISCARDED"),  # 채택본 참조가 없다
+    ],
+)
+def test_ends_without_usable_input(name: str, update: Update, status: str) -> None:
+    nodes: Any = {name: lambda s: update}
+    run = Run(**nodes).start()
+    assert run.calls[-1] == name
+    assert run.status == status
+
+
+def test_same_result_twice_is_fine_but_a_different_one_stops() -> None:
+    first = {"a": result("a", 80)}
+    assert merge_results(first, first) == first
+    with pytest.raises(ManualRequiredError):
+        merge_results(first, {"a": result("a", 79)})
+
+
+def test_missing_node_is_reported() -> None:
+    with pytest.raises(ValueError, match="A01"):
+        build_graph(
+            {name: lambda s: {} for name in NODES if name != "A01"},
+            judge=lambda s, key, row: "PASS",
+            can_override=lambda s, key: True,
+            can_produce=lambda s: True,
+            checkpointer=InMemorySaver(),
+        )

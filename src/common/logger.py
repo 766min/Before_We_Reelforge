@@ -1,4 +1,4 @@
-"""로그 설정. 키, 토큰, 비밀번호, 웹훅 주소는 ***로 가린다."""
+"""로그 설정. 키, 토큰, 비밀번호, 웹훅 주소, 이메일, 휴대폰 번호는 ***로 가린다."""
 
 import logging
 import os
@@ -15,21 +15,31 @@ _PATTERNS = (
     re.compile(r"\b(sk-)[A-Za-z0-9_\-]{8,}"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=\-]+"),
     re.compile(r"(access_token=)[^&\s]+"),
+    re.compile(r"""(["'](?:\w*token|client_secret)["']\s*:\s*["'])[^"']+"""),
     re.compile(r"(://[^:/\s@]+:)[^\s/]+(?=@)"),
+)
+_PERSONAL = re.compile(
+    r"[\w.+-]+@[\w-]+\.[\w.-]+"  # 이메일
+    r"|(?:\+82[- ]?0?|\b0)1\d[- ]?\d{3,4}[- ]?\d{4}\b",  # 휴대폰 번호
+    re.ASCII,  # 뒤에 붙은 한글 조사까지 지우지 않는다
 )
 # DEBUG로 켰을 때 요청 내용까지 쏟아내는 라이브러리
 _NOISY = ("httpcore", "httpx", "openai", "urllib3")
 
 
+def mask(text: str) -> str:
+    """키, 토큰, 이메일, 휴대폰 번호를 ***로 바꾼다."""
+    for key, value in os.environ.items():
+        if key.endswith(_SECRET_SUFFIXES) and len(value) >= 8:
+            text = text.replace(value, "***")
+    for pattern in _PATTERNS:
+        text = pattern.sub(r"\1***", text)
+    return _PERSONAL.sub("***", text)
+
+
 class MaskingFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
-        text = super().format(record)
-        for key, value in os.environ.items():
-            if key.endswith(_SECRET_SUFFIXES) and len(value) >= 8:
-                text = text.replace(value, "***")
-        for pattern in _PATTERNS:
-            text = pattern.sub(r"\1***", text)
-        return text
+        return mask(super().format(record))
 
 
 def setup_logging(level: str | None = None) -> None:

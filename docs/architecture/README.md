@@ -6,8 +6,8 @@
 |---|---|---|
 | [project-architecture.md](project-architecture.md) | 전체 아키텍처와 운영 정책 | 프로젝트 목표, LLM 배정과 환경변수, 시스템 연동, 하루 운영 흐름, 역할과 권한, 미결정 사항 |
 | [data-storage-schema.md](data-storage-schema.md) | 데이터 저장과 추적 | 저장소별 책임, 데이터 관계도(ERD), 원문과 산출물의 버전 관리, 동기화와 복구 |
-| [state-design.md](state-design.md) | 노드별 입력과 출력 | state.py 뼈대, 각 단계가 읽고 기록하는 값, 후보별 평가와 승인 기록, 중단 후 재개에 필요한 상태 |
-| [graph-design.md](graph-design.md) | 실행 순서와 분기 | graph.py 뼈대, 실행 흐름도, 점수별 콘티 선정 예시, 사람의 검토 시점, 실패 시 재시작 경로 |
+| [state-design.md](state-design.md) | 노드별 입력과 출력 | state.py 설명, 각 단계가 읽고 기록하는 값, 후보별 평가와 승인 기록, 중단 후 재개에 필요한 상태 |
+| [graph-design.md](graph-design.md) | 실행 순서와 분기 | graph.py 설명, 실행 흐름도, 점수별 콘티 선정 예시, 사람의 검토 시점, 실패 시 재시작 경로 |
 
 2026년 12월 24일 기준으로 **확정**, **V1 유지**, **제안**, **미결정**을 구분했다. 코드 블록은 구현 검토용이다. 저장 구조의 상세 정의는 data-storage-schema.md에서 관리한다. 원문 이름은 출처 표시이며 열람에 별도 파일이 필요하지 않다.
 

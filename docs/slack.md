@@ -18,7 +18,7 @@
 도커에서는 `compose.yml`이 `MCP_`로 시작하는 값을 대신 넣습니다. `mcp` 컨테이너에는 `.env` 전체가 아니라 `compose.yml`에 적은 값만 들어가므로, 도구가 새 값을 쓰면 거기에도 적습니다.
 
 ## 시험 메시지 보내기
-실제 팀 채널로 전송됩니다.
+실제 팀 채널로 전송됩니다. 서버에 처음 올리거나 Webhook 주소를 바꾸면 꼭 한 번 보내 채널에 오는지 확인합니다. 주소가 틀리면 어떤 알림도 가지 않고 로그에만 남습니다.
 
 ### 내 컴퓨터에서
 터미널 하나에 서버를 켜 두고, 다른 터미널에서 보냅니다.
@@ -37,15 +37,95 @@ docker compose run --rm --build app python -c "from adapters.slack import SlackN
 docker compose down
 ```
 
+## 상황별 알림 보내기
+작업 결과를 알릴 때는 `send` 대신 `notify`를 부릅니다. 문구와 모양은 `src/common/notifications.py`에서 관리합니다.
+
+```python
+from adapters.slack import SlackNotifier
+from common.notifications import Alert, notify
+
+notify(
+    SlackNotifier(),
+    "run-12",
+    Alert.CHECK_VIDEO,
+    {"제목": "콘티 제목", "영상": "https://example.com/video"},
+)
+```
+
+- 네 번째 값은 메시지에 보일 줄입니다. 넣은 순서대로 보이고, 넣지 않은 값은 나오지 않습니다.
+- `예약`으로 넣은 값만 ⏰와 함께 눈에 띄게 보입니다. 예: `{"예약": "12월 25일 (금) 18:00"}`
+- 링크는 팀원이 열 수 있는 `https://` 주소로 넣습니다. 서버 안의 파일 위치는 Slack에서 열리지 않습니다.
+- MCP 서버나 Slack에 연결하지 못하거나 429 응답을 받으면 2초, 5초 뒤에 다시 보냅니다. 처음까지 합쳐 최대 3번입니다. Slack이 더 기다리라고 하면(`Retry-After`) 그만큼 기다리고, 60초를 넘으면 다시 보내지 않습니다. 초 단위 숫자가 아닌 값은 무시합니다.
+- 그래도 실패하면 예외를 내지 않고 로그만 남깁니다. 본 작업은 계속됩니다.
+
+아직 `notify`를 부르는 작업은 없습니다. 각 단계를 만들 때 아래 상황에 맞춰 넣습니다.
+
+| `Alert` | 언제 | 넣을 값 |
+|---|---|---|
+| `CHECK_TIL` | [관리자가 원문과 비교할 차례](schema.md#til-채택-결정)이거나, TIL끼리 결론이 다르거나 자료가 부족함 | 제목, 이유, TIL |
+| `SELECT_STORYBOARD` | 통과한 콘티가 2개 이상 | 후보 1, 후보 2 |
+| `CHECK_STORYBOARD` | 마스터 콘티도 통과하지 못함 | 제목, 이유 |
+| `STORYBOARD_SELECTED` | 제작할 콘티가 자동으로 또는 사람의 선택으로 정해짐 | 제목, 콘티 |
+| `CHECK_VIDEO` | 영상이 완성돼 사람의 승인이 필요함 | 제목, 영상 |
+| `SCHEDULED` | Buffer에 예약된 것을 확인함 | 제목, 예약, 영상 |
+| `PUBLISHED` | 게시에 성공하고 릴스 링크를 받음 | 제목, 릴스 |
+| `PUBLISH_FAILED` | 게시 실패 | 제목, 이유, 영상 |
+| `CHECK_POST` | 게시됐는지 확인되지 않음 | 제목, 영상 |
+| `CHECK_RESULT` | 저장이나 정리가 됐는지 확인되지 않음 | 제목, 확인할 것 |
+| `CHECK_RECORD` | 게시했지만 Notion에 기록됐는지 확인되지 않음 | 제목, 릴스 |
+| `FAILED` | 그 밖의 이유로 작업이 멈춤 | 제목, 이유 |
+
+### 그래프가 멈췄을 때
+아래 알림은 노드 안에서 부르지 않고, 그래프가 멈춘 뒤 `reelforge.graph`의 `run_status`를 보고 부릅니다. 사람을 기다리는 노드(`interrupt`)는 답을 받으면 처음부터 다시 실행돼서, 안에서 부르면 알림이 두 번 갑니다. 잘못된 답 때문에 다시 묻는 경우(`error`가 있음)에도 또 보내지 않습니다.
+
+| 멈춘 상태 | `Alert` |
+|---|---|
+| `PENDING_SELECT` | `SELECT_STORYBOARD`. 관리자만 고를 수 있으면(`admin_only`) `CHECK_STORYBOARD` |
+| `PENDING_APPROVAL` | `CHECK_VIDEO` |
+| `SCHEDULED` | `SCHEDULED`. 예약 상태를 다시 조회할 때마다 이 상태로 멈추니 처음 한 번만 보냅니다 |
+| `PUBLISHED`이고 `permalink`가 있음 | `PUBLISHED` |
+| `HELD`이고 `production`이 `BLOCK` | `FAILED` |
+| 그 밖의 `HELD` | `CHECK_TIL` |
+| `MANUAL_REQUIRED`이고 `CONFIRM`에서 기다림 | `CHECK_RESULT`. `F01`이면 `CHECK_RECORD` |
+| `MANUAL_REQUIRED`이고 `publication`이 `UNKNOWN`이거나, 승인했는데(`approval_digest`가 있음) `publication`이 없음 | `CHECK_POST` |
+| `MANUAL_REQUIRED`나 `COMPENSATED`이고 `publication`이 `FAILED` | `PUBLISH_FAILED` |
+| 그 밖의 `MANUAL_REQUIRED`, `FAILED` | `FAILED` |
+
+위에서부터 먼저 맞는 것을 보내고, 표에 없는 상태에서는 보내지 않습니다. 게시 시간(`publish_at`)은 승인 전에 이미 정해지므로, 그 값만 보고 `SCHEDULED`를 보내지 않습니다.
+
+`CHECK_RESULT`는 `확인할 것`이 없으면 무엇을 봐야 하는지 알 수 없으니 꼭 넣습니다.
+
+| 결과를 모르는 노드 | 확인할 것 |
+|---|---|
+| `S01` | Drive에 영상이 저장됐는지 |
+| `S02` | 노션에 발행 카드가 만들어졌는지 |
+| `C01` | 이번에 만든 파일이 지워졌는지 |
+
+### 같은 알림을 두 번 보내지 않기
+`notify`는 보냈는지 기억하지 않고, 결과도 돌려주지 않습니다. 같은 상태를 다시 조회하거나 프로그램이 다시 켜지면 같은 알림을 또 부를 수 있습니다. 부르는 코드를 만들 때 실행 ID, 단계, `request_id`(있으면)로 보내려고 한 기록을 남기고, 갔는지 모르는 알림은 자동으로 다시 보내지 않습니다. 이 기록만으로는 실제로 갔는지 알 수 없습니다. 전송 결과까지 남기려면 그때 `notify`가 성공, 안 감, 모름을 돌려주도록 바꿉니다.
+
+### 공유할 수 없는 자료
+아래 중 하나라도 해당하면 제목, 이유, 링크를 넣지 않습니다.
+
+- 원문의 `sharing`이 `ALLOWED`가 아님
+- TIL의 `release`가 `CLEAR`가 아님
+- 콘티의 `release`가 `BLOCK`임
+- 콘티의 `release`가 `UNKNOWN`이고, 그 제목이나 링크를 Slack에 공유해도 되는지 확인하지 않음
+
+이때는 실행 ID와 `확인할 것`처럼 정해진 문구만 보냅니다. 예: `notify(SlackNotifier(), "run-12", Alert.CHECK_TIL)`
+
+### 가려지는 값
+`notify`와 `send` 모두 키, 토큰, 이메일, 휴대폰 번호를 `***`로 바꿔 보냅니다. 번호는 `010-0000-0000`처럼 `01`로 시작하는 것과 `+82 10-0000-0000`만 가리고, 일반 전화나 다른 나라 번호는 가리지 않습니다. 사람 이름이나 글의 내용은 가려지지 않고, 처음 보는 모양의 비밀값도 놓칠 수 있습니다. TIL 원문이나 예외 전체를 넣지 않고, `이유`는 짧게 직접 적습니다.
+
 ## 전송에 실패하면
-`send`는 이유에 따라 다른 예외를 냅니다.
+`send`는 이유에 따라 다른 예외를 냅니다. `notify`는 `RetryableError`일 때만 다시 보내고, 끝내 실패하면 `알림 전송 실패`와 함께 예외를 로그에 남깁니다.
 
 | 예외 | 언제 | 확인할 것 |
 |---|---|---|
-| `RetryableError` | MCP 서버나 Slack에 연결하지 못함, Slack의 429 응답 | MCP 서버가 켜져 있는지. 429면 잠시 뒤에 다시 보냅니다. |
-| `ManualRequiredError` | 보낸 뒤 답을 받지 못함, Slack의 5xx 응답 | Slack 채널에 메시지가 왔는지. 자동으로 다시 보내지 않습니다. |
+| `RetryableError` | MCP 서버나 Slack에 연결하지 못함, Slack의 429 응답 | MCP 서버가 켜져 있는지. 429면 예외의 `retry_after`초 뒤에 다시 보냅니다. 0이면 Slack이 시간을 알려 주지 않은 것입니다. |
+| `ManualRequiredError` | 보낸 뒤 답을 받지 못함, Slack의 5xx 응답 | Slack 채널에 메시지가 왔는지. 두 번 갈 수 있어 자동으로 다시 보내지 않습니다. |
 | `FatalError` | Slack의 다른 오류 응답, `SLACK_WEBHOOK_URL`이 비어 있음 | `.env`의 Webhook 주소 |
 
 ## 주의할 것
 - MCP 서버에는 인증이 없습니다. `compose.yml`의 `mcp`에 `ports`를 추가하지 않습니다.
-- `send`는 전송이 끝날 때까지 기다립니다. 비동기 코드에서는 `await asyncio.to_thread(notifier.send, text)`로 불러야 다른 작업이 멈추지 않습니다.
+- `send`와 `notify`는 전송이 끝날 때까지 기다립니다. 다시 보내는 `notify`는 1분 가까이, Slack이 더 기다리라고 하면 3분 가까이 걸릴 수 있습니다. 비동기 코드에서는 `await asyncio.to_thread(notify, ...)`로 불러야 다른 작업이 멈추지 않습니다.

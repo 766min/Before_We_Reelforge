@@ -21,7 +21,7 @@ from storyboard.pilot import (
     warnings,
 )
 
-_DOC = Path(__file__).parents[1] / "docs/storyboard/파일럿_콘티_입출력예시.md"
+_DOC = Path(__file__).parents[2] / "docs/storyboard/파일럿_콘티_입출력예시.md"
 _INPUT, _OUTPUT, _SAVED, _REVISION = re.findall(
     r"```json\n(.*?)\n```", _DOC.read_text(encoding="utf-8"), re.S
 )
