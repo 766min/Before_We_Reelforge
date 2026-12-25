@@ -158,8 +158,14 @@ _IDENTITY: dict[Database, tuple[str, str]] = {
     "Publications": ("Video ID", "Video Version"),
 }
 
-# 이미 있는 행이 같은 내용인지 본다. 상태나 메모는 만든 뒤에 바뀌므로 비교하지 않는다
-_CONTENT = ("Drive File ID", "Content Hash", "Video Hash")
+# 판본마다 정해져 바뀌지 않는 컬럼. 이미 있는 행을 다시 쓸 때 비교한다.
+# 상태나 메모는 만든 뒤에 바뀌므로 넣지 않는다
+_FIXED: dict[Database, tuple[str, ...]] = {
+    "Documents": ("Type", "Drive File ID", "Content Hash", "Source Documents", "Previous Version"),
+    "Personas": ("Drive File ID", "Content Hash", "Previous Version"),
+    "Storyboards": ("Run ID", "Drive File ID", "Content Hash", "Source TIL", "Persona"),
+    "Publications": ("Drive File ID", "Video Hash", "Storyboard", "Previous Version"),
+}
 # 행을 만들지 않고 거절한 것이 분명한 코드. 그 밖의 오류는 만들어졌을 수 있다고 본다
 # https://developers.notion.com/reference/status-codes
 _REFUSALS: dict[str, type[ReelforgeError]] = {
@@ -186,6 +192,11 @@ class NotionRecords:
                 raise FatalError(f"{database}의 {column}에 넣을 수 없는 값입니다.")
         if not any(COLUMNS[_env_name(database)][column] == "title" for column in values):
             raise FatalError(f"{database}에 만들 행의 제목이 없습니다.")
+        optional_columns = {"Previous Version"}  # 첫 판본에는 없다
+        if values.get("Type") == "RAW":
+            optional_columns.add("Source Documents")
+        if missing := set(_FIXED[database]) - optional_columns - values.keys():
+            raise FatalError(f"{database}에 꼭 필요한 값이 없습니다: {', '.join(sorted(missing))}")
         query = _query(database, key)
         parent = {"type": "data_source_id", "data_source_id": _source_id(database)}
 
@@ -276,12 +287,33 @@ def _fits(spec: str, value: object) -> bool:
 
 
 def _same_content(database: Database, row: dict[str, Any], values: Values) -> dict[str, Any]:
-    wrong = [name for name in _CONTENT if name in values and row.get(name) != values[name]]
+    columns = COLUMNS[_env_name(database)]
+    wrong = []
+    for name in _FIXED[database]:
+        old, new = row.get(name), values.get(name)
+        relation = columns[name].startswith("relation")
+        if _page_ids(old) != _page_ids(new) if relation else old != new:
+            wrong.append(name)
     if wrong:
         raise ManualRequiredError(
             f"{database}의 같은 버전에 다른 내용이 있습니다: {', '.join(wrong)}"
         )
     return row
+
+
+def _page_ids(value: object) -> set[str]:
+    """연결한 페이지들의 ID. 같은 페이지도 주소 모양이 달라 ID만 꺼내 비교한다."""
+    if isinstance(value, str):  # 목록을 JSON 글로 줄 수도 있다
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = [value]
+    pages = value if isinstance(value, list) else [value] if value else []
+    ids = set()
+    for page in map(str, pages):
+        found = re.search(r"[0-9a-f]{32}$", re.split(r"[?#]", page)[0].replace("-", "").lower())
+        ids.add(found[0] if found else page)
+    return ids
 
 
 def _query(database: Database, key: Key) -> dict[str, Any]:

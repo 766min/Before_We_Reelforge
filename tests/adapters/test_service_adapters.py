@@ -21,7 +21,7 @@ from adapters import buffer, drive, mcp_call, notion
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.files import FileStore, Sharing
 from ports.publisher import PostResult, Publisher
-from ports.records import RecordStore
+from ports.records import Database, RecordStore
 
 VIDEO = b"video-fake"
 SHA = hashlib.sha256(VIDEO).hexdigest()
@@ -514,7 +514,8 @@ class FakeNotion:
                 self.rows[0] |= properties
             return {"page_id": page_id}
 
-        monkeypatch.setenv("NOTION_PUBLICATIONS_DATA_SOURCE_ID", "publications-fake")
+        for name in notion.DATA_SOURCES:
+            monkeypatch.setenv(name, f"{name.split('_')[1].lower()}-fake")
         monkeypatch.setattr(notion, "connect", lambda: Client(server))
 
 
@@ -638,6 +639,81 @@ def test_existing_row_with_other_content_is_not_reused(
     with pytest.raises(ManualRequiredError, match=column):
         notion.NotionRecords().create("Publications", NEW)
     assert fake.created == []
+
+
+PAGE = "26ab1f9f4c5f80b18d3bd10a6b1d2f4e"
+OTHER_PAGE = "36ab1f9f4c5f80b18d3bd10a6b1d2f4e"
+CONTENT = {"Title": "제목", "Version": 1, "Drive File ID": "file-1", "Content Hash": SHA}
+FIXED: dict[Database, dict[str, Any]] = {
+    "Documents": CONTENT
+    | {"Document ID": "TIL-1", "Type": "NORMALIZED", "Source Documents": [PAGE, OTHER_PAGE]},
+    "Personas": {"Name": "이름", "Persona ID": "p-1"}
+    | {name: value for name, value in CONTENT.items() if name != "Title"},
+    "Storyboards": CONTENT
+    | {"Candidate ID": "c-1", "Run ID": "run-1", "Source TIL": [PAGE], "Persona": [PAGE]},
+    "Publications": NEW,
+}
+
+
+@pytest.mark.parametrize(
+    ("database", "column"),
+    [
+        *[("Documents", name) for name in ("Type", "Drive File ID", "Source Documents")],
+        *[("Personas", name) for name in ("Drive File ID", "Content Hash")],
+        *[("Storyboards", name) for name in ("Content Hash", "Run ID", "Source TIL", "Persona")],
+        *[("Publications", name) for name in ("Video Hash", "Drive File ID", "Storyboard")],
+    ],
+)
+def test_row_without_its_references_never_reaches_notion(
+    monkeypatch: pytest.MonkeyPatch, database: Database, column: str
+) -> None:
+    fake = FakeNotion(monkeypatch)
+    values = {name: value for name, value in FIXED[database].items() if name != column}
+    with pytest.raises(FatalError, match=column):
+        notion.NotionRecords().create(database, values)
+    assert fake.queries == fake.created == []
+
+
+@pytest.mark.parametrize(
+    ("database", "changed"),
+    [
+        ("Documents", {"Type": "RAW"}),
+        ("Documents", {"Source Documents": [PAGE]}),
+        ("Documents", {"Previous Version": [PAGE]}),  # 요청에는 없는 관계
+        ("Personas", {"Previous Version": [PAGE]}),
+        ("Storyboards", {"Source TIL": [OTHER_PAGE]}),
+        ("Storyboards", {"Persona": [OTHER_PAGE]}),
+        ("Storyboards", {"Persona": None}),
+        ("Storyboards", {"Run ID": "run-2"}),
+        ("Publications", {"Storyboard": [PAGE]}),
+    ],
+)
+def test_existing_row_with_other_references_is_not_reused(
+    monkeypatch: pytest.MonkeyPatch, database: Database, changed: dict[str, Any]
+) -> None:
+    row = {"url": "https://example.com/row"} | FIXED[database]
+    fake = FakeNotion(monkeypatch, row)
+    assert notion.NotionRecords().create(database, FIXED[database]) == row
+    fake.rows[0] = row | changed
+    with pytest.raises(ManualRequiredError, match=next(iter(changed))):
+        notion.NotionRecords().create(database, FIXED[database])
+    assert fake.created == []
+
+
+@pytest.mark.parametrize(
+    "shown",
+    [
+        [f"https://app.notion.com/p/{PAGE}", OTHER_PAGE],
+        [f"https://www.notion.so/ade-{OTHER_PAGE}?pvs=204", "26AB1F9F-4c5f-80b1-8d3b-d10a6b1d2f4e"],
+        json.dumps([f"https://www.notion.so/{PAGE}", OTHER_PAGE]),
+    ],
+)
+def test_same_page_is_recognized_in_any_form(monkeypatch: pytest.MonkeyPatch, shown: Any) -> None:
+    values = FIXED["Documents"]
+    FakeNotion(
+        monkeypatch, {"url": "https://example.com/row"} | values | {"Source Documents": shown}
+    )
+    assert notion.NotionRecords().create("Documents", values)["url"]
 
 
 def test_duplicate_rows_stop_before_creating(monkeypatch: pytest.MonkeyPatch) -> None:
