@@ -45,10 +45,12 @@ def generate_storyboard(
     prompt: Prompt,
     llm: TextGenerator,
     may_send: Callable[[str], bool],
+    last_version: int = 0,
 ) -> Draft | NeedsInput | SourceConflict:
     """revision이 있으면 그 콘티의 다음 버전을, 없으면 새 콘티를 만든다.
 
     may_send: 이 글을 지금 외부 AI에 보내도 되는가. 부를 때마다 확인하고, 확인한 글만 보낸다.
+    last_version: 관리자가 "다시 생성"을 골라 새로 쓸 때, 이 화자가 이번 실행에서 쓴 마지막 버전.
     """
     try:
         # 만든 뒤에 바뀐 값까지 다시 검사한 복사본. 도중에 원본이 바뀌어도 그대로다
@@ -87,7 +89,7 @@ def generate_storyboard(
     storyboard = to_saved(
         output,
         candidate_id=candidate_id,
-        version=old.previous_version + 1 if old else 1,
+        version=(old.previous_version if old else last_version) + 1,
         speaker_id=persona.speaker_id,
         persona_version=persona_version,
     )

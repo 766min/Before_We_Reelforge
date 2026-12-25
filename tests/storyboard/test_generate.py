@@ -50,7 +50,11 @@ def _input(speaker_id: str = "doldori", **change: Any) -> PilotInput:
 
 
 def _run(
-    ai: FakeAI, data: PilotInput | None = None, *allowed: Any, run_id: str = "run-1"
+    ai: FakeAI,
+    data: PilotInput | None = None,
+    *allowed: Any,
+    run_id: str = "run-1",
+    last_version: int = 0,
 ) -> Draft | NeedsInput | SourceConflict:
     """allowed는 전송 검사가 차례로 내는 답. 비우면 항상 허용한다."""
     answers = list(allowed)
@@ -60,6 +64,7 @@ def _run(
         prompt=PROMPT,
         llm=ai,
         may_send=lambda _: answers.pop(0) if allowed else True,
+        last_version=last_version,
     )
 
 
@@ -119,6 +124,19 @@ def test_evaluation_accepts_the_result() -> None:
     )
     packet = IndependentInput(target, data, saved, author="writer")
     assert packet.payload()["storyboard"] == saved
+
+
+def test_regenerated_storyboard_is_the_next_version() -> None:
+    """관리자가 "다시 생성"을 고르면 새로 쓰되, 먼저 쓴 콘티와 번호가 겹치지 않는다."""
+    for last_version in (0, 1, 2):
+        draft = _run(FakeAI(OUTPUT), last_version=last_version)
+        assert isinstance(draft, Draft)
+        saved = draft.storyboard
+        assert (saved["candidate_id"], saved["version"]) == ("run-1-doldori", last_version + 1)
+
+    # 다시 생성한 뒤에 고쳐도 번호가 이어진다
+    revised = _draft(FakeAI(OUTPUT), _revision(saved)).storyboard
+    assert (revised["candidate_id"], revised["version"]) == ("run-1-doldori", 4)
 
 
 # ---- 고친 콘티 ----
