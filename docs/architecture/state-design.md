@@ -21,7 +21,7 @@
 | 후보 | candidate_id, revision, persona_ref, evaluation_id, score, verdict | 후보와 버전별로 병렬 결과를 합친다. 재시도 횟수와 내용 수정 횟수를 분리한다. |
 | 결정 | eligible_ids, override_ids, selected_id, basis, selected_by, role, selected_at, override_reason, production | 자동·복수 선택·관리자 예외를 구분하고 선택한 버전을 기록한다. |
 | 영상 | video_id, video_version, preview_ref, preview_sha256, qc, approval_digest, reviewer_id, reviewed_at | 승인 전후 파일과 승인 대상을 대조한다. |
-| 외부 작업 | drive_file_id, notion_id, buffer_post_id, verification_ref, permalink | 성공한 단계의 외부 ID를 재개 시 재사용한다. |
+| 외부 작업 | drive_file_id, notion_id, buffer_post_id, verification_ref, permalink | 성공한 단계의 외부 ID를 재개 시 재사용한다. drive_file_id와 notion_id는 영상을 다시 만들거나 콘티를 수정하면 비운다. |
 
 ## 노드별 읽기와 쓰기 제안
 
