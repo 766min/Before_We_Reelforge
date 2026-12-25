@@ -38,9 +38,8 @@ def result(key: str, value: int | str) -> Result:
     return {**row, "score": None, "verdict": value}  # type: ignore[typeddict-item]
 
 
-def new_version(key: str) -> str:
-    name, _, version = key.partition("@")
-    return f"{name}@{int(version) + 1}"
+def new_version(row: Result) -> str:
+    return f"{row['candidate_id']}@{row['revision'] + 1}"
 
 
 class Run:
@@ -69,7 +68,10 @@ class Run:
                 revise = s.get("to_revise", [])
                 if not revise:
                     return first
-                return {"expected": [new_version(k) if k in revise else k for k in s["expected"]]}
+                rows = s["results"]
+                return {
+                    "expected": [new_version(rows[k]) if k in revise else k for k in s["expected"]]
+                }
 
             return run
 
@@ -424,6 +426,15 @@ def test_discard_after_reevaluation_is_not_held() -> None:
     run.resume(run.answer(decision="select", selected_id="a@1"))
     run.resume(run.answer(decision="discard"))
     assert run.status == "DISCARDED"
+
+
+def test_reevaluation_that_needs_revision_writes_the_next_version() -> None:
+    run = Run((95, 84, 59), reevaluated=again(a=75)).start()
+    assert run.state["expected"] == ["a@2", "b@1", "c@1"] and run.evaluated[-1] == "a@2"
+    assert run.state["results"]["a@1#2"]["score"] == 75
+    assert run.state["selected_id"] == "a@2"
+    assert run.calls.count("P04") == 2 and run.calls.count("M01") == 1
+    finish(run)
 
 
 @pytest.mark.parametrize(
