@@ -52,6 +52,9 @@
 - PR 템플릿에는 `Refs` 가 적혀 있습니다. 완료 기준을 모두 채운 것을 확인한 경우에만 `Fixes` 와 `Closes` 로 바꿉니다.
 - 문구를 빼지 않습니다. 브랜치 이름과 제목의 BEF 번호만으로도 머지할 때 이슈가 닫힐 수 있습니다. 일이 남았으면 꼭 `Refs` 를 적습니다.
 - 이슈가 여러 개면 문구를 한 줄에 하나씩 적고, 이슈마다 이 PR에서 끝낸 범위를 적습니다. `Refs BEF-1, BEF-2` 처럼 한 줄에 묶으면 뒤의 이슈가 Linear에 연결되지 않을 수 있습니다.
+- `pr-convention` 검사가 브랜치, 제목, 본문의 BEF 번호와 연결 문구의 짝, GitHub 이슈가 있는지를 확인합니다. Linear와 GitHub 번호가 같은 이슈인지는 확인하지 못하므로 직접 봅니다.
+- `pr-convention` 이 "PR 규칙 위반"이면 PR 내용을 고칩니다. "GitHub 조회 실패"면 잠시 뒤 다시 실행하고, 401이나 403이 계속되면 워크플로의 권한을 확인합니다.
+- 설명이나 코드 예시에도 `Fixes`, `closed` 같은 닫는 말 바로 뒤에 실제 이슈 번호를 적지 않습니다. 이슈가 닫힐 수 있어 검사에서 막습니다.
 - `dev` 대상 PR 은 squash 로 머지합니다.
 - PR 템플릿의 확인 항목을 모두 확인한 뒤 올립니다.
 - 필수 체크가 모두 통과해야 머지됩니다.
@@ -70,7 +73,7 @@ uv run pytest
 운영체제의 기본 인코딩에 따라 한글이 깨지지 않도록 프로젝트의 텍스트 파일은 UTF-8로 읽고 씁니다.
 예를 들어 평가 자료는 `path.read_text(encoding="utf-8")`로 읽습니다.
 
-- 로컬과 CI의 전체 pytest가 `src/`와 `tests/`의 Python 파일에서 인스턴스 호출 `path.read_text()`, `path.write_text()`, 내장 `open()` 형태의 호출을 검사합니다. 인코딩을 생략하거나 `None`을 직접 넘기면 파일과 줄 번호가 표시됩니다. `open(path, "rb")`처럼 바이너리 모드를 문자열로 지정하는 경우는 제외합니다.
+- 로컬과 CI의 전체 pytest가 `src/`, `tests/`, `scripts/`의 Python 파일에서 인스턴스 호출 `path.read_text()`, `path.write_text()`, 내장 `open()` 형태의 호출을 검사합니다. 인코딩을 생략하거나 `None`을 직접 넘기면 파일과 줄 번호가 표시됩니다. `open(path, "rb")`처럼 바이너리 모드를 문자열로 지정하는 경우는 제외합니다.
 - 이 검사만 실행하려면 `uv run --locked pytest -q tests/test_text_encoding.py`를 사용합니다. `Path.read_text(path)`처럼 클래스로 직접 호출하면 누락을 놓칠 수 있습니다. 호출 이름과 인자 위치로 검사하므로 같은 이름의 다른 메서드에서 오탐이 생길 수 있고, 별칭이나 변수의 실제 값은 추적하지 않습니다.
 - 실행 중 기본 인코딩에 의존하는 호출도 확인하려면 `uv run --locked python -X warn_default_encoding -m pytest -W error::EncodingWarning`을 실행합니다.
 

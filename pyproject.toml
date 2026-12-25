@@ -39,15 +39,15 @@ dev = [
 
 [tool.ruff]
 line-length = 100
-src = ["src"]
+src = ["src", "scripts"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
 
 [tool.mypy]
 strict = true
-files = ["src", "tests"]
-mypy_path = "src"
+files = ["src", "tests", "scripts"]
+mypy_path = "src:scripts"
 explicit_package_bases = true
 
 [[tool.mypy.overrides]]
@@ -56,4 +56,5 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["scripts"]
 

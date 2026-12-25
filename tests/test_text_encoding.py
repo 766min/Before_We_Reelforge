@@ -29,7 +29,7 @@ def _implicit_encoding(call: ast.Call) -> bool:
 
 def test_project_text_files_use_explicit_encoding() -> None:
     missing = []
-    for directory in ("src", "tests"):
+    for directory in ("src", "tests", "scripts"):
         for path in sorted((ROOT / directory).rglob("*.py")):
             tree = ast.parse(path.read_bytes(), filename=str(path))
             for node in ast.walk(tree):
