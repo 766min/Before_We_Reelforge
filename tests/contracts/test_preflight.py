@@ -92,3 +92,36 @@ def test_check_actual_scope_does_not_record_payload() -> None:
 def test_til_target_must_name_a_document(purpose: str) -> None:
     with pytest.raises(ValidationError):
         TransmissionCheck.model_validate(CHECK | {"purpose": purpose, "target_id": "A"})
+
+
+def test_refinement_requires_every_input_exactly_once() -> None:
+    from reelforge.contracts.documents import SourceRef
+    from reelforge.contracts.preflight import RefinementBatch
+
+    a = SourceRef(source_namespace="upload", source_id="S01", revision="r1", location="L1")
+    b = SourceRef(source_namespace="upload", source_id="S02", revision="r1", location="L2")
+    data = CHECK | dict(target_id=None, version=None, purpose="REFINE_TIL", source=b)
+    first = TransmissionCheck.model_validate(data | {"source": a})
+    second = TransmissionCheck.model_validate(data)
+
+    def allowed(*checks: TransmissionCheck) -> bool:
+        return RefinementBatch(sources=(a, b), service="ai", project="pilot", checks=checks).allowed
+
+    assert allowed(second, first)
+    assert not allowed(first)
+    assert not allowed(first, first)
+    assert not allowed(first, second, second)
+    assert not allowed()
+    for change in (
+        {"sharing_ok": None},
+        {"sharing_ok": False},
+        {"project": "other"},
+        {"service": "other"},
+        {"source": b.model_copy(update={"revision": "r2"})},
+        {"purpose": "LANGFUSE", "allowed_fields": ("model",)},
+    ):
+        assert not allowed(first, TransmissionCheck.model_validate(data | change))
+    for inputs in ((), (a, a)):
+        assert not RefinementBatch(
+            sources=inputs, service="ai", project="pilot", checks=(first,)
+        ).allowed

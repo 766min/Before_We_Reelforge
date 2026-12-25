@@ -66,3 +66,28 @@ class TransmissionCheck(Contract):
     @property
     def allowed(self) -> bool:
         return self.reason is None
+
+
+class RefinementBatch(Contract):
+    """한 정제 요청의 실제 원문 목록과 이번 호출에 대한 개별 검사 결과."""
+
+    sources: tuple[SourceRef, ...]
+    service: Identifier
+    project: Identifier
+    checks: tuple[TransmissionCheck, ...]
+
+    @property
+    def allowed(self) -> bool:
+        expected = set(self.sources)
+        return (
+            bool(expected)
+            and len(expected) == len(self.sources) == len(self.checks)
+            and expected == {check.source for check in self.checks}
+            and all(
+                check.purpose == "REFINE_TIL"
+                and check.service == self.service
+                and check.project == self.project
+                and check.allowed
+                for check in self.checks
+            )
+        )
