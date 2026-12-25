@@ -144,6 +144,14 @@ LINKS = "Fixes BEF-12\nCloses #34"
         f"`<!--`\n```\n-->\n{LINKS}\n```",
         f"설명 <!-- 숨김\n{LINKS}\n-->",
         f"- <!--\n{LINKS}\n-->",
+        f"<pre>\n{LINKS}\n</pre>",
+        f"<PRE class='a'>\n\n{LINKS}\n\n</PRE>",
+        f"<pre><code>\n{LINKS}\n</code></pre>",
+        f"<code>\n{LINKS}\n</code>",
+        f"설명 <code>\n{LINKS}\n</code>",
+        f"<pre>\n```\n</pre>\n```\n{LINKS}\n```",
+        f"`<pre>`\n```\n</pre>\n{LINKS}\n```",
+        f"<pre>\n{LINKS}",
     ],
 )
 def test_rejects_links_that_are_only_an_example(text: str) -> None:
@@ -162,6 +170,12 @@ def test_rejects_links_that_are_only_an_example(text: str) -> None:
         "- ```\n  예시\n  ```",
         "10. ```\n    예시\n    ```",
         "~~~ `설명`\n예시\n~~~~",
+        "<pre>\n예시\n</pre>",
+        "<pre><code>예시</code></pre>",
+        "설명 <code>예시</code> 끝",
+        "<pre>\n```\n</pre>",
+        "```\n<pre>\n<code>\n```",
+        "<details>\n<summary>기록</summary>\n\n내용\n\n</details>",
     ],
 )
 def test_accepts_links_after_a_finished_example(before: str) -> None:

@@ -45,7 +45,11 @@ REFS_LINE = re.compile(rf"^[^\w\n]*+refs?{_GAP}{_TARGET}", re.IGNORECASE | re.MU
 # 코드 블록의 시작. 목록 안에서 시작할 수도 있다. 같은 줄에 백틱이 더 있으면 블록이 아니다.
 _LIST = r" {0,3}(?:(?:[-*+]|[0-9]{1,9}[.)]) {1,4})*"
 FENCE = re.compile(rf"{_LIST}(`{{3,}}(?=[^`]*$)|~{{3,}})")
-COMMENT = re.compile(rf"{_LIST}<!--")
+# 줄 처음에 오면 닫는 표시가 나올 때까지 Markdown 문법이 적용되지 않는 HTML
+RAW_HTML = re.compile(rf"{_LIST}<(?:!--|(?:pre|script|style|textarea)\b)", re.IGNORECASE)
+RAW_HTML_END = re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE)
+COMMENT_END = re.compile("-->")
+CODE_TAG = re.compile(r"<(/?)(pre|code)\b", re.IGNORECASE)
 TAG = re.compile(r"<[^<>]*>")
 
 
@@ -133,28 +137,37 @@ def _phrase_lines(text: str) -> set[int]:
 
 
 def _example_lines(lines: list[str]) -> set[int]:
-    """코드 블록이나 주석 안이라 연결 문구로 동작하지 않을 수 있는 줄 번호."""
+    """코드 예시나 주석 안이라 연결 문구로 동작하지 않을 수 있는 줄 번호."""
     found = set()
     fence, indent = "", 0
-    # 줄 처음에서 시작한 주석 안의 코드 기호는 글자일 뿐이다. 줄 중간의 <!-- 는 주석이
-    # 아닐 수도 있어서, 코드 블록은 그대로 따라가면서 연결 문구만 막는다.
-    comment_block = maybe_comment = False
+    # raw 안의 코드 기호는 글자일 뿐이다. 줄 중간의 <!-- 나 <code> 는 진짜 태그가 아닐 수도
+    # 있어서(hidden), 코드 블록은 그대로 따라가면서 연결 문구만 막는다.
+    raw: re.Pattern[str] | None = None
+    hidden: set[str] = set()
     for number, line in enumerate(lines, start=1):
-        if fence or comment_block or maybe_comment:
+        if fence or raw or hidden:
             found.add(number)
-        if fence:
+        if not fence and not raw and (html_start := RAW_HTML.match(line)):
+            raw = COMMENT_END if html_start[0].endswith("!--") else RAW_HTML_END
+        if raw:
+            if raw.search(line):
+                raw = None
+        elif fence:
             text = line.strip()
             closes = len(text) >= len(fence) and not text.strip(fence[0])
             if closes and len(line) - len(line.lstrip()) <= indent:
                 fence = ""
-        elif not comment_block and (start := FENCE.match(line)):
+        elif start := FENCE.match(line):
             fence, indent = start[1], max(3, start.start(1))
-        elif not comment_block and COMMENT.match(line):
-            comment_block = "-->" not in line
+        if not fence and line.rfind("<!--") > line.rfind("-->"):
+            hidden.add("<!--")
         elif "-->" in line:
-            comment_block = False
-        if not fence and "<!--" in line or "-->" in line:
-            maybe_comment = line.rfind("<!--") > line.rfind("-->")
+            hidden.discard("<!--")
+        for slash, tag in CODE_TAG.findall(line):
+            if slash:
+                hidden.discard(tag.lower())
+            elif not fence:
+                hidden.add(tag.lower())
     return found
 
 
