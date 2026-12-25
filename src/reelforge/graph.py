@@ -16,7 +16,7 @@ from langgraph.types import Command, StateSnapshot, interrupt
 from common.exceptions import ManualRequiredError
 
 from .evaluation.scoring import Decision
-from .state import HumanAnswer, Result, Selection, State
+from .state import AdoptionCheck, HumanAnswer, Result, Selection, State
 
 type Update = dict[str, Any]
 type Node = Callable[[State], Update]
@@ -218,6 +218,53 @@ def approval_digest(s: State) -> str:
         s["publish_at"],
     ]
     return sha256(json.dumps(target, ensure_ascii=False).encode()).hexdigest()
+
+
+def adopt(s: State, adopt_til: Callable[[State], AdoptionCheck]) -> Update:
+    """ADOPT. P04로 가기 직전에 채택을 확인한다. 관리자가 승인한 뒤에도 다시 돈다."""
+    found = adopt_til(s)
+    result, reason = found["result"], found["reason"]
+    evaluation_id, sha256 = found["evaluation_id"], found["sha256"]
+    if result != "BLOCK":
+        if not _filled(evaluation_id) or not _filled(sha256) or sha256 != s.get("til_sha256"):
+            result, reason = "BLOCK", "평가 기록이 없거나 파일이 평가한 때와 다릅니다."
+        elif result == "ADOPTED" and s.get("til_evaluation_id", evaluation_id) != evaluation_id:
+            result, reason = "ASK", "관리자에게 물은 뒤 다시 평가했습니다."
+    return {"til_adoption": result, "til_evaluation_id": evaluation_id, "til_reason": reason}
+
+
+def check_til(s: State) -> Command[str]:
+    """H00. 승인해도 바로 P04로 가지 않고 ADOPT에서 다시 확인한다. role은 H01처럼 서버가 채운다."""
+    round_ = s.get("review_round", 0)
+    target = (s["normalized_ref"], s["til_evaluation_id"], s["til_sha256"])
+    request_id = ":".join((s["run_id"], "H00", *target, str(round_)))
+    answer = interrupt(
+        {
+            "stage": "H00",
+            "request_id": request_id,
+            "reason": s["til_reason"],
+            "normalized_ref": s["normalized_ref"],
+            "evaluation_id": s["til_evaluation_id"],
+            "sha256": s["til_sha256"],
+            "error": s.get("answer_error", ""),
+        }
+    )
+    error = _answer_error(answer, request_id, ("approve", "reject"))
+    if not error:
+        if answer.get("role") != "ADMIN":
+            error = "TIL을 확인할 권한이 없습니다."
+        elif answer["decision"] == "reject" and not _filled(answer.get("feedback")):
+            error = "반려 이유가 필요합니다."
+    if error:
+        return Command(update={"answer_error": error}, goto="H00")
+    update: Update = {
+        "answer_error": "",
+        "answers": [_record("H00", request_id, answer)],
+        "review_round": round_ + 1,
+    }
+    if answer["decision"] == "reject":
+        return Command(update={**update, "til_adoption": "REJECTED"}, goto=END)
+    return Command(update=update, goto="ADOPT")
 
 
 def select(s: State) -> Update:
@@ -497,7 +544,9 @@ def _can_clean(s: State) -> bool:
     return s.get("cleanup_verified") is True and s.get("publication") == "FAILED"
 
 
-def _record(stage: Literal["H01", "H02", "CONFIRM"], target: str, answer: Update) -> HumanAnswer:
+def _record(
+    stage: Literal["H00", "H01", "H02", "CONFIRM"], target: str, answer: Update
+) -> HumanAnswer:
     return {
         "stage": stage,
         "target": target,
@@ -576,6 +625,7 @@ def build_graph(
     can_override: Callable[[State, str], bool],
     can_produce: Callable[[State], bool],
     reevaluated: Callable[[State], Mapping[str, Result]],
+    adopt_til: Callable[[State], AdoptionCheck],
     checkpointer: BaseCheckpointSaver[Any],
 ) -> CompiledStateGraph[State, None, State, State]:
     """평가 기록을 봐야 하는 판단은 밖에서 받는다.
@@ -584,6 +634,11 @@ def build_graph(
     can_override: 필수 조건, 사실, 공유에 문제가 없고 점수만 미달했는가.
     can_produce: 제작 직전에 버전, 평가자, 필수 조건, 공유 판정이 모두 맞는가.
     reevaluated: expected의 콘티마다 그 뒤에 다시 평가한 가장 최근 기록. 키는 새로 만든다.
+    adopt_til: 가장 최근 평가, 공유, 파일 해시, 원문 비교를 확인한다. 채택 기록을 저장한 뒤에만
+        ADOPTED를 낸다. 비교가 없거나 불확실하면 ASK, 관리자도 승인할 수 없으면 BLOCK이다.
+        answers의 마지막 답이 지금 평가에 대한 H00 승인이면 그 target을 채택 ID로, answered_at을
+        결정 시각으로 써서 기록한다. 다시 불려도 같은 기록이 하나만 남아야 한다.
+        이미 관리자에게 물었으면(til_evaluation_id가 있음) 그 뒤의 새 평가는 ASK로 다시 묻는다.
     """
     if nodes.keys() != set(NODES):
         raise ValueError(f"노드 구성이 다릅니다: {sorted(nodes.keys() ^ set(NODES))}")
@@ -601,6 +656,8 @@ def build_graph(
 
     graph = StateGraph(State)
     own: dict[str, OwnNode] = {
+        "ADOPT": lambda s: adopt(s, adopt_til),
+        "H00": check_til,
         "E02": evaluate,
         "H01": select,
         "CHECK": check,
@@ -632,9 +689,11 @@ def build_graph(
     branch("A01", lambda s: "P01" if s["intake"] == "NEW" else END, "P01", END)
     branch(
         "P02",
-        lambda s: "P04" if s["til_status"] == "READY" and s.get("normalized_ref") else END,
-        *("P04", END),
+        lambda s: "ADOPT" if s["til_status"] == "READY" and s.get("normalized_ref") else END,
+        *("ADOPT", END),
     )
+    after_adoption = {"ADOPTED": "P04", "ASK": "H00"}
+    branch("ADOPT", lambda s: after_adoption.get(s["til_adoption"], END), "P04", "H00", END)
     after_evaluation = {
         "FINISH_ORDINARY": "P04",
         "REVISE_MASTER": "P05",
@@ -666,11 +725,13 @@ def run_status(snapshot: StateSnapshot) -> RunStatus:
     s = snapshot.values
     if snapshot.interrupts:
         waiting: dict[str, RunStatus] = {
+            "H00": "HELD",
             "H01": "PENDING_SELECT",
             "H02": "PENDING_APPROVAL",
             "CONFIRM": "MANUAL_REQUIRED",
+            "V01": "SCHEDULED",
         }
-        return waiting.get(snapshot.interrupts[0].value["stage"], "SCHEDULED")
+        return waiting[snapshot.interrupts[0].value["stage"]]
     errors = [task.error for task in snapshot.tasks if task.error]
     if errors:
         # DB에서 다시 읽으면 예외가 아니라 repr 문자열로 온다
@@ -685,4 +746,5 @@ def run_status(snapshot: StateSnapshot) -> RunStatus:
     if s.get("approval_digest"):
         return "COMPENSATED" if _can_clean(cast(State, s)) else "MANUAL_REQUIRED"
     held = s.get("next_action") in ("CHECK_INPUT", "VERIFY_TIL") or s.get("til_status") == "HOLD"
-    return "HELD" if held or s.get("production") == "BLOCK" else "DISCARDED"
+    blocked = "BLOCK" in (s.get("til_adoption"), s.get("production"))
+    return "HELD" if held or blocked else "DISCARDED"

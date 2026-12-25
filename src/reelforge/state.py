@@ -14,6 +14,16 @@ class Result(TypedDict):
     evaluation_id: str
 
 
+class AdoptionCheck(TypedDict):
+    """TIL 채택을 확인한 결과. 가장 최근 평가의 ID와 지금 파일의 해시를 함께 담는다."""
+
+    result: Literal["ADOPTED", "ASK", "BLOCK"]
+    evaluation_id: str
+    sha256: str
+    # 관리자에게 묻거나 막은 이유. 원문은 넣지 않는다
+    reason: str
+
+
 def merge_results(left: dict[str, Result], right: dict[str, Result]) -> dict[str, Result]:
     merged = left.copy()
     for key, row in right.items():
@@ -33,9 +43,12 @@ class Selection(TypedDict):
 
 
 class HumanAnswer(TypedDict):
-    """사람이 답한 기록 하나. target은 콘티 키, 승인 해시, 확인한 노드 이름 중 하나다."""
+    """사람이 답한 기록 하나.
 
-    stage: Literal["H01", "H02", "CONFIRM"]
+    target은 H00 요청 번호, 콘티 키, 승인 해시, 확인한 노드 이름 중 하나다.
+    """
+
+    stage: Literal["H00", "H01", "H02", "CONFIRM"]
     target: str
     decision: str
     answered_by: str
@@ -60,7 +73,13 @@ class State(Input, total=False):
     evidence_refs: list[str]
     normalized_ref: str
     review_log: list[str]
+    # 자료 판정이다. 채택 결정은 til_adoption에 따로 남긴다
     til_status: Literal["READY", "HOLD", "REJECT", "SKIP"]
+    # P02가 평가한 파일의 해시. normalized_ref, til_evaluation_id와 함께 채택 대상을 가리킨다
+    til_sha256: str
+    til_evaluation_id: str
+    til_adoption: Literal["ADOPTED", "ASK", "BLOCK", "REJECTED"]
+    til_reason: str
 
     # 후보 키는 후보 버전과 평가 회차마다 새로 만든다. expected는 이번에 집계할 키다
     phase: Literal["GENERAL", "MASTER"]
@@ -106,7 +125,7 @@ class State(Input, total=False):
     answer_error: str
     reselect_count: int
     video_retry: int
-    # H02와 CONFIRM에서 답을 받은 횟수. 같은 것을 다시 물어도 요청 번호가 달라진다
+    # H00, H02, CONFIRM에서 답을 받은 횟수. 같은 것을 다시 물어도 요청 번호가 달라진다
     review_round: int
 
     selected_id: str
