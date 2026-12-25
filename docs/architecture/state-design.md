@@ -17,7 +17,7 @@
 | 단위 | 보존할 값 | 변경 규칙 |
 |---|---|---|
 | 실행 | run_id, dedup_key, topic_id, config_rev, status | 실행 시점 설정을 고정한다. 시각 설정 변경과 게시 예약 변경을 구분한다. |
-| 자료 | source_refs, draft_ref, evidence_refs, normalized_ref, til_sha256, til_evaluation_id | 원문과 초안을 유지하고 채택본만 생성 단계에 전달한다. |
+| 자료 | source_refs, draft_ref, evidence_refs, normalized_ref, til_sha256, til_evaluation_id, til_basis_sha256 | 원문과 초안을 유지하고 채택본만 생성 단계에 전달한다. |
 | TIL 채택 | til_status, til_adoption, til_reason | 자료 판정(til_status)과 채택 결정(til_adoption)을 따로 남긴다. |
 | 후보 | candidate_id, revision, persona_ref, evaluation_id, score, verdict | 후보와 버전별로 병렬 결과를 합친다. 재시도 횟수와 내용 수정 횟수를 분리한다. |
 | 결정 | eligible_ids, override_ids, selected_id, basis, selected_by, role, selected_at, override_reason, production | 단독 통과·최고점 자동 선정, 관리자 선택, 관리자 예외를 구분하고 선택한 버전을 기록한다. |
@@ -33,8 +33,8 @@
 | A01 실행 등록 | 회차, 주제, 입력 참조, 설정 | run_id, dedup_key. 중복 실행은 사유를 기록하고 종료 |
 | P01 수집·통합 | source_refs, topic_id | draft_ref, evidence_refs, overlap. 부분 중복은 근거를 유지해 통합 |
 | P02 원문 대조 | 초안, 근거, 중복 정보 | review_log, 판정. READY면 normalized_ref와 평가한 파일의 til_sha256. 부족한 입력도 한 번 개선 |
-| ADOPT 채택 확인 | normalized_ref, til_sha256, 관리자의 답. 평가·공유·비교 기록은 `check_adoption`이 읽음 | til_adoption, til_evaluation_id, til_reason. 대조를 마친 대상만 `save_adoption`으로 저장한 뒤 P04로 보냄 |
-| H00 TIL 확인 | normalized_ref, til_evaluation_id, til_sha256, til_reason | answers. 반려하면 til_adoption도 바꿈. 관리자만 허용 |
+| ADOPT 채택 확인 | normalized_ref, til_sha256, 관리자의 답. 평가·공유·비교 기록은 `check_adoption`이 읽음 | til_adoption, til_evaluation_id, til_basis_sha256, til_reason. 대조를 마친 대상만 `save_adoption`으로 저장한 뒤 P04로 보냄 |
+| H00 TIL 확인 | normalized_ref, til_evaluation_id, til_sha256, til_basis_sha256, til_reason | answers. 반려하면 til_adoption도 바꿈. 관리자만 허용 |
 | P04 일반 콘티 | 채택본, 세 화자, 수정 시 평가 의견 | 화자별 후보 버전. 수정은 해당 후보만 갱신 |
 | E01 독립 평가 | 후보 버전, 근거, 평가 기준 | 대상 버전별 점수·판정·사유. 호출 실패는 0점으로 처리하지 않음 |
 | E02 집계 | 최신 평가, 예상 후보 목록, 마스터 실행 여부 | eligible_ids, next_action. 단독 통과나 최고점으로 자동 선정하면 selected_id |
@@ -103,6 +103,7 @@ E01은 생성 기록에서 확인한 작성자 ID를 `author`로 받아 입력 �
 | 값 | 쓰임 |
 |---|---|
 | til_sha256, til_evaluation_id | P02가 평가한 파일의 해시(소문자 16진수 64자), ADOPT가 확인한 가장 최근 평가. normalized_ref(문서 ID@버전)와 함께 채택 대상을 가리킨다 |
+| til_basis_sha256 | ADOPT가 판단할 때 읽은 비교, 원문, 공유 기록의 해시. 관리자에게 물은 뒤 근거가 바뀌었는지 가린다. 넣는 값은 `graph-design.md`에 있다 |
 | til_adoption, til_reason | 채택 결정(ADOPTED, ASK, BLOCK, REJECTED)과, 관리자에게 묻거나 막은 짧은 이유. 원문은 넣지 않는다. 반려 이유는 answers에 있다 |
 | to_revise, revision_counts, master_revision_count | 새 버전으로 고칠 키, 평가에서 걸려 고친 횟수, 마스터가 쓴 횟수 |
 | decision, feedback, answer_error | 사람이 고른 것과 의견, 응답을 받아들이지 않은 이유 |

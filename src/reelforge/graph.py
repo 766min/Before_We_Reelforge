@@ -233,11 +233,17 @@ def adopt(
         return {"til_adoption": "BLOCK", "til_reason": reason}
     found = check(s)
     result, reason, evaluation_id = found["result"], found["reason"], found["evaluation_id"]
+    basis = found.get("basis_sha256", "")
     if result != "BLOCK":
         if not _filled(evaluation_id) or found["sha256"] != s["til_sha256"]:
             result, reason = "BLOCK", "평가 기록이 없거나 파일이 평가한 때와 다릅니다."
-        elif result == "ADOPTED" and s.get("til_evaluation_id", evaluation_id) != evaluation_id:
-            result, reason = "ASK", "관리자에게 물은 뒤 다시 평가했습니다."
+        elif not _is_sha256(basis):
+            result, reason = "BLOCK", "무엇을 보고 판단했는지 확인할 수 없습니다."
+        elif result == "ADOPTED" and (
+            s.get("til_evaluation_id", evaluation_id) != evaluation_id
+            or s.get("til_basis_sha256", basis) != basis
+        ):
+            result, reason = "ASK", "관리자에게 물은 뒤 평가나 비교 근거가 바뀌었습니다."
     if result == "ADOPTED":
         # 대조하기 전에 저장하면 P04를 막아도 잘못된 채택 기록이 남는다
         answers = s.get("answers", [])
@@ -247,17 +253,23 @@ def adopt(
                 "normalized_ref": s["normalized_ref"],
                 "evaluation_id": evaluation_id,
                 "sha256": s["til_sha256"],
+                "basis_sha256": basis,
                 # H00에 물은 뒤 ADOPT로 돌아오는 길은 승인뿐이라 마지막 답이 이 대상의 승인이다
                 "approval": answers[-1] if answers else None,
             }
         )
-    return {"til_adoption": result, "til_evaluation_id": evaluation_id, "til_reason": reason}
+    return {
+        "til_adoption": result,
+        "til_evaluation_id": evaluation_id,
+        "til_basis_sha256": basis,
+        "til_reason": reason,
+    }
 
 
 def check_til(s: State) -> Command[str]:
     """H00. 승인해도 바로 P04로 가지 않고 ADOPT에서 다시 확인한다. role은 H01처럼 서버가 채운다."""
     round_ = s.get("review_round", 0)
-    target = (s["normalized_ref"], s["til_evaluation_id"], s["til_sha256"])
+    target = (s["normalized_ref"], s["til_evaluation_id"], s["til_sha256"], s["til_basis_sha256"])
     request_id = ":".join((s["run_id"], "H00", *target, str(round_)))
     answer = interrupt(
         {
@@ -267,6 +279,7 @@ def check_til(s: State) -> Command[str]:
             "normalized_ref": s["normalized_ref"],
             "evaluation_id": s["til_evaluation_id"],
             "sha256": s["til_sha256"],
+            "basis_sha256": s["til_basis_sha256"],
             "error": s.get("answer_error", ""),
         }
     )
@@ -666,10 +679,11 @@ def build_graph(
     reevaluated: expected의 콘티마다 그 뒤에 다시 평가한 가장 최근 기록. 키는 새로 만든다.
     check_adoption: 가장 최근 평가, 공유, 파일 해시, 원문 비교를 읽어 판단만 한다. 아무것도 저장하지
         않는다. 비교가 없거나 불확실하면 ASK, 관리자도 승인할 수 없으면 BLOCK이다. answers의
-        마지막 답이 지금 평가에 대한 H00 승인이면 ASK 대신 ADOPTED를 낸다.
-    save_adoption: 그래프의 대조까지 통과한 대상의 채택 기록을 저장한다. 한 트랜잭션에서 최신 평가,
-        파일 해시, 승인 대상, 공유와 자동 채택의 원문 비교를 다시 확인하고 그대로일 때만 저장한다.
-        달라졌으면 저장하지 않고 RetryableError를 낸다. 이어서 실행하면 확인부터 다시 한다.
+        마지막 답이 지금 평가와 근거에 대한 H00 승인이면 ASK 대신 ADOPTED를 낸다. basis_sha256에는
+        읽은 근거의 해시를 담는다. 넣는 값과 순서는 graph-design.md를 따르고 관리자의 답은 뺀다.
+    save_adoption: 그래프의 대조까지 통과한 대상의 채택 기록을 저장한다. 저장하기 직전에 근거를 다시
+        읽어 조건을 통과하는지, 평가 ID와 두 해시가 넘겨받은 값과 같은지 모두 확인한다. 하나라도
+        다르면 저장하지 않고 RetryableError를 낸다. 이어서 실행하면 확인부터 다시 한다.
         관리자 승인이면 approval의 target을 채택 ID로, answered_at을 결정 시각으로 쓴다. 다시 불려도
         같은 기록이 하나만 남아야 한다.
     """

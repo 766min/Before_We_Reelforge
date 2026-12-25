@@ -26,6 +26,7 @@ VIDEO: Update = {
 }
 
 TIL_SHA256 = "a" * 64
+BASIS = "0" * 64
 
 type Score = int | str | None
 type Scores = Score | tuple[Score, ...]
@@ -51,11 +52,13 @@ def checked(
     *,
     evaluation_id: str = "til-ev-1",
     sha256: str = TIL_SHA256,
+    basis_sha256: str = BASIS,
 ) -> AdoptionCheck:
     return {
         "result": verdict,
         "evaluation_id": evaluation_id,
         "sha256": sha256,
+        "basis_sha256": basis_sha256,
         "reason": reason,
     }
 
@@ -1488,7 +1491,11 @@ class Adoptions:
         if self.changed_before_save:
             self.latest, self.changed_before_save = self.changed_before_save, None
         now, approval = self.latest, target["approval"]
-        same = (now["evaluation_id"], now["sha256"]) == (target["evaluation_id"], target["sha256"])
+        same = (
+            now["evaluation_id"] == target["evaluation_id"]
+            and now["sha256"] == target["sha256"]
+            and now["basis_sha256"] == target["basis_sha256"]
+        )
         if now["result"] == "BLOCK" or not same or (now["result"] == "ASK" and not approval):
             raise RetryableError("확인한 뒤 내용이 바뀜")
         key = approval["target"] if approval else target["evaluation_id"]
@@ -1509,6 +1516,7 @@ def test_normal_til_is_adopted_without_waiting() -> None:
             "normalized_ref": "TIL-DOC-001@1",
             "evaluation_id": "til-ev-1",
             "sha256": TIL_SHA256,
+            "basis_sha256": BASIS,
             "approval": None,
         }
     ]
@@ -1524,7 +1532,7 @@ def test_til_that_needs_a_person_waits_before_p04(reason: str) -> None:
     assert (run.state["til_status"], run.state["til_adoption"]) == ("READY", "ASK")
     waiting = run.waiting
     assert (waiting["stage"], waiting["reason"]) == ("H00", reason)
-    for part in ("run-1", "TIL-DOC-001@1", "til-ev-1", TIL_SHA256):
+    for part in ("run-1", "TIL-DOC-001@1", "til-ev-1", TIL_SHA256, BASIS):
         assert part in waiting["request_id"]
     run.app.invoke(None, run.config)  # 일반 재개
     assert (run.status, run.calls[-1]) == ("HELD", "P02")
@@ -1533,7 +1541,7 @@ def test_til_that_needs_a_person_waits_before_p04(reason: str) -> None:
 def test_approved_til_is_checked_again_and_used_once() -> None:
     store = Adoptions()
     run = Run(check_adoption=store.check, save_adoption=store.save).start()
-    answer = run.answer(decision="approve")
+    answer, waiting = run.answer(decision="approve"), run.waiting
     run.resume(answer)
     assert run.calls.count("P02") == run.calls.count("P04") == 1
     assert run.state["til_adoption"] == "ADOPTED"
@@ -1541,6 +1549,7 @@ def test_approved_til_is_checked_again_and_used_once() -> None:
     assert list(store.records) == [answer["request_id"]] == [record["target"]]
     (target,) = store.save_calls
     assert (target["evaluation_id"], target["approval"]) == ("til-ev-1", record)
+    assert target["basis_sha256"] == waiting["basis_sha256"] == BASIS
     assert (record["answered_by"], record["role"]) == ("u1", "ADMIN")
     # TIL 승인이 콘티나 영상에 대한 답으로 남지 않는다
     assert "decision" not in run.state and "feedback" not in run.state
@@ -1594,6 +1603,9 @@ BLOCKED = [
     checked("ASK", sha256="b" * 64),
     checked("ADOPTED", sha256=""),
     checked("ADOPTED", evaluation_id=""),
+    checked("ADOPTED", basis_sha256=""),
+    checked("ADOPTED", basis_sha256="A" * 64),
+    checked("ASK", basis_sha256="근거"),
 ]
 
 
@@ -1689,6 +1701,81 @@ def test_block_just_before_saving_leaves_no_record(
     run.app.invoke(None, run.config)
     assert (run.status, run.state["til_adoption"]) == ("HELD", "BLOCK")
     assert run.calls == ["A01", "P01", "P02"] and store.records == {}
+
+
+# 평가 ID와 정제본 해시는 그대로이고 확인한 근거만 바뀐 경우. 앞이 관리자가 본 것이다
+BASIS_CHANGES = [
+    pytest.param(
+        checked("ASK", "비교 결과 없음", basis_sha256="0" * 64),
+        checked("ASK", "누락 의심", basis_sha256="1" * 64),
+        id="비교가 없다가 생김",
+    ),
+    pytest.param(
+        checked("ASK", "누락 의심", basis_sha256="1" * 64),
+        checked("ASK", "누락 의심", basis_sha256="2" * 64),
+        id="다른 비교 기록으로 바뀜",
+    ),
+    pytest.param(
+        checked("ASK", "누락 의심", basis_sha256="2" * 64),
+        checked("ASK", "누락 의심", basis_sha256="3" * 64),
+        id="공유를 다시 확인함",
+    ),
+    pytest.param(
+        checked("ASK", "비교 결과 없음", basis_sha256="0" * 64),
+        checked("ADOPTED", basis_sha256="4" * 64),
+        id="비교를 통과함",
+    ),
+]
+
+
+@pytest.mark.parametrize(("seen", "changed"), BASIS_CHANGES)
+@pytest.mark.parametrize("before_save", [False, True])
+def test_changed_basis_is_asked_again(
+    seen: AdoptionCheck, changed: AdoptionCheck, before_save: bool
+) -> None:
+    store = Adoptions(seen)
+    run = Run(check_adoption=store.check, save_adoption=store.save).start()
+    old = run.answer(decision="approve")
+    if before_save:
+        store.changed_before_save = changed
+        with pytest.raises(RetryableError):
+            run.resume(old)
+        assert (run.status, store.records) == ("FAILED", {})
+        run.app.invoke(None, run.config)
+    else:
+        store.latest = changed
+        run.resume(old)
+    assert len(store.save_calls) == before_save and store.records == {}
+    assert (run.status, run.waiting["stage"], run.calls[-1]) == ("HELD", "H00", "P02")
+    assert run.waiting["basis_sha256"] == changed["basis_sha256"]
+    assert run.waiting["request_id"] != old["request_id"]
+    run.resume(old)  # 이전 근거를 보고 한 답
+    assert run.waiting["error"] and "P04" not in run.calls and store.records == {}
+    new = run.answer(decision="approve")
+    run.resume(new)  # 근거가 그대로면 승인한 대로 한 번만 채택한다
+    ((key, target),) = store.records.items()
+    assert (key, target["basis_sha256"]) == (new["request_id"], changed["basis_sha256"])
+    assert run.calls.count("P04") == 1
+
+
+def test_automatic_adoption_is_checked_again_when_the_basis_changes_before_saving() -> None:
+    store = Adoptions(checked("ADOPTED"))
+    store.changed_before_save = checked("ADOPTED", basis_sha256="1" * 64)
+    run = Run(check_adoption=store.check, save_adoption=store.save)
+    with pytest.raises(RetryableError):
+        run.start()
+    assert (run.status, run.calls[-1], store.records) == ("FAILED", "P02", {})
+    run.app.invoke(None, run.config)
+    ((_, target),) = store.records.items()
+    assert target["basis_sha256"] == "1" * 64 and run.calls.count("P04") == 1
+
+
+def test_missing_basis_is_blocked() -> None:
+    found: Any = checked("ADOPTED")
+    del found["basis_sha256"]
+    store = Adoptions(found)
+    run = Run(check_adoption=store.check, save_adoption=store.save).start()
+    assert (run.status, run.state["til_adoption"], store.save_calls) == ("HELD", "BLOCK", [])
 
 
 def test_repeated_approval_does_not_answer_the_next_question() -> None:

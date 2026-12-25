@@ -20,6 +20,8 @@ class AdoptionCheck(TypedDict):
     result: Literal["ADOPTED", "ASK", "BLOCK"]
     evaluation_id: str
     sha256: str
+    # 판단할 때 읽은 비교, 원문, 공유 기록의 해시. 넣는 값은 graph-design.md에 있다
+    basis_sha256: str
     # 관리자에게 묻거나 막은 이유. 원문은 넣지 않는다
     reason: str
 
@@ -64,6 +66,7 @@ class AdoptionTarget(TypedDict):
     normalized_ref: str
     evaluation_id: str
     sha256: str
+    basis_sha256: str
     approval: HumanAnswer | None
 
 
@@ -88,6 +91,8 @@ class State(Input, total=False):
     # P02가 평가한 파일의 해시. normalized_ref, til_evaluation_id와 함께 채택 대상을 가리킨다
     til_sha256: str
     til_evaluation_id: str
+    # 관리자에게 물은 뒤 근거가 바뀌었는지 가리는 값
+    til_basis_sha256: str
     til_adoption: Literal["ADOPTED", "ASK", "BLOCK", "REJECTED"]
     til_reason: str
 
