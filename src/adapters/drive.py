@@ -208,7 +208,7 @@ class DriveFiles:
                         query={"addParents": new, "removeParents": old},
                         body={},
                     )
-                except RetryableError as error:
+                except (RetryableError, ManualRequiredError) as error:
                     if own:
                         raise
                     # 다시 부를 때 새 폴더가 아직 검색되지 않으면 폴더를 하나 더 만든다
@@ -255,11 +255,19 @@ async def _shared(client: Client[Any], parent: str, title: str) -> str:
 
 
 async def _stored_video(
-    drive: httpx.AsyncClient, file_id: str, sha256: str, version: int
+    drive: httpx.AsyncClient,
+    file_id: str,
+    sha256: str,
+    version: int,
+    *,
+    unknown: type[ReelforgeError] | None = None,
 ) -> tuple[list[str], bool]:
-    """요청한 영상이 맞는지 확인하고, 들어 있는 폴더와 휴지통에 있는지를 돌려준다."""
+    """요청한 영상이 맞는지 확인하고, 들어 있는 폴더와 휴지통에 있는지를 돌려준다.
+
+    변경을 보낸 뒤에 확인할 때는 _read처럼 unknown을 넘긴다.
+    """
     query = {"fields": "id,name,parents,mimeType,trashed,sha256Checksum"} | _SHARED
-    response = await _read(drive, f"drive/v3/files/{file_id}", query, "영상 확인")
+    response = await _read(drive, f"drive/v3/files/{file_id}", query, "영상 확인", unknown=unknown)
     try:
         stored = response.json()
         place = (stored.pop("parents"), stored.pop("trashed"))
@@ -268,7 +276,8 @@ async def _stored_video(
     wanted = {"id": file_id, "name": _video_name(version), "mimeType": "video/mp4"}
     if place is None or stored != wanted | {"sha256Checksum": sha256}:
         raise ManualRequiredError(
-            "Drive의 파일이 요청한 영상과 다릅니다. 옮기거나 버리지 않습니다."
+            "Drive의 파일이 요청한 영상과 다릅니다. "
+            + ("이미 옮기거나 버렸을 수 있습니다." if unknown else "옮기거나 버리지 않습니다.")
         )
     return place
 
@@ -287,13 +296,16 @@ async def _change(
     query: dict[str, str],
     body: dict[str, Any],
 ) -> None:
-    """영상의 위치를 바꾸고 다시 읽어 확인한다. 응답을 잃어도 상태를 보고 한 번만 더 보낸다."""
-    for left in (2, 1, 0):
-        stored = await _stored_video(drive, *video)
+    """영상의 위치를 바꾸고 다시 읽어 확인한다. 응답을 잃어도 상태를 보고 한 번만 더 보낸다.
+
+    한 번이라도 보낸 뒤에는 이미 바뀌었을 수 있어 FatalError를 내지 않는다.
+    """
+    for sent in range(3):
+        stored = await _stored_video(drive, *video, unknown=RetryableError if sent else None)
         if stored == wanted:
             return
         _check_place(stored, allowed)
-        if not left:
+        if sent == 2:
             break
         try:
             response = await drive.patch(
@@ -302,7 +314,10 @@ async def _change(
         except httpx.HTTPError:
             continue
         if not response.is_success and response.status_code < 500:
-            raise _refused(response, "영상 위치 변경")
+            refused = _refused(response, "영상 위치 변경")
+            if sent and isinstance(refused, FatalError):
+                raise ManualRequiredError(f"{refused} 앞선 요청이 반영됐는지 확인하세요.")
+            raise refused
     raise RetryableError("Drive 영상의 위치가 바뀌었는지 확인하지 못했습니다.")
 
 
@@ -439,10 +454,10 @@ async def _read(
     *,
     unknown: type[ReelforgeError] | None = None,
 ) -> httpx.Response:
-    """읽기 요청. 저장한 것을 확인할 때는 unknown을 넘긴다.
+    """읽기 요청. 저장하거나 바꾼 것을 확인할 때는 unknown을 넘긴다.
 
     그때는 일시 오류면 unknown을, 거절이면 ManualRequiredError를 낸다.
-    FatalError를 내면 저장되지 않은 것으로 잘못 알 수 있다.
+    FatalError를 내면 저장되거나 바뀌지 않은 것으로 잘못 알 수 있다.
     """
     try:
         response = await drive.get(path, params=query)
@@ -454,7 +469,7 @@ async def _read(
     refused = _refused(response, what)
     if unknown:
         kind = unknown if isinstance(refused, RetryableError) else ManualRequiredError
-        raise kind(f"Drive {what} 요청이 실패했습니다. 저장됐는지 확인하세요.")
+        raise kind(f"Drive {what} 요청이 실패했습니다. 앞선 요청이 반영됐는지 확인하세요.")
     raise refused
 
 

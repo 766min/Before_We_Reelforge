@@ -567,17 +567,86 @@ def test_failed_move_can_be_called_again(
     assert _place(fake, file_id) == ("approved", "run-1", False)
 
 
+@pytest.mark.parametrize(
+    "answers",
+    [{"change": [503, 503]}, {"metadata": [None, None, 503]}, {"metadata": [None, None, 404]}],
+)
 def test_unfinished_move_after_making_a_folder_needs_a_person(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, answers: dict[str, list[Any]]
 ) -> None:
     fake = FakeDrive(monkeypatch)
     file_id = _saved_video(fake, target=False)
-    fake.answers["change"] = [503, 503]
+    fake.answers = answers
     with pytest.raises(ManualRequiredError, match="run-1"):
         _move(file_id, "approved")
     _move(file_id, "approved")
     assert _place(fake, file_id) == ("approved", "run-1", False)
     assert fake.calls.count("create") == 1
+
+
+@pytest.mark.parametrize(
+    ("answers", "expected", "done"),
+    [
+        # 바꾸기 전에 읽지 못했다
+        ({"metadata": [403]}, FatalError, False),
+        ({"metadata": [404]}, FatalError, False),
+        # 바꾼 뒤에 읽지 못했다
+        ({"changed": [None], "metadata": [None, 403]}, ManualRequiredError, True),
+        ({"changed": [None], "metadata": [None, 404]}, ManualRequiredError, True),
+        ({"changed": [503], "metadata": [None, 404]}, ManualRequiredError, True),
+        ({"changed": [None], "metadata": [None, 503]}, RetryableError, True),
+        # 첫 응답을 잃고, 다시 보낸 요청이 거절됐다
+        ({"change": [503, 403]}, ManualRequiredError, False),
+        ({"change": [httpx.ReadTimeout("token-fake"), 404]}, ManualRequiredError, False),
+        ({"change": [503, 429]}, RetryableError, False),
+    ],
+)
+@pytest.mark.parametrize("trash", [True, False])
+def test_refusal_after_a_change_was_sent_is_not_reported_as_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+    trash: bool,
+    answers: dict[str, list[Any]],
+    expected: type[ReelforgeError],
+    done: bool,
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    file_id = _saved_video(fake, "rejected" if trash else "pending")
+    # move_video는 폴더를 고르려고 한 번 더 읽는다
+    first = [] if trash or answers.get("metadata", [None])[0] else [None]
+    fake.answers = {step: list(given) for step, given in answers.items()}  # 쓰면서 비운다
+    fake.answers["metadata"] = first + answers.get("metadata", [])
+    call = partial(_trash, file_id) if trash else partial(_move, file_id, "approved")
+    wanted = ("rejected", "run-1", True) if trash else ("approved", "run-1", False)
+    with pytest.raises(expected) as caught:
+        call()
+    assert "token-fake" not in str(caught.value) and "secret-text" not in str(caught.value)
+    assert (_place(fake, file_id) == wanted) is done
+    fake.answers = {}
+    sent = fake.calls.count("change")
+    call()  # 같은 인자로 다시 부르면 이어 가고, 이미 바뀌었으면 보내지 않는다
+    assert _place(fake, file_id) == wanted
+    assert fake.calls.count("change") == sent + (not done)
+
+
+@pytest.mark.parametrize("changed", [{"content": b"other"}, {"parentId": "elsewhere"}])
+def test_video_changed_just_before_trashing_is_left_to_a_person(
+    monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any]
+) -> None:
+    # Drive에는 조건부 변경이 없어 막지는 못한다. 끝난 일로 넘기지 않는지만 본다
+    fake = FakeDrive(monkeypatch)
+    file_id = _saved_video(fake, "rejected")
+    file = next(file for file in fake.files if file["id"] == file_id)
+    fail = fake._fail
+
+    def change_first(step: str) -> httpx.Response | None:
+        if step == "change":
+            file.update(changed)
+        return fail(step)
+
+    monkeypatch.setattr(fake, "_fail", change_first)
+    with pytest.raises(ManualRequiredError):
+        _trash(file_id)
+    assert file["trashed"] and fake.calls.count("change") == 1
 
 
 @pytest.mark.parametrize("changed", [{"sha256": "0" * 64}, {"version": 2}, {"run_id": "run-2"}])
@@ -729,7 +798,7 @@ def test_saved_document_that_cannot_be_checked_is_not_a_refusal(
 ) -> None:
     fake = FakeDrive(monkeypatch)
     fake.answers = answers
-    with pytest.raises(ManualRequiredError, match="저장됐는지"):
+    with pytest.raises(ManualRequiredError, match="반영됐는지"):
         _save_document()
     assert [file["id"] for file in fake.files] == ["doc-1"]
     _save_document()  # 사람이 확인한 뒤 같은 ID로 이어 간다
