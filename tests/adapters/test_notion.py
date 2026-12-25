@@ -15,7 +15,7 @@ from adapters import notion
 from common.exceptions import FatalError, RetryableError
 
 # 2026-12-24에 실제 DB에서 받은 응답이다. 기대값이 코드를 따라 바뀌지 않게 COLUMNS로 만들지 않는다
-SAVED = json.loads((Path(__file__).parent / "fixtures/notion_schema.json").read_text("utf-8"))
+SAVED = json.loads((Path(__file__).parents[1] / "fixtures/notion_schema.json").read_text("utf-8"))
 
 
 @pytest.fixture(autouse=True)

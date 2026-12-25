@@ -14,6 +14,7 @@ from fastmcp import Client
 from adapters.slack import SlackNotifier
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.logger import setup_logging
+from common.notifications import Alert, notify
 from mcp_server.server import mcp
 from ports.notifier import Notifier
 
@@ -56,6 +57,36 @@ def test_sends_once_from_async_code(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(sent) == 1
 
 
+def test_hides_keys_the_server_does_not_know(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200)
+
+    notifier = _fake_slack(monkeypatch, reply)
+    monkeypatch.setenv("SOME_KEY", "fake<value>1234")
+    monkeypatch.setattr("mcp_server.tools.slack.mask", lambda text: text)
+    notifier.send("fake<value>1234")
+    assert sent == [{"text": "***"}]
+
+
+def test_server_hides_secrets_when_called_directly(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200)
+
+    async def call() -> None:
+        async with Client(mcp) as client:
+            await client.call_tool("send_slack_message", {"text": "fake@example.com 010-0000-0000"})
+
+    _fake_slack(monkeypatch, reply)
+    asyncio.run(call())
+    assert sent == [{"text": "*** ***"}]
+
+
 @pytest.mark.parametrize(
     ("status", "expected"),
     [(429, RetryableError), (500, ManualRequiredError), (403, FatalError)],
@@ -65,6 +96,46 @@ def test_slack_refuses(
 ) -> None:
     with pytest.raises(expected):
         _fake_slack(monkeypatch, lambda request: httpx.Response(status)).send("완료")
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({b"Retry-After": b"30"}, [30]),
+        ({}, [2]),
+        ({b"Retry-After": b""}, [2]),
+        ({b"Retry-After": b"0"}, [2]),
+        ({b"Retry-After": b"000030"}, [30]),
+        ({b"Retry-After": b"000061"}, []),  # 60초를 넘어 다시 보내지 않는다
+        ({b"Retry-After": b"30 fake"}, [2]),
+        ({b"Retry-After": b"\xb2"}, [2]),  # isdigit()은 참인데 int()는 못 읽는 ²
+        ({b"Retry-After": b"9" * 5000}, []),  # 너무 길어 다시 보내지 않는다
+    ],
+)
+def test_notify_waits_as_long_as_slack_says(
+    monkeypatch: pytest.MonkeyPatch, headers: dict[bytes, bytes], expected: list[float]
+) -> None:
+    replies = [httpx.Response(429, headers=headers), httpx.Response(200)]
+    waits: list[float] = []
+    monkeypatch.setattr("common.notifications.time.sleep", waits.append)
+    notify(_fake_slack(monkeypatch, lambda request: replies.pop(0)), "run-1", Alert.PUBLISHED)
+    assert waits == expected
+    assert len(replies) == 1 - len(expected)
+
+
+@pytest.mark.parametrize(("header", "expected"), [("30 fake-secret", 0), ("9" * 5000, 9999)])
+def test_server_passes_only_a_short_number(
+    monkeypatch: pytest.MonkeyPatch, header: str, expected: int
+) -> None:
+    async def call() -> str:
+        async with Client(mcp) as client:
+            arguments = {"text": "완료"}
+            result = await client.call_tool("send_slack_message", arguments, raise_on_error=False)
+            return str(result.content)
+
+    headers = {"Retry-After": header}
+    _fake_slack(monkeypatch, lambda request: httpx.Response(429, headers=headers))
+    assert f"RetryableError: HTTP 429, Retry-After={expected}'" in asyncio.run(call())
 
 
 @pytest.mark.parametrize(
@@ -130,7 +201,7 @@ def test_webhook_url_is_not_logged(
 
 
 def test_mcp_container_gets_only_what_it_needs() -> None:
-    compose = Path(__file__).parents[1] / "compose.yml"
+    compose = Path(__file__).parents[2] / "compose.yml"
     service = yaml.safe_load(compose.read_text(encoding="utf-8"))["services"]["mcp"]
     assert "env_file" not in service
     assert set(service["environment"]) == {"SLACK_WEBHOOK_URL", "LOG_LEVEL", "MCP_HOST", "MCP_PORT"}

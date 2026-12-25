@@ -93,7 +93,7 @@ def test_log_hides_slack_webhook(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_log_hides_every_secret_in_env_example(monkeypatch: pytest.MonkeyPatch) -> None:
-    example = Path(__file__).parents[1] / ".env.example"
+    example = Path(__file__).parents[2] / ".env.example"
     names = re.findall(r"^([A-Z0-9_]+)=", example.read_text(encoding="utf-8"), re.M)
     shown = set()
     for name in names:
@@ -119,6 +119,13 @@ def test_log_keeps_normal_values(monkeypatch: pytest.MonkeyPatch) -> None:
         ("/me?access_token=abc&fields=id", "/me?access_token=***&fields=id"),
         ("postgresql://user:pw@host/db", "postgresql://user:***@host/db"),
         ("https://example.com/a:b", "https://example.com/a:b"),
+        ("fake.user@example.com으로 보냄", "***으로 보냄"),
+        ("연락처 010-0000-0000", "연락처 ***"),
+        ("연락처 01000000000", "연락처 ***"),
+        ("연락처 +82 10-0000-0000", "연락처 ***"),
+        ("연락처 +821000000000", "연락처 ***"),
+        ('{"access_token": "fake", "scope": "a"}', '{"access_token": "***", "scope": "a"}'),
+        ("{'client_secret': 'fake'}", "{'client_secret': '***'}"),
     ],
 )
 def test_log_hides_patterns(message: str, expected: str) -> None:
