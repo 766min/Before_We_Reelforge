@@ -151,14 +151,20 @@ def test_permission_is_checked_before_every_call() -> None:
     assert len(ai.prompts) == 1
 
 
-def test_permission_check_sees_what_is_sent() -> None:
-    data = _input()
+def test_only_the_checked_text_is_sent() -> None:
+    data, ai = _input(), FakeAI(RETRYABLE, OUTPUT)
+    checked: list[str] = []
 
-    def may_send(given: PilotInput) -> bool:
-        return given is data
+    def may_send(text: str) -> bool:
+        checked.append(text)
+        data.answer = "검사하는 동안 바뀐 답"
+        data.sources.clear()
+        return True
 
-    result = generate(data, run_id="r", prompt=PROMPT, llm=FakeAI(OUTPUT), may_send=may_send)
+    result = generate(data, run_id="run-1", prompt=PROMPT, llm=ai, may_send=may_send)
     assert isinstance(result, Draft)
+    assert len(checked) == 2
+    assert checked == ai.prompts
 
 
 @pytest.mark.parametrize(

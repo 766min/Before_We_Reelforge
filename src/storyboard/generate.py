@@ -44,12 +44,13 @@ def generate_storyboard(
     run_id: str,
     prompt: Prompt,
     llm: TextGenerator,
-    may_send: Callable[[PilotInput], bool],
+    may_send: Callable[[str], bool],
 ) -> Draft | NeedsInput | SourceConflict:
     """revision이 있으면 그 콘티의 다음 버전을, 없으면 새 콘티를 만든다.
 
-    may_send: 이 입력을 지금 외부 AI에 보내도 되는가. 다시 부를 때도 매번 확인한다.
+    may_send: 이 글을 지금 외부 AI에 보내도 되는가. 부를 때마다 확인하고, 확인한 글만 보낸다.
     """
+    data = data.model_copy(deep=True)  # 도중에 원본이 바뀌어도 그대로다
     if missing := data.missing():
         return NeedsInput(missing)
     persona, persona_version = load_persona(data.persona.speaker_id)
@@ -60,7 +61,7 @@ def generate_storyboard(
     text = f"{prompt.text}\n\n## 입력\n\n{data.model_dump_json()}"
     retries = 0
     while True:
-        if may_send(data) is not True:
+        if may_send(text) is not True:
             raise FatalError("콘티 입력을 외부 AI에 보낼 수 없습니다.")
         try:
             output = parse_output(llm.generate(text), data.sources)
