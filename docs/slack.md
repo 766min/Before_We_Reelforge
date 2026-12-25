@@ -68,13 +68,30 @@ notify(
 | `STORYBOARD_SELECTED` | 제작할 콘티가 자동으로 또는 사람의 선택으로 정해짐 | 제목, 콘티 |
 | `CHECK_VIDEO` | 영상이 완성돼 사람의 승인이 필요함 | 제목, 영상 |
 | `SCHEDULED` | 승인 뒤 게시 시간이 정해짐 | 제목, 예약, 영상 |
-| `PUBLISHED` | 게시 성공 | 제목, 릴스 |
+| `PUBLISHED` | 게시에 성공하고 릴스 링크를 받음 | 제목, 릴스 |
 | `PUBLISH_FAILED` | 게시 실패 | 제목, 이유, 영상 |
 | `CHECK_POST` | 게시됐는지 확인되지 않음 | 제목, 영상 |
+| `CHECK_RESULT` | 저장이나 정리가 됐는지 확인되지 않음 | 제목, 확인할 것 |
 | `CHECK_RECORD` | 게시했지만 Notion에 기록하지 못함 | 제목, 릴스 |
 | `FAILED` | 그 밖의 이유로 작업이 멈춤 | 제목, 이유 |
 
-LangGraph에서 사람을 기다리는 노드(`interrupt`)는 답을 받으면 처음부터 다시 실행됩니다. 알림이 두 번 가지 않게 바로 앞 노드의 끝에서 부릅니다.
+### 사람을 기다릴 때
+노드 안에서 부르지 않고, 그래프가 멈춘 뒤 `reelforge.graph`의 `run_status`를 보고 부릅니다. 사람을 기다리는 노드(`interrupt`)는 답을 받으면 처음부터 다시 실행돼서, 안에서 부르면 알림이 두 번 갑니다. 잘못된 답 때문에 다시 묻는 경우(`error`가 있음)에도 또 보내지 않습니다.
+
+| 멈춘 상태 | `Alert` |
+|---|---|
+| `PENDING_SELECT` | `SELECT_STORYBOARD`. 관리자만 고를 수 있으면(`admin_only`) `CHECK_STORYBOARD` |
+| `PENDING_APPROVAL` | `CHECK_VIDEO` |
+| `MANUAL_REQUIRED`이고 `CONFIRM`에서 기다림 | `CHECK_RESULT`. `F01`이면 `CHECK_RECORD` |
+| `MANUAL_REQUIRED`이고 `publication`이 `UNKNOWN` | `CHECK_POST` |
+
+`CHECK_RESULT`는 `확인할 것`이 없으면 무엇을 봐야 하는지 알 수 없으니 꼭 넣습니다.
+
+| 결과를 모르는 노드 | 확인할 것 |
+|---|---|
+| `S01` | Drive에 영상이 저장됐는지 |
+| `S02` | 노션에 발행 카드가 만들어졌는지 |
+| `C01` | 이번에 만든 파일이 지워졌는지 |
 
 ### 가려지는 값
 `notify`와 `send` 모두 키, 토큰, 이메일, 휴대폰 번호를 `***`로 바꿔 보냅니다. 사람 이름이나 글의 내용은 가려지지 않으니 TIL 원문을 그대로 넣지 않습니다.
