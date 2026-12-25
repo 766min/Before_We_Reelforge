@@ -112,7 +112,7 @@ uv run python -m adapters.notion
 - `Category`, `Keywords`, `Channel`의 값 목록: 선택지 없이 만들었고, 연결 확인도 형식만 봅니다.
 
 ## 아직 확인하지 않은 것
-시험용 행의 상태를 바꾸고 다시 읽는 일은 하지 않았습니다. 지금까지의 확인은 읽기뿐입니다.
+시험용 행을 만들거나 상태를 바꾸고 다시 읽는 일은 하지 않았습니다. 지금까지의 확인은 읽기뿐입니다.
 
 ## 코드에서 쓰기
 `adapters.notion.NotionRecords`가 `ports.records.RecordStore`를 채웁니다.
@@ -122,6 +122,10 @@ key = {"Video ID": "video-1", "Video Version": 2}
 NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
 ```
 
+- `create`는 행을 만들고 그 행을 돌려줍니다. ID와 버전이 같은 행이 있으면 새로 만들지 않고 그 행을 돌려주며, 파일 ID나 해시가 다르면 멈춥니다.
+- `create`에서 `FatalError`나 `RetryableError`가 나면 만들어지지 않은 것이고, `ManualRequiredError`면 이미 만들어졌거나 내용이 다른 행이 있을 수 있어 **다시 부르지 않습니다.** 사람이 Notion에서 확인합니다.
+- `create`는 한 번의 호출 안에서만 중복을 막습니다. 재시작과 동시 실행의 중복은 BEF-50과 BEF-51에서 `external_resources` 기록으로 막습니다.
+- 사람, 날짜, 선택지를 정하지 않은 컬럼(`Category`, `Keywords`, `Channel`)은 `create`에 넣을 수 없습니다.
 - 상태를 바꿀 때는 ID와 버전을 함께 넘깁니다. Documents는 `Document ID`, Personas는 `Persona ID`, Storyboards는 `Candidate ID`와 `Version`이고, Publications는 `Video ID`와 `Video Version`입니다.
 - 같은 행이 여러 개거나 결과가 더 남아 있으면 고치지 않고 `ManualRequiredError`를 냅니다.
 - 위 표에 있는 선택지만 넣을 수 있고, 바꾼 뒤 다시 읽어 확인합니다.

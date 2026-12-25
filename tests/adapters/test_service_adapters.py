@@ -477,13 +477,35 @@ class FakeNotion:
         self.queries: list[dict[str, Any]] = []
         self.updates: list[dict[str, Any]] = []
         self.ignore_update = False
+        self.created: list[dict[str, Any]] = []
+        self.refusal = ""  # 만들지 않고 돌려줄 오류
+        self.lost = False  # 만든 뒤 응답을 잃는다
+        self.hidden = 0  # 만든 행이 보이지 않는 조회 횟수
         self.more: dict[str, Any] = {"has_more": False}
         server = FastMCP("fake-notion")
 
         @server.tool(name="notion-query-data-sources")
         def query(data: dict[str, Any]) -> dict[str, Any]:
             self.queries.append(data)
+            if self.created and self.hidden:
+                self.hidden -= 1
+                return {"results": [], "has_more": False}
             return {"results": self.rows} | self.more
+
+        @server.tool(name="notion-create-pages")
+        def create(
+            parent: dict[str, str], pages: list[dict[str, Any]], allow_async: bool
+        ) -> dict[str, Any]:
+            assert parent == {"type": "data_source_id", "data_source_id": "publications-fake"}
+            assert allow_async is False
+            if self.refusal:
+                raise ToolError(self.refusal)
+            (page,) = pages
+            self.created.append(page["properties"])
+            self.rows.append({"url": "https://example.com/new"} | page["properties"])
+            if self.lost:
+                raise ToolError("token-fake 502")
+            return {"pages": [{"id": "new", "url": "https://example.com/new"}]}
 
         @server.tool(name="notion-update-page")
         def update(page_id: str, command: str, properties: dict[str, Any]) -> dict[str, Any]:
@@ -584,6 +606,151 @@ def test_undefined_status_or_key_never_reaches_notion(
 def test_missing_row_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
     FakeNotion(monkeypatch)
     assert notion.NotionRecords().find("Publications", KEY) is None
+
+
+NEW: dict[str, Any] = KEY | {
+    "Title": "영상",
+    "Video Hash": SHA,
+    "Drive File ID": "file-1",
+    "Video URL": "https://example.com/v",
+    "Review Decision": "PENDING",
+    "Publish Status": "NOT_STARTED",
+    "Storyboard": ["https://example.com/s"],
+}
+
+
+def test_row_is_created_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch)
+    store: RecordStore = notion.NotionRecords()
+    first = store.create("Publications", NEW)
+    assert first["url"] == "https://example.com/new"
+    fake.rows[0]["Review Decision"] = "APPROVED"  # 만든 뒤 바뀐 상태는 다른 내용이 아니다
+    assert store.create("Publications", NEW)["Review Decision"] == "APPROVED"
+    assert fake.created == [NEW]
+
+
+@pytest.mark.parametrize("column", ["Video Hash", "Drive File ID"])
+@pytest.mark.parametrize("value", ["other", None])
+def test_existing_row_with_other_content_is_not_reused(
+    monkeypatch: pytest.MonkeyPatch, column: str, value: str | None
+) -> None:
+    fake = FakeNotion(monkeypatch, _row(**(NEW | {column: value})))
+    with pytest.raises(ManualRequiredError, match=column):
+        notion.NotionRecords().create("Publications", NEW)
+    assert fake.created == []
+
+
+def test_duplicate_rows_stop_before_creating(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch, _row(), _row())
+    with pytest.raises(ManualRequiredError):
+        notion.NotionRecords().create("Publications", NEW)
+    assert fake.created == []
+
+
+@pytest.mark.parametrize(
+    ("refusal", "expected"),
+    [
+        ('{"code":"validation_error","message":"secret-text"}', FatalError),
+        ('{"status": 429, "code": "rate_limited"}', RetryableError),
+        ('{"code":"internal_server_error"}', ManualRequiredError),
+        ("rate_limited 429", ManualRequiredError),
+        # 보낸 제목이 오류 문구에 섞여 와도 코드로 읽지 않는다
+        (json.dumps({"message": '{"code":"validation_error"}'}), ManualRequiredError),
+    ],
+)
+def test_clear_refusal_can_be_told_from_an_unknown_creation(
+    monkeypatch: pytest.MonkeyPatch, refusal: str, expected: type[ReelforgeError]
+) -> None:
+    fake = FakeNotion(monkeypatch)
+    fake.refusal = refusal
+    with pytest.raises(expected) as caught:
+        notion.NotionRecords().create("Publications", NEW)
+    assert type(caught.value) is expected and "secret-text" not in str(caught.value)
+
+
+def test_lost_answer_is_not_created_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch)
+    fake.lost = True
+    with pytest.raises(ManualRequiredError) as caught:
+        notion.NotionRecords().create("Publications", NEW)
+    assert "token-fake" not in str(caught.value)
+    assert fake.created == [NEW]
+
+
+@pytest.mark.parametrize(("hidden", "found"), [(2, True), (3, False)])
+def test_new_row_that_appears_late_is_looked_up_again(
+    monkeypatch: pytest.MonkeyPatch, hidden: int, found: bool
+) -> None:
+    fake = FakeNotion(monkeypatch)
+    fake.hidden = hidden
+    monkeypatch.setattr(notion, "_READ_BACK_WAITS", (0, 0, 0))
+    if found:
+        assert notion.NotionRecords().create("Publications", NEW)["url"]
+    else:
+        with pytest.raises(ManualRequiredError, match="보이지"):
+            notion.NotionRecords().create("Publications", NEW)
+    assert fake.created == [NEW]
+
+
+@pytest.mark.parametrize("more", [{}, {"has_more": True}])
+def test_row_created_twice_or_unreadable_needs_a_person(
+    monkeypatch: pytest.MonkeyPatch, more: dict[str, Any]
+) -> None:
+    fake = FakeNotion(monkeypatch)
+    find = notion._find
+
+    async def broken_after_creating(*args: Any) -> dict[str, Any] | None:
+        if fake.created:
+            fake.more = more
+        return await find(*args)
+
+    monkeypatch.setattr(notion, "_find", broken_after_creating)
+    with pytest.raises(ManualRequiredError):
+        notion.NotionRecords().create("Publications", NEW)
+    assert fake.created == [NEW]
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"없는 컬럼": "값"},
+        {"Title": " "},
+        {"Title": None},
+        {"Video ID": ""},
+        {"Video Version": "2"},
+        {"Video Version": True},
+        {"Video URL": "javascript:alert(1)"},
+        {"Review Decision": "재처리"},
+        {"Channel": "선택지를 정하지 않은 컬럼"},
+        {"Reviewed By": "사람"},
+        {"Scheduled At": "2099-01-01"},
+        {"Created At": "2099-01-01"},
+        {"Storyboard": "https://example.com/s"},
+        {"Storyboard": []},
+        {"Storyboard": [None]},
+    ],
+)
+def test_wrong_values_never_reach_notion(
+    monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any]
+) -> None:
+    fake = FakeNotion(monkeypatch)
+    with pytest.raises(FatalError):
+        notion.NotionRecords().create("Publications", NEW | changed)
+    assert fake.queries == fake.created == []
+
+
+def test_row_without_a_title_is_not_created(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch)
+    with pytest.raises(FatalError, match="제목"):
+        notion.NotionRecords().create("Publications", KEY)
+    assert fake.queries == []
+
+
+@pytest.mark.parametrize("score", [87, 87.5])
+def test_number_columns_take_only_finite_numbers(score: float) -> None:
+    assert notion._fits("number", score)
+    assert not notion._fits("number", float("nan"))
+    assert not notion._fits("number", str(score))
 
 
 class FakeBuffer:
