@@ -1,14 +1,35 @@
-"""파일 저장소에 바라는 것: 승인된 내용 그대로 읽고, 영상을 한 번만 저장한다."""
+"""파일 저장소에 바라는 것: 승인된 내용 그대로 읽고, 문서와 영상을 한 번만 저장한다."""
 
 from pathlib import Path
 from typing import Literal, Protocol
 
 Sharing = Literal["ALLOWED", "FORBIDDEN", "UNKNOWN"]
+DocumentKind = Literal["text/markdown", "application/json"]
 
 
 class FileStore(Protocol):
     def read_til(self, file_id: str, sha256: str, sharing: Sharing) -> str:
         """외부 AI에 넘길 TIL을 읽는다. 공유가 허용되지 않았거나 내용이 바뀌었으면 실패한다."""
+        ...
+
+    def new_file_id(self) -> str:
+        """save_document에 쓸 파일 ID를 미리 받는다. 저장하기 전에 기록해 둔다."""
+        ...
+
+    def save_document(
+        self,
+        content: bytes,
+        sha256: str,
+        *,
+        kind: DocumentKind,
+        folder_id: str,
+        name: str,
+        file_id: str,
+    ) -> None:
+        """문서를 file_id로 저장하고 내용을 확인한다. 같은 인자로 다시 불러도 파일은 하나다.
+
+        RetryableError면 같은 file_id로 다시 부른다. 새 ID를 받으면 파일이 두 개 생길 수 있다.
+        """
         ...
 
     def save_video(self, video: Path, sha256: str, run_id: str, version: int) -> str:
