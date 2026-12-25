@@ -18,7 +18,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | 데이터 | Drive 원본 | Notion 조회·관리 | PostgreSQL 기록 또는 제안 |
 |---|---|---|---|
 | 업로드 원문 | `02_til_raw/{source_namespace}/{source_id}/{source_revision_key}/original.md` | Documents의 RAW 행. 파일 ID, 링크, 해시 | `upload_id`와 `file_number`별 저장 결과, 공유 결정(`sharing`), 파일 ID(`drive_file_id`), 해시(`sha256`). 처음 등록한 행에 원문 키(`source_namespace`, `source_id`, `revision`)를 함께 둔다 |
-| 정제 TIL | `03_til_normalized/{category}/{document_id}/{stage}/vNNN.md` | Documents의 NORMALIZED 행. 판본별 원문·이전 판본 연결 | `document_registry`는 주제와 문서 ID, `document_versions`는 판본과 파일 ID, `document_version_requests`는 요청과 발급 결과를 연결 |
+| 정제 TIL | `03_til_normalized/{category}/{document_id}/{stage}/vNNN.md` | Documents의 NORMALIZED 행. 판본별 원문·이전 판본 연결 | `document_registry`는 주제와 문서 ID, `document_versions`는 판본과 파일 ID(판본마다 다른 파일), `document_version_requests`는 요청과 발급 결과를 연결 |
 | 페르소나 | `01_personas/{persona_id}/vNNN.md` | Personas의 ID, 판본, 담당자, 역할, 음성 ID | 실행에서 사용한 판본과 해시를 참조. 실행 전에 만든 페이지는 `run_id`를 비워 `external_resources`에 기록 |
 | 콘티 | 후보·판본별 JSON 원본과 사람이 읽을 Markdown | Storyboards의 Drive File ID는 JSON, Drive URL은 Markdown. Source TIL과 Persona는 해당 판본에 연결 | `candidate_id`와 `version`별 파일 ID·내용 해시·저장 상태. 수정 횟수는 후보 단위, 평가와 선정은 별도 기록 |
 | 평가·선정 | 채택된 문서와 콘티의 판본을 참조 | Documents와 Storyboards에 판정 요약과 선정 상태 표시 | `evaluation_id`, 실행·대상 판본, 판정·사유·정책 버전. 선정 시 평가 ID, 선택자, 권한, 사유, 상태 보존 |
@@ -77,7 +77,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | `sources` | `source_id`, `revision`, `contributor`, `filename`, `learning_record`, `public_url`을 원문별로 대조 |
 | `documents` | 머리말 전체, 상대 `path`, Markdown 전체 바이트의 `sha256`을 대조. 패키지 경로와 Drive 파일 ID는 별개 |
 
-문서 발급용 `content_sha256`은 발급 시 붙는 ID·버전·시각을 제외한 내용 해시다. Drive의 Markdown 전체 바이트 해시와 구분한다. 콘티의 Content Hash는 JSON 내용 해시다. 영상은 MP4 바이트 해시로 승인 대상을 확인한다.
+문서 발급용 `content_sha256`은 발급 시 붙는 ID·버전·시각을 제외한 내용 해시다. 발급하기 전, 즉 이 값과 `draft_ref`, `previous_draft_ref`, `change_reason`을 넣기 전의 내용으로 계산해 [발급 코드](../src/adapters/documents.py)에 넘긴다. `change_reason`은 자동으로 채운 값만 뺀다. 사람이 고친 변경 사유는 해시에 넣어 새 판본으로 남긴다. Drive의 Markdown 전체 바이트 해시와 구분한다. 콘티의 Content Hash는 JSON 내용 해시다. 영상은 MP4 바이트 해시로 승인 대상을 확인한다.
 
 ## 영상 승인과 재제작 규칙
 
