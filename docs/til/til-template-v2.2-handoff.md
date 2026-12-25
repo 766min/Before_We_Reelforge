@@ -15,7 +15,7 @@
 
 기존 문서와 배포용 사본도 `template_version`이 2.2이고 JSON Schema를 통과합니다. 사본의 해시는 `manifest.json`과도 맞을 수 있습니다. 그래서 파일에 적힌 값이 아니라 [공통 스키마](../schema.md)의 `document_versions`(버전 발급 기록)로 구별합니다. 평가와 콘티 생성에는 올라온 파일을 바로 쓰지 않고, 이 기록의 `drive_file_id`로 Drive에서 받은 파일만 씁니다.
 
-Drive 파일은 ID가 같아도 내용이 바뀔 수 있습니다. 그래서 저장할 때 보낸 파일 전체의 `sha256`을 `external_resources`의 `content_hash`에 남기고, 첫 평가를 포함해 읽을 때마다 받은 파일과 대조합니다. `document_versions`의 `content_sha256`은 ID와 버전 등을 뺀 내용으로 계산해 중복 발급을 막는 값이므로 이 대조에 쓰지 않습니다.
+Drive 파일은 ID가 같아도 내용이 바뀔 수 있습니다. 그래서 저장할 때 보낸 파일 전체의 `sha256`을 `external_resources`의 `content_hash`에 남기고, 첫 평가를 포함해 읽을 때마다 받은 파일과 대조합니다. 읽을 때의 대조는 [`DriveFiles.read_til`](../../src/adapters/drive.py)이 하며, 부르는 쪽이 `content_hash`를 넘깁니다. `document_versions`의 `content_sha256`은 ID와 버전 등을 뺀 내용으로 계산해 중복 발급을 막는 값이므로 이 대조에 쓰지 않습니다.
 
 | 들어온 파일 | 구별 기준 | 처리 |
 |---|---|---|
