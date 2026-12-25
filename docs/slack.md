@@ -75,15 +75,19 @@ notify(
 | `CHECK_RECORD` | 게시했지만 Notion에 기록하지 못함 | 제목, 릴스 |
 | `FAILED` | 그 밖의 이유로 작업이 멈춤 | 제목, 이유 |
 
-### 사람을 기다릴 때
-노드 안에서 부르지 않고, 그래프가 멈춘 뒤 `reelforge.graph`의 `run_status`를 보고 부릅니다. 사람을 기다리는 노드(`interrupt`)는 답을 받으면 처음부터 다시 실행돼서, 안에서 부르면 알림이 두 번 갑니다. 잘못된 답 때문에 다시 묻는 경우(`error`가 있음)에도 또 보내지 않습니다.
+### 그래프가 멈췄을 때
+아래 알림은 노드 안에서 부르지 않고, 그래프가 멈춘 뒤 `reelforge.graph`의 `run_status`를 보고 부릅니다. 사람을 기다리는 노드(`interrupt`)는 답을 받으면 처음부터 다시 실행돼서, 안에서 부르면 알림이 두 번 갑니다. 잘못된 답 때문에 다시 묻는 경우(`error`가 있음)에도 또 보내지 않습니다.
 
 | 멈춘 상태 | `Alert` |
 |---|---|
 | `PENDING_SELECT` | `SELECT_STORYBOARD`. 관리자만 고를 수 있으면(`admin_only`) `CHECK_STORYBOARD` |
 | `PENDING_APPROVAL` | `CHECK_VIDEO` |
 | `MANUAL_REQUIRED`이고 `CONFIRM`에서 기다림 | `CHECK_RESULT`. `F01`이면 `CHECK_RECORD` |
-| `MANUAL_REQUIRED`이고 `publication`이 `UNKNOWN` | `CHECK_POST` |
+| `MANUAL_REQUIRED`이고 `publication`이 `UNKNOWN`이거나, 승인했는데(`approval_digest`가 있음) `publication`이 없음 | `CHECK_POST` |
+| `MANUAL_REQUIRED`나 `COMPENSATED`이고 `publication`이 `FAILED` | `PUBLISH_FAILED` |
+| 그 밖의 `MANUAL_REQUIRED`, `FAILED` | `FAILED` |
+
+위에서부터 먼저 맞는 것을 보냅니다.
 
 `CHECK_RESULT`는 `확인할 것`이 없으면 무엇을 봐야 하는지 알 수 없으니 꼭 넣습니다.
 
