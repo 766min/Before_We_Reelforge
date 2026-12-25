@@ -109,8 +109,8 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | B01 예약 | 승인 해시의 일곱 값, `approval_digest`, `preview_ref` | `buffer_post_id` | Buffer `schedule`. S02 뒤 승인 해시가 같고 시각이 남았을 때 | `external_resources`에 작업 키와 게시물 ID |
 | V01 게시 확인 | `buffer_post_id` | `publication`, `next_check_at`, `verification_ref`, `permalink` | Buffer `result` 조회만. 예약 직후와 `next_check_at`마다 | `execution_events`에 조회 결과 |
 | F01 결과 기록 | `notion_id`, `video_id`, `video_version`, `permalink`, `verification_ref` | 필수 없음 | Notion 상태와 링크 갱신. 게시를 확인한 뒤 | 게시 결과. 테이블 미결정 |
-| X01 수동 복구 | `publication`, `publication_error`, `buffer_post_id` | `publication`, `cleanup_verified` | 쓰지 않는다. 사람이 Buffer와 Instagram을 확인 | `execution_events`에 확인한 사람과 결과 |
-| C01 정리 | `cleanup_verified`, `drive_file_id`, `notion_id` | 필수 없음 | 이번 실행이 만든 자원만 정리. 미게시를 확인했을 때만 | `external_resources`로 이번 실행의 자원을 찾음 |
+| X01 수동 복구 | `publication`, `publication_error`, `buffer_post_id` | `publication`, `cleanup_verified` | 쓰지 않는다. 사람이 Buffer와 Instagram을 확인 | `execution_events`에 [정리 조건](#정리-조건)의 확인 근거 |
+| C01 정리 | `cleanup_verified`, `drive_file_id`, `notion_id` | 필수 없음 | 이번 실행이 만든 자원만 정리. [정리 조건](#정리-조건)을 모두 확인했을 때만 | `external_resources`로 이번 실행의 자원을 찾음 |
 
 - **ID와 해시:** Drive 파일은 경로가 아니라 `drive_file_id`로 가리키고 내용은 `preview_sha256`으로 확인한다. Publications 행은 `Video ID`와 `Video Version`으로 찾고 `Drive File ID`, `Video Hash`, `Storyboard`, `Previous Version`이 다르면 멈춘다.
 - **영상 버전:** M03은 다시 만들 때마다 `video_version`을 올려야 한다. 같은 실행과 버전에 다른 내용을 넣으면 `save_video`가 `FatalError`로 거절한다.
@@ -128,8 +128,36 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | B01 | `UNKNOWN`으로 X01 | 같은 채널·문구·시각의 예약이 있으면 새로 만들지 않는다 | 자동으로 다시 예약하지 않는다 |
 | V01 | `UNKNOWN`으로 X01 | 조회만 한다 | `PENDING`이면 `LATER`에서 기다렸다가 다시 조회한다 |
 | F01 | `CONFIRM` | 기록만 다시 한다. 게시는 다시 하지 않는다 | 관리자가 기록을 확인하면 끝낸다 |
-| X01 | 실행이 멈추고 상태는 `MANUAL_REQUIRED` | 외부에 쓰지 않는다 | `publication=FAILED`이고 `cleanup_verified=true`일 때만 C01로 간다. 그 밖에는 실행을 끝내고 `MANUAL_REQUIRED`로 남긴다 |
-| C01 | `CONFIRM` | 게시됐거나 결과를 모르면 부르지 않는다 | 관리자가 정리를 확인하면 끝낸다. 안 됐으면 C01을 다시 부른다 |
+| X01 | 실행이 멈추고 상태는 `MANUAL_REQUIRED` | 외부에 쓰지 않는다 | [정리 조건](#정리-조건)을 모두 확인해 `publication=FAILED`와 `cleanup_verified=true`를 돌려줄 때만 C01로 간다. 그 밖에는 실행을 끝내고 `MANUAL_REQUIRED`로 남긴다 |
+| C01 | `CONFIRM` | 게시됐거나, 예약이 남아 있거나, 결과를 모르면 정리하지 않는다 | 관리자가 정리를 확인하면 끝낸다. 안 됐으면 C01을 다시 부르고, C01은 정리 조건을 다시 확인한다 |
+
+### 정리 조건
+
+[그래프 설계](architecture/graph-design.md)에서 정한 대로 X01은 아래 세 가지를 모두 확인한 경우에만 `cleanup_verified`를 참으로 돌려준다. 게시되지 않았다는 사실만으로 예약이 없다고 보지 않는다.
+
+1. 게시되지 않았다.
+2. 살아 있는 예약이 없다. 미래 예약이 있거나 조회 결과가 분명하지 않으면 정리하지 않는다.
+3. 확인한 사람에게 정리할 권한이 있다.
+
+- **확인 근거(제안):** 실행 ID, 영상 ID와 버전, Buffer 게시물 ID, 정리할 Drive 파일 ID와 Notion 행 ID, 확인한 사람과 시각, 조회 결과를 `execution_events`에 남긴다. 게시물 ID가 없으면 채널, 문구, 예약 시각으로 찾은 결과를 남긴다.
+- **다시 확인(제안):** C01은 정리하기 직전과 재개할 때마다 근거가 같은 실행, 영상 버전, 외부 자원의 것인지 대조하고 예약과 게시 상태를 다시 조회한다. 하나라도 다르거나 분명하지 않으면 아무것도 지우지 않고 관리자에게 넘긴다.
+- **지금 코드:** 그래프는 `cleanup_verified`와 `publication` 값만 보고 근거는 확인하지 않는다. 두 노드는 아직 없다.
+- **노드를 만들 때 필요한 테스트:** 미래 예약이 남은 경우, 예약 조회가 불명확한 경우, 권한이 없는 경우, 다른 영상 버전의 근거인 경우, 정리가 멈춘 사이 예약이나 게시가 확인된 경우에 정리하지 않는지 본다.
+
+### 게시 시각
+
+시각 세 가지를 구분하고 서로 대신 쓰지 않는다.
+
+| 시각 | 값의 출처 | 남길 곳 |
+|---|---|---|
+| 예약 시각 | 승인받은 `publish_at` | Notion `Scheduled At` |
+| 실제 게시 시각 | Buffer가 준 `sentAt` | Notion `Published At`. DB에 둘 곳은 미결정 |
+| 관측 시각 | V01이 게시를 처음 확인한 때 | `execution_events`(제안) |
+
+- **시각이 오지 않으면:** 게시 상태는 `PUBLISHED`로 두고 `Published At`은 비운다. 예약 시각이나 관측 시각으로 채우지 않고, 실제 게시 시각을 모른다는 것과 관측 시각을 DB에 남긴다.
+- **확인한 것:** [Buffer API 문서](https://developers.buffer.com/reference.html)의 `Post`에는 `sentAt`이 있고 값이 없을 수 있다. 우리가 쓰는 MCP `get_post` 응답에도 오는지는 실제 게시 시험에서 확인한다.
+- **지금 코드:** `PostResult`는 상태와 주소만 돌려주고, State에도 실제 게시 시각을 담을 곳이 없다. `PostResult`에 시각을 추가하는 것은 어댑터 담당(서인)이, F01까지 넘기는 방법은 노드를 만들 때 정한다.
+- **구현할 때 필요한 테스트:** 예약보다 늦게 게시된 경우와 시각이 오지 않은 경우를 본다.
 
 ### 책임 경계
 
@@ -146,7 +174,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | 항목 | 지금 | 필요한 결정이나 작업 |
 |---|---|---|
 | 카드에 날짜·링크 쓰기 | `RecordStore`는 행 생성과 선택지 변경만 한다. `Scheduled At`, `Published At`, `Instagram URL`, `Buffer Post ID`를 기존 행에 쓸 수 없다 | S02의 예약 정보 갱신과 F01을 만들기 전에 어댑터 기능을 추가한다 |
-| 예약 직전 Drive 대조 | [공통 스키마](schema.md#게시-요청과-승인)는 Drive에서 받은 파일로 승인 해시를 다시 계산하라고 한다. `schedule`은 서버 파일의 해시만 보고, `FileStore`에는 영상을 내려받는 기능이 없다 | 영상 내려받기를 포트에 추가할지, S01의 저장 직후 확인으로 충분한지 성수와 정한다 |
+| 예약 직전 Drive 대조 | [공통 스키마](schema.md#게시-요청과-승인)는 Drive에서 받은 파일로 승인 해시를 다시 계산하라고 한다. `schedule`은 서버 파일의 해시만 보고, `FileStore`에는 영상을 내려받는 기능이 없다 | S01의 저장 직후 확인만으로는 그 뒤에 파일이 바뀌지 않았다고 볼 수 없다. 예약 직전에 파일 ID와 내용 해시를 확인하는 것을 성수가 권했다(#91 리뷰). 꼭 필요한 조건으로 할지 정하고, 하기로 하면 `FileStore`에 확인 기능을 추가한다 |
 | 예약 직전 공유 확인 | 예약 직전에 원문과 TIL의 공유 여부를 다시 확인하고, 금지됐으면 예약하지 않기로 했다([공통 스키마 7절](schema.md#7-구현할-때-필요한-테스트), [#47](https://github.com/766min/Before_We_Reelforge/issues/47)). 그래프는 제작 전 `CHECK`에서만 확인하고 S02와 B01 사이에는 확인이 없다 | 확인할 곳과, 막혔을 때 State에 남길 값을 BEF-41에서 정한다 |
 | 이동과 정리 | Drive, Notion, Buffer 어댑터 모두 지우거나 옮기는 기능이 없다 | Drive의 폴더 이동과 휴지통 기능을 추가한다. C01이 카드와 예약까지 정리할지는 정한다 |
 | 수동 확인 뒤 재개 | X01이 예약이나 게시를 확인해도 V01·F01로 이어지는 경로가 없다 | 관리 화면에서 처리할지 그래프에 경로를 둘지 정한다 |
