@@ -57,6 +57,10 @@ def generate_storyboard(
     if data.persona != persona:
         # 다른 지침으로 쓴 콘티에 등록된 버전 번호가 붙는 것을 막는다
         raise FatalError("화자 지침이 등록한 파일과 다릅니다.")
+    old = data.revision
+    candidate_id = f"{run_id}-{persona.speaker_id}"
+    if old and old.candidate_id != candidate_id:
+        raise FatalError("다른 실행의 콘티는 고칠 수 없습니다.")
 
     text = f"{prompt.text}\n\n## 입력\n\n{data.model_dump_json()}"
     retries = 0
@@ -74,10 +78,9 @@ def generate_storyboard(
     if isinstance(output, SourceConflict):
         return output
 
-    old = data.revision
     storyboard = to_saved(
         output,
-        candidate_id=old.candidate_id if old else f"{run_id}-{persona.speaker_id}",
+        candidate_id=candidate_id,
         version=old.previous_version + 1 if old else 1,
         speaker_id=persona.speaker_id,
         persona_version=persona_version,

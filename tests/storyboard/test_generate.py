@@ -62,10 +62,21 @@ def _run(
     )
 
 
-def _draft(ai: FakeAI, data: PilotInput | None = None, run_id: str = "run-1") -> Draft:
-    result = _run(ai, data, run_id=run_id)
+def _draft(ai: FakeAI, data: PilotInput | None = None) -> Draft:
+    result = _run(ai, data)
     assert isinstance(result, Draft)
     return result
+
+
+def _revision(saved: dict[str, Any]) -> PilotInput:
+    return _input(
+        revision={
+            "candidate_id": saved["candidate_id"],
+            "previous_version": saved["version"],
+            "previous_storyboard": saved,
+            "feedback": [{"location": "title", "detail": "고칠 점", "evidence_refs": []}],
+        }
+    )
 
 
 # ---- 새 콘티 ----
@@ -115,14 +126,8 @@ def test_evaluation_accepts_the_result() -> None:
 def test_revision_is_the_next_version_of_the_same_storyboard() -> None:
     saved = _draft(FakeAI(OUTPUT)).storyboard
     for version in (2, 3):
-        revision = {
-            "candidate_id": saved["candidate_id"],
-            "previous_version": saved["version"],
-            "previous_storyboard": saved,
-            "feedback": [{"location": "title", "detail": "고칠 점", "evidence_refs": []}],
-        }
         ai = FakeAI(json.dumps(json.loads(OUTPUT) | {"title": f"제목 {version}"}))
-        saved = _draft(ai, _input(revision=revision), run_id="run-2").storyboard
+        saved = _draft(ai, _revision(saved)).storyboard
         assert (saved["candidate_id"], saved["version"]) == ("run-1-doldori", version)
         assert validate_saved(saved).title == f"제목 {version}"
 
@@ -178,6 +183,13 @@ def test_unregistered_persona_is_not_sent(persona: dict[str, str], reason: str) 
     ai = FakeAI()
     with pytest.raises(FatalError, match=reason):
         _run(ai, _input(persona=persona))
+    assert ai.prompts == []
+
+
+def test_storyboard_of_another_run_is_not_revised() -> None:
+    data, ai = _revision(_draft(FakeAI(OUTPUT)).storyboard), FakeAI()
+    with pytest.raises(FatalError, match="다른 실행의 콘티"):
+        _run(ai, data, run_id="run-2")
     assert ai.prompts == []
 
 
