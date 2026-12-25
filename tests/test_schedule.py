@@ -1,0 +1,189 @@
+"""자동 실행 시각의 저장, 적용, 거부. DB는 사전으로 대신한다."""
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from threading import Event
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from adapters import settings
+from common.exception_handlers import register_exception_handlers
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from reelforge import schedule
+from reelforge.schedule import KST, ScanSchedule, schedule_router
+
+URL = "/admin/schedule"
+SIX = {"scan_cron": "0 6 * * *"}
+
+
+@pytest.fixture(autouse=True)
+def db(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    rows: dict[str, str] = {}
+
+    def write(key: str, value: str, updated_by: str) -> None:
+        rows.update({key: value, "updated_by": updated_by})
+
+    def advance(key: str, value: str, updated_by: str) -> bool:
+        new = rows.get(key, "") < value
+        if new:
+            rows[key] = value
+        return new
+
+    monkeypatch.setattr(settings, "read", rows.get)
+    monkeypatch.setattr(settings, "write", write)
+    monkeypatch.setattr(settings, "advance", advance)
+    monkeypatch.delenv("SCAN_CRON", raising=False)
+    return rows
+
+
+def _raise(error: Exception) -> Callable[..., Any]:
+    def broken(*args: object, **kwargs: object) -> None:
+        raise error
+
+    return broken
+
+
+def _admin() -> str:
+    return "admin-1"
+
+
+def _client(admin: Callable[..., str] = _admin) -> TestClient:
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(schedule_router(lambda: None, admin))
+    return TestClient(app)
+
+
+def test_change_applies_now_and_survives_restart(db: dict[str, str]) -> None:
+    with _client() as client:
+        before = client.get(URL).json()
+        assert (before["saved"], before["applied"]) == ("0 0 * * *", "0 0 * * *")
+        assert before["next_run_at"].endswith("T00:00:00+09:00")
+        after = client.put(URL, json=SIX).json()
+        assert (after["saved"], after["applied"]) == ("0 6 * * *", "0 6 * * *")
+        assert after["next_run_at"].endswith("T06:00:00+09:00")
+        assert db["updated_by"] == "admin-1"
+    with _client() as client:
+        assert client.get(URL).json()["applied"] == "0 6 * * *"
+
+
+def test_only_admin(db: dict[str, str]) -> None:
+    with _client(schedule.deny) as client:
+        headers = {"X-Role": "admin"}
+        assert client.get(URL, headers=headers).status_code == 403
+        assert client.put(URL, json=SIX, headers=headers).status_code == 403
+    assert db == {}
+
+
+def test_admin_is_denied_by_default() -> None:
+    app = FastAPI()
+    app.include_router(schedule_router(lambda: None))
+    with TestClient(app) as client:
+        assert client.get(URL).status_code == 403
+
+
+@pytest.mark.parametrize("cron", ["5 0 * * *", "0 24 * * *", "아무 값", "", None])
+def test_rejects_before_saving(db: dict[str, str], cron: str | None) -> None:
+    with _client() as client:
+        assert client.put(URL, json={"scan_cron": cron}).status_code == 422
+        assert client.get(URL).json()["applied"] == "0 0 * * *"
+    assert db == {}
+
+
+@pytest.mark.parametrize(
+    ("error", "status"), [(RetryableError("x"), 503), (ManualRequiredError("x"), 500)]
+)
+def test_save_failure_keeps_old_time(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, status: int
+) -> None:
+    monkeypatch.setattr(settings, "write", _raise(error))
+    with _client() as client:
+        assert client.put(URL, json=SIX).status_code == status
+        state = client.get(URL).json()
+    assert (state["saved"], state["applied"]) == ("0 0 * * *", "0 0 * * *")
+
+
+def test_reschedule_failure_is_shown_and_recovered(monkeypatch: pytest.MonkeyPatch) -> None:
+    scan = ScanSchedule(lambda: None)
+    scan.start()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(scan._scheduler, "add_job", _raise(RuntimeError()))
+            with pytest.raises(RetryableError, match="아직 적용하지 못했습니다"):
+                scan.change("0 6 * * *", "admin-1")
+            state = scan.status()
+            assert (state["saved"], state["applied"]) == ("0 6 * * *", "0 0 * * *")
+        scan._scheduler.modify_job("scan-sync", next_run_time=datetime.now(KST))
+        for _ in range(50):
+            if scan.status()["applied"] == "0 6 * * *":
+                break
+            Event().wait(0.1)
+        assert scan.status()["applied"] == "0 6 * * *"
+    finally:
+        scan.stop()
+
+
+def test_two_processes_run_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(schedule, "_slot", lambda cron, now: "2026-12-26T00:00:00+09:00")
+    ran = Event()
+    runs: list[int] = []
+
+    def run() -> None:
+        runs.append(1)
+        ran.set()
+
+    scans = [ScanSchedule(run), ScanSchedule(run)]
+    for scan in scans:
+        scan.start()
+    scans[0]._scheduler.modify_job("scan", next_run_time=datetime.now(KST))
+    assert ran.wait(5)
+    scans[1]._fire("0 0 * * *")
+    for scan in scans:
+        scan.stop()
+    assert runs == [1]
+
+
+def test_old_time_is_skipped_after_change_elsewhere(db: dict[str, str]) -> None:
+    runs: list[int] = []
+    scan = ScanSchedule(lambda: runs.append(1))
+    scan.start()
+    db["scan_cron"] = "0 6 * * *"  # 다른 프로세스가 바꿨다
+    scan._fire("0 0 * * *")
+    assert (runs, scan.status()["applied"]) == ([], "0 6 * * *")
+    scan.stop()
+
+
+def test_failed_run_hides_message(caplog: pytest.LogCaptureFixture) -> None:
+    scan = ScanSchedule(_raise(ValueError("비밀값")))
+    scan.start()
+    scan._fire("0 0 * * *")
+    scan.stop()
+    assert "ValueError" in caplog.text
+    assert "비밀값" not in caplog.text
+
+
+def test_env_is_used_only_without_saved_value(
+    monkeypatch: pytest.MonkeyPatch, db: dict[str, str]
+) -> None:
+    monkeypatch.setenv("SCAN_CRON", "30 9 * * sun")
+    assert schedule._saved() == "30 9 * * sun"
+    db["scan_cron"] = "0 6 * * *"
+    assert schedule._saved() == "0 6 * * *"
+
+
+@pytest.mark.parametrize("cron", ["", "* * *", "0 24 * * *", "0 0 * * 0 "])
+def test_bad_cron_is_refused(cron: str) -> None:
+    with pytest.raises(FatalError):
+        schedule._trigger(cron)
+
+
+def test_midnight_is_korean_time() -> None:
+    now = datetime(2026, 12, 25, 14, 59, tzinfo=UTC)
+    fire = schedule._trigger("0 0 * * *").get_next_fire_time(None, now)
+    assert fire == datetime(2026, 12, 25, 15, 0, tzinfo=UTC)
+    # 늦게 시작해도 예정 시각은 같다
+    for late in (fire, fire.replace(minute=20, second=3)):
+        assert schedule._slot("0 0 * * *", late) == "2026-12-26T00:00:00+09:00"

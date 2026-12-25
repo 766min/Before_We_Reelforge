@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "apscheduler>=3.11.4",
     "fastapi>=0.168.4",
     "fastmcp>=4.2.11",
     "google-auth-oauthlib>=1.6.0",
@@ -48,6 +49,10 @@ strict = true
 files = ["src", "tests"]
 mypy_path = "src"
 explicit_package_bases = true
+
+[[tool.mypy.overrides]]
+module = "apscheduler.*"  # 타입 정보를 제공하지 않는다
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
