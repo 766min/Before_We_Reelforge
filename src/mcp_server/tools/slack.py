@@ -28,8 +28,8 @@ def register_slack_tools(mcp: FastMCP) -> None:
             raise ToolError(f"{kind}: {type(error).__name__}") from None
         if response.status_code != 200:
             if response.status_code == 429:
-                kind = "RetryableError"
-            else:
-                kind = "ManualRequiredError" if response.status_code >= 500 else "FatalError"
+                wait = response.headers.get("Retry-After", "")
+                raise ToolError(f"RetryableError: HTTP 429, Retry-After={wait}")
+            kind = "ManualRequiredError" if response.status_code >= 500 else "FatalError"
             raise ToolError(f"{kind}: HTTP {response.status_code}")
         return "sent"

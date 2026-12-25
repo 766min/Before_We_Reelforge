@@ -10,6 +10,8 @@ from ports.notifier import Notifier
 
 logger = logging.getLogger(__name__)
 
+_MAX_WAIT = 60  # 이보다 오래 기다리라고 하면 본 작업이 밀리지 않게 포기한다
+
 
 class Alert(StrEnum):
     CHECK_TIL = "👀 *TIL을 확인해 주세요*"
@@ -36,8 +38,10 @@ def _send(notifier: Notifier, text: str) -> None:
     for wait in (2, 5):
         try:
             return notifier.send(text)
-        except RetryableError:
-            time.sleep(wait)
+        except RetryableError as error:
+            if error.retry_after > _MAX_WAIT:
+                raise
+            time.sleep(max(wait, error.retry_after))
     notifier.send(text)
 
 

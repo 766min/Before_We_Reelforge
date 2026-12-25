@@ -1,6 +1,7 @@
 """MCP 서버의 Slack 도구로 알림을 보낸다."""
 
 import asyncio
+import re
 from concurrent.futures import ThreadPoolExecutor
 
 from fastmcp import Client
@@ -35,4 +36,8 @@ class SlackNotifier:
             content = str(result.content)
             kinds = (RetryableError, ManualRequiredError)
             kind = next((k for k in kinds if k.__name__ in content), FatalError)
-            raise kind("Slack 알림 전송 실패")
+            failure = kind("Slack 알림 전송 실패")
+            wait = re.search(r"Retry-After=(\d+)", content)
+            if wait and isinstance(failure, RetryableError):
+                failure.retry_after = int(wait[1])
+            raise failure

@@ -97,6 +97,16 @@ def test_slack_refuses(
         _fake_slack(monkeypatch, lambda request: httpx.Response(status)).send("완료")
 
 
+@pytest.mark.parametrize(("headers", "expected"), [({"Retry-After": "30"}, 30), ({}, 0)])
+def test_slack_tells_how_long_to_wait(
+    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], expected: int
+) -> None:
+    notifier = _fake_slack(monkeypatch, lambda request: httpx.Response(429, headers=headers))
+    with pytest.raises(RetryableError) as caught:
+        notifier.send("완료")
+    assert caught.value.retry_after == expected
+
+
 @pytest.mark.parametrize(
     ("error", "expected"),
     [

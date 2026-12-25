@@ -44,6 +44,18 @@ def test_sends_again_until_connected(caplog: pytest.LogCaptureFixture, waits: li
     assert "알림 전송 실패" not in caplog.text
 
 
+@pytest.mark.parametrize(("retry_after", "expected"), [(1, [2]), (60, [60]), (61, [])])
+def test_waits_as_long_as_told_up_to_a_minute(
+    waits: list[float], retry_after: int, expected: list[float]
+) -> None:
+    error = RetryableError("너무 많이 보냄")
+    error.retry_after = retry_after
+    notifier = FakeNotifier(error)
+    notify(notifier, "run-1", Alert.PUBLISHED)
+    assert waits == expected
+    assert len(notifier.sent) == len(expected)  # 포기하면 보내지 않는다
+
+
 def test_gives_up_after_three_tries(caplog: pytest.LogCaptureFixture) -> None:
     notifier = FakeNotifier(*[RetryableError("연결 안 됨")] * 4)
     notify(notifier, "run-1", Alert.FAILED)
