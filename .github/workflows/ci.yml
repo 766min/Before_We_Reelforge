@@ -96,6 +96,18 @@ jobs:
         run: |
           out=$(docker run --rm reelforge:test)
           echo "$out" | grep -q "reelforge import ok"
+      - name: 이미지로 표를 만들고 DB를 새로 켜도 남는지 확인
+        run: |
+          docker tag reelforge:test reelforge-app
+          migrate() { docker compose -p reelforge run --rm -T --no-deps app python -m adapters.migrate; }
+          query() { docker compose -p reelforge exec -T db psql -U postgres -d reelforge -Atc "$1"; }
+          docker compose -p reelforge up -d --wait db
+          migrate | grep -q "0001_app_settings.sql, 0002_documents.sql"
+          query "insert into app_settings values ('ci', 'kept', 'ci')"
+          docker compose -p reelforge down  # 볼륨은 남는다
+          docker compose -p reelforge up -d --wait db
+          migrate | grep -q "새로 적용한 파일: 없음"
+          query "select value from app_settings where key = 'ci'" | grep -qx kept
       - name: 새 볼륨에서 비루트 사용자로 로그 파일 만들기
         run: |
           docker tag reelforge:test reelforge-app  # compose가 다시 빌드하지 않게 이름을 맞춘다
