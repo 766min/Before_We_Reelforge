@@ -10,7 +10,7 @@ from common.exceptions import FatalError, RetryableError
 from ports.llm import TextGenerator
 from ports.prompt import Prompt, PromptRef
 
-from .pilot import Persona, PilotInput, SourceConflict, parse_output, to_saved
+from .pilot import CHANNEL, Persona, PilotInput, SourceConflict, parse_output, to_saved
 
 # 지침 파일을 고치면 번호를 올린다. 저장한 콘티가 어떤 지침으로 쓰였는지 이 번호로 안다
 PERSONAS = {"doldori": 1, "master": 1}
@@ -57,6 +57,8 @@ def generate_storyboard(
     if data.persona != persona:
         # 다른 지침으로 쓴 콘티에 등록된 버전 번호가 붙는 것을 막는다
         raise FatalError("화자 지침이 등록한 파일과 다릅니다.")
+    if data.channel != CHANNEL:
+        raise FatalError("채널 기준이 공통 설정과 다릅니다.")
     old = data.revision
     candidate_id = f"{run_id}-{persona.speaker_id}"
     if old and old.candidate_id != candidate_id:

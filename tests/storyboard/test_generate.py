@@ -186,6 +186,13 @@ def test_unregistered_persona_is_not_sent(persona: dict[str, str], reason: str) 
     assert ai.prompts == []
 
 
+def test_changed_channel_is_not_sent() -> None:
+    ai, channel = FakeAI(), json.loads(_INPUT)["channel"]
+    with pytest.raises(FatalError, match="채널 기준"):
+        _run(ai, _input(channel=channel | {"restrictions": []}))
+    assert ai.prompts == []
+
+
 def test_storyboard_of_another_run_is_not_revised() -> None:
     data, ai = _revision(_draft(FakeAI(OUTPUT)).storyboard), FakeAI()
     with pytest.raises(FatalError, match="다른 실행의 콘티"):
