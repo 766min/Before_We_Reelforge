@@ -126,6 +126,7 @@ template_version은 평가셋·State·문서 version과 독립적이다.
   원본 파일의 Frontmatter는 평가·승인 뒤에도 status: null, normalized_ref: null로 둔다. null은 V1의 새로운 판정값이 아니며 실제 판정은 PostgreSQL에서 확인한다.
   READY/REJECT/HOLD/SKIP 외에 임의 판정값을 만들지 않는다. 두 값을 채운 파일이 필요하면 배포용 사본에만 채우고, READY일 때에만 normalized_ref를 채운다.
   사본은 원본과 해시가 다르므로 평가나 콘티 생성에 쓰지 않는다.
+  JSON Schema는 기존 문서와 배포용 사본도 통과시키므로 형식 검증만으로 원본이라고 판단하지 않는다. 구별 기준은 til-template-v2.2-handoff.md의 "원본인지 확인"을 따른다.
   사실 판정과 수정본 채택 가능 여부는 별개 기록이다. 사실 READY 단독을 V1 최종 READY로 복사하지 않는다.
   보존 실패·수정 요청 미해결·신규 오류·공유 제한 등 미해결 쟁점이 있으면 P04 전달을 차단하고 담당자에게 확인한다.
   최종 status/normalized_ref는 현행 V1 계약 및 합의된 정책으로 확정하며, 별도 채택/공유 결과의 State 매핑은 합의 필요.
