@@ -77,7 +77,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | `sources` | `source_id`, `revision`, `contributor`, `filename`, `learning_record`, `public_url`을 원문별로 대조 |
 | `documents` | 머리말 전체, 상대 `path`, Markdown 전체 바이트의 `sha256`을 대조. 패키지 경로와 Drive 파일 ID는 별개 |
 
-문서 발급용 `content_sha256`은 발급 시 붙는 ID·버전·시각을 제외한 내용 해시다. Drive의 Markdown 전체 바이트 해시와 구분한다. 콘티의 Content Hash는 JSON 내용 해시다. 영상은 MP4 바이트 해시로 승인 대상을 확인한다.
+문서 발급용 `content_sha256`은 발급 시 붙는 ID·버전·시각을 제외한 내용 해시다. 발급하기 전, 즉 이 값과 `draft_ref`, `previous_draft_ref`, `change_reason`을 넣기 전의 내용으로 계산해 [발급 코드](../src/adapters/documents.py)에 넘긴다. Drive의 Markdown 전체 바이트 해시와 구분한다. 콘티의 Content Hash는 JSON 내용 해시다. 영상은 MP4 바이트 해시로 승인 대상을 확인한다.
 
 ## 영상 승인과 재제작 규칙
 
