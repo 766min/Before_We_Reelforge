@@ -1,0 +1,259 @@
+"""실제 제작 그래프를 DB에 저장하고 다른 프로세스에서 이어 간다. 시험용 DB는 CI에만 있다."""
+
+import os
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from multiprocessing import get_context
+from time import monotonic, sleep
+from typing import Any, cast
+
+import pytest
+from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+
+from adapters.checkpoint import open_run, setup
+from adapters.db import connect
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from reelforge.graph import run_status
+from reelforge.runs import Build, answer, proceed, start
+from reelforge.state import Input, State
+
+pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+
+
+@pytest.fixture
+def run_id() -> Iterator[str]:
+    setup()
+    name = "bef66_" + os.urandom(4).hex()
+    yield name
+    for each in (name, name + "_other"):
+        with open_run(each) as saver:
+            saver.delete_thread(each)
+
+
+def first(run_id: str) -> Input:
+    return {
+        "run_id": run_id,
+        "dedup_key": run_id,
+        "config_rev": "1",
+        "topic_id": "topic",
+        "source_refs": ["source"],
+    }
+
+
+def on_db(run: Any) -> Build:
+    return lambda saver: run.app.builder.compile(checkpointer=saver)
+
+
+def reply(snapshot: Any, **values: object) -> dict[str, object]:
+    request = snapshot.interrupts[0].value["request_id"]
+    return {"request_id": request, "reviewer_id": "u1", "role": "ADMIN", **values}
+
+
+def _child(
+    run_id: str, scores: tuple[int, int, int], stops_in: str, error: Exception | None
+) -> None:
+    def stop(s: Any) -> Any:
+        if error:
+            raise error
+        os._exit(9)
+
+    try:
+        start(first(run_id), on_db(Run(scores, **({stops_in: stop} if stops_in else {}))))
+    except Exception:
+        os._exit(9)
+    os._exit(0)
+
+
+def in_another_process(
+    run_id: str,
+    scores: tuple[int, int, int],
+    stops_in: str = "",
+    error: Exception | None = None,
+) -> None:
+    child = get_context("spawn").Process(target=_child, args=(run_id, scores, stops_in, error))
+    child.start()
+    child.join(30)
+    assert child.exitcode == (9 if stops_in else 0)
+
+
+def when_free(work: Callable[[], Any]) -> Any:
+    """꺼진 프로세스의 잠금은 DB가 연결이 끊긴 것을 알아챈 뒤 풀린다."""
+    limit = monotonic() + 10
+    while True:
+        try:
+            return work()
+        except RetryableError:
+            if monotonic() > limit:
+                raise
+            sleep(0.05)
+
+
+def test_people_answer_after_a_restart(run_id: str) -> None:
+    in_another_process(run_id, (80, 80, 59))
+    run = Run((80, 80, 59))
+    waiting = when_free(lambda: proceed(run_id, on_db(run)))
+    assert (run_status(waiting), run.calls) == ("PENDING_SELECT", [])
+    chosen = answer(run_id, reply(waiting, decision="select", selected_id="b@1"), on_db(run))
+    assert (run_status(chosen), run.calls) == ("PENDING_APPROVAL", ["M01", "M02", "M03"])
+    after = Run((80, 80, 59))
+    done = answer(run_id, reply(chosen, decision="approve"), on_db(after))
+    assert (run_status(done), done.values["selected_id"]) == ("PUBLISHED", "b@1")
+    assert after.calls == ["S01", "S02", "B01", "V01", "F01"]
+
+
+@pytest.mark.parametrize("dies_in", ["A01", "M02"])
+def test_killed_run_continues_from_the_stopped_step(run_id: str, dies_in: str) -> None:
+    in_another_process(run_id, (80, 59, 58), dies_in)
+    run = Run((80, 59, 58))
+    snapshot = when_free(lambda: proceed(run_id, on_db(run)))
+    assert run_status(snapshot) == "PENDING_APPROVAL"
+    assert run.calls[0] == dies_in
+    assert run.calls[-1] == "M03"
+
+
+def test_each_step_is_saved_before_the_next_one_starts(run_id: str) -> None:
+    seen: list[object] = []
+
+    def render_images(s: Any) -> Any:
+        with connect() as conn:
+            query = (
+                "select checkpoint->'channel_versions' ? 'audio_refs' from checkpoints"
+                " where thread_id = %s order by checkpoint_id desc limit 1"
+            )
+            seen.append(conn.execute(query, (run_id,)).fetchone())
+        return {"visual_refs": ["visual"]}
+
+    start(first(run_id), on_db(Run(M02=render_images)))
+    assert seen == [(True,)]
+
+
+def test_missing_run_is_refused(run_id: str) -> None:
+    run = Run()
+    with pytest.raises(FatalError, match="저장된 실행이 없습니다"):
+        proceed(run_id, on_db(run))
+    with pytest.raises(FatalError, match="저장된 실행이 없습니다"):
+        answer(run_id, {"request_id": "x"}, on_db(run))
+    assert run.calls == []
+
+
+def test_state_of_another_run_is_refused(run_id: str) -> None:
+    run = Run()
+    with open_run(run_id) as saver:
+        on_db(run)(saver).invoke(
+            cast(State, first("someone-else")), {"configurable": {"thread_id": run_id}}
+        )
+    run.calls.clear()
+    with pytest.raises(FatalError, match="다른 실행"):
+        proceed(run_id, on_db(run))
+    assert run.calls == []
+
+
+def test_answer_for_another_run_changes_neither(run_id: str) -> None:
+    run, other = Run(), Run()
+    mine = start(first(run_id), on_db(run))
+    theirs = start(first(run_id + "_other"), on_db(other))
+    run.calls.clear()
+    other.calls.clear()
+    with pytest.raises(FatalError, match="기다리는 요청"):
+        answer(run_id, reply(theirs, decision="approve"), on_db(run))
+    assert proceed(run_id, on_db(run)).config == mine.config
+    assert proceed(run_id + "_other", on_db(other)).config == theirs.config
+    assert run.calls == other.calls == []
+
+
+def test_repeated_answers_book_once(run_id: str) -> None:
+    run = Run(V01=lambda s: {"publication": "PENDING", "next_check_at": "later"})
+    approval = reply(start(first(run_id), on_db(run)), decision="approve")
+
+    def send(_: int) -> str:
+        try:
+            return run_status(answer(run_id, approval, on_db(run)))
+        except (FatalError, RetryableError) as error:
+            return type(error).__name__
+
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(send, range(4)))
+    assert results.count("SCHEDULED") == 1
+    # 게시 확인을 기다릴 때 늦게 온 같은 답은 확인을 앞당기지 않는다
+    assert send(0) == "FatalError"
+    assert (run.calls.count("B01"), run.calls.count("V01")) == (1, 1)
+    proceed(run_id, on_db(run))
+    assert (run.calls.count("B01"), run.calls.count("V01")) == (1, 2)
+
+
+def test_starting_again_runs_nothing(run_id: str) -> None:
+    run = Run()
+    saved = start(first(run_id), on_db(run))
+    run.calls.clear()
+    assert start(first(run_id), on_db(run)).config == saved.config
+    with pytest.raises(FatalError, match="다른 입력"):
+        start({**first(run_id), "topic_id": "other"}, on_db(run))
+    assert run.calls == []
+
+
+@pytest.mark.parametrize(
+    ("publication", "status"), [("PUBLISHED", "PUBLISHED"), ("FAILED", "MANUAL_REQUIRED")]
+)
+def test_finished_run_stays_finished(run_id: str, publication: str, status: str) -> None:
+    run = Run(V01=lambda s: {"publication": publication})
+    approval = reply(start(first(run_id), on_db(run)), decision="approve")
+    answer(run_id, approval, on_db(run))
+    run.calls.clear()
+    assert run_status(proceed(run_id, on_db(run))) == status
+    with pytest.raises(FatalError, match="기다리는 요청"):
+        answer(run_id, approval, on_db(run))
+    assert run.calls == []
+
+
+@pytest.mark.parametrize(
+    ("error", "refused", "status"),
+    [
+        (ManualRequiredError("결과 모름"), ManualRequiredError, "MANUAL_REQUIRED"),
+        (FatalError("권한 없음"), FatalError, "FAILED"),
+        (FatalError("앞선 RetryableError('잠시 뒤') 뒤에 거절됨"), FatalError, "FAILED"),
+        (KeyError("알 수 없음"), FatalError, "FAILED"),
+    ],
+)
+def test_run_stopped_by_other_errors_is_not_continued(
+    run_id: str, error: Exception, refused: type[Exception], status: str
+) -> None:
+    in_another_process(run_id, (80, 59, 58), "M01", error)
+    run = Run()
+    config: Any = {"configurable": {"thread_id": run_id}}
+
+    def saved() -> Any:
+        with open_run(run_id) as saver:
+            return on_db(run)(saver).get_state(config)
+
+    before = when_free(saved)
+    for _ in range(2):
+        with pytest.raises(refused):
+            proceed(run_id, on_db(run))
+    assert run.calls == []
+    assert saved() == before
+    assert run_status(before) == status
+    assert before.tasks[0].error == repr(error)
+
+
+def test_run_stopped_by_a_temporary_error_is_continued(run_id: str) -> None:
+    in_another_process(run_id, (80, 59, 58), "M01", RetryableError("잠시 뒤"))
+    run = Run()
+    snapshot = when_free(lambda: proceed(run_id, on_db(run)))
+    assert (run_status(snapshot), run.calls) == ("PENDING_APPROVAL", ["M01", "M02", "M03"])
+
+
+def test_lost_db_connection_can_be_continued(run_id: str) -> None:
+    def cut(s: Any) -> Any:
+        with connect() as conn:
+            conn.execute(
+                "select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory'"
+                " and ((classid::bigint << 32) | objid::bigint) = hashtextextended(%s, 0)",
+                (run_id,),
+            )
+        return {"visual_refs": ["visual"]}
+
+    with pytest.raises(RetryableError):
+        start(first(run_id), on_db(Run(M02=cut)))
+    run = Run()
+    assert run_status(when_free(lambda: proceed(run_id, on_db(run)))) == "PENDING_APPROVAL"
+    assert run.calls == ["M02", "M03"]
