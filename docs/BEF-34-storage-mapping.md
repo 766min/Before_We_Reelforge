@@ -173,7 +173,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 
 | 항목 | 지금 | 필요한 결정이나 작업 |
 |---|---|---|
-| 카드에 날짜·링크 쓰기 | `RecordStore`는 행 생성과 선택지 변경만 한다. `Scheduled At`, `Published At`, `Instagram URL`, `Buffer Post ID`를 기존 행에 쓸 수 없다 | S02의 예약 정보 갱신과 F01을 만들기 전에 어댑터 기능을 추가한다 |
+| 카드에 날짜·링크 쓰기 | `RecordStore.set_publish_info`로 `Scheduled At`, `Published At`, `Instagram URL`, `Buffer Post ID`를 기존 행에 쓸 수 있다([Notion 안내](notion.md#코드에서-쓰기)). 부르는 노드는 없고 실제 Notion에서는 확인하지 않았다 | S02의 예약 정보 갱신과 F01을 만들 때 부른다 |
 | 예약 직전 Drive 대조 | [공통 스키마](schema.md#게시-요청과-승인)는 Drive에서 받은 파일로 승인 해시를 다시 계산하라고 한다. `schedule`은 서버 파일의 해시만 보고, `FileStore`에는 영상을 내려받는 기능이 없다 | S01의 저장 직후 확인만으로는 그 뒤에 파일이 바뀌지 않았다고 볼 수 없다. 예약 직전에 파일 ID와 내용 해시를 확인하는 것을 성수가 권했다(#91 리뷰). 꼭 필요한 조건으로 할지 정하고, 하기로 하면 `FileStore`에 확인 기능을 추가한다 |
 | 예약 직전 공유 확인 | 예약 직전에 원문과 TIL의 공유 여부를 다시 확인하고, 금지됐으면 예약하지 않기로 했다([공통 스키마 7절](schema.md#7-구현할-때-필요한-테스트), [#47](https://github.com/766min/Before_We_Reelforge/issues/47)). 그래프는 제작 전 `CHECK`에서만 확인하고 S02와 B01 사이에는 확인이 없다 | 확인할 곳과, 막혔을 때 State에 남길 값을 BEF-41에서 정한다 |
 | 이동과 정리 | Drive에는 폴더 이동과 휴지통 기능이 있다([Drive 안내](drive.md#코드에서-쓰기)). 부르는 노드는 없고, Notion과 Buffer에는 지우는 기능이 없다 | 예약 뒤 이동과 폐기 뒤 이동을 부를 곳을 정한다. C01이 카드와 예약까지 정리할지도 정한다 |

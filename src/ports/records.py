@@ -1,6 +1,7 @@
-"""사람이 보는 표에 바라는 것: 행을 만들고, 찾고, 상태를 바꾼다."""
+"""사람이 보는 표에 바라는 것: 행을 만들고, 찾고, 상태와 게시 정보를 바꾼다."""
 
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any, Literal, Protocol
 
 Database = Literal["Documents", "Personas", "Storyboards", "Publications"]
@@ -25,5 +26,14 @@ class RecordStore(Protocol):
         """상태를 바꾸고 다시 읽어 확인한다. 같은 값으로 여러 번 불러도 된다.
 
         key에는 그 DB의 ID와 버전을 함께 넣는다. 하나라도 빠지면 실패한다.
+        """
+        ...
+
+    def set_publish_info(self, key: Key, values: Mapping[str, str | datetime | None]) -> None:
+        """이미 있는 Publications 행에 예약과 게시 정보를 적고 다시 읽어 확인한다.
+
+        `Scheduled At`, `Published At`, `Buffer Post ID`, `Instagram URL`만 받는다. None은 아직
+        모른다는 뜻이라 그 컬럼은 건드리지 않는다. 같은 값으로 여러 번 불러도 된다.
+        이미 적힌 게시 기록과 다르면 덮어쓰지 않고 ManualRequiredError를 낸다.
         """
         ...

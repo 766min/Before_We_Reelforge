@@ -114,6 +114,15 @@ uv run python -m adapters.notion
 ## 아직 확인하지 않은 것
 시험용 행을 만들거나 상태를 바꾸고 다시 읽는 일은 하지 않았습니다. 지금까지의 확인은 읽기뿐입니다.
 
+날짜를 적고 읽는 형식은 이렇게 나뉩니다.
+
+| 항목 | 근거 |
+|---|---|
+| 날짜는 `date:컬럼:start`와 `date:컬럼:is_datetime`(시각이 있으면 1)으로 나눠 적음 | MCP `notion-update-page` 도구 설명 |
+| 저장한 날짜가 `date:컬럼:start`라는 이름으로 돌아옴 | [페이지 도구 문서](https://developers.notion.com/guides/mcp/tools-pages-reference)의 행 생성 응답과 MCP `notion-query-data-sources` 도구 설명의 SQL 조회. 우리가 쓰는 `rows` 조회의 날짜 이름은 문서에 없어 **미확인** |
+| 시각에 `+00:00`을 붙여 적을 수 있음 | [일반 API 문서](https://developers.notion.com/reference/page-property-values). MCP에서도 같은지, 읽을 때 어떤 시간대로 오는지는 **미확인** |
+| 초는 저장되지 않을 수 있음 | [커스텀 블록 문서](https://developers.notion.com/custom-blocks/reference/pages#notes). MCP에서는 **미확인** |
+
 ## 코드에서 쓰기
 `adapters.notion.NotionRecords`가 `ports.records.RecordStore`를 채웁니다.
 
@@ -138,4 +147,18 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
 - 상태를 바꿀 때는 ID와 버전을 함께 넘깁니다. Documents는 `Document ID`, Personas는 `Persona ID`, Storyboards는 `Candidate ID`와 `Version`이고, Publications는 `Video ID`와 `Video Version`입니다.
 - 같은 행이 여러 개거나 결과가 더 남아 있으면 고치지 않고 `ManualRequiredError`를 냅니다.
 - 위 표에 있는 선택지만 넣을 수 있고, 바꾼 뒤 다시 읽어 확인합니다.
+- `set_publish_info`는 이미 있는 Publications 행에 `Scheduled At`, `Published At`, `Buffer Post ID`, `Instagram URL`만 적습니다.
+
+  ```python
+  result = BufferPublisher().result(post_id)
+  NotionRecords().set_publish_info(
+      key, {"Published At": result.published_at, "Instagram URL": result.url}
+  )
+  ```
+
+  - 날짜는 시간대가 있는 `datetime`으로 넘기고 UTC로 적습니다. 같은 시각인지는 분까지만 비교합니다.
+  - `None`은 아직 모른다는 뜻입니다. 그 컬럼은 적지도 지우지도 않습니다. 실제 게시 시각을 모르면 예약 시각이나 조회한 시각을 넣지 말고 `None`을 넘깁니다. 나중에 알게 되면 다시 불러 빈 칸을 채웁니다.
+  - `Published At`, `Buffer Post ID`, `Instagram URL`에 이미 다른 값이 있으면 덮어쓰지 않고 `ManualRequiredError`를 냅니다.
+  - `Scheduled At`은 재승인하면 바뀌므로 고칠 수 있습니다. 위 세 값 중 하나라도 있거나 `Publish Status`가 `PUBLISHED`이면 고치지 않습니다.
+  - 바꾼 뒤 다시 읽어 확인합니다. 답을 잃었어도 값이 보이면 성공입니다. `FatalError`와 `RetryableError`는 적지 않은 것이고, `ManualRequiredError`는 이미 적혔을 수 있거나 다른 기록이 있는 것입니다.
 - 네 DB에 행이 없어 연결한 페이지를 비롯한 실제 행의 값 형식은 **미확인**입니다. 예상과 다르면 고치지 않고 실패합니다.
