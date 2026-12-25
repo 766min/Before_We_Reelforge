@@ -1,0 +1,522 @@
+"""파일럿 실행 순서와 분기. 노드가 하는 일은 밖에서 받아 연결만 한다."""
+
+import json
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
+from functools import partial
+from hashlib import sha256
+from itertools import pairwise
+from typing import Any, Literal, cast
+
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command, StateSnapshot, interrupt
+
+from common.exceptions import ManualRequiredError
+
+from .evaluation.scoring import Decision
+from .state import HumanAnswer, Result, Selection, State
+
+type Update = dict[str, Any]
+type Node = Callable[[State], Update]
+type OwnNode = Callable[[State], Update | Command[str]]
+type Judge = Callable[[State, str, Result], Decision]
+type RunStatus = Literal[
+    "DRAFT",
+    "PENDING_SELECT",
+    "RENDERING",
+    "PENDING_APPROVAL",
+    "SCHEDULED",
+    "PUBLISHING",
+    "PUBLISHED",
+    "HELD",
+    "DISCARDED",
+    "FAILED",
+    "COMPENSATED",
+    "MANUAL_REQUIRED",
+]
+
+NODES = (
+    *("A01", "P01", "P02", "P04", "P05", "E01", "M01", "M02", "M03"),
+    *("S01", "S02", "B01", "V01", "F01", "X01", "C01"),
+)
+PASS_SCORE = 80
+NOT_APPROVED = {"approval_digest": "", "reviewer_id": "", "reviewed_at": ""}
+# 결과를 모르면 다시 부르면 안 되는 노드와, 됐다고 확인할 때 필요한 외부 ID
+CONFIRM_IDS = {"S01": "drive_file_id", "S02": "notion_id", "F01": "", "C01": ""}
+# evals/v2/evaluation.yaml의 상한. 마스터는 처음 쓴 것까지 센다
+MAX_REVISIONS = 1
+MAX_MASTER_WRITES = 3
+# docs/storyboard/flow-nodes-state.md의 상한
+MAX_RESELECTS = 2
+MAX_VIDEO_RETRIES = 2
+
+
+def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]) -> Update:
+    """이번 회차의 평가를 모아 다음 행동을 정한다. 조건의 순서가 곧 우선순위다."""
+    keys = s["expected"]
+    general = s["phase"] == "GENERAL"
+    count = 3 if general else 1
+    if len(keys) != count or len(set(keys)) != count:
+        raise ManualRequiredError("집계할 후보 수가 맞지 않습니다.")
+    if set(keys) & set(s.get("to_revise", [])):
+        # 이전 버전의 평가를 고친 콘티에 쓰면 안 된다
+        raise ManualRequiredError("고치기로 한 콘티가 새 버전으로 바뀌지 않았습니다.")
+    results = s.get("results", {})
+    rows = {key: results[key] for key in keys if key in results}
+    verdicts = {row["verdict"] for row in rows.values()}
+    done: Update = {"eligible_ids": [], "override_ids": [], "to_revise": []}
+    if "VERIFY_TIL" in verdicts:
+        return {**done, "next_action": "VERIFY_TIL"}
+    if len(rows) != count or "ERROR" in verdicts:
+        raise ManualRequiredError("끝나지 않은 평가가 있습니다.")
+    if verdicts == {"HOLD"}:
+        return {**done, "next_action": "CHECK_INPUT"}
+
+    decisions = {
+        key: _decision(s, key, row, judge) for key, row in rows.items() if row["verdict"] != "HOLD"
+    }
+    revise = [key for key, decision in decisions.items() if decision == "REVISE"]
+    if general:
+        counts = s.get("revision_counts", {})
+        revise = [key for key in revise if counts.get(rows[key]["candidate_id"], 0) < MAX_REVISIONS]
+        if revise:
+            used = {rows[key]["candidate_id"]: MAX_REVISIONS for key in revise}
+            return {
+                **done,
+                "to_revise": revise,
+                "revision_counts": {**counts, **used},
+                "next_action": "FINISH_ORDINARY",
+            }
+    elif revise and s["master_revision_count"] < MAX_MASTER_WRITES:
+        return {
+            **done,
+            "to_revise": revise,
+            "master_revision_count": s["master_revision_count"] + 1,
+            "next_action": "REVISE_MASTER",
+        }
+
+    passed = [key for key, decision in decisions.items() if decision == "PASS"]
+    if len(passed) == 1 and not (general and _replaces_edited(s, passed[0])):
+        return {
+            **done,
+            "eligible_ids": passed,
+            "next_action": "PRODUCTION_CHECK",
+            "selected_id": passed[0],
+            "basis": "SINGLE_PASS",
+            "selected_at": _now(),
+            "selected_by": None,
+            "role": None,
+            "override_reason": "",
+        }
+    if passed:
+        return {**done, "eligible_ids": passed, "next_action": "HUMAN_SELECT"}
+    if general:
+        return {**done, "master_revision_count": 1, "next_action": "NEW_MASTER"}
+    override = [key for key in decisions if can_override(s, key) is True]
+    return {**done, "override_ids": override, "next_action": "HUMAN_REVIEW_REQUIRED"}
+
+
+def _replaces_edited(s: State, key: str) -> bool:
+    """고친 콘티가 떨어져 다른 후보만 남았는지. 고르지 않은 콘티로 제작하지 않게 다시 묻는다."""
+    # 이력만 보면 세 편을 새로 만든 뒤에도 다시 묻게 된다
+    if s.get("decision") != "edit_conti":
+        return False
+    results = s["results"]
+    edited = results[s["closed_selections"][-1]["selected_id"]]["candidate_id"]
+    return results[key]["candidate_id"] != edited
+
+
+def _decision(s: State, key: str, row: Result, judge: Judge) -> Decision:
+    score = row["score"]
+    if type(score) is not int or not 0 <= score <= 100:
+        raise ManualRequiredError(f"점수가 잘못됐습니다: {key}")
+    decision = judge(s, key, row)
+    if decision not in ("PASS", "REVISE", "EXCLUDE") or (decision == "PASS" and score < PASS_SCORE):
+        raise ManualRequiredError(f"점수와 최종 판정이 맞지 않습니다: {key}")
+    return decision
+
+
+def approval_digest(s: State) -> str:
+    """사람이 확인한 영상과 게시 조건을 묶은 해시. 하나라도 바뀌면 값이 달라진다."""
+    target = [
+        s["run_id"],
+        s["video_id"],
+        s["video_version"],
+        s["preview_sha256"],
+        s["caption"],
+        s["channel_id"],
+        s["publish_at"],
+    ]
+    return sha256(json.dumps(target, ensure_ascii=False).encode()).hexdigest()
+
+
+def select(s: State) -> Update:
+    """H01. 답에 담긴 reviewer_id와 role은 서버가 로그인 정보로 채워야 한다."""
+    admin_only = s["next_action"] == "HUMAN_REVIEW_REQUIRED"
+    choices = s["override_ids"] if admin_only else s["eligible_ids"]
+    reselects = s.get("reselect_count", 0)
+    # 마스터를 사람이 다시 쓰게 하는 범위는 아직 정하지 않았다
+    can_regenerate = not admin_only and reselects < MAX_RESELECTS
+    request_id = ":".join((s["run_id"], "H01", *s["expected"]))
+    answer = interrupt(
+        {
+            "stage": "H01",
+            "request_id": request_id,
+            "choices": choices,
+            "admin_only": admin_only,
+            "can_regenerate": can_regenerate,
+            "error": s.get("answer_error", ""),
+        }
+    )
+    decisions = ("select", "discard", *(("regenerate",) if can_regenerate else ()))
+    error = _answer_error(answer, request_id, decisions)
+    if not error:
+        if answer.get("role") not in (("ADMIN",) if admin_only else ("USER", "ADMIN")):
+            error = "선택할 권한이 없습니다."
+        elif answer["decision"] == "select" and answer.get("selected_id") not in choices:
+            error = "고를 수 없는 콘티입니다."
+        elif admin_only and not _filled(answer.get("feedback")):
+            error = "기준 미달 콘티를 정한 이유가 필요합니다."
+    if error:
+        return {"answer_error": error}
+    update: Update = {
+        "answer_error": "",
+        "decision": answer["decision"],
+        "feedback": answer.get("feedback", ""),
+        "answers": [_record("H01", answer.get("selected_id", ""), answer)],
+    }
+    if answer["decision"] == "regenerate":
+        update |= {"to_revise": s["expected"], "reselect_count": reselects + 1}
+    elif answer["decision"] == "select":
+        update |= {
+            "selected_id": answer["selected_id"],
+            "basis": "ADMIN_OVERRIDE" if admin_only else "HUMAN_CHOICE",
+            "selected_by": answer["reviewer_id"],
+            "role": answer["role"],
+            "selected_at": _now(),
+            "override_reason": answer["feedback"] if admin_only else "",
+        }
+    return update
+
+
+def review(s: State) -> Update:
+    """H02. 요청 번호에 승인 해시가 들어 있어 다른 영상을 보고 보낸 답은 걸러진다."""
+    digest = approval_digest(s)
+    retries = s.get("video_retry", 0)
+    round_ = s.get("review_round", 0)
+    request_id = f"{digest}:{round_}"
+    can_retry = retries < MAX_VIDEO_RETRIES
+    answer = interrupt(
+        {
+            "stage": "H02",
+            "request_id": request_id,
+            "preview_ref": s["preview_ref"],
+            "qc": s["qc"],
+            "caption": s["caption"],
+            "channel_id": s["channel_id"],
+            "publish_at": s["publish_at"],
+            "can_retry": can_retry,
+            "error": s.get("answer_error", ""),
+        }
+    )
+    decisions = ("approve", "discard", *(("redo_video", "edit_conti") if can_retry else ()))
+    error = _answer_error(answer, request_id, decisions)
+    if not error:
+        if answer["decision"] == "approve":
+            if s["qc"] is not True:
+                error = "품질 검사를 통과하지 못한 영상은 승인할 수 없습니다."
+        elif not _filled(answer.get("feedback")):
+            error = "반려 이유가 필요합니다."
+    # 이전 승인이 남아 있으면 반려하거나 잘못 답해도 예약될 수 있다
+    if error:
+        return {**NOT_APPROVED, "answer_error": error}
+    record = _record("H02", digest, answer)
+    update: Update = {
+        **NOT_APPROVED,
+        "answer_error": "",
+        "decision": answer["decision"],
+        "feedback": answer.get("feedback", ""),
+        "answers": [record],
+        "review_round": round_ + 1,
+    }
+    if answer["decision"] == "approve":
+        update |= {
+            "approval_digest": digest,
+            "reviewer_id": record["answered_by"],
+            "reviewed_at": record["answered_at"],
+        }
+    if answer["decision"] in ("redo_video", "edit_conti"):
+        update["video_retry"] = retries + 1
+    if answer["decision"] == "edit_conti":
+        closed: Selection = {
+            "selected_id": s["selected_id"],
+            "basis": s["basis"],
+            "selected_by": s["selected_by"],
+            "role": s["role"],
+            "selected_at": s["selected_at"],
+            "override_reason": s["override_reason"],
+        }
+        update |= {
+            "to_revise": [s["selected_id"]],
+            "selected_id": "",
+            "closed_selections": [*s.get("closed_selections", []), closed],
+        }
+    return update
+
+
+def wait_for_check(s: State) -> Update:
+    """LATER. 스케줄러가 next_check_at에 재개하면 V01이 다시 조회한다."""
+    interrupt({"stage": "V01", "next_check_at": s.get("next_check_at", "")})
+    return {}
+
+
+def _unknown_if_manual(node: Node) -> Node:
+    """예약이나 게시 결과를 모르면 재개할 때 그 노드를 다시 부르지 않도록 X01로 보낸다."""
+
+    def run(s: State) -> Update:
+        try:
+            return node(s)
+        except ManualRequiredError as error:
+            return {"publication": "UNKNOWN", "publication_error": str(error)}
+
+    return run
+
+
+def _confirm_if_manual(name: str, node: Node) -> Node:
+    """실패로 두면 재개할 때 또 쓰므로, 정상으로 끝내고 CONFIRM에서 기다리게 한다."""
+
+    def run(s: State) -> Update:
+        try:
+            return {**node(s), "unconfirmed": ""}
+        except ManualRequiredError as error:
+            return {"unconfirmed": name, "unconfirmed_error": str(error)}
+
+    return run
+
+
+def confirm(s: State) -> Command[str]:
+    """CONFIRM. 관리자가 외부 서비스를 직접 확인한 결과로만 이어 간다."""
+    name = s["unconfirmed"]
+    round_ = s.get("review_round", 0)
+    request_id = f"{s['run_id']}:{name}:{round_}"
+    answer = interrupt(
+        {
+            "stage": "CONFIRM",
+            "request_id": request_id,
+            "node": name,
+            "reason": s["unconfirmed_error"],
+            "needs": CONFIRM_IDS[name],
+            "error": s.get("answer_error", ""),
+        }
+    )
+    error = _answer_error(answer, request_id, ("done", "not_done"))
+    needs = CONFIRM_IDS[name]
+    if not error:
+        if answer.get("role") != "ADMIN":
+            error = "확인할 권한이 없습니다."
+        elif not _filled(answer.get("feedback")):
+            error = "무엇을 보고 확인했는지 필요합니다."
+        elif answer["decision"] == "done":
+            if needs and not _filled(answer.get(needs)):
+                error = f"확인한 {needs}가 필요합니다."
+            elif name == "S01" and answer.get("sha256") != s["preview_sha256"]:
+                error = "저장된 파일이 승인한 영상과 다릅니다."
+    if error:
+        return Command(update={"answer_error": error}, goto="CONFIRM")
+    update: Update = {
+        "answer_error": "",
+        "unconfirmed": "",
+        "unconfirmed_error": "",
+        "answers": [_record("CONFIRM", name, answer)],
+        "review_round": round_ + 1,
+    }
+    if answer["decision"] == "not_done":
+        return Command(update=update, goto=name)
+    if needs:
+        update[needs] = answer[needs]
+    return Command(update=update, goto=_after_write(name, s))
+
+
+def _after_write(name: str, s: State) -> str:
+    if name == "S01":
+        return "S02"
+    if name == "S02":
+        # 승인한 뒤 영상이나 게시 조건이 바뀌었으면 다시 승인받는다
+        return "B01" if s["approval_digest"] == approval_digest(s) else "H02"
+    return END
+
+
+def _after_write_or_confirm(name: str, s: State) -> str:
+    return "CONFIRM" if s["unconfirmed"] else _after_write(name, s)
+
+
+def _can_clean(s: State) -> bool:
+    # X01이 게시되지 않은 것을 확인해 FAILED로 바꾸기 전에는 지우지 않는다
+    return s.get("cleanup_verified") is True and s.get("publication") == "FAILED"
+
+
+def _record(stage: Literal["H01", "H02", "CONFIRM"], target: str, answer: Update) -> HumanAnswer:
+    return {
+        "stage": stage,
+        "target": target,
+        "decision": answer["decision"],
+        "answered_by": answer["reviewer_id"],
+        "role": answer.get("role"),
+        "answered_at": _now(),
+        "feedback": answer.get("feedback", ""),
+    }
+
+
+def _answer_error(answer: object, request_id: str, decisions: tuple[str, ...]) -> str:
+    # 늦게 온 답이나 두 번 보낸 답은 지금 기다리는 요청과 번호가 다르다
+    if not isinstance(answer, dict) or answer.get("request_id") != request_id:
+        return "지금 기다리는 요청에 대한 답이 아닙니다."
+    if not _filled(answer.get("reviewer_id")):
+        return "누가 답했는지 필요합니다."
+    if answer.get("decision") not in decisions:
+        return f"고를 수 있는 답이 아닙니다. 가능한 답: {', '.join(decisions)}"
+    return ""
+
+
+def _filled(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _writer(s: State) -> str:
+    return "P04" if s["phase"] == "GENERAL" else "P05"
+
+
+def _after_select(s: State) -> str:
+    if s["answer_error"]:
+        return "H01"
+    return {"select": "CHECK", "regenerate": "P04"}.get(s["decision"], END)
+
+
+def _after_review(s: State) -> str:
+    if s["answer_error"]:
+        return "H02"
+    after = {"approve": "S01", "redo_video": "CHECK", "edit_conti": _writer(s)}
+    return after.get(s["decision"], END)
+
+
+def _after_booking(s: State) -> str:
+    booked = s.get("buffer_post_id") and s.get("publication") != "UNKNOWN"
+    return "V01" if booked else "X01"
+
+
+def build_graph(
+    nodes: Mapping[str, Node],
+    *,
+    judge: Judge,
+    can_override: Callable[[State, str], bool],
+    can_produce: Callable[[State], bool],
+    checkpointer: BaseCheckpointSaver[Any],
+) -> CompiledStateGraph[State, None, State, State]:
+    """평가 기록을 봐야 하는 판단은 밖에서 받는다.
+
+    judge: 평가 기록의 최종 판정. 평가 ID와 대상 버전이 다르면 예외를 낸다.
+    can_override: 필수 조건, 사실, 공유에 문제가 없고 점수만 미달했는가.
+    can_produce: 제작 직전에 버전, 평가자, 필수 조건, 공유 판정이 모두 맞는가.
+    """
+    if nodes.keys() != set(NODES):
+        raise ValueError(f"노드 구성이 다릅니다: {sorted(nodes.keys() ^ set(NODES))}")
+
+    def evaluate(s: State) -> Update:
+        return aggregate(s, judge, can_override)
+
+    def check(s: State) -> Update:
+        # 관리자가 고른 미달 콘티의 제작 허용은 미합의라 통과한 콘티만 넘긴다
+        allowed = s["selected_id"] in s["eligible_ids"] and can_produce(s) is True
+        return {"production": "PRODUCE" if allowed else "BLOCK"}
+
+    graph = StateGraph(State)
+    own: dict[str, OwnNode] = {
+        "E02": evaluate,
+        "H01": select,
+        "CHECK": check,
+        "H02": review,
+        "LATER": wait_for_check,
+        "B01": _unknown_if_manual(nodes["B01"]),
+        "V01": _unknown_if_manual(nodes["V01"]),
+        "CONFIRM": confirm,
+        **{name: _confirm_if_manual(name, nodes[name]) for name in CONFIRM_IDS},
+    }
+    # LangGraph 타입은 인자 이름까지 state로 고정해 Callable을 받지 않는다
+    every: dict[str, Any] = {**nodes, **own}
+    for name, node in every.items():
+        graph.add_node(name, node)
+    for chain in (
+        (START, "A01"),
+        ("P01", "P02"),
+        ("P04", "E01", "E02"),
+        ("P05", "E01"),
+        ("M01", "M02", "M03", "H02"),
+        ("LATER", "V01"),
+    ):
+        for a, b in pairwise(chain):
+            graph.add_edge(a, b)
+
+    def branch(source: str, choose: Callable[[State], str], *targets: str) -> None:
+        graph.add_conditional_edges(source, choose, list(targets))
+
+    branch("A01", lambda s: "P01" if s["intake"] == "NEW" else END, "P01", END)
+    branch(
+        "P02",
+        lambda s: "P04" if s["til_status"] == "READY" and s.get("normalized_ref") else END,
+        *("P04", END),
+    )
+    after_evaluation = {
+        "FINISH_ORDINARY": "P04",
+        "REVISE_MASTER": "P05",
+        "PRODUCTION_CHECK": "CHECK",
+        "HUMAN_SELECT": "H01",
+        "HUMAN_REVIEW_REQUIRED": "H01",
+        "NEW_MASTER": "P05",
+        "CHECK_INPUT": END,
+        "VERIFY_TIL": END,
+    }
+    branch("E02", lambda s: after_evaluation[s["next_action"]], "P04", "P05", "CHECK", "H01", END)
+    branch("H01", _after_select, "H01", "CHECK", "P04", END)
+    branch("CHECK", lambda s: "M01" if s["production"] == "PRODUCE" else END, "M01", END)
+    branch("H02", _after_review, "H02", "S01", "CHECK", "P04", "P05", END)
+    for name, after in (("S01", ["S02"]), ("S02", ["B01", "H02"]), ("F01", [END]), ("C01", [END])):
+        branch(name, partial(_after_write_or_confirm, name), "CONFIRM", *after)
+    # 예약됐는지 모르면 다시 예약하지 않고 사람이 확인한다
+    branch("B01", _after_booking, "V01", "X01")
+    after_check = {"PUBLISHED": "F01", "PENDING": "LATER"}
+    branch("V01", lambda s: after_check.get(s["publication"], "X01"), "F01", "LATER", "X01")
+    branch("X01", lambda s: "C01" if _can_clean(s) else END, "C01", END)
+    return graph.compile(checkpointer=checkpointer)
+
+
+def run_status(snapshot: StateSnapshot) -> RunStatus:
+    """실행 기록에 남길 상태. 이름은 docs/storyboard/flow-nodes-state.md를 따른다."""
+    s = snapshot.values
+    if snapshot.interrupts:
+        waiting: dict[str, RunStatus] = {
+            "H01": "PENDING_SELECT",
+            "H02": "PENDING_APPROVAL",
+            "CONFIRM": "MANUAL_REQUIRED",
+        }
+        return waiting.get(snapshot.interrupts[0].value["stage"], "SCHEDULED")
+    errors = [task.error for task in snapshot.tasks if task.error]
+    if errors:
+        # DB에서 다시 읽으면 예외가 아니라 repr 문자열로 온다
+        manual = any("ManualRequiredError(" in f"{error!r}" for error in errors)
+        return "MANUAL_REQUIRED" if manual else "FAILED"
+    if snapshot.next:
+        if s.get("approval_digest"):
+            return "PUBLISHING"
+        return "RENDERING" if snapshot.next[0] in ("M01", "M02", "M03", "H02") else "DRAFT"
+    if s.get("publication") == "PUBLISHED":
+        return "PUBLISHED"
+    if s.get("approval_digest"):
+        return "COMPENSATED" if _can_clean(cast(State, s)) else "MANUAL_REQUIRED"
+    held = s.get("next_action") in ("CHECK_INPUT", "VERIFY_TIL") or s.get("til_status") == "HOLD"
+    return "HELD" if held or s.get("production") == "BLOCK" else "DISCARDED"
