@@ -1,8 +1,9 @@
 """쓰는 프롬프트 목록. 실행하면 저장소의 글을 Langfuse에 등록한다."""
 
+from hashlib import sha256
 from urllib.parse import urlsplit
 
-from langfuse import Langfuse
+from langfuse.api import LangfuseAPI
 
 from adapters.prompts import BundledPrompts, LangfusePrompts
 from common.config import optional, require
@@ -20,13 +21,20 @@ def get_prompt_source() -> PromptSource:
 
 
 def _langfuse(label: str) -> LangfusePrompts:
-    client = Langfuse(
-        public_key=require("LANGFUSE_PUBLIC_KEY"),
-        secret_key=require("LANGFUSE_SECRET_KEY"),
-        base_url=_base_url(),
-        tracing_enabled=False,  # 실행 기록은 아직 보내지 않는다
+    public_key = require("LANGFUSE_PUBLIC_KEY")
+    base_url = _base_url()
+    source_id = (
+        "langfuse-" + sha256((base_url.rstrip("/") + "\0" + public_key).encode("utf-8")).hexdigest()
     )
-    return LangfusePrompts(client, label)
+    # 상위 SDK는 같은 공개 키의 이전 주소를 재사용할 수 있어 저장소마다 연결을 만든다.
+    client = LangfuseAPI(
+        username=public_key,
+        x_langfuse_public_key=public_key,
+        password=require("LANGFUSE_SECRET_KEY"),
+        base_url=base_url,
+        follow_redirects=False,
+    )
+    return LangfusePrompts(client, label, source_id=source_id)
 
 
 def _base_url() -> str:

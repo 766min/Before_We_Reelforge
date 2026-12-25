@@ -2,18 +2,18 @@ import json
 import threading
 import traceback
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
-from langfuse import Langfuse
+from langfuse.api import LangfuseAPI
 
 from adapters.prompts import BundledPrompts, LangfusePrompts
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
-from ports.prompt import Prompt
+from ports.prompt import Prompt, PromptRef
 from reelforge.prompts import get_prompt_source, main
 from storyboard.pilot import PROMPT
 
@@ -44,6 +44,15 @@ class Server:
 
 @pytest.fixture
 def server() -> Iterator[Server]:
+    yield from _serve()
+
+
+@pytest.fixture
+def other_server() -> Iterator[Server]:
+    yield from _serve()
+
+
+def _serve() -> Iterator[Server]:
     state = Server()
 
     class Handler(BaseHTTPRequestHandler):
@@ -94,11 +103,10 @@ def server() -> Iterator[Server]:
 
 
 def _prompts(url: str) -> LangfusePrompts:
-    # SDK는 공개 키가 같으면 만들어 둔 연결을 다시 쓰므로 테스트마다 키를 바꾼다
-    client = Langfuse(
-        public_key=uuid4().hex, secret_key="fake", base_url=url, tracing_enabled=False
+    client = LangfuseAPI(
+        username=uuid4().hex, password="fake", base_url=url, follow_redirects=False
     )
-    return LangfusePrompts(client, "dev")
+    return LangfusePrompts(client, "dev", source_id="fake")
 
 
 def _use(monkeypatch: pytest.MonkeyPatch, url: str, label: str) -> None:
@@ -117,9 +125,9 @@ def test_empty_label_uses_the_bundled_file(monkeypatch: pytest.MonkeyPatch) -> N
 
 def test_bundled_version_follows_the_text() -> None:
     old = BundledPrompts({NAME: "글"}).get(NAME)
-    assert BundledPrompts({NAME: "글"}).get(NAME, old.version) == old
+    assert BundledPrompts({NAME: "글"}).get(NAME, old.ref) == old
     with pytest.raises(FatalError, match=old.version):
-        BundledPrompts({NAME: "고친 글"}).get(NAME, old.version)
+        BundledPrompts({NAME: "고친 글"}).get(NAME, old.ref)
 
 
 def test_unknown_bundled_prompt_is_fatal() -> None:
@@ -141,7 +149,8 @@ def test_label_selects_the_langfuse_version(
     monkeypatch: pytest.MonkeyPatch, server: Server
 ) -> None:
     _use(monkeypatch, server.url, "review")
-    assert get_prompt_source().get(NAME) == Prompt(NAME, "3", "글")
+    prompt = get_prompt_source().get(NAME)
+    assert (prompt.name, prompt.version, prompt.text) == (NAME, "3", "글")
     assert server.requests[0][1] == f"/api/public/v2/prompts/{NAME}?label=review"
 
 
@@ -154,14 +163,14 @@ def test_resumed_run_keeps_its_version(server: Server) -> None:
     prompts = _prompts(server.url)
     started = prompts.get(NAME)
     server.versions[4], server.label_version = "새 글", 4
-    assert prompts.get(NAME, started.version) == started
+    assert prompts.get(NAME, started.ref) == started
     assert prompts.get(NAME).version == "4"
 
 
 @pytest.mark.parametrize("version", ["9", "local-0123456789ab", "0", ""])
 def test_missing_pinned_version_is_not_replaced(server: Server, version: str) -> None:
     with pytest.raises(FatalError, match="버전"):
-        _prompts(server.url).get(NAME, version)
+        _prompts(server.url).get(NAME, PromptRef(NAME, version, "fake", "0" * 64))
     assert not [path for _, path, _ in server.requests if "label=" in path]
 
 
@@ -175,7 +184,7 @@ def test_answer_about_another_prompt_is_fatal(server: Server, wrong: dict[str, A
 def test_answer_with_another_version_is_fatal(server: Server) -> None:
     server.override = {"version": 4}
     with pytest.raises(FatalError, match="다른 프롬프트"):
-        _prompts(server.url).get(NAME, "3")
+        _prompts(server.url).get(NAME, PromptRef(NAME, "3", "fake", "0" * 64))
 
 
 def test_name_with_a_slash_is_encoded(server: Server) -> None:
@@ -233,14 +242,16 @@ def test_malformed_address_is_fatal(url: str) -> None:
 
 
 def test_malformed_key_is_fatal(server: Server) -> None:
-    client = Langfuse(
-        public_key=f"{uuid4().hex}\n",
-        secret_key="fake",
+    key = f"{uuid4().hex}\n"
+    client = LangfuseAPI(
+        username=key,
+        x_langfuse_public_key=key,
+        password="fake",
         base_url=server.url,
-        tracing_enabled=False,
+        follow_redirects=False,
     )
     with pytest.raises(FatalError, match="LocalProtocolError"):
-        LangfusePrompts(client, "dev").get(NAME)
+        LangfusePrompts(client, "dev", source_id="fake").get(NAME)
 
 
 @pytest.mark.parametrize(
@@ -260,14 +271,14 @@ def test_unsafe_address_is_rejected_before_any_call(
     def fail(*args: Any, **kwargs: Any) -> None:
         raise AssertionError("연결을 만들면 안 된다")
 
-    monkeypatch.setattr("reelforge.prompts.Langfuse", fail)
+    monkeypatch.setattr("reelforge.prompts.LangfuseAPI", fail)
     _use(monkeypatch, url, "dev")
     with pytest.raises(FatalError, match="LANGFUSE_BASE_URL"):
         get_prompt_source()
 
 
 def test_publishing_the_same_text_creates_nothing(server: Server) -> None:
-    assert _prompts(server.url).publish(NAME, "글") == (Prompt(NAME, "3", "글"), False)
+    assert _prompts(server.url).publish(NAME, "글") == (Prompt(NAME, "3", "글", "fake"), False)
     assert server.methods == ["GET"]
 
 
@@ -275,7 +286,7 @@ def test_publishing_the_same_text_creates_nothing(server: Server) -> None:
 def test_publishes_a_new_or_changed_text(server: Server, status: int) -> None:
     server.get_status = status
     text = "새 글 {}"
-    assert _prompts(server.url).publish(NAME, text) == (Prompt(NAME, "4", text), True)
+    assert _prompts(server.url).publish(NAME, text) == (Prompt(NAME, "4", text, "fake"), True)
     assert server.methods == ["GET", "POST", "GET"]
     method, path, body = server.requests[1]
     assert (method, path) == ("POST", "/api/public/v2/prompts")
@@ -365,3 +376,56 @@ def test_publish_command_needs_a_label(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("REELFORGE_PROMPT_LABEL", "")
     with pytest.raises(SystemExit, match="REELFORGE_PROMPT_LABEL"):
         main()
+
+
+def test_other_project_same_version(server: Server, other_server: Server) -> None:
+    original = _prompts(server.url).get(NAME)
+    other_server.versions[3] = "다른 프로젝트"
+    with pytest.raises(FatalError):
+        _prompts(other_server.url).get(NAME, original.ref)
+
+
+def test_project_binding_and_json_roundtrip(
+    monkeypatch: pytest.MonkeyPatch, server: Server, other_server: Server
+) -> None:
+    _use(monkeypatch, server.url, "dev")
+    source = get_prompt_source()
+    started = source.get(NAME)
+    stored = json.dumps(asdict(started.ref))
+    ref = PromptRef(**json.loads(stored))
+    assert set(asdict(ref)) == {"name", "source_id", "version", "content_sha256"}
+    assert len(ref.content_sha256) == 64
+    assert source.get(NAME, ref) == started
+    with pytest.raises(FatalError):
+        source.get(NAME, replace(ref, content_sha256="0" * 64))
+    _use(monkeypatch, other_server.url, "dev")
+    with pytest.raises(FatalError):
+        get_prompt_source().get(NAME, ref)
+    assert not other_server.requests
+    _use(monkeypatch, server.url, "dev")
+    with pytest.raises(FatalError):
+        get_prompt_source().get(NAME, ref)
+    assert len(server.requests) == 3
+
+
+def test_number_alone_cannot_resume(server: Server) -> None:
+    with pytest.raises(FatalError):
+        _prompts(server.url).get(NAME, "3")  # type: ignore[arg-type]
+    assert not server.requests
+
+
+def test_address_change_with_same_key(
+    monkeypatch: pytest.MonkeyPatch, server: Server, other_server: Server
+) -> None:
+    _use(monkeypatch, server.url, "dev")
+    a = get_prompt_source().get(NAME)
+    monkeypatch.setenv("LANGFUSE_BASE_URL", other_server.url)
+    b = get_prompt_source()
+    with pytest.raises(FatalError):
+        b.get(NAME, a.ref)
+    assert not other_server.requests
+    started = b.get(NAME)
+    assert started.source_id != a.source_id
+    assert b.get(NAME, started.ref) == started
+    assert server.methods == ["GET"]
+    assert other_server.methods == ["GET", "GET"]

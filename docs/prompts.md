@@ -25,6 +25,8 @@ Langfuse 프로젝트 관리자가 팀원을 **Member**로 초대합니다. Memb
 | `LANGFUSE_SECRET_KEY` | 라벨을 넣었을 때 필요합니다. |
 | `LANGFUSE_BASE_URL` | 라벨을 넣었을 때 필요합니다. `https://`로 시작해야 합니다. |
 
+별도 worktree에는 기본 저장소의 무시된 `.env`가 자동으로 복사되지 않습니다. 기본 저장소에 설정이 있다면 `uv run --env-file /기본저장소/경로/.env python ...`으로 파일을 지정할 수 있습니다. 키를 코드나 실행 기록에 남기지 않습니다.
+
 라벨을 넣었는데 키가 없거나 Langfuse에서 찾지 못하면 멈춥니다. 저장소 파일로 몰래 바꾸면 어떤 글을 썼는지 알 수 없기 때문입니다.
 
 ## 고치고 시험하기
@@ -59,13 +61,24 @@ REELFORGE_PROMPT_LABEL=production uv run python -m reelforge.prompts
 
 ## 코드에서 쓰기
 ```python
+from dataclasses import asdict
+from ports.prompt import PromptRef
 from reelforge.prompts import get_prompt_source
 
-prompt = get_prompt_source().get("storyboard-pilot")
+name = "storyboard-pilot"
+prompt = get_prompt_source().get(name)
+prompt_refs = {name: asdict(prompt.ref)}
+
+# 재개할 때는 해당 실행 기록에서 읽은 prompt_refs를 사용한다.
+saved = PromptRef(**prompt_refs[name])
+resumed = get_prompt_source().get(name, saved)
+assert resumed.ref == prompt.ref
 ```
 
-- 새 실행은 버전 없이 읽고, `prompt.version`을 실행 기록과 결과에 남깁니다. Langfuse면 `3` 같은 버전 번호, 저장소 파일이면 `local-`과 내용 해시 앞 12자리입니다.
-- 멈췄던 실행을 이어 할 때는 남겨 둔 버전으로 `get("storyboard-pilot", version)`을 부릅니다. 그사이 라벨이 새 버전으로 옮겨 가도 처음 읽은 글을 받습니다.
+- 최초 실행은 라벨로 읽고 `run_manifests.prompt_refs`에 이름별로 `name`, `version`, `source_id`, `content_sha256`을 함께 보관합니다. 예제는 메모리에서 사용하며 DB 저장과 그래프 연결은 후속 작업입니다.
+- Langfuse의 `source_id`는 끝의 슬래시를 뺀 기본 URL과 공개 키를 NUL 문자로 구분해 SHA-256으로 계산하고 `langfuse-`를 붙입니다. 같은 프로젝트도 공개 키나 주소가 바뀌면 재개를 중단합니다. 저장소 파일은 `bundled`입니다. 참조에는 주소, 키, 본문을 넣지 않습니다.
+- `content_sha256`은 줄바꿈과 공백까지 포함한 UTF-8 본문의 SHA-256 전체입니다. 원격 버전은 숫자 문자열이며 저장소 파일은 `local-`과 해시 앞 12자리를 씁니다. 두 경우 모두 전체 해시를 다시 대조합니다.
+- 재개 시 이름과 저장소를 먼저 확인하고 고정한 버전을 읽습니다. 라벨이 이동해도 최신 버전으로 바꾸지 않습니다. 버전 번호만 있던 과거 기록은 자동 재개하지 않습니다. 참조가 없거나 불완전하면 새 실행으로 간주하지 말고 중단합니다.
 - 그 버전을 찾지 못하면 다른 글로 바꾸지 않고 멈춥니다. 저장소 파일은 지금 내용만 있으므로, 파일을 고친 뒤에는 이전 버전으로 이어 할 수 없습니다.
 - 글에 JSON의 중괄호가 있으므로 `prompt.text`를 그대로 씁니다.
 

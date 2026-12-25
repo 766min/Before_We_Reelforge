@@ -5,12 +5,11 @@ from hashlib import sha256
 from urllib.parse import quote
 
 import httpx
-from langfuse import Langfuse
-from langfuse.api import CreateTextPromptRequest, Prompt_Text
+from langfuse.api import CreateTextPromptRequest, LangfuseAPI, Prompt_Text
 from langfuse.api.core import ApiError, RequestOptions
 
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
-from ports.prompt import Prompt
+from ports.prompt import Prompt, PromptRef
 
 # 재시도는 워크플로우에서만 한다. SDK가 등록을 다시 보내면 같은 글이 여러 버전으로 쌓인다
 _ONCE: RequestOptions = {"max_retries": 0, "timeout_in_seconds": 10}
@@ -19,34 +18,52 @@ _BAD_SETTING = (httpx.UnsupportedProtocol, httpx.LocalProtocolError, httpx.Inval
 _NOT_SENT = (*_BAD_SETTING, httpx.ConnectError, httpx.ConnectTimeout)
 
 
+def _check_source(name: str, ref: PromptRef | None, source_id: str) -> None:
+    if ref is not None and (
+        not isinstance(ref, PromptRef)
+        or ref.name != name
+        or ref.source_id != source_id
+        or not isinstance(ref.version, str)
+        or not ref.version
+    ):
+        raise FatalError("프롬프트 이름, 저장소 또는 버전 참조가 일치하지 않습니다.")
+
+
 class BundledPrompts:
     """ports.prompt.PromptSource를 저장소 파일로 채운다."""
 
     def __init__(self, prompts: Mapping[str, str]) -> None:
         self._prompts = prompts
 
-    def get(self, name: str, version: str | None = None) -> Prompt:
+    def get(self, name: str, ref: PromptRef | None = None) -> Prompt:
         if name not in self._prompts:
             raise FatalError(f"저장소에 없는 프롬프트입니다: {name}")
         text = self._prompts[name]
         current = f"local-{sha256(text.encode()).hexdigest()[:12]}"
-        if version not in (None, current):
-            raise FatalError(f"저장소의 프롬프트가 바뀌어 처음 버전이 없습니다: {name} {version}")
-        return Prompt(name, current, text)
+        _check_source(name, ref, "bundled")
+        prompt = Prompt(name, current, text, "bundled")
+        if ref is not None and ref != prompt.ref:
+            raise FatalError(
+                f"저장소의 프롬프트가 바뀌어 처음 버전이 없습니다: {name} {ref.version}"
+            )
+        return prompt
 
 
 class LangfusePrompts:
     """ports.prompt.PromptSource를 Langfuse 라벨로 채운다.
 
     client.get_prompt는 실패한 응답을 로그에 남기고, create_prompt는 재시도를 끌 수 없어
-    client.api를 쓴다.
+    독립된 LangfuseAPI를 쓴다.
     """
 
-    def __init__(self, client: Langfuse, label: str) -> None:
-        self._api = client.api.prompts
+    def __init__(self, client: LangfuseAPI, label: str, *, source_id: str) -> None:
+        self._source_id = source_id
+        self._api = client.prompts
         self._label = label
 
-    def get(self, name: str, version: str | None = None) -> Prompt:
+    def get(self, name: str, ref: PromptRef | None = None) -> Prompt:
+        _check_source(name, ref, self._source_id)
+        version = ref.version if ref is not None else None
         found = self._find(name, version)
         if found is None:
             wanted = self._label if version is None else f"버전 {version}"
@@ -56,6 +73,8 @@ class LangfusePrompts:
             )
         if not found.text.strip():
             raise FatalError(f"Langfuse 프롬프트가 비어 있습니다: {name} ({self._label})")
+        if ref is not None and found.ref != ref:
+            raise FatalError("고정한 프롬프트의 버전 또는 본문이 다릅니다.")
         return found
 
     def publish(self, name: str, text: str) -> tuple[Prompt, bool]:
@@ -96,7 +115,9 @@ class LangfusePrompts:
         label = self._label if version is None else None
         number = None
         if version is not None:
-            if not (version.isascii() and version.isdigit() and int(version) > 0):
+            if not (
+                len(version) <= 20 and version.isascii() and version.isdigit() and int(version) > 0
+            ):
                 raise FatalError(f"Langfuse 버전이 아닙니다: {name} ({version!r})")
             number = int(version)
         try:
@@ -114,9 +135,8 @@ class LangfusePrompts:
             raise FatalError(f"Langfuse가 다른 프롬프트를 돌려줬습니다: {name} ({self._label})")
         return found
 
-    @staticmethod
     def _matching(
-        answer: object, name: str, label: str | None, version: int | None
+        self, answer: object, name: str, label: str | None, version: int | None
     ) -> Prompt | None:
         """요청한 이름, 라벨, 버전의 응답일 때만 Prompt로 바꾼다."""
         if (
@@ -127,7 +147,7 @@ class LangfusePrompts:
             or (version is not None and answer.version != version)
         ):
             return None
-        return Prompt(name, str(answer.version), answer.prompt)
+        return Prompt(name, str(answer.version), answer.prompt, self._source_id)
 
     @staticmethod
     def _was_rejected(error: Exception) -> bool:
