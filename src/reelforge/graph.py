@@ -47,7 +47,8 @@ NOT_APPROVED = {"approval_digest": "", "reviewer_id": "", "reviewed_at": ""}
 CONFIRM_IDS = {"S01": "drive_file_id", "S02": "notion_id", "F01": "", "C01": ""}
 # evals/v2/evaluation.yaml의 상한. 마스터는 처음 쓴 것까지 센다
 MAX_REVISIONS = 1
-MAX_MASTER_WRITES = 3
+MAX_EVALUATIONS = 2
+MAX_MASTER_WRITES = 3  # 유효 평가 상한도 3회라 함께 쓴다
 # docs/storyboard/flow-nodes-state.md의 상한
 MAX_RESELECTS = 2
 MAX_VIDEO_RETRIES = 2
@@ -80,7 +81,12 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
     revise = [key for key, decision in decisions.items() if decision == "REVISE"]
     if general:
         counts = s.get("revision_counts", {})
-        revise = [key for key in revise if counts.get(rows[key]["candidate_id"], 0) < MAX_REVISIONS]
+        revise = [
+            key
+            for key in revise
+            if (edits := counts.get(rows[key]["candidate_id"], 0)) < MAX_REVISIONS
+            and 1 + edits + _reevaluations(s, rows[key]) < MAX_EVALUATIONS
+        ]
         if revise:
             used = {rows[key]["candidate_id"]: MAX_REVISIONS for key in revise}
             return {
@@ -89,7 +95,10 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
                 "revision_counts": {**counts, **used},
                 "next_action": "FINISH_ORDINARY",
             }
-    elif revise and s["master_revision_count"] < MAX_MASTER_WRITES:
+    elif (
+        revise
+        and s["master_revision_count"] + _reevaluations(s, rows[revise[0]]) < MAX_MASTER_WRITES
+    ):
         return {
             **done,
             "to_revise": revise,
@@ -126,6 +135,16 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
         return {**done, "master_revision_count": 1, "next_action": "NEW_MASTER"}
     override = [key for key in decisions if can_override(s, key) is True]
     return {**done, "override_ids": override, "next_action": "HUMAN_REVIEW_REQUIRED"}
+
+
+def _reevaluations(s: State, row: Result) -> int:
+    """이 후보의 같은 버전을 다시 채점한 횟수. 보류는 유효 평가가 아니라 세지 않는다."""
+    scored = [
+        old["revision"]
+        for old in s["results"].values()
+        if old["candidate_id"] == row["candidate_id"] and old["verdict"] == "SCORED"
+    ]
+    return len(scored) - len(set(scored))
 
 
 def _edited(s: State) -> str:

@@ -428,13 +428,36 @@ def test_discard_after_reevaluation_is_not_held() -> None:
     assert run.status == "DISCARDED"
 
 
-def test_reevaluation_that_needs_revision_writes_the_next_version() -> None:
+def test_second_valid_evaluation_leaves_no_revision() -> None:
     run = Run((95, 84, 59), reevaluated=again(a=75)).start()
-    assert run.state["expected"] == ["a@2", "b@1", "c@1"] and run.evaluated[-1] == "a@2"
     assert run.state["results"]["a@1#2"]["score"] == 75
-    assert run.state["selected_id"] == "a@2"
-    assert run.calls.count("P04") == 2 and run.calls.count("M01") == 1
+    assert run.state["selected_id"] == "b@1"  # 고친 적은 없지만 평가 2회를 다 썼다
+    assert not run.state.get("revision_counts") and run.calls.count("P04") == 1
     finish(run)
+
+    run = Run((95, 59, 58), reevaluated=again(a=75)).start()
+    assert run.state["selected_id"] == "m@1" and run.calls.count("P04") == 1
+
+
+def test_first_valid_evaluation_after_a_hold_can_be_revised() -> None:
+    run = Run((("HOLD", 85), 84, 59), reevaluated=again(a=75)).start()
+    assert run.state["expected"] == ["a@2", "b@1", "c@1"]
+    assert run.state["selected_id"] == "a@2" and run.calls.count("P04") == 2
+
+
+@pytest.mark.parametrize(("scores", "last"), [((95, 75, 85), "m@2"), ((75, 95, 85), "m@2")])
+def test_master_reevaluation_counts_toward_three(scores: Scores, last: str) -> None:
+    def later(s: State) -> dict[str, Result]:
+        passed = [k for k, r in s["results"].items() if k[0] == "m" and r["score"] == 95]
+        if not passed or f"{passed[0]}#2" in s["results"]:
+            return {}
+        row = {**result(passed[0], 75), "evaluation_id": "ev-again"}
+        return {f"{passed[0]}#2": row}  # type: ignore[dict-item]
+
+    run = Run((59, 55, 40), master=scores, reevaluated=later).start()
+    assert run.waiting["override"] is True and run.evaluated[-1] == last
+    valid = [k for k, r in run.state["results"].items() if k[0] == "m" and r["score"]]
+    assert len(valid) == 3 and "M01" not in run.calls
 
 
 @pytest.mark.parametrize(
