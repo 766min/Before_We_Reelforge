@@ -104,6 +104,9 @@ def test_slack_refuses(
         ({b"Retry-After": b"30"}, [30]),
         ({}, [2]),
         ({b"Retry-After": b""}, [2]),
+        ({b"Retry-After": b"0"}, [2]),
+        ({b"Retry-After": b"000030"}, [30]),
+        ({b"Retry-After": b"000061"}, []),  # 60초를 넘어 다시 보내지 않는다
         ({b"Retry-After": b"30 fake"}, [2]),
         ({b"Retry-After": b"\xb2"}, [2]),  # isdigit()은 참인데 int()는 못 읽는 ²
         ({b"Retry-After": b"9" * 5000}, []),  # 너무 길어 다시 보내지 않는다

@@ -29,8 +29,9 @@ def register_slack_tools(mcp: FastMCP) -> None:
         if response.status_code != 200:
             if response.status_code == 429:
                 wait = response.headers.get("Retry-After", "")
-                # 헤더 원문은 오류에 넣지 않는다. 앞 네 자리면 너무 긴지 알 수 있다
-                seconds = int(wait[:4]) if wait.isascii() and wait.isdigit() else 0
+                # 헤더 원문은 오류에 넣지 않는다. 앞의 0을 떼면 네 자리로 너무 긴지 알 수 있다
+                digits = wait.lstrip("0")[:4] if wait.isascii() and wait.isdigit() else ""
+                seconds = int(digits or 0)
                 raise ToolError(f"RetryableError: HTTP 429, Retry-After={seconds}")
             kind = "ManualRequiredError" if response.status_code >= 500 else "FatalError"
             raise ToolError(f"{kind}: HTTP {response.status_code}")
