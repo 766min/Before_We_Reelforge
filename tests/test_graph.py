@@ -439,6 +439,44 @@ def test_second_valid_evaluation_leaves_no_revision() -> None:
     assert run.state["selected_id"] == "m@1" and run.calls.count("P04") == 1
 
 
+def one_by_one(*found: tuple[str, int | str]) -> Callable[[State], dict[str, Result]]:
+    """고른 콘티의 재평가가 하나씩 차례로 들어온다."""
+
+    def later(s: State) -> dict[str, Result]:
+        for turn, (key, score) in enumerate(found):
+            if f"{key}#{turn}" not in s["results"] and s["selected_id"].startswith(key):
+                row = {**result(key, score), "evaluation_id": f"ev-{turn}"}
+                return {f"{key}#{turn}": row}  # type: ignore[dict-item]
+        return {}
+
+    return later
+
+
+@pytest.mark.parametrize(
+    ("general", "master", "found", "kept"),
+    [
+        ((95, 84, 59), 80, [("a@1", 90), ("a@1", 99)], "a@1#0"),
+        (((75, 95), 84, 59), 80, [("a@2", 99)], "a@2"),
+        ((59, 55, 40), 95, [("m@1", 90), ("m@1", 91), ("m@1", 99)], "m@1#1"),
+        ((59, 55, 40), (75, 79, 95), [("m@3", 99)], "m@3"),
+    ],
+)
+def test_valid_evaluation_over_the_limit_stops_before_production(
+    general: tuple[Scores, Scores, Scores], master: Scores, found: list[tuple[str, int]], kept: str
+) -> None:
+    run = Run(general, master=master, reevaluated=one_by_one(*found))
+    with pytest.raises(ManualRequiredError, match="상한"):
+        run.start()
+    assert run.state["selected_id"] == kept
+    assert "M01" not in run.calls and run.status == "MANUAL_REQUIRED"
+
+
+def test_hold_does_not_use_up_the_limit() -> None:
+    found = one_by_one(("a@1", "HOLD"), ("b@1", "HOLD"))
+    run = Run((95, 84, 80), reevaluated=found).start()
+    assert run.state["selected_id"] == "c@1" and run.calls.count("M01") == 1
+
+
 def test_first_valid_evaluation_after_a_hold_can_be_revised() -> None:
     run = Run((("HOLD", 85), 84, 59), reevaluated=again(a=75)).start()
     assert run.state["expected"] == ["a@2", "b@1", "c@1"]

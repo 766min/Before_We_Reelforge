@@ -45,10 +45,10 @@ PASS_SCORE = 80
 NOT_APPROVED = {"approval_digest": "", "reviewer_id": "", "reviewed_at": ""}
 # 결과를 모르면 다시 부르면 안 되는 노드와, 됐다고 확인할 때 필요한 외부 ID
 CONFIRM_IDS = {"S01": "drive_file_id", "S02": "notion_id", "F01": "", "C01": ""}
-# evals/v2/evaluation.yaml의 상한. 마스터는 처음 쓴 것까지 센다
+# evals/v2/evaluation.yaml의 상한
 MAX_REVISIONS = 1
 MAX_EVALUATIONS = 2
-MAX_MASTER_WRITES = 3  # 유효 평가 상한도 3회라 함께 쓴다
+MAX_MASTER_EVALUATIONS = 3
 # docs/storyboard/flow-nodes-state.md의 상한
 MAX_RESELECTS = 2
 MAX_VIDEO_RETRIES = 2
@@ -84,8 +84,8 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
         revise = [
             key
             for key in revise
-            if (edits := counts.get(rows[key]["candidate_id"], 0)) < MAX_REVISIONS
-            and 1 + edits + _reevaluations(s, rows[key]) < MAX_EVALUATIONS
+            if counts.get(rows[key]["candidate_id"], 0) < MAX_REVISIONS
+            and _evaluations(s, rows[key]) < MAX_EVALUATIONS
         ]
         if revise:
             used = {rows[key]["candidate_id"]: MAX_REVISIONS for key in revise}
@@ -95,10 +95,7 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
                 "revision_counts": {**counts, **used},
                 "next_action": "FINISH_ORDINARY",
             }
-    elif (
-        revise
-        and s["master_revision_count"] + _reevaluations(s, rows[revise[0]]) < MAX_MASTER_WRITES
-    ):
+    elif revise and _evaluations(s, rows[revise[0]]) < MAX_MASTER_EVALUATIONS:
         return {
             **done,
             "to_revise": revise,
@@ -137,14 +134,19 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
     return {**done, "override_ids": override, "next_action": "HUMAN_REVIEW_REQUIRED"}
 
 
-def _reevaluations(s: State, row: Result) -> int:
-    """이 후보의 같은 버전을 다시 채점한 횟수. 보류는 유효 평가가 아니라 세지 않는다."""
+def _evaluations(s: State, row: Result) -> int:
+    """이 후보의 유효 평가 횟수. 보류와 사람이 요청한 수정은 세지 않는다."""
+    if s["phase"] == "MASTER":
+        written = s["master_revision_count"]
+    else:
+        written = 1 + s.get("revision_counts", {}).get(row["candidate_id"], 0)
     scored = [
         old["revision"]
         for old in s["results"].values()
         if old["candidate_id"] == row["candidate_id"] and old["verdict"] == "SCORED"
     ]
-    return len(scored) - len(set(scored))
+    # 같은 버전을 다시 채점한 만큼 더한다
+    return written + len(scored) - len(set(scored))
 
 
 def _edited(s: State) -> str:
@@ -338,6 +340,12 @@ def _select_again(s: State, found: Mapping[str, Result]) -> Update:
     used = {row["evaluation_id"] for row in s["results"].values()}
     if len(ids) != len(found) or "" in ids or ids & used:
         raise ManualRequiredError("재평가 기록의 평가 ID가 없거나 이미 쓴 것입니다.")
+    after: State = {**s, "results": {**s["results"], **found}}
+    limit = MAX_EVALUATIONS if s["phase"] == "GENERAL" else MAX_MASTER_EVALUATIONS
+    if any(
+        row["verdict"] == "SCORED" and _evaluations(after, row) > limit for row in found.values()
+    ):
+        raise ManualRequiredError("유효 평가 상한을 넘은 재평가입니다. 제작하기 전에 확인하세요.")
     expected = [new.get(target, key) for target, key in old.items()]
     return {"results": dict(found), "expected": expected, **_close_selection(s)}
 
