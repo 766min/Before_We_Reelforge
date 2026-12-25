@@ -275,20 +275,33 @@ def review(s: State) -> Update:
         # 옛 영상의 저장 ID가 남으면 새 영상을 저장하지 않고 옛 파일로 이어 갈 수 있다
         update |= {"video_retry": retries + 1, "drive_file_id": "", "notion_id": ""}
     if answer["decision"] == "edit_conti":
-        closed: Selection = {
-            "selected_id": s["selected_id"],
-            "basis": s["basis"],
-            "selected_by": s["selected_by"],
-            "role": s["role"],
-            "selected_at": s["selected_at"],
-            "override_reason": s["override_reason"],
-        }
-        update |= {
-            "to_revise": [s["selected_id"]],
-            "selected_id": "",
-            "closed_selections": [*s.get("closed_selections", []), closed],
-        }
+        update |= {"to_revise": [s["selected_id"]], **_close_selection(s)}
     return update
+
+
+def _close_selection(s: State) -> Update:
+    closed: Selection = {
+        "selected_id": s["selected_id"],
+        "basis": s["basis"],
+        "selected_by": s["selected_by"],
+        "role": s["role"],
+        "selected_at": s["selected_at"],
+        "override_reason": s["override_reason"],
+    }
+    return {"selected_id": "", "closed_selections": [*s.get("closed_selections", []), closed]}
+
+
+def _select_again(s: State, found: Mapping[str, Result]) -> Update:
+    """고른 뒤 나온 재평가로 바꿔 E02에서 다시 고르게 한다. 이전 평가와 선정은 남긴다."""
+    old = {
+        (s["results"][key]["candidate_id"], s["results"][key]["revision"]): key
+        for key in s["expected"]
+    }
+    new = {(row["candidate_id"], row["revision"]): key for key, row in found.items()}
+    if len(new) != len(found) or not new.keys() <= old.keys() or found.keys() & s["results"].keys():
+        raise ManualRequiredError("재평가 기록이 지금 후보와 맞지 않습니다.")
+    expected = [new.get(target, key) for target, key in old.items()]
+    return {"results": dict(found), "expected": expected, **_close_selection(s)}
 
 
 def wait_for_check(s: State) -> Update:
@@ -437,6 +450,12 @@ def _after_select(s: State) -> str:
     return {"select": "CHECK", "regenerate": "P04"}.get(s["decision"], END)
 
 
+def _after_check(s: State) -> str:
+    if not s["selected_id"]:
+        return "E02"
+    return "M01" if s["production"] == "PRODUCE" else END
+
+
 def _after_review(s: State) -> str:
     if s["answer_error"]:
         return "H02"
@@ -455,6 +474,7 @@ def build_graph(
     judge: Judge,
     can_override: Callable[[State, str], bool],
     can_produce: Callable[[State], bool],
+    reevaluated: Callable[[State], Mapping[str, Result]],
     checkpointer: BaseCheckpointSaver[Any],
 ) -> CompiledStateGraph[State, None, State, State]:
     """평가 기록을 봐야 하는 판단은 밖에서 받는다.
@@ -462,6 +482,7 @@ def build_graph(
     judge: 평가 기록의 최종 판정. 평가 ID와 대상 버전이 다르면 예외를 낸다.
     can_override: 필수 조건, 사실, 공유에 문제가 없고 점수만 미달했는가.
     can_produce: 제작 직전에 버전, 평가자, 필수 조건, 공유 판정이 모두 맞는가.
+    reevaluated: expected의 콘티마다 그 뒤에 다시 평가한 가장 최근 기록. 키는 새로 만든다.
     """
     if nodes.keys() != set(NODES):
         raise ValueError(f"노드 구성이 다릅니다: {sorted(nodes.keys() ^ set(NODES))}")
@@ -470,6 +491,9 @@ def build_graph(
         return aggregate(s, judge, can_override)
 
     def check(s: State) -> Update:
+        # 영상만 다시 만들 때는 이미 제작을 시작한 선정을 그대로 쓴다
+        if s.get("decision") != "redo_video" and (found := reevaluated(s)):
+            return _select_again(s, found)
         # 관리자가 고른 미달 콘티의 제작 허용은 미합의라 통과한 콘티만 넘긴다
         allowed = s["selected_id"] in s["eligible_ids"] and can_produce(s) is True
         return {"production": "PRODUCE" if allowed else "BLOCK"}
@@ -522,7 +546,7 @@ def build_graph(
     }
     branch("E02", lambda s: after_evaluation[s["next_action"]], "P04", "P05", "CHECK", "H01", END)
     branch("H01", _after_select, "H01", "CHECK", "P04", END)
-    branch("CHECK", lambda s: "M01" if s["production"] == "PRODUCE" else END, "M01", END)
+    branch("CHECK", _after_check, "E02", "M01", END)
     branch("H02", _after_review, "H02", "S01", "CHECK", "P04", "P05", END)
     for name, after in (("S01", ["S02"]), ("S02", ["B01", "H02"]), ("F01", [END]), ("C01", [END])):
         branch(name, partial(_after_write_or_confirm, name), "CONFIRM", *after)

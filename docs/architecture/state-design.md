@@ -102,7 +102,7 @@ E01은 생성 기록에서 확인한 작성자 ID를 `author`로 받아 입력 �
 | override_ids | 관리자가 예외로 고를 수 있는 마스터 콘티 |
 | basis, selected_by, role, selected_at, override_reason | 콘티 선정 기록. 이름과 값은 `schema.md` 3절을 따른다 |
 | answers | H01·H02·CONFIRM에서 사람이 답한 이력. reviewer_id와 reviewed_at은 H02 승인에만 쓴다 |
-| closed_selections | 콘티 수정으로 끝난 이전 선정 |
+| closed_selections | 콘티 수정이나 재평가로 끝난 이전 선정 |
 | unconfirmed, unconfirmed_error | 결과를 모르는 저장·기록·정리 노드와 그 이유 |
 | publication_error | 예약이나 게시 결과를 모르는 이유 |
 | production | 제작 인계 검증 결과. PRODUCE 또는 BLOCK |

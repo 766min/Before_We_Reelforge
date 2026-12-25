@@ -57,6 +57,7 @@ class Run:
         failed_gates: tuple[str, ...] = (),
         can_override: Callable[[State, str], bool] = lambda s, key: True,
         can_produce: Callable[[State], bool] = lambda s: True,
+        reevaluated: Callable[[State], dict[str, Result]] = lambda s: {},
         **nodes: Node,
     ) -> None:
         self.calls: list[str] = []
@@ -132,6 +133,7 @@ class Run:
             judge=judge,
             can_override=can_override,
             can_produce=can_produce,
+            reevaluated=reevaluated,
             checkpointer=InMemorySaver(),
         )
         self.config: Any = {"configurable": {"thread_id": "run-1"}}
@@ -377,6 +379,84 @@ def test_handoff_check_can_block_production() -> None:  # H12
     run = Run(can_produce=lambda s: False).start()
     assert run.state["production"] == "BLOCK"
     assert "M01" not in run.calls
+
+
+def again(**scores: int | str) -> Callable[[State], dict[str, Result]]:
+    """제작 직전에 이 점수로 재평가된 기록을 찾는다. 이미 반영했으면 더 없다."""
+    found = {}
+    for name, score in scores.items():
+        row = result(f"{name}@1", score)
+        found[f"{name}@1#2"] = {**row, "evaluation_id": f"ev-{name}@1#2"}
+    return lambda s: {} if found.keys() <= s["results"].keys() else found  # type: ignore[return-value]
+
+
+def test_reevaluation_before_production_selects_again() -> None:
+    run = Run((95, 84, 59), reevaluated=again(a=82)).start()
+    assert (run.state["selected_id"], run.state["basis"]) == ("b@1", "TOP_SCORE")
+    assert run.state["expected"] == ["a@1#2", "b@1", "c@1"]
+    assert [old["selected_id"] for old in run.state["closed_selections"]] == ["a@1"]
+    assert run.state["results"]["a@1"]["score"] == 95  # 원래 점수는 고치지 않는다
+    assert run.calls.count("P04") == run.calls.count("M01") == 1
+    finish(run)
+
+
+def test_same_score_after_reevaluation_still_uses_the_new_record() -> None:
+    run = Run((95, 84, 59), reevaluated=again(a=95)).start()
+    assert run.state["selected_id"] == "a@1#2"
+    assert len(run.state["closed_selections"]) == 1 and run.calls.count("M01") == 1
+
+
+def test_admin_chooses_again_after_reevaluation() -> None:
+    run = Run((90, 90, 59), reevaluated=again(a=90)).start()
+    old = run.answer(decision="select", selected_id="a@1")
+    run.resume(old)
+    assert run.waiting["stage"] == "H01" and "M01" not in run.calls
+    assert run.waiting["choices"] == ["a@1#2", "b@1"] and run.state["selected_id"] == ""
+    run.resume(old)  # 이전 평가를 보고 보낸 답은 받지 않는다
+    assert run.waiting["error"] and "M01" not in run.calls
+    run.resume(run.answer(decision="select", selected_id="b@1"))
+    assert run.state["selected_id"] == "b@1" and run.calls.count("M01") == 1
+    assert run.state["closed_selections"][0]["selected_by"] == "u1"
+
+
+def test_discard_after_reevaluation_is_not_held() -> None:
+    run = Run((90, 90, 59), reevaluated=again(a=90)).start()
+    run.resume(run.answer(decision="select", selected_id="a@1"))
+    run.resume(run.answer(decision="discard"))
+    assert run.status == "DISCARDED"
+
+
+@pytest.mark.parametrize(
+    ("score", "action"), [("HOLD", "NEW_MASTER"), ("VERIFY_TIL", "VERIFY_TIL"), (59, "NEW_MASTER")]
+)
+def test_reevaluation_that_fails_is_not_produced(score: int | str, action: str) -> None:
+    run = Run((80, 59, 58), reevaluated=again(a=score), can_produce=lambda s: False).start()
+    assert run.state["next_action"] == ("PRODUCTION_CHECK" if action == "NEW_MASTER" else action)
+    assert "M01" not in run.calls and run.calls.count("P05") == (action == "NEW_MASTER")
+
+
+def test_remaking_only_the_video_keeps_the_selection() -> None:
+    late: dict[str, Result] = {}
+    run = Run((95, 84, 59), reevaluated=lambda s: late).start()
+    late |= again(a=82)({"results": {}})  # type: ignore[typeddict-item]
+    run.resume(run.answer(decision="redo_video", feedback="자막 오류"))
+    assert run.state["selected_id"] == "a@1" and run.calls.count("M01") == 2
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"x@1#2": result("x@1", 90)},
+        {"a@2": result("a@2", 90)},
+        {"a@1": result("a@1", 90)},
+        {"a@1#2": result("a@1", 90), "a@1#3": result("a@1", 91)},
+    ],
+)
+def test_wrong_reevaluation_record_stops(wrong: dict[str, Result]) -> None:
+    run = Run((95, 84, 59), reevaluated=lambda s: wrong)
+    with pytest.raises(ManualRequiredError, match="재평가"):
+        run.start()
+    assert "M01" not in run.calls and run.status == "MANUAL_REQUIRED"
 
 
 def test_wrong_selection_is_asked_again() -> None:
@@ -961,5 +1041,6 @@ def test_missing_node_is_reported() -> None:
             judge=lambda s, key, row: "PASS",
             can_override=lambda s, key: True,
             can_produce=lambda s: True,
+            reevaluated=lambda s: {},
             checkpointer=InMemorySaver(),
         )
