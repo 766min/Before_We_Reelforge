@@ -38,3 +38,14 @@ uv run python -m adapters.buffer
 - 지금 요금제는 예약을 한 번에 **10개**까지만 쌓아 둘 수 있습니다.
 - `delete_post`는 Buffer에서만 지웁니다. **이미 Instagram에 올라간 게시물은 남습니다.**
 - 영상은 먼저 Buffer에 올리고, 받은 ID를 예약에 넣습니다. 영상 한 개짜리 피드 게시물은 `reel`로 보내야 합니다.
+
+## 코드에서 쓰기
+`adapters.buffer.BufferPublisher`가 `ports.publisher.Publisher`를 채웁니다.
+
+| 예외 | 뜻 | 할 일 |
+|---|---|---|
+| `RetryableError` | 예약 요청을 보내기 전에 실패 | 다시 불러도 됩니다. |
+| `FatalError` | 영상이 승인할 때와 다르거나, 시각이나 설정이 잘못됨 | 고친 뒤 부릅니다. |
+| `ManualRequiredError` | 이미 예약됐을 수 있음 | **다시 부르지 않습니다.** 사람이 Buffer에서 확인합니다. |
+
+예약 응답을 받지 못하면 다시 보내지 않고 게시물 목록만 한 번 조회합니다. 이번에 올린 영상의 자산 ID까지 같은 예약만 내 예약으로 봅니다. 자산 ID를 확인할 수 없으면 `ManualRequiredError`를 냅니다. 문구, 채널, 시각의 승인 여부(`approval_digest`)는 부르는 쪽이 예약 직전에 확인합니다.

@@ -105,7 +105,7 @@ class PilotInput(_Model):
         feedback = self.revision.feedback
         if unknown := _unknown_refs(feedback, self.sources):
             raise ValueError(f"feedback에서 sources에 없는 근거를 쓴 순서: {unknown}")
-        if lost := [n for n, f in enumerate(feedback, start=1) if not _has_place(raw, f.location)]:
+        if lost := [n for n, f in enumerate(feedback, start=1) if not has_place(raw, f.location)]:
             raise ValueError(f"feedback에서 이전 콘티에 없는 위치를 가리킨 순서: {lost}")
         return self
 
@@ -251,14 +251,32 @@ def _content_sha256(saved: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
-def _has_place(saved: dict[str, Any], location: str) -> bool:
-    """전체, title, s5, s5.visual.code처럼 콘티에 실제로 있는 곳 하나를 가리키는지 본다."""
+def validate_saved(raw: dict[str, Any]) -> SavedStoryboard:
+    saved = SavedStoryboard.model_validate(raw, strict=True)
+    if saved.content_sha256 != _content_sha256(saved.model_dump()):
+        raise ValueError("Invalid storyboard checksum")
+    return saved
+
+
+def place_value(saved: dict[str, Any], location: str) -> object:
+    """Resolve feedback paths, with one-based indices only for flow steps."""
     here: Any = {"전체": None, **{key: saved[key] for key in ("hook_type", "title", "caption")}}
     here |= {scene["scene_id"]: scene for scene in saved["scenes"]}
-    for key in location.split("."):
+    parts = location.split(".")
+    for index, key in enumerate(parts):
+        if isinstance(here, list) and index == 3 and parts[1:3] == ["visual", "steps"]:
+            here = {str(n): step for n, step in enumerate(here, start=1)}
         if not isinstance(here, dict) or key not in here:
-            return False
+            raise ValueError("Unknown storyboard location")
         here = here[key]
+    return here
+
+
+def has_place(saved: dict[str, Any], location: str) -> bool:
+    try:
+        place_value(saved, location)
+    except ValueError:
+        return False
     return True
 
 
@@ -294,13 +312,22 @@ def _summary(error: ValidationError) -> str:
 
 def warnings(storyboard: Storyboard) -> list[str]:
     """권장 기준을 벗어난 곳. 탈락시키지 않고 표시만 한다."""
+    return render_warnings(storyboard.scenes)
+
+
+def length_warnings(narrations: Sequence[str]) -> list[str]:
     found = []
-    length = sum(_length(scene.narration) for scene in storyboard.scenes)
+    length = sum(_length(line) for line in narrations)
     if not 200 <= length <= 500:
         found.append(f"전체 대사 {length}자 (권장 200~500자)")
-    if not 5 <= len(storyboard.scenes) <= 10:
-        found.append(f"장면 {len(storyboard.scenes)}개 (권장 5~10개)")
-    for number, scene in enumerate(storyboard.scenes, start=1):
+    if not 5 <= len(narrations) <= 10:
+        found.append(f"장면 {len(narrations)}개 (권장 5~10개)")
+    return found
+
+
+def render_warnings(scenes: Sequence[Scene]) -> list[str]:
+    found = length_warnings([scene.narration for scene in scenes])
+    for number, scene in enumerate(scenes, start=1):
         if _length(scene.subtitle) > 20:
             found.append(f"s{number}.subtitle {_length(scene.subtitle)}자 (권장 20자 이하)")
         if not scene.evidence_refs:
