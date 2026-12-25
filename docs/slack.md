@@ -67,12 +67,12 @@ notify(
 | `CHECK_STORYBOARD` | 마스터 콘티도 통과하지 못함 | 제목, 이유 |
 | `STORYBOARD_SELECTED` | 제작할 콘티가 자동으로 또는 사람의 선택으로 정해짐 | 제목, 콘티 |
 | `CHECK_VIDEO` | 영상이 완성돼 사람의 승인이 필요함 | 제목, 영상 |
-| `SCHEDULED` | 승인 뒤 게시 시간이 정해짐 | 제목, 예약, 영상 |
+| `SCHEDULED` | Buffer에 예약된 것을 확인함 | 제목, 예약, 영상 |
 | `PUBLISHED` | 게시에 성공하고 릴스 링크를 받음 | 제목, 릴스 |
 | `PUBLISH_FAILED` | 게시 실패 | 제목, 이유, 영상 |
 | `CHECK_POST` | 게시됐는지 확인되지 않음 | 제목, 영상 |
 | `CHECK_RESULT` | 저장이나 정리가 됐는지 확인되지 않음 | 제목, 확인할 것 |
-| `CHECK_RECORD` | 게시했지만 Notion에 기록하지 못함 | 제목, 릴스 |
+| `CHECK_RECORD` | 게시했지만 Notion에 기록됐는지 확인되지 않음 | 제목, 릴스 |
 | `FAILED` | 그 밖의 이유로 작업이 멈춤 | 제목, 이유 |
 
 ### 그래프가 멈췄을 때
@@ -82,12 +82,16 @@ notify(
 |---|---|
 | `PENDING_SELECT` | `SELECT_STORYBOARD`. 관리자만 고를 수 있으면(`admin_only`) `CHECK_STORYBOARD` |
 | `PENDING_APPROVAL` | `CHECK_VIDEO` |
+| `SCHEDULED` | `SCHEDULED`. 예약 상태를 다시 조회할 때마다 이 상태로 멈추니 처음 한 번만 보냅니다 |
+| `PUBLISHED`이고 `permalink`가 있음 | `PUBLISHED` |
+| `HELD`이고 `production`이 `BLOCK` | `FAILED` |
+| 그 밖의 `HELD` | `CHECK_TIL` |
 | `MANUAL_REQUIRED`이고 `CONFIRM`에서 기다림 | `CHECK_RESULT`. `F01`이면 `CHECK_RECORD` |
 | `MANUAL_REQUIRED`이고 `publication`이 `UNKNOWN`이거나, 승인했는데(`approval_digest`가 있음) `publication`이 없음 | `CHECK_POST` |
 | `MANUAL_REQUIRED`나 `COMPENSATED`이고 `publication`이 `FAILED` | `PUBLISH_FAILED` |
 | 그 밖의 `MANUAL_REQUIRED`, `FAILED` | `FAILED` |
 
-위에서부터 먼저 맞는 것을 보냅니다.
+위에서부터 먼저 맞는 것을 보내고, 표에 없는 상태에서는 보내지 않습니다. 게시 시간(`publish_at`)은 승인 전에 이미 정해지므로, 그 값만 보고 `SCHEDULED`를 보내지 않습니다.
 
 `CHECK_RESULT`는 `확인할 것`이 없으면 무엇을 봐야 하는지 알 수 없으니 꼭 넣습니다.
 
