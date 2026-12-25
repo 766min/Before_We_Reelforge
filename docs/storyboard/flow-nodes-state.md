@@ -2,7 +2,7 @@
 
 콘티 형식은 `파일럿_콘티_템플릿.md` v0.9.7, 평가와 다시 만들기 규칙은 평가셋 v2(`evals/README.md`, PR 9번)를 따른다. 둘 다 팀 확인 전이다.
 
-통과한 콘티 중 최고점으로 자동 진행(최고점이 같거나, 수정한 콘티가 최고점이 아니면 관리자가 선택), 마스터는 자동으로 최대 3번, 보류는 기다리지 않고 기록만 한다.
+통과 1개는 자동 진행(고른 콘티를 수정했다가 떨어져 다른 1개만 남으면 사람이 다시 선택), 마스터는 자동으로 최대 3번, 보류는 기다리지 않고 기록만 한다.
 통과가 없으면 셋 다 60점 미만이어도 마스터가 TIL부터 새로 쓴다. 마스터도 떨어지면 사람이 확인한다.
 
 ```mermaid
@@ -42,8 +42,8 @@ flowchart TD
     MC -- 아니오 --> MR["마스터가 자기 콘티를<br/>고침"]
     MR --> ME
     MC -- 예 --> HM
-    N -- "1개 이상<br/>최고점 하나" --> V
-    N -- "최고점 동점, 또는<br/>수정한 콘티가<br/>최고점이 아님" --> SEL{"HITL 1<br/>관리자가 선택"}
+    N -- "1개" --> V
+    N -- "2개 이상, 또는<br/>콘티 수정이 떨어지고<br/>다른 1개만 통과" --> SEL{"HITL 1<br/>사람이 선택"}
     SEL -- "선택" --> V
     SEL -- "다 별로: 다시 생성<br/>(최대 2번)" --> RV
     SEL -- "다 별로: 폐기" --> END
@@ -96,10 +96,10 @@ flowchart TD
 | 2 | `refine` | 중복 제거, 공식 문서 확인, 검증. AI가 사실을 나눠 번호를 붙이고 `visual_requirement`도 만듦 | `sources` | `til`, `error` | 실패 → `notify` |
 | 3 | `classify` | 대주제 분류 | `til` | `til.category` | `generate` |
 | 4 | `generate` | 콘티 생성, 다시 만들기, 마스터 콘티 작성. ID, 버전, 화자는 코드가 붙임 | `til`, `contis`, `feedback` | `contis`, `master_revision_count`, `error` | `evaluate`, 자료 충돌 → `notify` |
-| 5 | `evaluate` | 형식 검사(코드) → 채점과 문제 찾기(AI) → 판정(코드) | `til`, `contis` | `contis`, `error` | 다시 만들기, 통과 0개 → `generate`(마스터) / 통과 1개 이상 → 최고점으로 `render` / 최고점 동점, 수정한 콘티가 최고점이 아님, 마스터 콘티 60점 미만이거나 3번 다 떨어짐 → `select_conti` / TIL 문제, 셋 다 보류 → `notify` |
-| 6 | `select_conti` (HITL 1) | 관리자가 선택 (interrupt). 마스터 콘티가 60점 미만이거나 3번 다 떨어졌을 때도 여기서 확인 | `contis` | `selected_id`, `reselect_count` | 선택 / 다시 생성 / 사람이 고친 콘티 → `evaluate` / 폐기 |
+| 5 | `evaluate` | 형식 검사(코드) → 채점과 문제 찾기(AI) → 판정(코드) | `til`, `contis` | `contis`, `error` | 다시 만들기, 통과 0개 → `generate`(마스터) / 통과 1개 → `render` / 통과 2개 이상, 콘티 수정이 떨어지고 다른 1개만 통과, 마스터 콘티 60점 미만이거나 3번 다 떨어짐 → `select_conti` / TIL 문제, 셋 다 보류 → `notify` |
+| 6 | `select_conti` (HITL 1) | 사람이 선택 (interrupt). 마스터 콘티가 60점 미만이거나 3번 다 떨어졌을 때도 여기서 확인 | `contis` | `selected_id`, `reselect_count` | 선택 / 다시 생성 / 사람이 고친 콘티 → `evaluate` / 폐기 |
 | 7 | `render` | 음성, 더빙, 영상 | `contis`, `selected_id`, `feedback` | `video` | `review_video` |
-| 8 | `review_video` (HITL 2) | 승인(팀원, 관리자) 또는 거절(관리자만) (interrupt) | `video` | `approval`, `feedback`, `video_retry` | 승인 / 영상만 / 콘티 수정 / 폐기 |
+| 8 | `review_video` (HITL 2) | 승인 또는 거절 (interrupt) | `video` | `approval`, `feedback`, `video_retry` | 승인 / 영상만 / 콘티 수정 / 폐기 |
 | 9 | `publish` | 예약 시간에 게시, 타임아웃이면 작업 ID로 다시 조회 | `video`, `approval` | `post`, `status` | 실패, 결과 확인 안 됨(`MANUAL_REQUIRED`) → `notify` |
 | 10 | `record` | 노션에 링크 저장. 실패하면 기록만 다시 시도 | `post` | `status`, `error` | 계속 실패(`MANUAL_REQUIRED`) → `notify`. **게시물은 지우지 않는다** |
 | 11 | `compensate` | 게시물 삭제. **사람이 내리기로 했을 때만** | `post` | `status` | `notify` |
@@ -245,7 +245,7 @@ class State(TypedDict):
 ## 지킬 것
 - 채널 값(시청자, 콘셉트, 금지 사항)은 State가 아니라 설정 파일에 둔다. 모든 콘티가 같은 값을 쓴다.
 - `version`과 `revision_count`는 다르다. 사람이 "콘티 수정"이나 "다 별로"를 고르면 `version`은 올라가지만 평가에서 걸린 횟수는 아니다. 고칠 기회를 썼는지는 `revision_count`로 본다.
-- "콘티 수정" 뒤에는 새 판을 평가하고 통과 개수로 다시 정한다. 고친 콘티가 최고점이면 바로 영상으로 간다. 고친 콘티가 떨어지거나 다른 콘티의 점수가 같거나 더 높으면 자동으로 쓰지 않고 관리자가 다시 선택한다. 통과가 없으면 마스터가 새로 쓴다.
+- "콘티 수정" 뒤에는 새 판을 평가하고 통과 개수로 다시 정한다. 고친 콘티만 통과하면 바로 영상으로 가고, 2개 이상 통과하면 다시 선택한다. 고친 콘티가 떨어지고 다른 1개만 통과로 남아도 자동으로 쓰지 않고 다시 선택한다. 통과가 없으면 마스터가 새로 쓴다.
 - 사람이 요청해 고친 콘티가 평가에서 걸리면 아직 쓰지 않은 고칠 기회만 쓴다. 기회를 새로 주지 않는다.
 - "다 별로: 다시 생성" 뒤에 한 편만 통과하면 앞서 콘티를 수정한 적이 있어도 자동으로 진행한다.
 - 보류된 콘티는 기다리지 않는다. 그날은 빼고 나머지로 진행한다.
