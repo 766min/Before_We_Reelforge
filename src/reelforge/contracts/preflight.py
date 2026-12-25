@@ -1,0 +1,68 @@
+"""전송 직전의 검사 결과. 보관한 결과를 다음 전송의 권한으로 쓰지 않는다."""
+
+from typing import Literal, Self
+
+from pydantic import model_validator
+
+from .base import Contract, Identifier, Moment, Version
+from .documents import DocumentRef, SourceRef
+
+type Purpose = Literal[
+    "REFINE_TIL",
+    "EVALUATE_TIL",
+    "GENERATE_STORYBOARD",
+    "EVALUATE_STORYBOARD",
+    "REVISE_STORYBOARD",
+    "LANGFUSE",
+]
+TRACE_FIELDS = frozenset({"step", "model", "tokens", "duration", "error_type"})
+
+
+def check_fields(allowed: tuple[str, ...], actual: set[str]) -> bool:
+    """실제 입력과 출력의 필드 경로를 합쳐 대조한다. 값은 받지 않는다."""
+    return bool(actual) and actual.issubset(allowed)
+
+
+class TransmissionCheck(Contract):
+    source: SourceRef | None = None
+    target_id: Identifier | None = None
+    version: Version | None = None
+    purpose: Purpose
+    service: Identifier
+    project: Identifier
+    checked_at: Moment
+    allowed_fields: tuple[Identifier, ...] = ()
+    sharing_ok: bool | None = None
+    fields_ok: bool | None = None
+    redaction_ok: bool | None = None
+
+    @model_validator(mode="after")
+    def check_target(self) -> Self:
+        if self.source is not None:
+            if (
+                self.purpose not in ("REFINE_TIL", "LANGFUSE")
+                or self.target_id is not None
+                or self.version is not None
+            ):
+                raise ValueError("원문과 정제본의 참조를 혼용할 수 없습니다")
+        elif self.target_id is None or self.version is None or self.purpose == "REFINE_TIL":
+            raise ValueError("대상과 판본을 확인해야 합니다")
+        elif self.purpose in ("EVALUATE_TIL", "GENERATE_STORYBOARD"):
+            DocumentRef(document_id=self.target_id, version=self.version)
+        return self
+
+    @property
+    def reason(self) -> str | None:
+        if self.sharing_ok is not True:
+            return "SHARING_UNVERIFIED"
+        if not self.allowed_fields or self.fields_ok is not True:
+            return "FIELDS_UNVERIFIED"
+        if self.purpose == "LANGFUSE" and not TRACE_FIELDS.issuperset(self.allowed_fields):
+            return "TRACE_FIELD_DENIED"
+        if self.redaction_ok is not True:
+            return "REDACTION_UNVERIFIED"
+        return None
+
+    @property
+    def allowed(self) -> bool:
+        return self.reason is None
