@@ -315,6 +315,10 @@ def _select_again(s: State, found: Mapping[str, Result]) -> Update:
     new = {(row["candidate_id"], row["revision"]): key for key, row in found.items()}
     if len(new) != len(found) or not new.keys() <= old.keys() or found.keys() & s["results"].keys():
         raise ManualRequiredError("재평가 기록이 지금 후보와 맞지 않습니다.")
+    ids = {row["evaluation_id"] for row in found.values()}
+    used = {row["evaluation_id"] for row in s["results"].values()}
+    if len(ids) != len(found) or "" in ids or ids & used:
+        raise ManualRequiredError("재평가 기록의 평가 ID가 없거나 이미 쓴 것입니다.")
     expected = [new.get(target, key) for target, key in old.items()]
     return {"results": dict(found), "expected": expected, **_close_selection(s)}
 

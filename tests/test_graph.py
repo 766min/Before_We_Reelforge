@@ -461,6 +461,14 @@ def test_remaking_only_the_video_keeps_the_selection() -> None:
         {"a@2": result("a@2", 90)},
         {"a@1": result("a@1", 90)},
         {"a@1#2": result("a@1", 90), "a@1#3": result("a@1", 91)},
+        # 이미 반영한 평가를 새 키에 담으면 재평가가 아니다
+        {"a@1#2": result("a@1", 95)},
+        {"a@1#2": result("a@1", 82)},
+        {
+            "a@1#2": {**result("a@1", 90), "evaluation_id": "ev-new"},
+            "b@1#2": {**result("b@1", 91), "evaluation_id": "ev-new"},
+        },
+        {"a@1#2": {**result("a@1", 90), "evaluation_id": ""}},
     ],
 )
 def test_wrong_reevaluation_record_stops(wrong: dict[str, Result]) -> None:
@@ -468,6 +476,7 @@ def test_wrong_reevaluation_record_stops(wrong: dict[str, Result]) -> None:
     with pytest.raises(ManualRequiredError, match="재평가"):
         run.start()
     assert "M01" not in run.calls and run.status == "MANUAL_REQUIRED"
+    assert run.state["selected_id"] == "a@1"  # 다시 고르기 전에 멈춘다
 
 
 def test_wrong_selection_is_asked_again() -> None:
