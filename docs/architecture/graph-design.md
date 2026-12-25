@@ -157,6 +157,8 @@ E02는 일반과 마스터 단계를 구별한다. 일반 후보를 모두 평�
 ### 연결 조건과 재개
 
 - judge, can_override, can_produce는 밖에서 받는 함수다. 평가 저장소와 연결하는 방식은 미합의다. judge는 평가 ID와 대상 버전을 대조한 뒤 PASS, REVISE, EXCLUDE를 돌려주고 어긋나면 예외를 낸다. can_produce는 자동 선정과 H01 모두에서 위 제작 인계 검증과 콘티의 공유 판정을 확인한다.
+- TIL은 문제가 있을 때만 관리자가 확인한다(12/25 팀 합의). 원문과 첫 정제본의 비교를 포함한 자동 검사를 모두 통과하면 P02가 READY와 normalized_ref를 남기고 P04로 바로 간다. 누락이 의심되거나 판단하기 어렵거나 비교 결과가 없으면 READY로 두지 않는다. 공유 금지와 파일 변경은 관리자도 승인할 수 없다.
+- 지금 그래프는 READY가 아니면 END로 마친다. 관리자가 확인한 뒤 이어 가는 경로와 원문 비교 검사는 아직 없다.
 - P02의 READY와 normalized_ref는 진입 전제다. P04·P05 호출 전 state-design.md의 승인 판본과 입력 대조를 완료한다.
 
 - nodes는 노드 ID를 키로 받고 State에서 변경 필드만 반환하는 함수 사전이다. 노드별 입력과 출력은 state-design.md를 따른다. checkpointer는 [`src/adapters/checkpoint.py`](../../src/adapters/checkpoint.py)의 `open_run(run_id)`으로 연다. 표는 공식 PostgreSQL 체크포인터가 관리하며 배포할 때 `python -m adapters.checkpoint`를 한 번 실행해 만든다.

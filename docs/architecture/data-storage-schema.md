@@ -43,7 +43,7 @@ flowchart TD
 
 | 구분 | 담당 원본 | 기존/연결 식별자 | 확정 또는 제안 |
 |---|---|---|---|
-| TIL 논리 문서 식별자 | **서버/DB의 원자적 발급 원장** | `document_id` = `TIL-{대주제코드}-{3자리 이상 순번}` | V2.2에서 유지한 문서 ID 규격. 번호 중복/재사용 금지. 현행 물리 원장은 **미구현·담당 합의 필요** |
+| TIL 논리 문서 식별자 | **서버/DB의 원자적 발급 원장** | `document_id` = `TIL-{대주제코드}-{3자리 이상 순번}` | V2.2에서 유지한 문서 ID 규격. 번호 중복/재사용 금지. 원장 구조는 [공통 스키마](../schema.md#6-id-발급-테이블)를 따른다. 테이블은 아직 없다 |
 | 원문 | 원본 등록 범위 + 원본 시스템 | `(source_namespace, source_id, revision)` | 템플릿/Manifest의 출처 참조. `revision`은 **문자열** |
 | 정제 TIL 버전 | 문서 원장 + Drive 파일 | `(document_id, version)` | `version`은 **양의 정수**, 버전별 MD 및 Notion 행 하나 |
 | 파일 위치 | Google Drive | `drive_file_id` + 부모 폴더 ID | Drive 경로명보다 File ID가 외부 참조의 기준 |
@@ -255,7 +255,7 @@ Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 
 
 ## 4. PostgreSQL 논리 스키마 (구현 제안)
 
-아래는 논리 모델이며 기존 마이그레이션 또는 실제 State 구현을 확인한 물리 스키마가 아니다. 문서 식별자 영속 발급 원장은 V1 논리 테이블만으로 유일성·원자성 보장이 불명확하므로 4.2에 **성수님 검토 요청**으로 분리한다. PK/FK/UQ는 기본키/외래키/유일성 제약을 의미한다. 시각은 timestamptz(UTC), 외부 ID는 text를 권장한다.
+아래는 논리 모델이며 기존 마이그레이션 또는 실제 State 구현을 확인한 물리 스키마가 아니다. 문서 식별자 발급 원장은 4.2에 따로 적는다. PK/FK/UQ는 기본키/외래키/유일성 제약을 의미한다. 시각은 timestamptz(UTC), 외부 ID는 text를 권장한다.
 
 | 테이블 | 주요 컬럼 | 제약 및 책임 |
 |---|---|---|
@@ -282,11 +282,11 @@ Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 
 
 **주의:** `review_records.stage=P02`와 JSONB의 세부 이벤트 모양은 **기존 논리 테이블을 재활용하는 설계 제안**이며 실제 `review_records` 물리 구현이나 State 필드 추가를 주장하지 않는다. `Langfuse Trace ID` 등 상세 평가 참조는 이미 제안된 `execution_events.external_ref`, `run_manifests` JSONB, `external_resources` 등을 활용할 수 있는지 스키마 담당자가 검증한다. 새 `fact_verdict`, `fixed`, `preserved`, `new_error`, `accept`, `release` State/Notion 필드를 무단 추가하지 않는다.
 
-#### 4.2 기존 구조로 보장 불가능한 경우에만 검토할 최소 저장 계약 — **성수님 전달용, 미확정**
+#### 4.2 기존 구조로 보장할 수 없는 저장 계약
 
-1. **원자적 문서 ID/버전 발급 원장:** `workflow_runs`의 `run_id`/중복키나 `external_resources.operation_key`만으로는 프로젝트 전역의 `TIL-{CODE}-SEQ`, 삭제 후 재사용 금지, `topic_id ↔ document_id`, `(document_id, version)` 유일성을 보장한다고 확인할 수 없다. **우선 기존 실제 테이블·시퀀스·트랜잭션을 점검**하고 재사용 가능하면 신규 테이블을 만들지 않는다. 불가능할 때만 논리 `document_registry` 1개 테이블 또는 동등한 제약+시퀀스 구성을 제안한다. 최소 책임은 `document_id`(논리 등록에 UNIQUE), `topic_id`(논리 등록에 UNIQUE), `category_code`, `last_issued_version`, 생성 시각, 삭제 후 재사용 금지(soft delete/예약 기록) 및 카테고리별 원자적 시퀀스다. **버전별 행 UQ(document_id,version)**은 기존 버전/파일 인덱스에 적용할 수 있는지 우선 확인하고, 어렵다면 해당 원장에서 관리하도록 제안한다. 세부 테이블/컬럼/트랜잭션 설계는 성수님 확정 전 미정.
+1. **문서 ID/버전 발급 원장:** `document_registry`, `document_versions`, `document_version_requests`를 둔다. 컬럼과 발급 순서는 [공통 스키마](../schema.md#6-id-발급-테이블)를 따른다. 성수 결정 (2026-12-24). 테이블을 만들 이슈는 정해지지 않았다.
 2. **RAW 원문 revision 문자열 참조:** Notion `Version`은 Number이며 원문 `revision`은 String이다. RAW마다 그 대응을 기존 `run_manifests.source_refs`/`external_resources`로 확실히 복원할 수 있는 경우 새 속성은 불필요하다. Notion에서 RAW 버전 단독 조회가 반드시 필요할 때만 `Documents.Source Revision`(Text) 1개를 제안한다. `source_namespace`는 RAW의 `Document ID`에 이름공간을 내장하므로 별도 컬럼은 추가하지 않는다.
-3. **평가 비교·공유 제한 정보:** 기존 `review_records` + `execution_events` + Langfuse trace로 `(before_ref, after_ref, criterion/prompt_version, 최초/수정 사실 판정, 수정 요청 이행, 보존, 신규 오류, 채택/미채택, 공유 차단 사유)`를 **버전쌍별** 정확히 복구할 수 있는지를 검증한다. 누락되면 새 테이블을 만들기 전에 **기존 감사 이벤트의 구조화 payload 사용**을 성수님께 제안한다. 정책 확정 전 새 enum/컬럼은 만들지 않는다.
+3. **평가 비교·공유 제한 정보:** 두 판의 비교 결과와 공유 판정은 [TIL 평가 기록](../schema.md#til-평가-기록)에 남긴다. 빠진 항목별 기록 형식은 7절의 미결정 사항을 따른다.
 
 
 ```mermaid
@@ -360,10 +360,10 @@ fact ref는 같은 승인 판본의 `document_id@version#번호`로 1부터 순�
 | 업로드 | .md만 받는다. 저장 여부·파일 수·실패 사유를 표시한다. | 제출 시각과 파일별 결과를 남긴다. 실패한 파일은 성공 건수에서 제외한다. |
 | 시각 변경 | UI에서 선택한 시각을 저장하고 APScheduler에 적용한다. | 설정 버전, 시간대, 선택값, 변경자, 적용 결과를 기록한다. 실행은 시작 당시 설정을 참조한다. 게시 예약 시각과 분리한다. |
 | 정제 | 한 건이거나 부족한 TIL도 원문 범위에서 한 번 개선한다. | P01 초안과 P02 개선본을 연결하고 전후 근거와 판정을 보존한다. 개선을 시도했다는 이유로 자동 채택하지 않는다. |
-| H01 | 관리자는 마스터 미달 후 최종 선택을 할 수 있다. | 대상 후보 버전, 결정자, 당시 역할, 사유, 결정 시각을 기록한다. |
+| H01 | 관리자는 최고점이 같을 때, 고친 콘티가 탈락하거나 최고점이 아닐 때, 마스터 미달 후에 한 편을 고를 수 있다. | 대상 후보 버전, 결정자, 당시 역할, 사유, 결정 시각을 기록한다. |
 | H02 | 사람이 확인한 영상만 이용자가 예약한다. | 영상 해시·캡션·채널·예약안과 승인 기록을 연결한다. 승인 대상 변경 시 기존 승인으로 예약하지 않는다. |
 
-**제안** — [공통 스키마](../schema.md)의 app_settings에 scan_cron을 저장하고 Asia/Seoul 기준으로 해석한다. 설정이 없을 때만 SCAN_CRON을 기본값으로 쓰는 방안과 설정 버전 관리는 협의 중이다. APScheduler는 시작 시 저장된 설정을 읽고 UI에서 변경한 값이 저장되면 다음 실행부터 반영한다. 저장 후 적용에 실패하면 적용 결과를 기록하고 재시도한다. 물리 컬럼과 갱신 방식은 BEF-28에서 협의한다.
+**확정** — [공통 스키마](../schema.md)의 app_settings에 scan_cron을 저장하고 Asia/Seoul 기준으로 해석한다. 저장한 값이 없으면 SCAN_CRON, 그것도 없으면 00시를 쓴다. 선택지는 00시, 06시, 12시, 18시다. APScheduler는 시작 시 저장된 설정을 읽고 UI에서 변경한 값이 저장되면 다음 실행부터 반영한다. 코드는 [`src/reelforge/schedule.py`](../../src/reelforge/schedule.py)에 있다. 실제 앱과 정제 작업에는 아직 연결하지 않았다.
 
 ### 6.2 동기화 순서 제안
 
@@ -443,8 +443,8 @@ tests/evaluation/
 
 ## 8. 미결정 사항
 
-- **실행** — 기본 시각과 선택지, 마감 후 제출 회차, 수동 실행, 유효 입력 0건 알림.
-- **검토** — 관리자 재처리 권한, 일반 후보와 마스터 재평가 한도 및 HOLD 분기의 변경 여부(합의 전까지 `evals/v2` 유지).
+- **실행** — 마감 후 제출 회차, 놓친 회차 처리, 수동 실행, 유효 입력 0건 알림.
+- **검토** — TIL을 반려한 뒤의 처리, 일반 후보와 마스터 재평가 한도 및 HOLD 분기의 변경 여부(합의 전까지 `evals/v2` 유지).
 - **저장** — PostgreSQL 컬럼·체크포인트, Notion 상태 매핑과 직접 편집 충돌 처리, 승인 전 외부 저장, 반려본 보존 기간.
 - **연동** — Buffer·Instagram 권한과 예약 화면, Slack 채널·수신자, 재시도 한도 및 수동 복구 담당.
 

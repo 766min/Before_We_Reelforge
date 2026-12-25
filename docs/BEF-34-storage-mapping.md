@@ -8,9 +8,9 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 
 | 데이터 | Drive 원본 | Notion 조회·관리 | PostgreSQL 기록 또는 제안 |
 |---|---|---|---|
-| 업로드 원문 | `02_til_raw/{source_namespace}/{source_id}/{source_revision_key}/original.md` | Documents의 RAW 행. 파일 ID, 링크, 해시 | `upload_id`와 `file_number`별 저장 결과, 공유 결정(`sharing`), 파일 ID(`drive_file_id`), 해시(`sha256`). 원문 키와 연결하는 방법은 미결 |
+| 업로드 원문 | `02_til_raw/{source_namespace}/{source_id}/{source_revision_key}/original.md` | Documents의 RAW 행. 파일 ID, 링크, 해시 | `upload_id`와 `file_number`별 저장 결과, 공유 결정(`sharing`), 파일 ID(`drive_file_id`), 해시(`sha256`). 처음 등록한 행에 원문 키(`source_namespace`, `source_id`, `revision`)를 함께 둔다 |
 | 정제 TIL | `03_til_normalized/{category}/{document_id}/{stage}/vNNN.md` | Documents의 NORMALIZED 행. 판본별 원문·이전 판본 연결 | `document_registry`는 주제와 문서 ID, `document_versions`는 판본과 파일 ID, `document_version_requests`는 요청과 발급 결과를 연결 |
-| 페르소나 | `01_personas/{persona_id}/vNNN.md` | Personas의 ID, 판본, 담당자, 역할, 음성 ID | 실행에서 사용한 판본과 해시를 참조. 실행 전 등록 위치는 미결 |
+| 페르소나 | `01_personas/{persona_id}/vNNN.md` | Personas의 ID, 판본, 담당자, 역할, 음성 ID | 실행에서 사용한 판본과 해시를 참조. 실행 전에 만든 페이지는 `run_id`를 비워 `external_resources`에 기록 |
 | 콘티 | 후보·판본별 JSON 원본과 사람이 읽을 Markdown | Storyboards의 Drive File ID는 JSON, Drive URL은 Markdown. Source TIL과 Persona는 해당 판본에 연결 | `candidate_id`와 `version`별 파일 ID·내용 해시·저장 상태. 수정 횟수는 후보 단위, 평가와 선정은 별도 기록 |
 | 평가·선정 | 채택된 문서와 콘티의 판본을 참조 | Documents와 Storyboards에 판정 요약과 선정 상태 표시 | `evaluation_id`, 실행·대상 판본, 판정·사유·정책 버전. 선정 시 평가 ID, 선택자, 권한, 사유, 상태 보존 |
 | 영상·게시 | `05_media/{stage}/{run_id}/video-vNNN.mp4` | Publications의 영상·콘티·이전 판본 연결, 검수·저장·동기화·게시 상태 | 승인한 영상 ID·판본·해시, 채널·문구·시각과 승인 해시 연결. 게시 결과가 불명확하면 자동 재게시 중지 |
@@ -45,7 +45,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 
 [공통 스키마의 TIL 평가 기록](schema.md#til-평가-기록)에 따라 정제·평가를 시작하거나 재개할 때 다음 순서로 확인한다.
 
-1. 각 원문의 `(source_namespace, source_id, revision)`으로 업로드 행 `(upload_id, file_number)`을 찾는다. 저장된 `drive_file_id`와 `sha256`이 실제 원문과 일치하는지 확인하고 해당 행의 `sharing`을 읽는다. 이 연결을 저장할 위치는 아직 미결이다.
+1. 각 원문의 `(source_namespace, source_id, revision)`으로 업로드 행 `(upload_id, file_number)`을 찾는다. 저장된 `drive_file_id`와 `sha256`이 실제 원문과 일치하는지 확인하고 해당 행의 `sharing`을 읽는다. 원문 키는 [업로드 행](schema.md#업로드한-파일)에 함께 저장한다.
 2. 원문 중 하나라도 `sharing`이 `FORBIDDEN` 또는 `UNKNOWN`이면 외부 AI 정제·평가와 Langfuse 전송을 호출 전에 차단한다. 원문 또는 공유 결정을 확인할 수 없을 때도 호출을 보류한다.
 3. 새 판본을 평가할 때는 원문과 모든 이전 판본의 공유 제한을 함께 확인한다. 한 번이라도 공유가 금지되면 이후 판본에 제한 표시가 빠져도 `release`는 `BLOCK`이다. 직전 두 판만 비교하는 평가 코드에는 호출 측이 누적 제한을 전달한다.
 4. 콘티 인계 직전에 최신 평가와 채택 기록을 다시 확인한다. `decision=READY`이고 `adopted=true`여도 공유 제한이 있으면 전달을 막는다. 비교한 두 판 모두 `release=CLEAR`여야 한다.
