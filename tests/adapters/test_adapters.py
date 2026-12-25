@@ -89,7 +89,7 @@ def test_llm_error(
     monkeypatch: pytest.MonkeyPatch, error: Exception, expected: type[ReelforgeError]
 ) -> None:
     class BrokenModel:
-        def invoke(self, prompt: str) -> None:
+        def invoke(self, prompt: str, config: object = None) -> None:
             raise error
 
     monkeypatch.setattr("adapters.llm.get_llm", lambda tier: BrokenModel())
