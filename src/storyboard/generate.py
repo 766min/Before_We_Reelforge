@@ -50,7 +50,11 @@ def generate_storyboard(
 
     may_send: 이 글을 지금 외부 AI에 보내도 되는가. 부를 때마다 확인하고, 확인한 글만 보낸다.
     """
-    data = data.model_copy(deep=True)  # 도중에 원본이 바뀌어도 그대로다
+    try:
+        # 만든 뒤에 바뀐 값까지 다시 검사한 복사본. 도중에 원본이 바뀌어도 그대로다
+        data = PilotInput.model_validate_json(data.model_dump_json(warnings=False))
+    except ValueError:
+        raise FatalError("콘티 입력이 형식에 맞지 않습니다.") from None
     if missing := data.missing():
         return NeedsInput(missing)
     persona, persona_version = load_persona(data.persona.speaker_id)

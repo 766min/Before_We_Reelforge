@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -190,6 +191,39 @@ def test_changed_channel_is_not_sent() -> None:
     ai, channel = FakeAI(), json.loads(_INPUT)["channel"]
     with pytest.raises(FatalError, match="채널 기준"):
         _run(ai, _input(channel=channel | {"restrictions": []}))
+    assert ai.prompts == []
+
+
+def _add_other_version(data: PilotInput) -> None:
+    data.sources.append(data.sources[0].model_copy(update={"ref": "TIL-비공개@99#1"}))
+
+
+def _repeat_source(data: PilotInput) -> None:
+    data.sources.append(data.sources[0])
+
+
+def _change_previous_title(data: PilotInput) -> None:
+    assert data.revision
+    data.revision.previous_storyboard["title"] = "비공개 제목"
+
+
+def _point_to_missing_place(data: PilotInput) -> None:
+    assert data.revision
+    data.revision.feedback[0].location = "scenes[99].narration"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [_add_other_version, _repeat_source, _change_previous_title, _point_to_missing_place],
+)
+def test_input_changed_after_it_was_made_is_not_sent(change: Callable[[PilotInput], None]) -> None:
+    data = _revision(_draft(FakeAI(OUTPUT)).storyboard)
+    change(data)
+    ai = FakeAI(OUTPUT)
+    with pytest.raises(FatalError) as caught:
+        _run(ai, data)
+    assert str(caught.value) == "콘티 입력이 형식에 맞지 않습니다."
+    assert caught.value.__suppress_context__
     assert ai.prompts == []
 
 
