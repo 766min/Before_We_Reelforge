@@ -1,0 +1,88 @@
+# DB 표 만들기와 바꾸기
+
+모든 표는 `src/adapters/migrations/`의 SQL 파일로 만들고, 명령 하나로 적용합니다. 파일은 번호 순서대로 한 번씩만 실행됩니다.
+
+## 준비
+1. 저장소 루트에서 DB를 켭니다. PostgreSQL 16이고 데이터는 Docker 볼륨 `pgdata`에 남습니다.
+
+   ```bash
+   docker compose up -d --wait db
+   ```
+
+2. `.env`에 값을 넣습니다.
+
+| 이름 | 필수 | 뜻 |
+|---|---|---|
+| `DATABASE_URL` | 예 | DB 주소. 내 컴퓨터에서는 `compose.yml`의 계정과 DB 이름, 주소 `127.0.0.1:5442`를 씁니다. |
+| `DB_CONNECT_TIMEOUT` | 아니요 | 연결을 기다리는 시간(초). 비우면 5 |
+
+컨테이너 안의 앱은 `compose.yml`에 적힌 주소를 쓰고, CI는 시험용 DB를 따로 켭니다. 시험용이 아닌 DB의 비밀번호는 `.env`에만 적습니다. 오류 메시지에는 주소, 비밀번호, 저장하려던 값이 나오지 않습니다.
+
+## 적용하기
+처음 만들 때, `dev`를 새로 받았을 때, 배포할 때 실행합니다. 이미 적용한 파일은 건너뛰므로 여러 번 실행해도 됩니다.
+
+```bash
+uv run python -m adapters.migrate
+```
+
+앱 컨테이너로 실행하려면 다음 명령을 씁니다.
+
+```bash
+docker compose run --rm --build app python -m adapters.migrate
+```
+
+`DB 준비 완료`와 새로 적용한 파일 이름이 나오면 됩니다. LangGraph의 체크포인트 표도 함께 만듭니다. 이 표는 라이브러리가 관리하므로 SQL 파일을 만들지 않습니다.
+
+전에 `python -m adapters.settings`나 `adapters.documents`로 표를 만든 DB도 그대로 실행하면 됩니다. 데이터는 남고 빠진 규칙만 붙습니다.
+
+무엇을 언제 적용했는지는 `schema_migrations` 표에 있습니다.
+
+```bash
+docker compose exec db psql -U postgres -d reelforge -c "select name, applied_at from schema_migrations order by name"
+```
+
+## 표를 추가하거나 바꾸기
+1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0003_storyboards.sql`
+2. SQL을 적습니다. 컬럼과 규칙은 [공통 스키마](schema.md)에서 정한 것을 따릅니다.
+3. 표를 읽고 쓰는 코드의 테스트는 먼저 `migrate.run()`을 부릅니다.
+4. 적용해 보고 PR을 올립니다.
+
+지킬 것:
+- **`dev`에 머지된 파일은 고치거나 지우지 않습니다.** 바꿀 것이 있으면 다음 번호로 새 파일을 만듭니다.
+- 번호는 빠지거나 겹치면 안 됩니다. 다른 PR이 같은 번호로 먼저 머지되면 내 파일의 번호를 올립니다.
+- `if not exists`를 쓰지 않습니다. 모양이 다른 표가 이미 있어도 조용히 지나갑니다. 0001과 0002에만 예전 DB 때문에 들어 있습니다.
+- `begin`, `commit`, `create index concurrently`를 쓰지 않습니다. 파일 하나를 한꺼번에 저장하거나 취소하는 규칙이 깨집니다.
+- 데이터를 지우거나 옮기는 SQL이면 PR에 적고, 적용하기 전에 아래처럼 백업합니다.
+
+## 실패했을 때
+실패한 파일은 전부 취소되고, 앞에서 끝난 파일과 원래 데이터는 남습니다. 원인을 고치고 같은 명령을 다시 실행합니다.
+
+| 메시지 | 할 일 |
+|---|---|
+| `…sql을 적용하지 못했습니다` | 뒤에 나온 오류 종류를 보고 그 파일을 고칩니다. 이미 머지된 파일이면 데이터가 새 규칙에 맞는지 봅니다. |
+| `0002_documents.sql`에서 `UniqueViolation` | 한 Drive 파일을 여러 버전에 적은 데이터가 있습니다. 아래 명령으로 찾아 어느 버전의 파일인지 확인하고 바로잡습니다. |
+| `DB에 적용한 파일과 지금 파일이 다릅니다` | 적용한 뒤 파일을 고쳤거나, 지웠거나, 번호를 바꿨거나, DB보다 오래된 코드로 실행한 것입니다. 파일을 되돌리거나 최신 `dev`를 받습니다. |
+| `파일 번호가 겹치거나 빠졌습니다` | 내 파일의 번호를 다음 번호로 바꿉니다. |
+| `다른 곳에서 표를 만드는 중입니다` | 다른 실행이 끝난 뒤 다시 합니다. |
+| `LockNotAvailable` | 앱이 표를 쓰고 있습니다. 잠시 뒤 다시 합니다. |
+
+```bash
+docker compose exec db psql -U postgres -d reelforge -c "select drive_file_id, array_agg(document_id || '@' || version) from document_versions group by 1 having count(*) > 1 and drive_file_id is not null"
+```
+
+### 백업
+컨테이너 안에 저장한 뒤 꺼냅니다. `backup.dump`에는 실제 데이터가 있으니 커밋하지 않습니다.
+
+```bash
+docker compose exec db pg_dump -U postgres -d reelforge -Fc -f /tmp/backup.dump
+docker compose cp db:/tmp/backup.dump ./backup.dump
+```
+
+### 내 컴퓨터의 DB 비우기
+브랜치를 옮겨 다니다 파일이 어긋났고, 안의 데이터가 필요 없을 때만 씁니다. **`reelforge` DB의 데이터가 모두 지워집니다.** `docker compose down -v`는 로그 같은 다른 볼륨까지 지우므로 쓰지 않습니다.
+
+```bash
+docker compose exec db dropdb -U postgres --force reelforge
+docker compose exec db createdb -U postgres reelforge
+uv run python -m adapters.migrate
+```
