@@ -1,6 +1,7 @@
 """노드는 모두 가짜 값을 돌려준다. 외부 서비스는 부르지 않는다."""
 
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
 
 import pytest
@@ -215,6 +216,15 @@ def test_tied_top_scores_wait_for_an_admin() -> None:
     assert (run.state["selected_by"], run.state["role"]) == ("u1", "ADMIN")
     finish(run)
     assert run.calls.count("P04") == 1
+
+
+def test_only_the_tied_top_scores_can_be_chosen() -> None:
+    run = Run((95, 95, 84)).start()
+    assert run.waiting["choices"] == ["a@1", "b@1"]
+    run.resume(run.answer(decision="select", selected_id="c@1"))
+    assert "고를 수 없는" in run.waiting["error"]
+    run.resume(run.answer(decision="select", selected_id="b@1"))
+    assert (run.state["selected_id"], run.state["production"]) == ("b@1", "PRODUCE")
 
 
 def test_no_pass_makes_a_master() -> None:
@@ -464,6 +474,54 @@ def test_approver_sets_the_publish_time() -> None:
     assert run.status == "PUBLISHED"
     assert run.state["approval_digest"] == run.state["answers"][0]["target"]
     assert not before.startswith(run.state["approval_digest"])
+
+
+class Clock(datetime):
+    current = datetime(2099, 1, 1, 9, 0, 0, 200_000, tzinfo=UTC)
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> Any:
+        return cls.current
+
+
+def test_time_within_the_current_second_is_not_future(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("reelforge.graph.datetime", Clock)
+    run = Run().start()
+    run.resume(run.answer(decision="approve", publish_at="2099-01-01T09:00:00.900+00:00"))
+    assert "게시 시각" in run.waiting["error"] and "S01" not in run.calls
+    run.resume(run.answer(decision="approve", publish_at="2099-01-01T09:00:01.100+00:00"))
+    assert run.state["publish_at"] == "2099-01-01T09:00:01+00:00"
+    assert run.status == "PUBLISHED"
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_time_passed_while_saving_asks_for_a_new_time(
+    monkeypatch: pytest.MonkeyPatch, confirm: bool
+) -> None:
+    monkeypatch.setattr("reelforge.graph.datetime", Clock)
+    monkeypatch.setattr(Clock, "current", Clock.current)
+    slow = [True]
+
+    def save(s: State) -> Update:
+        if slow.pop() if slow else False:
+            Clock.current += timedelta(hours=1)
+            if confirm:
+                raise ManualRequiredError("결과를 알 수 없습니다.")
+        return {"notion_id": "notion"}
+
+    run = Run(S02=save).start()
+    assert run.waiting["publish_at_passed"] is False
+    old = run.answer(decision="approve", publish_at="2099-01-01T09:30:00+00:00")
+    run.resume(old)
+    if confirm:
+        run.resume(confirmed(run, notion_id="found"))
+    assert (run.waiting["stage"], run.waiting["publish_at_passed"]) == ("H02", True)
+    assert run.waiting["error"] == ""  # 잘못된 답이 아니라 새로 묻는 것이라 알림을 보내야 한다
+    run.resume(old)
+    run.approve()
+    assert "게시 시각" in run.waiting["error"] and "B01" not in run.calls
+    run.resume(run.answer(decision="approve", publish_at="2099-01-01T11:00:00+00:00"))
+    assert run.calls.count("B01") == 1 and run.status == "PUBLISHED"
 
 
 def test_planned_time_already_past_cannot_be_approved() -> None:

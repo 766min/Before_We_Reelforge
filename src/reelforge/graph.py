@@ -100,8 +100,9 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
     passed = [key for key, decision in decisions.items() if decision == "PASS"]
     top = max((rows[key]["score"] or 0 for key in passed), default=0)
     best = [key for key in passed if rows[key]["score"] == top]
-    # 동점 기준은 아직 정하지 않아 관리자가 고른다
-    if len(best) == 1 and not (general and _replaces_edited(s, best[0])):
+    edited = _edited(s)
+    # 고치게 한 콘티 대신 다른 콘티로 제작하지 않게 한다
+    if len(best) == 1 and edited in ("", rows[best[0]]["candidate_id"]):
         return {
             **done,
             "eligible_ids": passed,
@@ -114,21 +115,21 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
             "override_reason": "",
         }
     if passed:
-        return {**done, "eligible_ids": passed, "next_action": "HUMAN_SELECT"}
+        # 동점이면 최고점끼리만, 고친 콘티가 밀렸으면 통과한 콘티 모두에서 관리자가 고른다
+        choices = passed if edited else best
+        return {**done, "eligible_ids": choices, "next_action": "HUMAN_SELECT"}
     if general:
         return {**done, "master_revision_count": 1, "next_action": "NEW_MASTER"}
     override = [key for key in decisions if can_override(s, key) is True]
     return {**done, "override_ids": override, "next_action": "HUMAN_REVIEW_REQUIRED"}
 
 
-def _replaces_edited(s: State, key: str) -> bool:
-    """관리자가 고치게 한 콘티 대신 다른 콘티가 뽑히는지. 뜻과 다르게 제작하지 않게 다시 묻는다."""
+def _edited(s: State) -> str:
+    """관리자가 방금 고치게 한 콘티의 후보 ID. 없으면 빈 문자열."""
     # 이력만 보면 세 편을 새로 만든 뒤에도 다시 묻게 된다
-    if s.get("decision") != "edit_conti":
-        return False
-    results = s["results"]
-    edited = results[s["closed_selections"][-1]["selected_id"]]["candidate_id"]
-    return results[key]["candidate_id"] != edited
+    if s["phase"] != "GENERAL" or s.get("decision") != "edit_conti":
+        return ""
+    return s["results"][s["closed_selections"][-1]["selected_id"]]["candidate_id"]
 
 
 def _decision(s: State, key: str, row: Result, judge: Judge) -> Decision:
@@ -223,6 +224,8 @@ def review(s: State) -> Update:
             "caption": s["caption"],
             "channel_id": s["channel_id"],
             "publish_at": s["publish_at"],
+            # 참이면 승인할 때 새 시각을 받아야 한다
+            "publish_at_passed": not _future(s["publish_at"]),
             "can_retry": can_retry,
             "error": s.get("answer_error", ""),
         }
@@ -360,8 +363,9 @@ def _after_write(name: str, s: State) -> str:
     if name == "S01":
         return "S02"
     if name == "S02":
-        # 승인한 뒤 영상이나 게시 조건이 바뀌었으면 다시 승인받는다
-        return "B01" if s["approval_digest"] == approval_digest(s) else "H02"
+        # 승인한 뒤 영상이나 게시 조건이 바뀌었거나 게시 시각이 지났으면 다시 승인받는다
+        same = s["approval_digest"] == approval_digest(s)
+        return "B01" if same and _future(s["publish_at"]) else "H02"
     return END
 
 
@@ -402,12 +406,14 @@ def _filled(value: object) -> bool:
 
 
 def _future(value: object) -> str:
-    """UTC 초 단위로 맞춘 시각. 같은 시각의 표기가 달라 승인 해시가 바뀌는 일을 막는다."""
+    """미래 시각을 UTC 초 단위로 맞춘다. 표기만 달라도 승인 해시가 바뀐다. 미래가 아니면 빈 값."""
     try:
         time = datetime.fromisoformat(value) if isinstance(value, str) else None
-        if time is None or time.tzinfo is None or time <= datetime.now(UTC):
+        if time is None or time.tzinfo is None:
             return ""
-        return time.astimezone(UTC).replace(microsecond=0).isoformat()
+        # 소수초를 버리면 이미 지난 시각이 될 수 있어 버린 뒤에 비교한다
+        time = time.astimezone(UTC).replace(microsecond=0)
+        return time.isoformat() if time > datetime.now(UTC) else ""
     except (ValueError, OverflowError):
         return ""
 
