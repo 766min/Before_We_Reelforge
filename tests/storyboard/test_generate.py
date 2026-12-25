@@ -1,0 +1,225 @@
+"""AI 대신 정해 둔 답을 돌려주며, 언제 부르고 언제 멈추는지 본다."""
+
+import json
+import re
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from common.exceptions import FatalError, RetryableError
+from ports.prompt import Prompt
+from reelforge.evaluation import StoryboardIdentity
+from reelforge.evaluation.persona import IndependentInput
+from reelforge.prompts import BUNDLED
+from storyboard.generate import MAX_CALLS, PERSONAS, Draft, NeedsInput, load_persona
+from storyboard.generate import generate_storyboard as generate
+from storyboard.pilot import PilotInput, SourceConflict, validate_saved
+
+_DOC = Path(__file__).parents[2] / "docs/storyboard/파일럿_콘티_입출력예시.md"
+_INPUT, OUTPUT, *_ = re.findall(r"```json\n(.*?)\n```", _DOC.read_text(encoding="utf-8"), re.S)
+PROMPT = Prompt("storyboard-pilot", "local-test", BUNDLED["storyboard-pilot"], "bundled")
+RETRYABLE = RetryableError("AI 호출 실패")
+
+
+class FakeAI:
+    def __init__(self, *replies: str | Exception) -> None:
+        self.replies = list(replies)
+        self.prompts: list[str] = []
+
+    def generate(self, prompt: str) -> str:
+        self.prompts.append(prompt)
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+@pytest.fixture(autouse=True)
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    found: list[float] = []
+    monkeypatch.setattr("storyboard.generate.time.sleep", found.append)
+    return found
+
+
+def _input(speaker_id: str = "doldori", **change: Any) -> PilotInput:
+    persona = load_persona(speaker_id)[0].model_dump()
+    return PilotInput.model_validate(json.loads(_INPUT) | {"persona": persona} | change)
+
+
+def _run(
+    ai: FakeAI, data: PilotInput | None = None, *allowed: Any, run_id: str = "run-1"
+) -> Draft | NeedsInput | SourceConflict:
+    """allowed는 전송 검사가 차례로 내는 답. 비우면 항상 허용한다."""
+    answers = list(allowed)
+    return generate(
+        data or _input(),
+        run_id=run_id,
+        prompt=PROMPT,
+        llm=ai,
+        may_send=lambda _: answers.pop(0) if allowed else True,
+    )
+
+
+def _draft(ai: FakeAI, data: PilotInput | None = None, run_id: str = "run-1") -> Draft:
+    result = _run(ai, data, run_id=run_id)
+    assert isinstance(result, Draft)
+    return result
+
+
+# ---- 새 콘티 ----
+
+
+@pytest.mark.parametrize("speaker_id", PERSONAS)
+def test_new_storyboard(speaker_id: str) -> None:
+    ai = FakeAI(OUTPUT)
+    draft = _draft(ai, _input(speaker_id))
+    saved = validate_saved(draft.storyboard)
+    assert (saved.candidate_id, saved.version) == (f"run-1-{speaker_id}", 1)
+    assert (saved.speaker_id, saved.persona_version) == (speaker_id, f"{speaker_id}@1")
+    assert saved.title == json.loads(OUTPUT)["title"]
+    assert draft.prompt_ref == PROMPT.ref
+    assert draft.technical_retry_count == 0
+    assert len(ai.prompts) == 1
+
+
+def test_ai_gets_the_prompt_and_the_whole_input() -> None:
+    ai, data = FakeAI(OUTPUT), _input()
+    _run(ai, data)
+    text, _, sent = ai.prompts[0].partition("\n\n## 입력\n\n")
+    assert text == PROMPT.text
+    assert PilotInput.model_validate_json(sent) == data
+
+
+def test_evaluation_accepts_the_result() -> None:
+    data = _input()
+    saved = _draft(FakeAI(OUTPUT), data).storyboard
+    target = StoryboardIdentity(
+        run_id="run-1",
+        candidate_id=saved["candidate_id"],
+        version=saved["version"],
+        til_version=data.sources[0].ref.split("#")[0],
+        persona_version=saved["persona_version"],
+        template_version=saved["template_version"],
+        rubric_version="v2",
+        selection_policy_version="p1",
+    )
+    packet = IndependentInput(target, data, saved, author="writer")
+    assert packet.payload()["storyboard"] == saved
+
+
+# ---- 고친 콘티 ----
+
+
+def test_revision_is_the_next_version_of_the_same_storyboard() -> None:
+    saved = _draft(FakeAI(OUTPUT)).storyboard
+    for version in (2, 3):
+        revision = {
+            "candidate_id": saved["candidate_id"],
+            "previous_version": saved["version"],
+            "previous_storyboard": saved,
+            "feedback": [{"location": "title", "detail": "고칠 점", "evidence_refs": []}],
+        }
+        ai = FakeAI(json.dumps(json.loads(OUTPUT) | {"title": f"제목 {version}"}))
+        saved = _draft(ai, _input(revision=revision), run_id="run-2").storyboard
+        assert (saved["candidate_id"], saved["version"]) == ("run-1-doldori", version)
+        assert validate_saved(saved).title == f"제목 {version}"
+
+
+# ---- AI를 부르면 안 되는 때 ----
+
+
+def test_missing_input_is_not_sent() -> None:
+    ai = FakeAI()
+    assert _run(ai, _input(topic=" ", sources=[])) == NeedsInput(["topic", "sources"])
+    assert ai.prompts == []
+
+
+@pytest.mark.parametrize("answer", [False, None, "yes", 1])
+def test_only_true_allows_sending(answer: object) -> None:
+    ai = FakeAI()
+    with pytest.raises(FatalError, match="보낼 수 없습니다"):
+        _run(ai, None, answer)
+    assert ai.prompts == []
+
+
+def test_permission_is_checked_before_every_call() -> None:
+    ai = FakeAI(RETRYABLE, OUTPUT)
+    with pytest.raises(FatalError, match="보낼 수 없습니다"):
+        _run(ai, None, True, False)
+    assert len(ai.prompts) == 1
+
+
+def test_permission_check_sees_what_is_sent() -> None:
+    data = _input()
+
+    def may_send(given: PilotInput) -> bool:
+        return given is data
+
+    result = generate(data, run_id="r", prompt=PROMPT, llm=FakeAI(OUTPUT), may_send=may_send)
+    assert isinstance(result, Draft)
+
+
+@pytest.mark.parametrize(
+    ("persona", "reason"),
+    [
+        ({"speaker_id": "doldori", "guide": "다른 지침"}, "등록한 파일과 다릅니다"),
+        ({"speaker_id": "../master", "guide": "지침"}, "등록하지 않은 화자"),
+    ],
+)
+def test_unregistered_persona_is_not_sent(persona: dict[str, str], reason: str) -> None:
+    ai = FakeAI()
+    with pytest.raises(FatalError, match=reason):
+        _run(ai, _input(persona=persona))
+    assert ai.prompts == []
+
+
+# ---- 다시 부르기 ----
+
+
+@pytest.mark.parametrize("failure", [RETRYABLE, "{", '{"status": "OK"}'])
+def test_technical_failure_is_retried(failure: str | Exception, waits: list[float]) -> None:
+    ai = FakeAI(failure, failure, OUTPUT)
+    draft = _draft(ai)
+    assert draft.technical_retry_count == 2
+    assert draft.storyboard["version"] == 1  # 고친 횟수로 세지 않는다
+    assert ai.prompts == ai.prompts[:1] * 3
+    assert waits == [1, 2]
+
+
+def test_gives_up_after_max_calls(waits: list[float]) -> None:
+    ai = FakeAI(*[RETRYABLE] * MAX_CALLS, OUTPUT)
+    with pytest.raises(RetryableError):
+        _run(ai)
+    assert len(ai.prompts) == MAX_CALLS == 3
+    assert len(waits) == 2  # 포기할 때는 기다리지 않는다
+
+
+def test_fatal_error_is_not_retried() -> None:
+    ai = FakeAI(FatalError("키가 틀림"), OUTPUT)
+    with pytest.raises(FatalError, match="키가 틀림"):
+        _run(ai)
+    assert len(ai.prompts) == 1
+
+
+def test_source_conflict_is_not_retried() -> None:
+    conflict = {"detail": "결론이 다르다", "evidence_refs": [_input().sources[0].ref]}
+    ai = FakeAI(json.dumps({"status": "SOURCE_CONFLICT", "conflicts": [conflict]}), OUTPUT)
+    assert isinstance(_run(ai), SourceConflict)
+    assert len(ai.prompts) == 1
+
+
+# ---- 화자 지침 ----
+
+
+def test_changed_guide_needs_a_new_version() -> None:
+    """실패하면 PERSONAS의 번호를 올리고, 여기에 새 번호와 해시를 적는다."""
+    found = {}
+    for speaker_id in PERSONAS:
+        persona, version = load_persona(speaker_id)
+        found[version] = sha256(persona.guide.encode()).hexdigest()
+    assert found == {
+        "doldori@1": "23b9be0ede8ec00e3446da8236801a81a963e74feb9eaa55181fb0004e365660",
+        "master@1": "367d7d12f22eda3eba51037287a0472e7bc4c1df4e913169a3e372647b80c735",
+    }

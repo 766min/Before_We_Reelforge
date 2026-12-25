@@ -1,0 +1,84 @@
+"""화자 한 명의 콘티 한 편을 AI로 만든다. 병렬 실행, 저장, 평가는 부르는 쪽이 한다."""
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from common.exceptions import FatalError, RetryableError
+from ports.llm import TextGenerator
+from ports.prompt import Prompt, PromptRef
+
+from .pilot import Persona, PilotInput, SourceConflict, parse_output, to_saved
+
+# 지침 파일을 고치면 번호를 올린다. 저장한 콘티가 어떤 지침으로 쓰였는지 이 번호로 안다
+PERSONAS = {"doldori": 1, "master": 1}
+MAX_CALLS = 3  # 콘티 한 편에 AI를 부르는 횟수. 처음 부른 것까지 센다
+
+
+@dataclass(frozen=True)
+class Draft:
+    storyboard: dict[str, Any]  # to_saved가 만든 원문. 아래 두 값은 원문에 섞지 않는다
+    prompt_ref: PromptRef
+    technical_retry_count: int
+
+
+@dataclass(frozen=True)
+class NeedsInput:
+    missing: list[str]
+
+
+def load_persona(speaker_id: str) -> tuple[Persona, str]:
+    """화자 지침과 persona_version."""
+    if speaker_id not in PERSONAS:
+        raise FatalError("등록하지 않은 화자입니다.")
+    path = Path(__file__).parent / "personas" / f"{speaker_id}.md"
+    persona = Persona(speaker_id=speaker_id, guide=path.read_text(encoding="utf-8"))
+    return persona, f"{speaker_id}@{PERSONAS[speaker_id]}"
+
+
+def generate_storyboard(
+    data: PilotInput,
+    *,
+    run_id: str,
+    prompt: Prompt,
+    llm: TextGenerator,
+    may_send: Callable[[PilotInput], bool],
+) -> Draft | NeedsInput | SourceConflict:
+    """revision이 있으면 그 콘티의 다음 버전을, 없으면 새 콘티를 만든다.
+
+    may_send: 이 입력을 지금 외부 AI에 보내도 되는가. 다시 부를 때도 매번 확인한다.
+    """
+    if missing := data.missing():
+        return NeedsInput(missing)
+    persona, persona_version = load_persona(data.persona.speaker_id)
+    if data.persona != persona:
+        # 다른 지침으로 쓴 콘티에 등록된 버전 번호가 붙는 것을 막는다
+        raise FatalError("화자 지침이 등록한 파일과 다릅니다.")
+
+    text = f"{prompt.text}\n\n## 입력\n\n{data.model_dump_json()}"
+    retries = 0
+    while True:
+        if may_send(data) is not True:
+            raise FatalError("콘티 입력을 외부 AI에 보낼 수 없습니다.")
+        try:
+            output = parse_output(llm.generate(text), data.sources)
+            break
+        except RetryableError:
+            retries += 1
+            if retries == MAX_CALLS:
+                raise
+            time.sleep(retries)
+    if isinstance(output, SourceConflict):
+        return output
+
+    old = data.revision
+    storyboard = to_saved(
+        output,
+        candidate_id=old.candidate_id if old else f"{run_id}-{persona.speaker_id}",
+        version=old.previous_version + 1 if old else 1,
+        speaker_id=persona.speaker_id,
+        persona_version=persona_version,
+    )
+    return Draft(storyboard, prompt.ref, retries)
