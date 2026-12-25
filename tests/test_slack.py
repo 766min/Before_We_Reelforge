@@ -98,16 +98,41 @@ def test_slack_refuses(
         _fake_slack(monkeypatch, lambda request: httpx.Response(status)).send("완료")
 
 
-@pytest.mark.parametrize(("headers", "expected"), [({"Retry-After": "30"}, 30), ({}, 2)])
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({b"Retry-After": b"30"}, [30]),
+        ({}, [2]),
+        ({b"Retry-After": b""}, [2]),
+        ({b"Retry-After": b"30 fake"}, [2]),
+        ({b"Retry-After": b"\xb2"}, [2]),  # isdigit()은 참인데 int()는 못 읽는 ²
+        ({b"Retry-After": b"9" * 5000}, []),  # 너무 길어 다시 보내지 않는다
+    ],
+)
 def test_notify_waits_as_long_as_slack_says(
-    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], expected: float
+    monkeypatch: pytest.MonkeyPatch, headers: dict[bytes, bytes], expected: list[float]
 ) -> None:
     replies = [httpx.Response(429, headers=headers), httpx.Response(200)]
     waits: list[float] = []
     monkeypatch.setattr("common.notifications.time.sleep", waits.append)
     notify(_fake_slack(monkeypatch, lambda request: replies.pop(0)), "run-1", Alert.PUBLISHED)
-    assert waits == [expected]
-    assert replies == []
+    assert waits == expected
+    assert len(replies) == 1 - len(expected)
+
+
+@pytest.mark.parametrize(("header", "expected"), [("30 fake-secret", 0), ("9" * 5000, 9999)])
+def test_server_passes_only_a_short_number(
+    monkeypatch: pytest.MonkeyPatch, header: str, expected: int
+) -> None:
+    async def call() -> str:
+        async with Client(mcp) as client:
+            arguments = {"text": "완료"}
+            result = await client.call_tool("send_slack_message", arguments, raise_on_error=False)
+            return str(result.content)
+
+    headers = {"Retry-After": header}
+    _fake_slack(monkeypatch, lambda request: httpx.Response(429, headers=headers))
+    assert f"RetryableError: HTTP 429, Retry-After={expected}'" in asyncio.run(call())
 
 
 @pytest.mark.parametrize(
