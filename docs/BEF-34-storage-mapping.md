@@ -1,6 +1,15 @@
 # BEF-34 저장 항목 대조표
 
-검토 기준은 `origin/dev`의 `3c85745`다. [공통 스키마](schema.md), [저장 설계](architecture/data-storage-schema.md), [Notion 컬럼](notion.md), [Drive 연결](drive.md), [TIL V2.2](til/til-template-v2.2.md)를 대조했다. Notion은 [검증용 스키마](../tests/fixtures/notion_schema.json)를 기준으로 했다. 실제 DB와 Drive의 쓰기 결과는 확인 전이다.
+검토 기준은 `origin/dev`의 `c41330e`다(2026-12-25). [공통 스키마](schema.md), [저장 설계](architecture/data-storage-schema.md), [Notion 컬럼](notion.md), [Drive 연결](drive.md), [TIL V2.2](til/til-template-v2.2.md)를 대조했다. Notion은 [검증용 스키마](../tests/fixtures/notion_schema.json)를 기준으로 했다. 영상과 게시는 [`graph.py`](../src/reelforge/graph.py), [`state.py`](../src/reelforge/state.py), 어댑터 코드와도 대조했다. 실제 서비스에서 쓰기를 확인한 것은 [Drive 영상 저장](drive.md)뿐이다. Notion 행 생성과 Buffer 예약은 확인 전이다.
+
+영상·게시 절에서는 상태를 넷으로 나눈다.
+
+| 표시 | 뜻 |
+|---|---|
+| 확정 | 병합된 팀 문서나 이슈에 결정이 있거나 Slack에서 담당자들이 합의했다. 구현했다는 뜻은 아니다 |
+| 구현 완료 | `dev` 코드와 테스트로 확인했다. 팀 결정 기록이 있다는 뜻은 아니다 |
+| 제안 | 이 문서의 의견이다. 팀이 합의하기 전에는 구현 기준으로 쓰지 않는다 |
+| 미결정 | 정한 기록을 찾지 못했다 |
 
 ## 저장소별 책임
 
@@ -13,7 +22,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | 페르소나 | `01_personas/{persona_id}/vNNN.md` | Personas의 ID, 판본, 담당자, 역할, 음성 ID | 실행에서 사용한 판본과 해시를 참조. 실행 전에 만든 페이지는 `run_id`를 비워 `external_resources`에 기록 |
 | 콘티 | 후보·판본별 JSON 원본과 사람이 읽을 Markdown | Storyboards의 Drive File ID는 JSON, Drive URL은 Markdown. Source TIL과 Persona는 해당 판본에 연결 | `candidate_id`와 `version`별 파일 ID·내용 해시·저장 상태. 수정 횟수는 후보 단위, 평가와 선정은 별도 기록 |
 | 평가·선정 | 채택된 문서와 콘티의 판본을 참조 | Documents와 Storyboards에 판정 요약과 선정 상태 표시 | `evaluation_id`, 실행·대상 판본, 판정·사유·정책 버전. 선정 시 평가 ID, 선택자, 권한, 사유, 상태 보존 |
-| 영상·게시 | `05_media/{stage}/{run_id}/video-vNNN.mp4` | Publications의 영상·콘티·이전 판본 연결, 검수·저장·동기화·게시 상태 | 승인한 영상 ID·판본·해시, 채널·문구·시각과 승인 해시 연결. 게시 결과가 불명확하면 자동 재게시 중지 |
+| 영상·게시 | 승인한 영상만 `05_media/pending/{run_id}/video-vNNN.mp4`. 예약하면 `approved`, 승인 후 폐기하면 `rejected`로 옮기기로 했고 옮기는 코드는 없다([영상 파일의 생명주기](#영상-파일의-생명주기)) | Publications의 영상·콘티·이전 판본 연결, 검수·저장·동기화·게시 상태 | 승인한 영상 ID·판본·해시, 채널·문구·시각과 승인 해시 연결. 게시 결과가 불명확하면 자동 재게시 중지 |
 | 실행·설정 | 파일 ID와 해시로 참조 | 운영 화면에 필요한 상태만 표시 | `workflow_runs`의 실행 ID와 `app_settings`의 실행 시각을 분리. 실행 당시 적용한 설정 버전은 별도 보존 제안 |
 
 정제본의 `stage`는 `draft`, `reviewed`, `adopted`다. 검수한 파일을 내용 변경 없이 채택 폴더로 옮길 때는 파일 ID와 판본을 유지한다. Drive의 `drive.file` 권한으로 사람이 직접 만든 파일을 이동할 수 있다고 가정하지 않는다.
@@ -70,6 +79,123 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 
 문서 발급용 `content_sha256`은 발급 시 붙는 ID·버전·시각을 제외한 내용 해시다. Drive의 Markdown 전체 바이트 해시와 구분한다. 콘티의 Content Hash는 JSON 내용 해시다. 영상은 MP4 바이트 해시로 승인 대상을 확인한다.
 
+## 영상 승인과 재제작 규칙
+
+모두 `dev`에 있는 동작이다. 새로 정한 것은 없다. 근거 테스트는 [`tests/test_graph.py`](../tests/test_graph.py)에 있다.
+
+| 규칙 | 상태 | 코드의 동작 | 근거 테스트 |
+|---|---|---|---|
+| 역할 | 확정([#47](https://github.com/766min/Before_We_Reelforge/issues/47)), 구현 완료 | 승인과 게시 시각 설정은 `USER`와 `ADMIN`, `redo_video`·`edit_conti`·`discard`는 `ADMIN`만 한다. 반려에는 이유가 필요하다 | `test_only_an_admin_can_reject_a_video`, `test_approval_needs_a_known_role` |
+| 재제작 횟수 | 구현 완료 | `redo_video`와 `edit_conti`를 합쳐 최대 2회(`MAX_VIDEO_RETRIES`). 다 쓰면 승인과 폐기만 받는다. [콘티 흐름 초안](storyboard/flow-nodes-state.md)의 횟수와 같다 | `test_video_is_remade_at_most_twice` |
+| 분기 | 구현 완료 | `redo_video`는 콘티를 유지하고 `CHECK`를 거쳐 M01로 간다. `edit_conti`는 P04나 P05에서 새 판을 쓰고 다시 평가한다. `discard`는 실행을 끝낸다 | `test_redo_video_keeps_the_storyboard`, `test_edited_storyboard_is_evaluated_again`, `test_discarded_video_is_not_scheduled` |
+| 재승인 | 확정([공통 스키마](schema.md#게시-요청과-승인)), 구현 완료 | S02 뒤에 승인 해시를 다시 계산한다. 영상, 문구, 채널, 게시 시각이 바뀌었거나 시각이 지났으면 예약하지 않고 H02로 돌아간다 | `test_change_after_approval_needs_a_new_approval`, `test_time_passed_while_saving_asks_for_a_new_time` |
+| 승인 정보 초기화 | 구현 완료 | 반려하거나 잘못 답하면 `approval_digest`, `reviewer_id`, `reviewed_at`을 함께 비운다 | `test_selecting_or_rejecting_is_not_an_approval` |
+| 외부 참조 초기화 | 구현 완료 | 재제작을 고르면 `drive_file_id`와 `notion_id`를 비운다. 이미 저장한 파일과 카드는 지우지 않는다. `buffer_post_id`는 예약 뒤에 H02로 돌아가는 경로가 없어 비울 일이 없다 | `test_new_video_does_not_reuse_the_old_file_and_card` |
+| 중복 게시 방지 | 확정([#47](https://github.com/766min/Before_We_Reelforge/issues/47)), 구현 완료 | 예약이나 게시 결과를 모르면 `publication=UNKNOWN`으로 X01에 간다. B01로 되돌아가지 않는다 | `test_unclear_booking_is_not_booked_again`, `test_unknown_result_error_is_not_retried` |
+| 이력 보존 | 구현 완료(체크포인트까지) | H01·H02·CONFIRM의 답을 `answers`에 쌓고, 콘티 수정으로 끝난 선정은 `closed_selections`에 남긴다. `review_records` 테이블은 아직 없다 | `test_selecting_or_rejecting_is_not_an_approval`, `test_confirming_a_save_keeps_the_approver` |
+
+`answers`는 승인 해시만 남기고 영상 버전, 파일 해시, Drive 파일 ID는 남기지 않는다. 재제작하면 State의 이 값들도 새 영상의 값으로 바뀐다. 어느 영상을 반려했는지 업무 기록으로 찾으려면 `review_records`와 `external_resources`가 필요하다.
+
+## 노드별 저장 계약
+
+노드 ID와 경로는 [그래프 설계](architecture/graph-design.md)를 따른다. S01부터 C01까지의 실제 노드는 아직 없다. "읽는 값"과 "돌려주는 값"은 그래프와 어댑터가 요구하는 것만 적었고, 노드 안의 처리 순서는 노드 담당자가 정한다. PostgreSQL 칸의 테이블도 모두 아직 없다.
+
+### 입력과 저장 대상
+
+| 노드 | 읽는 State | 돌려주는 State | 외부 쓰기·조회 | PostgreSQL에 남길 것(제안) |
+|---|---|---|---|---|
+| S01 영상 저장 | `run_id`, `video_version`, `preview_ref`, `preview_sha256`, `drive_file_id` | `drive_file_id` | Drive `save_video`. H02 승인 직후 | `external_resources`에 작업 키, 파일 ID, 해시, 영상 버전 |
+| S02 발행 카드 | `run_id`, `video_id`, `video_version`, `preview_sha256`, `drive_file_id`, `selected_id`, `caption`, `channel_id`, `publish_at`, `notion_id` | `notion_id` | Notion Publications `create`. S01 직후 | `external_resources`에 작업 키와 행 ID |
+| B01 예약 | 승인 해시의 일곱 값, `approval_digest`, `preview_ref` | `buffer_post_id` | Buffer `schedule`. S02 뒤 승인 해시가 같고 시각이 남았을 때 | `external_resources`에 작업 키와 게시물 ID |
+| V01 게시 확인 | `buffer_post_id` | `publication`, `next_check_at`, `verification_ref`, `permalink` | Buffer `result` 조회만. 예약 직후와 `next_check_at`마다 | `execution_events`에 조회 결과 |
+| F01 결과 기록 | `notion_id`, `video_id`, `video_version`, `permalink`, `verification_ref` | 필수 없음 | Notion 상태와 링크 갱신. 게시를 확인한 뒤 | 게시 결과. 테이블 미결정 |
+| X01 수동 복구 | `publication`, `publication_error`, `buffer_post_id` | `publication`, `cleanup_verified` | 쓰지 않는다. 사람이 Buffer와 Instagram을 확인 | `execution_events`에 확인한 사람과 결과 |
+| C01 정리 | `cleanup_verified`, `drive_file_id`, `notion_id` | 필수 없음 | 이번 실행이 만든 자원만 정리. 미게시를 확인했을 때만 | `external_resources`로 이번 실행의 자원을 찾음 |
+
+- **ID와 해시:** Drive 파일은 경로가 아니라 `drive_file_id`로 가리키고 내용은 `preview_sha256`으로 확인한다. Publications 행은 `Video ID`와 `Video Version`으로 찾고 `Drive File ID`, `Video Hash`, `Storyboard`, `Previous Version`이 다르면 멈춘다.
+- **영상 버전:** M03은 다시 만들 때마다 `video_version`을 올려야 한다. 같은 실행과 버전에 다른 내용을 넣으면 `save_video`가 `FatalError`로 거절한다.
+- **게시 시각만 바뀐 재승인:** S01과 S02가 다시 돈다. 이미 있는 `drive_file_id`와 `notion_id`를 다시 쓰고 카드의 예약 정보만 고친다.
+- **상태 이름:** Buffer 어댑터의 `SCHEDULED`는 State에서 `PENDING`이다. V01이 바꿔 돌려준다.
+
+### 실패와 복구
+
+`RetryableError`와 `FatalError`는 실행을 `FAILED`로 멈춘다. 그래프는 자동으로 다시 시도하지 않고, 재개하면 멈춘 노드부터 다시 돈다. `ManualRequiredError`의 처리는 노드마다 다르다.
+
+| 노드 | `ManualRequiredError`가 나면 | 중복을 막는 방법 | 복구 조건 |
+|---|---|---|---|
+| S01 | `CONFIRM`에서 관리자를 기다린다 | 같은 내용이면 기존 파일 ID를 돌려주고, 다르면 거절한다 | 저장됨: 파일 ID와 승인한 영상의 해시가 모두 맞아야 S02로 간다. 저장 안 됨: S01을 다시 부른다 |
+| S02 | `CONFIRM` | 같은 영상 ID와 버전의 행을 다시 쓴다. 재시작과 동시 실행까지 막으려면 `external_resources`가 필요하다 | 행 ID를 받아 승인 해시를 다시 비교한다. 만들어지지 않음: S02를 다시 부른다 |
+| B01 | `UNKNOWN`으로 X01 | 같은 채널·문구·시각의 예약이 있으면 새로 만들지 않는다 | 자동으로 다시 예약하지 않는다 |
+| V01 | `UNKNOWN`으로 X01 | 조회만 한다 | `PENDING`이면 `LATER`에서 기다렸다가 다시 조회한다 |
+| F01 | `CONFIRM` | 기록만 다시 한다. 게시는 다시 하지 않는다 | 관리자가 기록을 확인하면 끝낸다 |
+| X01 | 실행이 멈추고 상태는 `MANUAL_REQUIRED` | 외부에 쓰지 않는다 | `publication=FAILED`이고 `cleanup_verified=true`일 때만 C01로 간다. 그 밖에는 실행을 끝내고 `MANUAL_REQUIRED`로 남긴다 |
+| C01 | `CONFIRM` | 게시됐거나 결과를 모르면 부르지 않는다 | 관리자가 정리를 확인하면 끝낸다. 안 됐으면 C01을 다시 부른다 |
+
+### 책임 경계
+
+| 맡는 쪽 | 책임 |
+|---|---|
+| 그래프(서인, BEF-35) | 노드 순서, 승인 해시 재비교, 재제작 횟수, 결과를 모를 때 멈추는 경로 |
+| 어댑터(서인, BEF-36·BEF-49) | 파일·행·예약 하나를 정확히 쓰고 읽기, 해시 확인, 결과를 모르는 쓰기를 구분하기 |
+| 노드 담당(미정, [BEF-41](https://github.com/766min/Before_We_Reelforge/issues/47)) | State 값을 어댑터 인자로 바꾸고, 외부 쓰기 전후 기록을 남기고, 위 표의 값만 돌려주기 |
+| 공통 스키마(성수, BEF-28) | `external_resources`, `review_records` 등의 컬럼과 제약. 테이블을 만들 이슈는 미정 |
+| 화면(미정, BEF-39·BEF-40) | 로그인한 사람의 ID와 역할을 서버가 채우기, 영상 재생, CONFIRM 답 받기 |
+
+### 구현 전에 풀어야 할 어긋남
+
+| 항목 | 지금 | 필요한 결정이나 작업 |
+|---|---|---|
+| 카드에 날짜·링크 쓰기 | `RecordStore`는 행 생성과 선택지 변경만 한다. `Scheduled At`, `Published At`, `Instagram URL`, `Buffer Post ID`를 기존 행에 쓸 수 없다 | S02의 예약 정보 갱신과 F01을 만들기 전에 어댑터 기능을 추가한다 |
+| 예약 직전 Drive 대조 | [공통 스키마](schema.md#게시-요청과-승인)는 Drive에서 받은 파일로 승인 해시를 다시 계산하라고 한다. `schedule`은 서버 파일의 해시만 보고, `FileStore`에는 영상을 내려받는 기능이 없다 | 영상 내려받기를 포트에 추가할지, S01의 저장 직후 확인으로 충분한지 성수와 정한다 |
+| 예약 직전 공유 확인 | 예약 직전에 원문과 TIL의 공유 여부를 다시 확인하고, 금지됐으면 예약하지 않기로 했다([공통 스키마 7절](schema.md#7-구현할-때-필요한-테스트), [#47](https://github.com/766min/Before_We_Reelforge/issues/47)). 그래프는 제작 전 `CHECK`에서만 확인하고 S02와 B01 사이에는 확인이 없다 | 확인할 곳과, 막혔을 때 State에 남길 값을 BEF-41에서 정한다 |
+| 이동과 정리 | Drive, Notion, Buffer 어댑터 모두 지우거나 옮기는 기능이 없다 | Drive의 폴더 이동과 휴지통 기능을 추가한다. C01이 카드와 예약까지 정리할지는 정한다 |
+| 수동 확인 뒤 재개 | X01이 예약이나 게시를 확인해도 V01·F01로 이어지는 경로가 없다 | 관리 화면에서 처리할지 그래프에 경로를 둘지 정한다 |
+| 예약 직전에 시각이 지남 | S02 뒤에는 H02로 돌아가지만, B01에서 멈춘 사이에 시각이 지나면 재개해도 B01이 같은 오류로 실패한다 | 다시 승인받는 경로가 필요한지 정한다 |
+| State에 없는 이름 | [State 설계](architecture/state-design.md)의 `overlap`, `timings`, `timeline`은 `state.py`에 없다 | 다음 노드로 넘기는 방법을 P01, M01, M02의 담당자와 정한다 |
+
+## 영상 파일의 생명주기
+
+12월 25일 Slack에서 서인과 민지가 합의했다. "지금 코드" 칸에 없다고 적은 것은 정책만 정했고 구현하지 않았다.
+
+| 단계 | 확정한 정책 | 지금 코드 |
+|---|---|---|
+| 제작 완료 | 서버의 `/app/videos/{run_id}/video-vNNN.mp4`에만 둔다. 컨테이너를 새로 만들어도 남도록 Docker Volume을 쓴다 | 승인 전 Drive에 쓰는 경로가 없다. 볼륨은 없고 민지가 다음 PR에서 추가한다 |
+| 승인 | `05_media/pending/{run_id}/video-vNNN.mp4`에 저장한다. 여기서 `pending`은 예약 대기를 뜻한다 | 구현 완료(`save_video`) |
+| 예약 성공 | 같은 파일을 `approved`로 옮긴다. File ID는 그대로다. 이동만 실패하면 예약을 다시 하지 않고 이동만 다시 시도한다 | 옮기는 기능이 없다 |
+| 예약 여부 판단 | Drive 폴더가 아니라 DB의 게시 상태로 판단한다 | 체크포인트의 State만 있다 |
+| 승인 전 반려 | Drive에 올리지 않고 서버에서 7일 보관한 뒤 지운다 | 지우는 기능이 없다 |
+| 승인 후 폐기·재제작 | 이미 저장한 파일을 `rejected`로 옮기고 7일 뒤 휴지통으로 보낸다. 바로 영구 삭제하지 않는다 | 옮기거나 버리는 기능이 없다 |
+| 게시 확인 | 서버 파일을 지운다. `UNKNOWN`과 `FAILED`는 게시를 확인한 것이 아니므로 남긴다 | 지우는 기능이 없다 |
+| 오래 승인하지 않음 | 7일이 지나면 알린다. 자동으로 폐기하지 않는다 | H02는 기한 없이 기다리고 알림은 없다 |
+| 재제작 | 새 버전으로 만들고 다시 승인받는다. 이전 버전과 반려 이유는 DB에 남긴다 | 새 버전과 재승인은 그래프 테스트로 확인했다. DB 기록은 없다 |
+| 중복 방지 | File ID와 SHA-256으로 확인한다 | 한 번의 호출 안에서는 구현 완료. 재시작과 동시 실행은 `external_resources`가 있어야 막는다 |
+| Publications 행 | 최종 승인 때 만든다 | 그래프는 S01 저장 뒤 S02에서 만든다. 어댑터도 `Drive File ID`를 요구한다. S02 노드는 없다 |
+
+**승인 후 폐기·재제작이 생기는 경우:** 승인해 S01이 저장한 뒤 게시 시각이 지나면 H02로 돌아온다. 이때 관리자가 재제작이나 폐기를 고르면 파일이 이미 `pending`에 있다. 재제작은 State의 `drive_file_id`를 비우고 폐기는 바로 실행을 끝내며, 둘 다 C01을 거치지 않는다. `rejected`로 옮길 파일은 `external_resources`에서 찾아야 한다.
+
+**담당:** Docker Volume은 민지, 재배포 뒤 복구와 서버·Drive 파일 정리는 서인이 맡는다.
+
+### 아직 정할 것
+
+| 항목 | 지금까지 정해진 것 | 정할 것 |
+|---|---|---|
+| 영상 정보와 검수 기록의 원본 | 서인과 민지는 PostgreSQL에 두기로 했다 | 성수의 확인. 영상 테이블을 따로 둘지([공통 스키마 8절](schema.md#8-확인이-필요한-내용)), `external_resources`와 `review_records`로 충분한지, 이전 승인과 영상 버전을 잇는 컬럼 |
+| `external_resources`를 만들 사람 | 컬럼과 상태값은 [공통 스키마 1절](schema.md#콘티-저장과-수정)에 있다. 서인이 맡겠다고 제안했다 | 성수의 확인. 작업 키의 형식, 실행 테이블이 생기기 전 `run_id`의 외래키 처리 |
+| 재배포 뒤 복구 | 체크포인트는 `pgdata` 볼륨에, 영상은 새 볼륨에 남긴다 | 영상이 없을 때의 처리. 지금은 S01이 `FatalError`로 멈추고 다시 렌더링하는 경로가 없다 |
+| 파일 정리 | 기간과 담당은 위와 같다 | 정리를 실행할 곳과 주기, 기간을 세기 시작하는 시각 |
+| 이전 카드 연결 | 재제작하면 새 행을 만든다 | `Previous Version`으로 이전 카드를 이을지 여부 |
+| 예약하거나 게시한 뒤 공유 금지 | 예약 전에는 막는다 | 이미 만든 예약과 게시물을 어떻게 할지([공통 스키마 8절](schema.md#8-확인이-필요한-내용)) |
+
+### 열린 PR이 병합되면 바꿀 곳
+
+2026-12-25에 열려 있던 PR 세 개를 대조했다. 위 내용은 `dev` 기준이라 아직 반영하지 않았다.
+
+| PR | 이 문서에 미치는 영향 |
+|---|---|
+| [#81](https://github.com/766min/Before_We_Reelforge/pull/81) 공통 형식 | 영상·승인·게시 형식이 코드로 생긴다. `VideoRef`는 `drive_file_id`가 필수라 승인 전 영상에는 쓸 수 없다. 영상 테이블과 `external_resources` 담당은 그대로 미정이다. TIL 자동 통과가 들어가므로 [그래프 설계](architecture/graph-design.md)의 "모든 TIL에 관리자 승인을 요구" 문장도 고친다 |
+| [#89](https://github.com/766min/Before_We_Reelforge/pull/89) 재평가 뒤 재선정 | `closed_selections`에 재평가로 끝난 선정도 남는다. 영상 저장과 게시 경로는 바뀌지 않는다 |
+| [#90](https://github.com/766min/Before_We_Reelforge/pull/90) 콘티 생성 | 승인 전 서버 보관과 승인 뒤 Drive 저장이 콘티 흐름 문서에 들어간다. 승인 후 폐기한 영상의 예외와 고친 콘티의 보류 처리는 민지가 이 PR에 반영하기로 했다 |
+
 ## 체크포인트와 재개
 
 | 구간 | 재개 시 확인할 값 |
@@ -83,13 +209,13 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 
 ## 어댑터 구현 전 확인할 사항
 
-BEF-25는 팀원별 Drive 인증, BEF-26은 시험 행 변경 후 재조회, BEF-27은 예약·결과 조회·삭제 확인이 남아 있다. 아래 내용은 문서와 검증용 스키마의 대조 결과다. 실제 계정에서 쓰기 권한을 확인한 결과는 별도로 기록한다.
+Drive는 폴더를 소유한 계정으로 영상 저장을 확인했고 다른 팀원 계정은 확인 전이다. BEF-26은 시험 행 변경 후 재조회, BEF-27은 예약·결과 조회·삭제 확인이 남아 있다. 아래 내용은 문서와 검증용 스키마의 대조 결과다. 실제 계정에서 쓰기 권한을 확인한 결과는 별도로 기록한다.
 
 | 쟁점 | 제안 및 확인 대상 |
 |---|---|
 | 원문 판본 | 현재 Documents에는 Source Revision이 없다. 원문 키와 Drive 파일 ID를 연결하는 영속 기록이 필요하다. RAW 조회에 필요하면 Source Revision을 표시용으로 추가하고 DB 원장과 대조한다. 숫자 Version으로 문자열 revision을 추정하지 않는다. |
 | 콘티 판정 | 저장 설계 3.3절에는 여섯 값이 있다. 실제 평가 코드와 Storyboards 검증용 스키마는 PASS, REVISE, EXCLUDE, HOLD 네 값으로 일치한다. REJECT와 INVALID는 추가하지 않는 안을 제안한다. 기존 값이 있으면 이관 방식을 먼저 확인한다. |
-| 콘티 파일 | 저장 설계 3.3절은 Drive File ID를 Markdown ID로 설명한다. 공통 스키마 1절은 JSON ID를 사용한다. JSON ID와 Markdown URL을 분리하고 같은 후보·판본 경로에 두 파일을 저장하는 안을 제안한다. |
+| 콘티 파일 | 저장 설계 3.3절은 Drive File ID를 Markdown ID로 설명한다. 공통 스키마 1절은 JSON ID를 사용한다. JSON ID와 Markdown URL을 나누는 것은 합의했다(공통 스키마 1절). 같은 후보·판본 경로에 두 파일을 저장하는 안은 제안이다. |
 | 업로드와 재시도 | 업로드 행에서 원문 키를 찾는 방법, 실행 전 파일의 작업 키 관리, 외부 쓰기 기록을 구현할 담당 이슈를 확정한다. |
-| 승인과 재처리 | 초안에 수정이 없을 때의 채택 규칙, 재검수 회차, 화면의 재처리 요청과 기존 게시 상태의 관계를 확인한다. 저장·동기화·게시 상태를 한 값으로 합치지 않는다. |
+| 승인과 재처리 | 재검수 회차는 영상 검수 답만 세고, 재처리는 새 상태값 없이 요청 기록만 남기기로 했다(공통 스키마 3절). 초안에 수정이 없을 때의 채택 기록은 BEF-52에서 연결한다. 저장·동기화·게시 상태를 한 값으로 합치지 않는다. |
 | Notion 선택지 | Category, Keywords, Channel의 허용값과 작성자 계정 연결을 확인한다. 실제 행 변경 후 다시 읽는 검증은 별도 진행한다. |
