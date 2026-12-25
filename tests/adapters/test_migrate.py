@@ -58,24 +58,38 @@ def test_empty_db_gets_every_table_once(empty_db: None) -> None:
     assert rows("select * from schema_migrations") == before
 
 
-def old_documents(*versions: str) -> None:
-    """Drive 파일 ID의 고유 규칙이 생기기 전 setup()이 만든 표와 데이터."""
+OLD_DOCUMENTS = """
+create table document_registry (
+    document_id text primary key,
+    topic_id text not null unique,
+    category_code text not null,
+    last_issued_version integer not null check (last_issued_version >= 0),
+    created_at timestamptz not null default now(),
+    retired_at timestamptz);
+create table document_versions (
+    document_id text not null references document_registry,
+    version integer not null check (version >= 1),
+    content_sha256 text not null,
+    status text not null check (status in ('RESERVED', 'STORED')),
+    drive_file_id text,
+    created_at timestamptz not null default now(),
+    primary key (document_id, version),
+    check (status <> 'STORED' or drive_file_id is not null));
+create table document_version_requests (
+    operation_key text primary key,
+    document_id text not null,
+    version integer not null,
+    created_at timestamptz not null default now(),
+    foreign key (document_id, version) references document_versions);
+insert into document_registry values ('TIL-DOC-001', 't', 'DOC', 2);
+"""
+
+
+def old_documents(*file_ids: str, ddl: str = OLD_DOCUMENTS) -> None:
+    """Drive 파일 ID의 고유 규칙이 생기기 전 setup()(989b8d7)이 만든 표와 데이터."""
     with connect() as conn:
-        conn.execute(
-            "create table document_registry (document_id text primary key,"
-            " topic_id text not null unique, category_code text not null,"
-            " last_issued_version integer not null, created_at timestamptz not null default now(),"
-            " retired_at timestamptz)"
-        )
-        conn.execute(
-            "create table document_versions ("
-            " document_id text not null references document_registry, version integer not null,"
-            " content_sha256 text not null, status text not null,"
-            " drive_file_id text, created_at timestamptz not null default now(),"
-            " primary key (document_id, version))"
-        )
-        conn.execute("insert into document_registry values ('TIL-DOC-001', 't', 'DOC', 2)")
-        for number, file_id in enumerate(versions, start=1):
+        conn.execute(ddl.encode())
+        for number, file_id in enumerate(file_ids, start=1):
             conn.execute(
                 "insert into document_versions values ('TIL-DOC-001', %s, 'a', 'STORED', %s)",
                 (number, file_id),
@@ -102,6 +116,27 @@ def test_old_duplicates_stop_the_change_without_losing_data(empty_db: None) -> N
 
 
 @needs_db
+@pytest.mark.parametrize(
+    ("old", "new", "shown"),
+    [
+        (" check (version >= 1)", "", "CHECK ((version >= 1))"),
+        ("content_sha256 text not null", "content_sha256 text", "content_sha256 text not null"),
+        ("drive_file_id text,", "drive_file_id text, memo text,", "document_versions.memo text"),
+    ],
+)
+def test_old_tables_of_another_shape_are_refused(
+    empty_db: None, old: str, new: str, shown: str
+) -> None:
+    assert old in OLD_DOCUMENTS
+    old_documents("file-1", ddl=OLD_DOCUMENTS.replace(old, new))
+    with pytest.raises(FatalError, match="모양이 다릅니다") as caught:
+        migrate.run()
+    assert shown in str(caught.value)
+    assert rows("select drive_file_id from document_versions") == [("file-1",)]
+    assert rows("select name from schema_migrations") == [(FILES[0],)]
+
+
+@needs_db
 def test_failed_file_is_undone_and_can_be_run_again(empty_db: None, folder: Path) -> None:
     add(folder, "0002_b.sql", "create table b (id int); insert into b values ('비밀값');")
     with pytest.raises(FatalError, match="0002_b.sql") as caught:
@@ -113,6 +148,24 @@ def test_failed_file_is_undone_and_can_be_run_again(empty_db: None, folder: Path
     add(folder, "0002_b.sql", "create table b (id int);")
     assert migrate.run() == ["0002_b.sql"]
     assert rows("select * from a") == [(1,)]
+
+
+@needs_db
+@pytest.mark.parametrize("control", ["commit", "END", "rollback", "/* 저장 */ commit and chain"])
+def test_file_cannot_save_halfway(empty_db: None, folder: Path, control: str) -> None:
+    add(folder, "0002_b.sql", f"create table b (id int);\n{control};\nselect 1/0;")
+    with pytest.raises(FatalError, match="0002_b.sql.*FeatureNotSupported"):
+        migrate.run()
+    assert "b" not in tables()
+    assert rows("select name from schema_migrations") == [("0001_a.sql",)]
+
+
+@needs_db
+def test_function_body_and_quotes_are_allowed(empty_db: None, folder: Path) -> None:
+    body = "create function f() returns text language plpgsql as $$ begin return 'commit;'; end; $$"
+    add(folder, "0002_b.sql", body + r"; create table b (v text default '100% \n it''s');")
+    migrate.run()
+    assert rows("insert into b default values returning f(), v") == [("commit;", r"100% \n it's")]
 
 
 @needs_db
@@ -153,5 +206,19 @@ def test_line_endings_do_not_change_the_hash(folder: Path) -> None:
     assert migrate._files() == unix
 
 
-def test_real_files_are_numbered_in_order() -> None:
-    assert [name for name, _, _ in migrate._files()][:2] == FILES
+def test_real_files_follow_the_rules() -> None:
+    files = migrate._files()
+    assert [name for name, _, _ in files[:2]] == FILES
+    for name, _, text in files:
+        # 모양이 다른 표가 이미 있어도 조용히 지나간다
+        assert name in FILES or "if not exists" not in text.lower(), name
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_missing_files_stop_before_connecting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exists: bool
+) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(migrate, "FOLDER", tmp_path if exists else tmp_path / "none")
+    with pytest.raises(FatalError, match="SQL 파일이 없습니다"):
+        migrate.run()
