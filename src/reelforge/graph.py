@@ -45,9 +45,10 @@ PASS_SCORE = 80
 NOT_APPROVED = {"approval_digest": "", "reviewer_id": "", "reviewed_at": ""}
 # 결과를 모르면 다시 부르면 안 되는 노드와, 됐다고 확인할 때 필요한 외부 ID
 CONFIRM_IDS = {"S01": "drive_file_id", "S02": "notion_id", "F01": "", "C01": ""}
-# evals/v2/evaluation.yaml의 상한. 마스터는 처음 쓴 것까지 센다
+# evals/v2/evaluation.yaml의 상한
 MAX_REVISIONS = 1
-MAX_MASTER_WRITES = 3
+MAX_EVALUATIONS = 2
+MAX_MASTER_EVALUATIONS = 3
 # docs/storyboard/flow-nodes-state.md의 상한
 MAX_RESELECTS = 2
 MAX_VIDEO_RETRIES = 2
@@ -80,7 +81,12 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
     revise = [key for key, decision in decisions.items() if decision == "REVISE"]
     if general:
         counts = s.get("revision_counts", {})
-        revise = [key for key in revise if counts.get(rows[key]["candidate_id"], 0) < MAX_REVISIONS]
+        revise = [
+            key
+            for key in revise
+            if counts.get(rows[key]["candidate_id"], 0) < MAX_REVISIONS
+            and _evaluations(s, rows[key]) < MAX_EVALUATIONS
+        ]
         if revise:
             used = {rows[key]["candidate_id"]: MAX_REVISIONS for key in revise}
             return {
@@ -89,7 +95,7 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
                 "revision_counts": {**counts, **used},
                 "next_action": "FINISH_ORDINARY",
             }
-    elif revise and s["master_revision_count"] < MAX_MASTER_WRITES:
+    elif revise and _evaluations(s, rows[revise[0]]) < MAX_MASTER_EVALUATIONS:
         return {
             **done,
             "to_revise": revise,
@@ -128,12 +134,41 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
     return {**done, "override_ids": override, "next_action": "HUMAN_REVIEW_REQUIRED"}
 
 
+def _evaluations(s: State, row: Result) -> int:
+    """이 후보의 유효 평가 횟수. 보류와 사람이 요청한 수정은 세지 않는다."""
+    if s["phase"] == "MASTER":
+        written = s["master_revision_count"]
+    else:
+        written = 1 + s.get("revision_counts", {}).get(row["candidate_id"], 0)
+    scored = [
+        old["revision"]
+        for old in s["results"].values()
+        if old["candidate_id"] == row["candidate_id"] and old["verdict"] == "SCORED"
+    ]
+    # 같은 버전을 다시 채점한 만큼 더한다
+    return written + len(scored) - len(set(scored))
+
+
 def _edited(s: State) -> str:
     """관리자가 방금 고치게 한 콘티의 후보 ID. 없으면 빈 문자열."""
     # 이력만 보면 세 편을 새로 만든 뒤에도 다시 묻게 된다
     if s["phase"] != "GENERAL" or s.get("decision") != "edit_conti":
         return ""
     return s["results"][s["closed_selections"][-1]["selected_id"]]["candidate_id"]
+
+
+def _score_change(s: State) -> dict[str, int | None] | None:
+    """관리자가 고치게 한 콘티의 수정 전후 점수. 고친 콘티가 아니면 None."""
+    asked = [a["decision"] for a in s["answers"] if a["decision"] in ("edit_conti", "regenerate")]
+    if asked[-1:] != ["edit_conti"]:
+        return None
+    now = s["results"][s["selected_id"]]
+    for closed in reversed(s["closed_selections"]):
+        before = s["results"][closed["selected_id"]]
+        # 버전이 같으면 고친 것이 아니라 재평가로 끝난 선정이다
+        if before["candidate_id"] == now["candidate_id"] and before["revision"] < now["revision"]:
+            return {"before": before["score"], "after": now["score"]}
+    return None
 
 
 def _decision(s: State, key: str, row: Result, judge: Judge) -> Decision:
@@ -225,6 +260,7 @@ def review(s: State) -> Update:
             "request_id": request_id,
             "preview_ref": s["preview_ref"],
             "qc": s["qc"],
+            "score_change": _score_change(s),
             "caption": s["caption"],
             "channel_id": s["channel_id"],
             "publish_at": s["publish_at"],
@@ -275,20 +311,43 @@ def review(s: State) -> Update:
         # 옛 영상의 저장 ID가 남으면 새 영상을 저장하지 않고 옛 파일로 이어 갈 수 있다
         update |= {"video_retry": retries + 1, "drive_file_id": "", "notion_id": ""}
     if answer["decision"] == "edit_conti":
-        closed: Selection = {
-            "selected_id": s["selected_id"],
-            "basis": s["basis"],
-            "selected_by": s["selected_by"],
-            "role": s["role"],
-            "selected_at": s["selected_at"],
-            "override_reason": s["override_reason"],
-        }
-        update |= {
-            "to_revise": [s["selected_id"]],
-            "selected_id": "",
-            "closed_selections": [*s.get("closed_selections", []), closed],
-        }
+        update |= {"to_revise": [s["selected_id"]], **_close_selection(s)}
     return update
+
+
+def _close_selection(s: State) -> Update:
+    closed: Selection = {
+        "selected_id": s["selected_id"],
+        "basis": s["basis"],
+        "selected_by": s["selected_by"],
+        "role": s["role"],
+        "selected_at": s["selected_at"],
+        "override_reason": s["override_reason"],
+    }
+    return {"selected_id": "", "closed_selections": [*s.get("closed_selections", []), closed]}
+
+
+def _select_again(s: State, found: Mapping[str, Result]) -> Update:
+    """고른 뒤 나온 재평가로 바꿔 E02에서 다시 고르게 한다. 이전 평가와 선정은 남긴다."""
+    old = {
+        (s["results"][key]["candidate_id"], s["results"][key]["revision"]): key
+        for key in s["expected"]
+    }
+    new = {(row["candidate_id"], row["revision"]): key for key, row in found.items()}
+    if len(new) != len(found) or not new.keys() <= old.keys() or found.keys() & s["results"].keys():
+        raise ManualRequiredError("재평가 기록이 지금 후보와 맞지 않습니다.")
+    ids = {row["evaluation_id"] for row in found.values()}
+    used = {row["evaluation_id"] for row in s["results"].values()}
+    if len(ids) != len(found) or "" in ids or ids & used:
+        raise ManualRequiredError("재평가 기록의 평가 ID가 없거나 이미 쓴 것입니다.")
+    after: State = {**s, "results": {**s["results"], **found}}
+    limit = MAX_EVALUATIONS if s["phase"] == "GENERAL" else MAX_MASTER_EVALUATIONS
+    if any(
+        row["verdict"] == "SCORED" and _evaluations(after, row) > limit for row in found.values()
+    ):
+        raise ManualRequiredError("유효 평가 상한을 넘은 재평가입니다. 제작하기 전에 확인하세요.")
+    expected = [new.get(target, key) for target, key in old.items()]
+    return {"results": dict(found), "expected": expected, **_close_selection(s)}
 
 
 def wait_for_check(s: State) -> Update:
@@ -437,6 +496,12 @@ def _after_select(s: State) -> str:
     return {"select": "CHECK", "regenerate": "P04"}.get(s["decision"], END)
 
 
+def _after_check(s: State) -> str:
+    if not s["selected_id"]:
+        return "E02"
+    return "M01" if s["production"] == "PRODUCE" else END
+
+
 def _after_review(s: State) -> str:
     if s["answer_error"]:
         return "H02"
@@ -455,6 +520,7 @@ def build_graph(
     judge: Judge,
     can_override: Callable[[State, str], bool],
     can_produce: Callable[[State], bool],
+    reevaluated: Callable[[State], Mapping[str, Result]],
     checkpointer: BaseCheckpointSaver[Any],
 ) -> CompiledStateGraph[State, None, State, State]:
     """평가 기록을 봐야 하는 판단은 밖에서 받는다.
@@ -462,6 +528,7 @@ def build_graph(
     judge: 평가 기록의 최종 판정. 평가 ID와 대상 버전이 다르면 예외를 낸다.
     can_override: 필수 조건, 사실, 공유에 문제가 없고 점수만 미달했는가.
     can_produce: 제작 직전에 버전, 평가자, 필수 조건, 공유 판정이 모두 맞는가.
+    reevaluated: expected의 콘티마다 그 뒤에 다시 평가한 가장 최근 기록. 키는 새로 만든다.
     """
     if nodes.keys() != set(NODES):
         raise ValueError(f"노드 구성이 다릅니다: {sorted(nodes.keys() ^ set(NODES))}")
@@ -470,6 +537,9 @@ def build_graph(
         return aggregate(s, judge, can_override)
 
     def check(s: State) -> Update:
+        # 영상만 다시 만들 때는 이미 제작을 시작한 선정을 그대로 쓴다
+        if s.get("decision") != "redo_video" and (found := reevaluated(s)):
+            return _select_again(s, found)
         # 관리자가 고른 미달 콘티의 제작 허용은 미합의라 통과한 콘티만 넘긴다
         allowed = s["selected_id"] in s["eligible_ids"] and can_produce(s) is True
         return {"production": "PRODUCE" if allowed else "BLOCK"}
@@ -522,7 +592,7 @@ def build_graph(
     }
     branch("E02", lambda s: after_evaluation[s["next_action"]], "P04", "P05", "CHECK", "H01", END)
     branch("H01", _after_select, "H01", "CHECK", "P04", END)
-    branch("CHECK", lambda s: "M01" if s["production"] == "PRODUCE" else END, "M01", END)
+    branch("CHECK", _after_check, "E02", "M01", END)
     branch("H02", _after_review, "H02", "S01", "CHECK", "P04", "P05", END)
     for name, after in (("S01", ["S02"]), ("S02", ["B01", "H02"]), ("F01", [END]), ("C01", [END])):
         branch(name, partial(_after_write_or_confirm, name), "CONFIRM", *after)

@@ -105,7 +105,7 @@ class State(Input, total=False):
     role: Literal["USER", "ADMIN"] | None
     selected_at: str
     override_reason: str
-    # 콘티 수정으로 끝난 이전 선정. 지우거나 고치지 않는다
+    # 콘티 수정이나 재평가로 끝난 이전 선정. 지우거나 고치지 않는다
     closed_selections: list[Selection]
     production: Literal["PRODUCE", "BLOCK"]
 
