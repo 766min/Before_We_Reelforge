@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,9 @@ from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, R
 _TRY_LATER = re.compile(r"\b(429|50[0234])\b|rate.?limit|unavailable|timed? ?out", re.IGNORECASE)
 
 
-def run[T](connect: Callable[[], Client[Any]], work: Callable[[Client[Any]], Awaitable[T]]) -> T:
+def run[C, T](
+    connect: Callable[[], AbstractAsyncContextManager[C]], work: Callable[[C], Awaitable[T]]
+) -> T:
     """연결 한 번으로 work를 실행한다. 비동기 코드 안에서도 부를 수 있다."""
 
     async def session() -> T:
@@ -37,7 +40,7 @@ def run[T](connect: Callable[[], Client[Any]], work: Callable[[Client[Any]], Awa
         except Exception as error:
             # 일을 마치고 연결을 닫다가 난 오류는 결과를 바꾸지 않는다
             if not done and failure is None:
-                raise RetryableError(f"MCP 연결 실패: {type(error).__name__}") from None
+                raise RetryableError(f"연결 실패: {type(error).__name__}") from None
         if failure is not None:
             raise failure from None
         return done[0]

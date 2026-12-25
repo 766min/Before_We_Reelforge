@@ -9,7 +9,7 @@ import hashlib
 import os
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import httpx
 from fastmcp import Client
@@ -23,7 +23,7 @@ from adapters.mcp_call import call, is_id, read_approved, run
 from common.config import require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.private_folder import make_private_folder, others_allowed
-from ports.files import Sharing
+from ports.files import DocumentKind, Sharing
 
 # 로그인 토큰을 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://drivemcp.googleapis.com/mcp/v1"
@@ -108,6 +108,34 @@ class DriveFiles:
         except UnicodeDecodeError:
             raise FatalError("TIL이 UTF-8 글이 아닙니다.") from None
 
+    def new_file_id(self) -> str:
+        return run(api, _new_id)
+
+    def save_document(
+        self,
+        content: bytes,
+        sha256: str,
+        *,
+        kind: DocumentKind,
+        folder_id: str,
+        name: str,
+        file_id: str,
+    ) -> None:
+        if hashlib.sha256(content).hexdigest() != sha256:
+            raise FatalError("문서 내용이 넘겨받은 해시와 다릅니다.")
+        if kind not in get_args(DocumentKind) or not all(map(is_id, (folder_id, name, file_id))):
+            raise FatalError("문서의 형식, 폴더 ID, 이름, 파일 ID를 확인하세요.")
+        metadata = {"id": file_id, "name": name, "parents": [folder_id], "mimeType": kind}
+
+        async def work(drive: httpx.AsyncClient) -> None:
+            # 부르는 쪽이 ID를 갖고 있어, 저장됐는지 몰라도 같은 ID로 다시 부르면 된다
+            await _upload(drive, metadata, content, unknown=RetryableError)
+            stored = await _download_large(drive, file_id, unknown=RetryableError)
+            if hashlib.sha256(stored).hexdigest() != sha256:
+                raise FatalError("Drive의 같은 파일 ID에 다른 내용이 있습니다. 덮어쓰지 않습니다.")
+
+        run(api, work)
+
     def save_video(self, video: Path, sha256: str, run_id: str, version: int) -> str:
         content = read_approved(video, sha256)
         root = require("DRIVE_ROOT_FOLDER_ID")
@@ -131,7 +159,9 @@ class DriveFiles:
                     if file_id is None:
                         file_id = await _create(drive, folder, title, "video/mp4", content)
                     # 방금 만든 파일은 검색에 늦게 보일 수 있어, 확인이 끊기면 사람이 확인한다
-                    stored = await _download_large(drive, file_id, unsure=created)
+                    stored = await _download_large(
+                        drive, file_id, unknown=ManualRequiredError if created else None
+                    )
                 except RetryableError as error:
                     if own:
                         raise
@@ -187,7 +217,12 @@ async def _find(client: Client[Any], parent: str, title: str, *, is_folder: bool
 async def _create(
     drive: httpx.AsyncClient, parent: str, title: str, kind: str, content: bytes | None = None
 ) -> str:
-    """파일이나 폴더를 만든다. 같은 ID로는 하나만 생겨, 응답을 잃으면 그 ID로 한 번 더 보낸다."""
+    metadata = {"id": await _new_id(drive), "name": title, "parents": [parent], "mimeType": kind}
+    await _upload(drive, metadata, content, unknown=ManualRequiredError)
+    return str(metadata["id"])
+
+
+async def _new_id(drive: httpx.AsyncClient) -> str:
     query = {"count": 1, "space": "drive"}
     response = await _read(drive, "drive/v3/files/generateIds", query, "파일 ID 받기")
     try:
@@ -196,7 +231,20 @@ async def _create(
         file_id = None
     if not is_id(file_id):
         raise FatalError("Drive가 준 파일 ID를 알 수 없습니다.")
-    metadata = {"id": file_id, "name": title, "parents": [parent], "mimeType": kind}
+    return str(file_id)
+
+
+async def _upload(
+    drive: httpx.AsyncClient,
+    metadata: dict[str, Any],
+    content: bytes | None,
+    *,
+    unknown: type[ReelforgeError],
+) -> None:
+    """파일이나 폴더를 만든다. 같은 ID로는 하나만 생겨, 응답을 잃으면 그 ID로 한 번 더 보낸다.
+
+    그래도 저장됐는지 모르면 unknown을 낸다.
+    """
     unsure = False
     for _ in range(2):
         try:
@@ -209,11 +257,11 @@ async def _create(
                 raise
             break
         if response.is_success:
-            return str(file_id)
-        # 409는 앞서 보낸 요청이 이미 저장됐다는 뜻이다. 영상 내용은 부르는 쪽이 해시로 확인한다
+            return
+        # 409는 앞서 보낸 요청이 이미 저장됐다는 뜻이다. 내용은 부르는 쪽이 해시로 확인한다
         if response.status_code == 409:
-            await _check_stored(drive, metadata)
-            return str(file_id)
+            await _check_stored(drive, metadata, unknown=unknown)
+            return
         if response.status_code >= 500:
             unsure = True
             continue
@@ -221,13 +269,15 @@ async def _create(
             raise _refused(response, "저장")
         break
     # 앞 요청이 저장됐을 수 있어 새 ID로 다시 만들지 않는다
-    raise ManualRequiredError(f"Drive에 저장됐는지 확인하세요: {title}")
+    raise unknown(f"Drive에 저장됐는지 확인하세요: {metadata['name']}")
 
 
-async def _check_stored(drive: httpx.AsyncClient, metadata: dict[str, Any]) -> None:
+async def _check_stored(
+    drive: httpx.AsyncClient, metadata: dict[str, Any], *, unknown: type[ReelforgeError]
+) -> None:
     query = {"fields": "id,name,parents,mimeType,trashed"} | _SHARED
     response = await _read(
-        drive, f"drive/v3/files/{metadata['id']}", query, "저장 확인", unsure=True
+        drive, f"drive/v3/files/{metadata['id']}", query, "저장 확인", unknown=unknown
     )
     try:
         stored = response.json()
@@ -255,19 +305,30 @@ async def _send(
 
 
 async def _read(
-    drive: httpx.AsyncClient, path: str, query: dict[str, Any], what: str, *, unsure: bool = False
+    drive: httpx.AsyncClient,
+    path: str,
+    query: dict[str, Any],
+    what: str,
+    *,
+    unknown: type[ReelforgeError] | None = None,
 ) -> httpx.Response:
-    """읽기 요청. unsure면 방금 저장한 것을 확인하는 중이라 모든 실패를 사람에게 넘긴다."""
+    """읽기 요청. 저장한 것을 확인할 때는 unknown을 넘긴다.
+
+    그때는 일시 오류면 unknown을, 거절이면 ManualRequiredError를 낸다.
+    FatalError를 내면 저장되지 않은 것으로 잘못 알 수 있다.
+    """
     try:
         response = await drive.get(path, params=query)
     except httpx.HTTPError as error:
-        kind = ManualRequiredError if unsure else RetryableError
+        kind = unknown or RetryableError
         raise kind(f"Drive {what} 응답을 받지 못했습니다: {type(error).__name__}") from None
     if response.is_success:
         return response
-    if unsure:
-        raise ManualRequiredError(f"Drive {what} 요청이 실패했습니다. 저장됐는지 확인하세요.")
-    raise _refused(response, what)
+    refused = _refused(response, what)
+    if unknown:
+        kind = unknown if isinstance(refused, RetryableError) else ManualRequiredError
+        raise kind(f"Drive {what} 요청이 실패했습니다. 저장됐는지 확인하세요.")
+    raise refused
 
 
 def _refused(response: httpx.Response, what: str) -> RetryableError | FatalError:
@@ -278,9 +339,13 @@ def _refused(response: httpx.Response, what: str) -> RetryableError | FatalError
     return FatalError(f"Drive {what} 요청이 거절됐습니다: {code}")
 
 
-async def _download_large(drive: httpx.AsyncClient, file_id: str, *, unsure: bool) -> bytes:
+async def _download_large(
+    drive: httpx.AsyncClient, file_id: str, *, unknown: type[ReelforgeError] | None
+) -> bytes:
     path = f"drive/v3/files/{file_id}"
-    return (await _read(drive, path, {"alt": "media"} | _SHARED, "내려받기", unsure=unsure)).content
+    return (
+        await _read(drive, path, {"alt": "media"} | _SHARED, "내려받기", unknown=unknown)
+    ).content
 
 
 async def _download(client: Client[Any], file_id: str) -> bytes:

@@ -468,6 +468,120 @@ def test_changed_video_is_not_sent_anywhere(monkeypatch: pytest.MonkeyPatch, vid
     assert fake.calls == []
 
 
+def _save_document(content: bytes = VIDEO, **changed: Any) -> None:
+    values = {"kind": "text/markdown", "folder_id": "root", "name": "v001.md", "file_id": "doc-1"}
+    values |= {"sha256": hashlib.sha256(content).hexdigest()} | changed
+    store: FileStore = drive.DriveFiles()
+    store.save_document(content, values.pop("sha256"), **values)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("kind", "name"), [("text/markdown", "v001.md"), ("application/json", "v001.json")]
+)
+def test_document_is_saved_once_with_the_given_id(
+    monkeypatch: pytest.MonkeyPatch, kind: str, name: str
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    file_id = drive.DriveFiles().new_file_id()
+    for _ in range(2):  # 재시작한 뒤 같은 인자로 다시 불러도 된다
+        _save_document(kind=kind, name=name, file_id=file_id)
+    (file,) = fake.files
+    assert (file["id"], file["title"], file["mimeType"]) == (file_id, name, kind)
+    assert (file["parentId"], file["content"]) == ("root", VIDEO)
+    assert fake.calls.count("generateIds") == 1
+
+
+@pytest.mark.parametrize("answer", [httpx.ReadTimeout("token-fake"), 503])
+@pytest.mark.parametrize("step", ["saved", "upload"])
+def test_document_with_a_lost_answer_is_sent_again_with_the_same_id(
+    monkeypatch: pytest.MonkeyPatch, step: str, answer: Exception | int
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    fake.answers[step] = [answer]
+    _save_document()
+    assert [file["id"] for file in fake.files] == ["doc-1"]
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        {"upload": [503, 503]},
+        {"upload": [httpx.ReadTimeout("token-fake"), 400]},
+        {"saved": [503], "metadata": [503]},
+        {"download": [httpx.ReadTimeout("token-fake")]},
+        {"create": [429]},
+    ],
+)
+def test_unfinished_document_can_be_called_again(
+    monkeypatch: pytest.MonkeyPatch, answers: dict[str, list[Any]]
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    fake.answers = answers
+    with pytest.raises(RetryableError) as caught:
+        _save_document()
+    assert "token-fake" not in str(caught.value)
+    _save_document()
+    assert [file["id"] for file in fake.files] == ["doc-1"]
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        {"download": [403]},
+        {"download": [404]},
+        {"saved": [503], "metadata": [403]},
+        {"saved": [503], "metadata": [404]},
+        {"saved": [503], "download": [404]},
+    ],
+)
+def test_saved_document_that_cannot_be_checked_is_not_a_refusal(
+    monkeypatch: pytest.MonkeyPatch, answers: dict[str, list[Any]]
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    fake.answers = answers
+    with pytest.raises(ManualRequiredError, match="저장됐는지"):
+        _save_document()
+    assert [file["id"] for file in fake.files] == ["doc-1"]
+    _save_document()  # 사람이 확인한 뒤 같은 ID로 이어 간다
+    assert [file["id"] for file in fake.files] == ["doc-1"]
+
+
+def test_document_never_overwrites_the_same_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeDrive(monkeypatch)
+    _save_document()
+    with pytest.raises(FatalError, match="덮어쓰지"):
+        _save_document(b"other")
+    with pytest.raises(ManualRequiredError, match="요청한 것과"):
+        _save_document(name="v002.md")
+    fake.files[0]["trashed"] = True
+    with pytest.raises(ManualRequiredError, match="요청한 것과"):
+        _save_document()
+    assert [file["content"] for file in fake.files] == [VIDEO]
+
+
+def test_refused_document_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeDrive(monkeypatch)
+    fake.answers["create"] = [404]
+    with pytest.raises(FatalError) as caught:
+        _save_document()
+    assert "secret-text" not in str(caught.value)
+    assert fake.calls == ["create"] and fake.files == []
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [{"sha256": "0" * 64}, {"kind": "text/html"}, {"folder_id": ""}, {"name": " "}]
+    + [{"file_id": bad} for bad in BAD_IDS],
+)
+def test_wrong_document_never_reaches_drive(
+    monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any]
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    with pytest.raises(FatalError):
+        _save_document(**changed)
+    assert fake.calls == []
+
+
 KEY: dict[str, str | int] = {"Video ID": "video-1", "Video Version": 2}
 
 
