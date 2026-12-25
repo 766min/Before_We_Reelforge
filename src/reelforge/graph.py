@@ -52,6 +52,8 @@ MAX_MASTER_EVALUATIONS = 3
 # docs/storyboard/flow-nodes-state.md의 상한
 MAX_RESELECTS = 2
 MAX_VIDEO_RETRIES = 2
+# 한 번 실행하거나 재개할 때 도는 노드 수. 보류는 평가 상한에 세지 않아 재평가가 끝없이 올 수 있다
+MAX_STEPS = 100
 
 
 def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]) -> Update:
@@ -72,12 +74,18 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
         return {**done, "next_action": "VERIFY_TIL"}
     if len(rows) != count or "ERROR" in verdicts:
         raise ManualRequiredError("끝나지 않은 평가가 있습니다.")
-    if verdicts == {"HOLD"}:
+    held = _held_edit(s)
+    if verdicts == {"HOLD"} and not held:
         return {**done, "next_action": "CHECK_INPUT"}
 
     decisions = {
         key: _decision(s, key, row, judge) for key, row in rows.items() if row["verdict"] != "HOLD"
     }
+    passed = [key for key, decision in decisions.items() if decision == "PASS"]
+    if held or s.get("next_action") == "OVER_LIMIT":
+        # 관리자가 답하기 전에는 다른 콘티를 고르거나 고치지 않고 마스터도 부르지 않는다
+        waiting = "EDIT_ON_HOLD" if held else "OVER_LIMIT"
+        return {**done, "eligible_ids": passed, "next_action": waiting}
     revise = [key for key, decision in decisions.items() if decision == "REVISE"]
     if general:
         counts = s.get("revision_counts", {})
@@ -103,15 +111,16 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
             "next_action": "REVISE_MASTER",
         }
 
-    passed = [key for key, decision in decisions.items() if decision == "PASS"]
     top = max((rows[key]["score"] or 0 for key in passed), default=0)
     best = [key for key in passed if rows[key]["score"] == top]
-    edited = _edited(s)
+    # 고친 일반 콘티가 떨어져 마스터로 넘어왔으면 그 콘티는 더 찾지 않는다
+    edited = _edited(s) if general else ""
     # 고치게 한 콘티는 통과하면 점수를 비교하지 않고 쓰고, 떨어지면 다른 콘티로 바로 제작하지 않는다
     chosen = [key for key in passed if rows[key]["candidate_id"] == edited] if edited else best
     if len(chosen) == 1:
         # 통과작이 더 있는데 고친 콘티를 쓰는 것은 점수가 아니라 수정을 요청한 관리자의 결정이다
-        editor = s["answers"][-1] if edited and len(passed) > 1 else None
+        edits = [a for a in s.get("answers", []) if a["decision"] == "edit_conti"]
+        editor = edits[-1] if edited and len(passed) > 1 else None
         basis = "HUMAN_CHOICE" if editor else "SINGLE_PASS" if len(passed) == 1 else "TOP_SCORE"
         return {
             **done,
@@ -152,9 +161,17 @@ def _evaluations(s: State, row: Result) -> int:
 def _edited(s: State) -> str:
     """관리자가 방금 고치게 한 콘티의 후보 ID. 없으면 빈 문자열."""
     # 이력만 보면 세 편을 새로 만든 뒤에도 다시 묻게 된다
-    if s["phase"] != "GENERAL" or s.get("decision") != "edit_conti":
+    if s.get("decision") not in ("edit_conti", "reevaluate"):
         return ""
     return s["results"][s["closed_selections"][-1]["selected_id"]]["candidate_id"]
+
+
+def _held_edit(s: State) -> str:
+    """관리자가 고치게 했는데 자료가 부족해 보류된 콘티의 키. 없으면 빈 문자열."""
+    edited = _edited(s)
+    rows = {key: s["results"][key] for key in s["expected"]}
+    held = (k for k, r in rows.items() if r["candidate_id"] == edited and r["verdict"] == "HOLD")
+    return next(held, "")
 
 
 def _score_change(s: State) -> dict[str, int | None] | None:
@@ -200,20 +217,28 @@ def select(s: State) -> Update:
     override = s["next_action"] == "HUMAN_REVIEW_REQUIRED"
     choices = s["override_ids"] if override else s["eligible_ids"]
     reselects = s.get("reselect_count", 0)
+    held = _held_edit(s)
     # 마스터를 사람이 다시 쓰게 하는 범위는 아직 정하지 않았다
-    can_regenerate = not override and reselects < MAX_RESELECTS
+    can_regenerate = s["next_action"] == "HUMAN_SELECT" and reselects < MAX_RESELECTS
     request_id = ":".join((s["run_id"], "H01", *s["expected"]))
     answer = interrupt(
         {
             "stage": "H01",
             "request_id": request_id,
+            "reason": s["next_action"],
+            # 비어 있지 않으면 자료를 채운 뒤 reevaluate로 다시 평가하게 할 수 있다
+            "held_id": held,
             "choices": choices,
             "override": override,
             "can_regenerate": can_regenerate,
             "error": s.get("answer_error", ""),
         }
     )
-    decisions = ("select", "discard", *(("regenerate",) if can_regenerate else ()))
+    decisions = (
+        *("select", "discard"),
+        *(("regenerate",) if can_regenerate else ()),
+        *(("reevaluate",) if held else ()),
+    )
     error = _answer_error(answer, request_id, decisions)
     if not error:
         if answer.get("role") != "ADMIN":
@@ -224,14 +249,18 @@ def select(s: State) -> Update:
             error = "기준 미달 콘티를 정한 이유가 필요합니다."
     if error:
         return {"answer_error": error}
+    target = held if answer["decision"] == "reevaluate" else answer.get("selected_id", "")
     update: Update = {
         "answer_error": "",
         "decision": answer["decision"],
         "feedback": answer.get("feedback", ""),
-        "answers": [_record("H01", answer.get("selected_id", ""), answer)],
+        "answers": [_record("H01", target, answer)],
     }
     if answer["decision"] == "regenerate":
         update |= {"to_revise": s["expected"], "reselect_count": reselects + 1}
+    elif answer["decision"] == "reevaluate":
+        # E01은 results에 없는 키만 평가하므로 같은 버전에 새 키를 준다
+        update |= _replace_keys(s, {held: f"{held}:H01"})
     elif answer["decision"] == "select":
         update |= {
             "selected_id": answer["selected_id"],
@@ -311,7 +340,9 @@ def review(s: State) -> Update:
         # 옛 영상의 저장 ID가 남으면 새 영상을 저장하지 않고 옛 파일로 이어 갈 수 있다
         update |= {"video_retry": retries + 1, "drive_file_id": "", "notion_id": ""}
     if answer["decision"] == "edit_conti":
-        update |= {"to_revise": [s["selected_id"]], **_close_selection(s)}
+        # 앞서 상한을 넘어 물었던 표시가 남으면 고친 콘티를 평가한 뒤 또 묻게 된다
+        action = "FINISH_ORDINARY" if s["phase"] == "GENERAL" else "REVISE_MASTER"
+        update |= {"to_revise": [s["selected_id"]], "next_action": action, **_close_selection(s)}
     return update
 
 
@@ -325,6 +356,15 @@ def _close_selection(s: State) -> Update:
         "override_reason": s["override_reason"],
     }
     return {"selected_id": "", "closed_selections": [*s.get("closed_selections", []), closed]}
+
+
+def _replace_keys(s: State, new: Mapping[str, str]) -> Update:
+    """같은 버전을 다시 평가한 키로 바꾼다. 대본은 그대로라 참조도 이어 준다."""
+    scripts = s.get("candidates", {})
+    return {
+        "expected": [new.get(key, key) for key in s["expected"]],
+        "candidates": {**scripts, **{new[key]: scripts[key] for key in new if key in scripts}},
+    }
 
 
 def _select_again(s: State, found: Mapping[str, Result]) -> Update:
@@ -342,12 +382,17 @@ def _select_again(s: State, found: Mapping[str, Result]) -> Update:
         raise ManualRequiredError("재평가 기록의 평가 ID가 없거나 이미 쓴 것입니다.")
     after: State = {**s, "results": {**s["results"], **found}}
     limit = MAX_EVALUATIONS if s["phase"] == "GENERAL" else MAX_MASTER_EVALUATIONS
+    update: Update = {
+        "results": dict(found),
+        **_replace_keys(s, {old[target]: key for target, key in new.items()}),
+        **_close_selection(s),
+    }
+    # 이 표시는 남아서, 관리자가 고른 뒤 재평가가 또 와도 자동으로 정하지 않고 다시 묻는다
     if any(
         row["verdict"] == "SCORED" and _evaluations(after, row) > limit for row in found.values()
     ):
-        raise ManualRequiredError("유효 평가 상한을 넘은 재평가입니다. 제작하기 전에 확인하세요.")
-    expected = [new.get(target, key) for target, key in old.items()]
-    return {"results": dict(found), "expected": expected, **_close_selection(s)}
+        update["next_action"] = "OVER_LIMIT"
+    return update
 
 
 def wait_for_check(s: State) -> Update:
@@ -493,7 +538,7 @@ def _writer(s: State) -> str:
 def _after_select(s: State) -> str:
     if s["answer_error"]:
         return "H01"
-    return {"select": "CHECK", "regenerate": "P04"}.get(s["decision"], END)
+    return {"select": "CHECK", "regenerate": "P04", "reevaluate": "E01"}.get(s["decision"], END)
 
 
 def _after_check(s: State) -> str:
@@ -586,12 +631,14 @@ def build_graph(
         "PRODUCTION_CHECK": "CHECK",
         "HUMAN_SELECT": "H01",
         "HUMAN_REVIEW_REQUIRED": "H01",
+        "OVER_LIMIT": "H01",
+        "EDIT_ON_HOLD": "H01",
         "NEW_MASTER": "P05",
         "CHECK_INPUT": END,
         "VERIFY_TIL": END,
     }
     branch("E02", lambda s: after_evaluation[s["next_action"]], "P04", "P05", "CHECK", "H01", END)
-    branch("H01", _after_select, "H01", "CHECK", "P04", END)
+    branch("H01", _after_select, "H01", "CHECK", "P04", "E01", END)
     branch("CHECK", _after_check, "E02", "M01", END)
     branch("H02", _after_review, "H02", "S01", "CHECK", "P04", "P05", END)
     for name, after in (("S01", ["S02"]), ("S02", ["B01", "H02"]), ("F01", [END]), ("C01", [END])):
@@ -601,7 +648,7 @@ def build_graph(
     after_check = {"PUBLISHED": "F01", "PENDING": "LATER"}
     branch("V01", lambda s: after_check.get(s["publication"], "X01"), "F01", "LATER", "X01")
     branch("X01", lambda s: "C01" if _can_clean(s) else END, "C01", END)
-    return graph.compile(checkpointer=checkpointer)
+    return graph.compile(checkpointer=checkpointer).with_config({"recursion_limit": MAX_STEPS})
 
 
 def run_status(snapshot: StateSnapshot) -> RunStatus:
