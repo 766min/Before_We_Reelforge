@@ -236,7 +236,7 @@ _SavedScene = Annotated[
 
 class SavedStoryboard(_Model):
     candidate_id: Text
-    version: int
+    version: int = Field(ge=1)
     speaker_id: Text
     persona_version: Text
     template_version: Text
