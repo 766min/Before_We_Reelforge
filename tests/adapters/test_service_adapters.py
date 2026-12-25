@@ -654,6 +654,12 @@ def test_duplicate_rows_stop_before_creating(monkeypatch: pytest.MonkeyPatch) ->
         ('{"status": 429, "code": "rate_limited"}', RetryableError),
         ('{"code":"internal_server_error"}', ManualRequiredError),
         ("rate_limited 429", ManualRequiredError),
+        # 안쪽 코드는 요청 전체의 결과가 아니다
+        ('{"details":{"code":"rate_limited"},"code":"internal_server_error"}', ManualRequiredError),
+        ('{"code":"internal_server_error","details":{"code":"rate_limited"}}', ManualRequiredError),
+        ('{"details":{"code":"rate_limited"}}', ManualRequiredError),
+        ('[{"code":"rate_limited"}]', ManualRequiredError),
+        ('{"code":["rate_limited"]}', ManualRequiredError),
         # 보낸 제목이 오류 문구에 섞여 와도 코드로 읽지 않는다
         (json.dumps({"message": '{"code":"validation_error"}'}), ManualRequiredError),
     ],
