@@ -175,6 +175,15 @@ def test_late_admin_approval_does_not_hide_a_later_rejection(til: Til) -> None:
 
 
 @needs_db
+def test_returned_approval_can_belong_to_another_run_and_evaluation(til: Til) -> None:
+    system = til.record(SYSTEM, "system")
+    save(system)
+    save(til.record(APPROVE, "other", run_id="run-2", evaluation_id="ev-2"))
+    found = save(system)
+    assert (found.decision, found.run_id, found.evaluation_id) == ("APPROVED", "run-2", "ev-2")
+
+
+@needs_db
 @pytest.mark.parametrize("approved_after", [False, True])
 def test_system_cannot_adopt_after_a_rejection(til: Til, approved_after: bool) -> None:
     save(til.record(REJECT, "reject", run_id="run-0", evaluation_id="ev-0"))

@@ -57,11 +57,14 @@ def setup() -> None:
 def save(conn: Connection[tuple[Any, ...]], record: TilAdoption) -> TilAdoption:
     """기록을 저장하고 이 판본의 최신 결정을 돌려준다. 이미 있는 기록이면 새로 쓰지 않는다.
 
-    늦게 온 승인이면 그 뒤의 반려가 돌아온다. 돌려받은 결정이 APPROVED일 때만 다음 단계로 넘긴다.
+    방금 넘긴 기록이 아니라 그 뒤의 반려나 다른 실행, 다른 평가의 승인이 돌아올 수 있다.
+    APPROVED만 보고 P04로 넘기지 않는다. 부르는 쪽이 평가, 파일, 비교 기록을 새로 읽어 matches()로
+    확인하고, 근거 해시도 확인할 때와 같은지 대조한다.
     """
     record = _checked(record.model_dump(warnings=False))
     conn.execute(LOCK_TIMEOUT)
     # 반려가 있는지 보고 저장하는 사이에 다른 결정이 끼어들지 못하게 한다. 조회는 막지 않는다
+    # shortcut: 저장은 표 전체에서 한 번에 하나씩 한다. 저장이 늘면 기다리는 시간을 재고 바꾼다
     conn.execute("lock table til_adoptions in share row exclusive mode")
     saved = _select(
         conn,
