@@ -707,19 +707,21 @@ def test_failed_edit_asks_before_using_another_storyboard() -> None:
     finish(run)
 
 
-def test_edited_storyboard_is_not_replaced_by_a_higher_score() -> None:
-    run = Run(((95, 82), 90, 59)).start()
-    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
-    assert (run.waiting["stage"], run.waiting["choices"]) == ("H01", ["a@2", "b@1"])
-    run.resume(run.answer(decision="select", selected_id="a@2"))
+@pytest.mark.parametrize("score", [80, 90, 95])
+def test_passed_edit_is_used_whatever_the_other_scores_are(score: int) -> None:
+    run = Run(((95, score), 90, 85)).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체", reviewer_id="lead"))
     assert (run.state["selected_id"], run.state["basis"]) == ("a@2", "HUMAN_CHOICE")
+    assert (run.state["selected_by"], run.state["role"]) == ("lead", "ADMIN")
     finish(run)
 
 
-def test_edited_storyboard_with_the_top_score_is_automatic() -> None:
-    run = Run(((90, 95), 85, 59)).start()
+def test_edit_with_a_failed_gate_is_not_used() -> None:
+    run = Run(((95, 95), 90, 85), failed_gates=("a@2", "a@3")).start()
     run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
-    assert (run.state["selected_id"], run.state["basis"]) == ("a@2", "TOP_SCORE")
+    assert run.evaluated[-1] == "a@3"  # 남아 있던 고칠 기회 1회를 쓴다
+    assert (run.waiting["stage"], run.waiting["choices"]) == ("H01", ["b@1", "c@1"])
+    assert run.calls.count("M01") == 1
 
 
 def test_automatic_selection_clears_the_previous_person() -> None:
