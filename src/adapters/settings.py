@@ -2,6 +2,9 @@
 
 from .db import connect
 
+# 표 잠금을 끝없이 기다리면 관리자 API와 스케줄러가 멈춘다. 넘으면 저장 없이 RetryableError가 난다
+LOCK_TIMEOUT = "set local lock_timeout = '5s'"
+
 
 def setup() -> None:
     """표를 만든다. 배포할 때 한 번만 실행한다."""
@@ -23,6 +26,7 @@ def read(key: str) -> str | None:
 
 def write(key: str, value: str, updated_by: str) -> None:
     with connect() as conn:
+        conn.execute(LOCK_TIMEOUT)
         conn.execute(
             "insert into app_settings (key, value, updated_by) values (%s, %s, %s)"
             " on conflict (key) do update set value = excluded.value,"
@@ -38,6 +42,7 @@ def advance(key: str, value: str, updated_by: str, *, given: tuple[str, str, str
     """
     other, expected, default = given
     with connect() as conn:
+        conn.execute(LOCK_TIMEOUT)
         # 먼저 잠가 다른 키의 변경과 순서를 정한다. 아직 없는 행은 행 잠금으로 막을 수 없다
         conn.execute("lock table app_settings in share row exclusive mode")
         changed = conn.execute(

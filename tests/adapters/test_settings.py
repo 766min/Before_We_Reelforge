@@ -9,6 +9,7 @@ import pytest
 
 from adapters import settings
 from adapters.db import connect
+from common.exceptions import RetryableError
 
 pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 NO_GUARD = ("bef37_none", "x", "x")
@@ -123,3 +124,28 @@ def test_default_is_used_only_without_a_saved_value(prefix: str) -> None:
     assert settings.advance(prefix, "a", "test", given=(cron, "x", "x")) is True
     settings.write(cron, "y", "test")
     assert settings.advance(prefix, "b", "test", given=(cron, "x", "x")) is False
+
+
+def test_long_lock_is_given_up_and_can_be_retried(
+    prefix: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "LOCK_TIMEOUT", "set local lock_timeout = '100ms'")
+    cron = prefix + "_cron"
+
+    def change() -> None:
+        settings.write(cron, "0 6 * * *", "admin")
+
+    def claim() -> bool:
+        return settings.advance(prefix, SLOT, "test", given=NO_GUARD)
+
+    with ThreadPoolExecutor(2) as pool, connect() as conn:
+        conn.execute("lock table app_settings in share row exclusive mode")
+        # 제한이 빠져도 테스트가 멈추지 않고 실패하게 한다
+        errors = [pool.submit(job).exception(timeout=5) for job in (change, claim)]
+    assert [type(error) for error in errors] == [RetryableError, RetryableError]
+    assert "LockNotAvailable" in str(errors[0])
+    assert settings.read(cron) is None
+    assert settings.read(prefix) is None
+    change()
+    assert settings.read(cron) == "0 6 * * *"
+    assert claim() is True
