@@ -152,6 +152,33 @@ def test_result_can_be_saved_late_if_nobody_took_over(target: str) -> None:
     assert status(claim) == "DONE"
 
 
+def saved(claim: Claim) -> tuple[Any, ...] | None:
+    with connect() as conn:
+        return conn.execute(
+            "select status, external_id, url, sent_at, claimed_by, claim_expires_at"
+            " from external_resources where operation_key = %s",
+            (claim.operation_key,),
+        ).fetchone()
+
+
+@needs_db
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.parametrize("provider", ["drive", "notion", "buffer"])
+def test_work_without_a_sent_record_cannot_be_finished(
+    target: str, provider: Provider, refused: bool
+) -> None:
+    claim = take(target, provider)
+    if provider == "drive":
+        resources.reserve_id(claim, "made-1")
+    if refused:
+        resources.rejected(resources.mark_sent(claim))
+    before = saved(claim)
+    with pytest.raises(FatalError):
+        resources.done(claim, "made-1", "https://example.com/made-1")
+    assert before and before[0] == "PENDING"
+    assert saved(claim) == before
+
+
 @needs_db
 def test_drive_only_retries_with_the_same_file(target: str) -> None:
     claim = take(target, "drive")

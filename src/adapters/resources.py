@@ -221,7 +221,7 @@ def rejected(sent: Sent) -> None:
 
 
 def done(claim: Claim, external_id: str, url: str | None = None) -> None:
-    """만들어진 것을 확인한 뒤 적는다. 같은 결과로 다시 불러도 된다."""
+    """보냈다고 적은 요청의 결과를 확인한 뒤 적는다. 같은 결과로 다시 불러도 된다."""
     _check_id(external_id)
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
@@ -230,6 +230,8 @@ def done(claim: Claim, external_id: str, url: str | None = None) -> None:
             return
         if row["claimed_by"] != claim.owner:
             raise _lost(claim)
+        if row["status"] != "SENT":
+            raise FatalError(f"보냈다는 기록이 없어 끝낼 수 없습니다: {claim.operation_key}")
         if row["provider"] == "drive" and row["external_id"] != external_id:
             raise FatalError(f"적어 둔 Drive 파일 ID와 다릅니다: {claim.operation_key}")
         conn.execute(
