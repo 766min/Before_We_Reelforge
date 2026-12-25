@@ -94,6 +94,8 @@ def test_missing_input(change: dict[str, Any], missing: list[str]) -> None:
         ({"sources": [{"ref": "번호없음", "text": "사실"}]}, "ref"),
         ({"sources": [{"ref": "til@0#1", "text": "사실"}]}, "ref"),
         ({"sources": [{"ref": "til@1#3", "text": t} for t in ("가", "나")]}, "겹친다"),
+        ({"sources": [{"ref": r, "text": "사실"} for r in ("til@2#1", "til@3#2")]}, "섞였다"),
+        ({"sources": [{"ref": r, "text": "사실"} for r in ("a@1#1", "b@1#2")]}, "섞였다"),
     ],
 )
 def test_bad_input(change: dict[str, Any], field: str) -> None:
