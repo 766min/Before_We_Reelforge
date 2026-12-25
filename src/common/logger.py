@@ -15,11 +15,12 @@ _PATTERNS = (
     re.compile(r"\b(sk-)[A-Za-z0-9_\-]{8,}"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=\-]+"),
     re.compile(r"(access_token=)[^&\s]+"),
+    re.compile(r"""(["'](?:\w*token|client_secret)["']\s*:\s*["'])[^"']+"""),
     re.compile(r"(://[^:/\s@]+:)[^\s/]+(?=@)"),
 )
 _PERSONAL = re.compile(
     r"[\w.+-]+@[\w-]+\.[\w.-]+"  # 이메일
-    r"|\b01\d[- ]?\d{3,4}[- ]?\d{4}\b",  # 휴대폰 번호
+    r"|(?:\+82[- ]?0?|\b0)1\d[- ]?\d{3,4}[- ]?\d{4}\b",  # 휴대폰 번호
     re.ASCII,  # 뒤에 붙은 한글 조사까지 지우지 않는다
 )
 # DEBUG로 켰을 때 요청 내용까지 쏟아내는 라이브러리

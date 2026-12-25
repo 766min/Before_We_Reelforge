@@ -122,6 +122,10 @@ def test_log_keeps_normal_values(monkeypatch: pytest.MonkeyPatch) -> None:
         ("fake.user@example.com으로 보냄", "***으로 보냄"),
         ("연락처 010-0000-0000", "연락처 ***"),
         ("연락처 01000000000", "연락처 ***"),
+        ("연락처 +82 10-0000-0000", "연락처 ***"),
+        ("연락처 +821000000000", "연락처 ***"),
+        ('{"access_token": "fake", "scope": "a"}', '{"access_token": "***", "scope": "a"}'),
+        ("{'client_secret': 'fake'}", "{'client_secret': '***'}"),
     ],
 )
 def test_log_hides_patterns(message: str, expected: str) -> None:
