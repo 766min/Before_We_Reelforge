@@ -190,16 +190,21 @@ E02는 일반과 마스터 단계를 구별한다. 일반 후보를 모두 평�
 - 응답에는 요청에 담긴 request_id를 그대로 돌려보낸다. reviewer_id와 role은 화면이 보낸 값을 믿지 말고 서버가 로그인 정보로 채운다.
 - 관리자가 고치게 한 콘티의 영상이면 H02 요청의 score_change에 수정 전후 점수를 before와 after로 담는다. 그 밖에는 None이다.
 - H01은 선택 가능한 버전과 역할을 다시 확인한다. 선택, 다시 생성, 다시 평가, 폐기 모두 관리자만 받는다. H02는 현재 영상·캡션·채널·예약안과 검토자를 대조한다. 승인은 팀원과 관리자에게, 영상 다시 만들기·콘티 수정·폐기는 관리자에게만 받는다. 승인할 때 publish_at을 함께 보내면 그 시각으로 승인한다. 시간대가 있는 미래 시각만 받고 UTC 초 단위로 저장한다. S01·S02를 저장하는 동안 그 시각이 지나면 예약하지 않고 H02로 돌아가 새 시각을 받는다. 이때 publish_at_passed가 참이다. 반려 시 approval_digest를 빈 문자열로 초기화하고 반려 사유를 기록한다. B01도 예약 직전 승인 대상이 같은지 검증한다.
-- 같은 thread_id로 아래처럼 재개한다. interrupt 이전 코드는 재실행될 수 있으므로 외부 쓰기를 두지 않는다. 중복 응답은 request_id로 차단한다. 같은 실행을 동시에 열면 `open_run`이 RetryableError로 막는다.
+- 같은 thread_id로 아래처럼 재개한다. interrupt 이전 코드는 재실행될 수 있으므로 외부 쓰기를 두지 않는다. 중복 응답은 request_id로 차단한다. 실행은 [`src/reelforge/runs.py`](../../src/reelforge/runs.py)로만 시작하고 재개한다. 같은 실행을 동시에 열면 RetryableError, 없는 실행이나 지금 기다리는 요청이 아닌 답은 FatalError로 막는다. 노드가 끝날 때마다 DB에 저장한 뒤 다음 노드를 시작한다.
 
 ~~~python
-config = {"configurable": {"thread_id": run_id}}
-with open_run(run_id) as checkpointer:
-    build_graph(..., checkpointer=checkpointer).invoke(initial_state, config)
+def build(checkpointer):
+    return build_graph(..., checkpointer=checkpointer)
+
+
+start(first_input, build)
 # 검토 요청을 확인하고 인증된 응답을 받은 시점
-with open_run(run_id) as checkpointer:
-    build_graph(..., checkpointer=checkpointer).invoke(Command(resume=answer), config)
+answer(run_id, reply, build)
+# 프로그램이 꺼졌거나 다시 시도할 오류로 멈췄을 때, 게시를 다시 확인할 시각이 됐을 때
+proceed(run_id, build)
 ~~~
+
+- `proceed`는 멈춘 노드를 처음부터 다시 돌린다. 외부에 쓰던 중에 꺼졌을 수 있으므로 S01·S02·B01은 `external_resources` 기록으로 중복을 막아야 한다. ManualRequiredError로 멈춘 실행은 이어 가지 않는다.
 
 - V01은 예약 유지 중 다음 조회 시각까지 중단하고 스케줄러가 재개한다. 확인된 게시 또는 조회 한도 도달 후 반환한다. 미확인 예약을 B01로 되돌리지 않는다. X01은 미게시·활성 예약 부재·정리 권한을 모두 확인한 경우만 cleanup_verified를 참으로 설정한다.
 - 입력 부재, 미채택, 폐기 시 END로 현재 실행을 마치고 사유를 보존한다. VERIFY_TIL과 CHECK_INPUT도 END로 마치되 next_action을 남긴다. CHECK_INPUT은 자료를 확인한 뒤 새 키를 담은 expected를 P04나 P05의 결과로 넣고(`update_state(..., as_node="P05")`) 이어서 실행하면 E01부터 다시 평가한다. VERIFY_TIL 뒤의 재개 지점은 미결정이다. 집계 예외는 실행을 중단해 조사하고 누락된 평가를 복구한 뒤 재개한다. 기술 재시도와 내용 수정은 별도 집계한다.
