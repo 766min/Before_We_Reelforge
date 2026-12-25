@@ -101,21 +101,25 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
     top = max((rows[key]["score"] or 0 for key in passed), default=0)
     best = [key for key in passed if rows[key]["score"] == top]
     edited = _edited(s)
-    # 고치게 한 콘티 대신 다른 콘티로 제작하지 않게 한다
-    if len(best) == 1 and edited in ("", rows[best[0]]["candidate_id"]):
+    # 고치게 한 콘티는 통과하면 점수를 비교하지 않고 쓰고, 떨어지면 다른 콘티로 바로 제작하지 않는다
+    chosen = [key for key in passed if rows[key]["candidate_id"] == edited] if edited else best
+    if len(chosen) == 1:
+        # 통과작이 더 있는데 고친 콘티를 쓰는 것은 점수가 아니라 수정을 요청한 관리자의 결정이다
+        editor = s["answers"][-1] if edited and len(passed) > 1 else None
+        basis = "HUMAN_CHOICE" if editor else "SINGLE_PASS" if len(passed) == 1 else "TOP_SCORE"
         return {
             **done,
             "eligible_ids": passed,
             "next_action": "PRODUCTION_CHECK",
-            "selected_id": best[0],
-            "basis": "SINGLE_PASS" if len(passed) == 1 else "TOP_SCORE",
+            "selected_id": chosen[0],
+            "basis": basis,
             "selected_at": _now(),
-            "selected_by": None,
-            "role": None,
+            "selected_by": editor["answered_by"] if editor else None,
+            "role": editor["role"] if editor else None,
             "override_reason": "",
         }
     if passed:
-        # 동점이면 최고점끼리만, 고친 콘티가 밀렸으면 통과한 콘티 모두에서 관리자가 고른다
+        # 동점이면 최고점끼리만, 고친 콘티가 떨어졌으면 통과한 콘티 모두에서 관리자가 고른다
         choices = passed if edited else best
         return {**done, "eligible_ids": choices, "next_action": "HUMAN_SELECT"}
     if general:
