@@ -5,6 +5,7 @@ from typing import Literal
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
 
+from adapters.tracing import Step, attach_tracing
 from common.config import positive_int, require
 from common.exceptions import FatalError, RetryableError
 
@@ -30,8 +31,12 @@ def get_llm(tier: Literal["LUNA", "SOL", "TERA"] = "LUNA") -> BaseChatModel:
 class LangChainGenerator:
     """ports.llm.TextGenerator를 LangChain 모델로 채운다."""
 
-    def __init__(self, tier: Literal["LUNA", "SOL", "TERA"] = "LUNA") -> None:
+    def __init__(
+        self, tier: Literal["LUNA", "SOL", "TERA"] = "LUNA", *, trace: Step | None = None
+    ) -> None:
+        """trace는 Langfuse 기록이 허용된 실행에서만 넣는다. 비우면 기록하지 않는다."""
         self._llm = get_llm(tier)
+        attach_tracing(self._llm, trace, tier)
 
     def generate(self, prompt: str) -> str:
         try:
