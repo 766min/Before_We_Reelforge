@@ -21,8 +21,8 @@ RUN apt-get update \
 RUN useradd --create-home --uid 1000 app
 WORKDIR /app
 COPY --from=builder --chown=app:app /app /app
-# logs 볼륨은 처음 만들 때 이 폴더의 주인을 따라간다
-RUN mkdir logs && chown app:app logs
+# 볼륨은 처음 만들 때 이 폴더의 주인을 따라간다
+RUN mkdir logs videos && chown app:app logs videos
 
 ENV PATH="/app/.venv/bin:$PATH"
 USER app

@@ -104,6 +104,11 @@ jobs:
           echo "$out"
           echo "$out" | head -1 | grep -qx 1000
           echo "$out" | grep -q "log ok"
+      - name: 컨테이너를 새로 만들어도 영상이 남는지 확인
+        run: |
+          docker compose -p reelforge run --rm -T --no-deps app sh -c \
+            'mkdir videos/run-1 && echo video > videos/run-1/video-v001.mp4'
+          docker compose -p reelforge run --rm -T --no-deps app cat videos/run-1/video-v001.mp4 | grep -qx video
       - name: 검사한 이미지를 파일로 저장
         if: github.event_name == 'push'
         run: docker save reelforge:test --output "$RUNNER_TEMP/image.tar"
