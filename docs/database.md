@@ -33,7 +33,7 @@ docker compose run --rm --build app python -m adapters.migrate
 
 `DB 준비 완료`와 새로 적용한 파일 이름이 나오면 됩니다. LangGraph의 체크포인트 표도 함께 만듭니다. 이 표는 라이브러리가 관리하므로 SQL 파일을 만들지 않습니다.
 
-전에 `python -m adapters.settings`나 `adapters.documents`로 표를 만든 DB도 그대로 실행하면 됩니다. 데이터는 남고 빠진 규칙만 붙습니다.
+전에 `python -m adapters.settings`나 `adapters.documents`로 표를 만든 DB도 그대로 실행하면 됩니다. 데이터는 남고 Drive 파일 ID의 고유 규칙이 붙습니다. 표의 컬럼이나 규칙이 새로 만든 표와 다르면 아무것도 바꾸지 않고 멈춥니다.
 
 무엇을 언제 적용했는지는 `schema_migrations` 표에 있습니다.
 
@@ -51,7 +51,7 @@ docker compose exec db psql -U postgres -d reelforge -c "select name, applied_at
 - **`dev`에 머지된 파일은 고치거나 지우지 않습니다.** 바꿀 것이 있으면 다음 번호로 새 파일을 만듭니다.
 - 번호는 빠지거나 겹치면 안 됩니다. 다른 PR이 같은 번호로 먼저 머지되면 내 파일의 번호를 올립니다.
 - `if not exists`를 쓰지 않습니다. 모양이 다른 표가 이미 있어도 조용히 지나갑니다. 0001과 0002에만 예전 DB 때문에 들어 있습니다.
-- `begin`, `commit`, `create index concurrently`를 쓰지 않습니다. 파일 하나를 한꺼번에 저장하거나 취소하는 규칙이 깨집니다.
+- `begin`, `commit`, `rollback`, `create index concurrently`를 쓰지 않습니다. 파일 하나를 한꺼번에 저장하거나 취소하도록, 이런 문장이 있으면 실행이 거절됩니다. 함수 본문의 `begin … end`는 써도 됩니다.
 - 데이터를 지우거나 옮기는 SQL이면 PR에 적고, 적용하기 전에 아래처럼 백업합니다.
 
 ## 실패했을 때
@@ -62,6 +62,10 @@ docker compose exec db psql -U postgres -d reelforge -c "select name, applied_at
 | `…sql을 적용하지 못했습니다` | 뒤에 나온 오류 종류를 보고 그 파일을 고칩니다. 이미 머지된 파일이면 데이터가 새 규칙에 맞는지 봅니다. |
 | `0002_documents.sql`에서 `UniqueViolation` | 한 Drive 파일을 여러 버전에 적은 데이터가 있습니다. 아래 명령으로 찾아 어느 버전의 파일인지 확인하고 바로잡습니다. |
 | `DB에 적용한 파일과 지금 파일이 다릅니다` | 적용한 뒤 파일을 고쳤거나, 지웠거나, 번호를 바꿨거나, DB보다 오래된 코드로 실행한 것입니다. 파일을 되돌리거나 최신 `dev`를 받습니다. |
+| `FeatureNotSupported` | 파일에서 `commit`, `rollback` 같은 문장을 지웁니다. |
+| `이미 있는 표의 모양이 다릅니다` | 예전에 만든 표를 누가 고친 것입니다. 메시지의 "없는 것"과 "더 있는 것"을 보고 표를 맞춘 뒤 다시 합니다. |
+| `SQL 파일이 없습니다` | 이미지나 배포한 폴더에 `src/adapters/migrations/`가 들어 있는지 봅니다. |
+| `DuplicateTable` | 예전 `setup()`으로 이미 만든 표입니다. 컬럼과 규칙이 파일과 같은지, 데이터가 필요한지 먼저 봅니다. 내 컴퓨터의 DB이고 데이터가 필요 없으면 아래처럼 비웁니다. |
 | `파일 번호가 겹치거나 빠졌습니다` | 내 파일의 번호를 다음 번호로 바꿉니다. |
 | `다른 곳에서 표를 만드는 중입니다` | 다른 실행이 끝난 뒤 다시 합니다. |
 | `LockNotAvailable` | 앱이 표를 쓰고 있습니다. 잠시 뒤 다시 합니다. |
