@@ -53,11 +53,19 @@ class LangfusePrompts:
     """ports.prompt.PromptSource를 Langfuse 라벨로 채운다.
 
     client.get_prompt는 실패한 응답을 로그에 남기고, create_prompt는 재시도를 끌 수 없어
-    독립된 LangfuseAPI를 쓴다.
+    독립된 LangfuseAPI를 쓴다. approved를 주면 새 실행은 그 글과 똑같을 때만 읽는다.
     """
 
-    def __init__(self, client: LangfuseAPI, label: str, *, source_id: str) -> None:
+    def __init__(
+        self,
+        client: LangfuseAPI,
+        label: str,
+        *,
+        source_id: str,
+        approved: Mapping[str, str] | None = None,
+    ) -> None:
         self._source_id = source_id
+        self._approved = approved
         self._api = client.prompts
         self._label = label
 
@@ -75,6 +83,12 @@ class LangfusePrompts:
             raise FatalError(f"Langfuse 프롬프트가 비어 있습니다: {name} ({self._label})")
         if ref is not None and found.ref != ref:
             raise FatalError("고정한 프롬프트의 버전 또는 본문이 다릅니다.")
+        # 이어서 하는 실행은 시작할 때의 글을 쓴다. 그 뒤 승인된 글이 바뀌어도 막지 않는다
+        if ref is None and self._approved is not None and self._approved.get(name) != found.text:
+            raise FatalError(
+                f"승인된 저장소의 글과 다릅니다: {name} ({self._label}, 버전 {found.version}). "
+                "docs/prompts.md의 '승인된 글과 다르다고 나올 때'를 확인하세요."
+            )
         return found
 
     def publish(self, name: str, text: str) -> tuple[Prompt, bool]:

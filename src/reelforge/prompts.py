@@ -11,7 +11,9 @@ from common.exceptions import FatalError, ReelforgeError
 from ports.prompt import PromptSource
 from storyboard.pilot import PROMPT
 
+# PR로 확인한 글. production 라벨의 새 실행은 이 글과 똑같아야 한다
 BUNDLED = {"storyboard-pilot": PROMPT}
+PRODUCTION = "production"
 
 
 def get_prompt_source() -> PromptSource:
@@ -34,7 +36,8 @@ def _langfuse(label: str) -> LangfusePrompts:
         base_url=base_url,
         follow_redirects=False,
     )
-    return LangfusePrompts(client, label, source_id=source_id)
+    approved = BUNDLED if label == PRODUCTION else None
+    return LangfusePrompts(client, label, source_id=source_id, approved=approved)
 
 
 def _base_url() -> str:
@@ -53,7 +56,10 @@ def _base_url() -> str:
 
 def main() -> None:
     try:
-        prompts = _langfuse(require("REELFORGE_PROMPT_LABEL"))
+        # 시험 라벨에 등록하면 팀원이 시험하던 버전에서 라벨이 떨어진다
+        if require("REELFORGE_PROMPT_LABEL") != PRODUCTION:
+            raise FatalError(f"등록은 REELFORGE_PROMPT_LABEL={PRODUCTION}일 때만 합니다.")
+        prompts = _langfuse(PRODUCTION)
         for name, text in BUNDLED.items():
             prompt, created = prompts.publish(name, text)
             print(f"{name} 버전 {prompt.version} ({'새로 등록' if created else '변경 없음'})")

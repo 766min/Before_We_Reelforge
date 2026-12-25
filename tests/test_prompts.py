@@ -14,7 +14,7 @@ from langfuse.api import LangfuseAPI
 from adapters.prompts import BundledPrompts, LangfusePrompts
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.prompt import Prompt, PromptRef
-from reelforge.prompts import get_prompt_source, main
+from reelforge.prompts import BUNDLED, get_prompt_source, main
 from storyboard.pilot import PROMPT
 
 NAME = "storyboard-pilot"
@@ -301,12 +301,22 @@ def test_does_not_publish_when_the_lookup_fails(server: Server, status: int) -> 
     assert server.methods == ["GET"]
 
 
-def test_publishes_with_the_configured_label(
+def test_publish_command_writes_the_production_label(
     monkeypatch: pytest.MonkeyPatch, server: Server
 ) -> None:
-    _use(monkeypatch, server.url, "review")
+    _use(monkeypatch, server.url, "production")
     main()
-    assert server.requests[1][2]["labels"] == ["review"]
+    assert server.requests[1][2]["labels"] == ["production"]
+
+
+@pytest.mark.parametrize("label", ["dev", "dev-a", "latest"])
+def test_publish_command_leaves_trial_labels_alone(
+    monkeypatch: pytest.MonkeyPatch, server: Server, label: str
+) -> None:
+    _use(monkeypatch, server.url, label)
+    with pytest.raises(SystemExit, match="production"):
+        main()
+    assert not server.requests
 
 
 @pytest.mark.parametrize(("status", "kind"), [(400, FatalError), (429, RetryableError)])
@@ -363,7 +373,7 @@ def test_unknown_publish_result_needs_a_person(
 def test_publish_command(
     monkeypatch: pytest.MonkeyPatch, server: Server, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _use(monkeypatch, server.url, "dev")
+    _use(monkeypatch, server.url, "production")
     main()
     main()
     assert capsys.readouterr().out.splitlines() == [
@@ -429,3 +439,82 @@ def test_address_change_with_same_key(
     assert b.get(NAME, started.ref) == started
     assert server.methods == ["GET"]
     assert other_server.methods == ["GET", "GET"]
+
+
+def test_new_production_run_uses_the_approved_text(
+    monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    server.versions[3] = PROMPT
+    _use(monkeypatch, server.url, "production")
+    prompt = get_prompt_source().get(NAME)
+    assert (prompt.version, prompt.text) == ("3", PROMPT)
+
+
+@pytest.mark.parametrize("text", ["승인하지 않은 글", f"{PROMPT} "])
+def test_new_production_run_rejects_an_unapproved_text(
+    monkeypatch: pytest.MonkeyPatch, server: Server, text: str
+) -> None:
+    server.versions[3] = text
+    _use(monkeypatch, server.url, "production")
+    with pytest.raises(FatalError, match="승인") as caught:
+        get_prompt_source().get(NAME)
+    assert text not in str(caught.value)
+
+
+def test_production_name_missing_from_the_repository_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    server.override = {"name": "other"}
+    _use(monkeypatch, server.url, "production")
+    with pytest.raises(FatalError, match="승인"):
+        get_prompt_source().get("other")
+
+
+def test_moved_production_label_stops_new_runs_but_not_a_resumed_one(
+    monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    server.versions[3] = PROMPT
+    _use(monkeypatch, server.url, "production")
+    source = get_prompt_source()
+    started = source.get(NAME)
+    server.versions[4], server.label_version = "승인하지 않은 글", 4
+    with pytest.raises(FatalError, match="승인"):
+        source.get(NAME)
+    assert source.get(NAME, started.ref) == started
+
+
+def test_rollback_needs_the_label_and_the_repository_file(
+    monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    server.versions = {3: "이전 글", 4: "새 글"}
+    _use(monkeypatch, server.url, "production")
+    monkeypatch.setitem(BUNDLED, NAME, "새 글")
+    server.label_version = 4
+    assert get_prompt_source().get(NAME).version == "4"
+    server.label_version = 3
+    with pytest.raises(FatalError, match="승인"):
+        get_prompt_source().get(NAME)
+    monkeypatch.setitem(BUNDLED, NAME, "이전 글")
+    assert get_prompt_source().get(NAME).version == "3"
+
+
+def test_run_started_before_an_approved_change_can_resume(
+    monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    server.versions[3] = PROMPT
+    _use(monkeypatch, server.url, "production")
+    source = get_prompt_source()
+    started = source.get(NAME)
+    monkeypatch.setitem(BUNDLED, NAME, "새로 승인한 글")
+    server.versions[4], server.label_version = "새로 승인한 글", 4
+    assert source.get(NAME).version == "4"
+    assert source.get(NAME, started.ref) == started
+
+
+def test_production_can_be_registered_over_an_unapproved_text(
+    monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    server.versions[3] = "승인하지 않은 글"
+    _use(monkeypatch, server.url, "production")
+    main()
+    assert get_prompt_source().get(NAME).text == PROMPT
