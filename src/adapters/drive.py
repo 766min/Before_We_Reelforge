@@ -1,4 +1,7 @@
-"""Google Drive MCP 연결. 로그인은 사람이 한 번 하고, 그 뒤에는 저장한 토큰을 갱신해 쓴다."""
+"""Google Drive 연결. 로그인은 사람이 한 번 하고, 그 뒤에는 저장한 토큰을 갱신해 쓴다.
+
+검색과 TIL 읽기는 MCP로, MCP가 거절하는 저장과 10MB가 넘는 내려받기는 일반 Drive API로 한다.
+"""
 
 import asyncio
 import base64
@@ -8,6 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastmcp import Client
 from fastmcp.client.auth import BearerAuth
 from google.auth.exceptions import RefreshError, TransportError
@@ -23,6 +27,7 @@ from ports.files import Sharing
 
 # 로그인 토큰을 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://drivemcp.googleapis.com/mcp/v1"
+API = "https://www.googleapis.com/"
 SCOPES = [
     "https://www.googleapis.com/auth/drive.readonly",
     "https://www.googleapis.com/auth/drive.file",
@@ -74,12 +79,21 @@ def connect() -> Client[Any]:
     return Client(URL, auth=BearerAuth(access_token()))
 
 
+def api() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        base_url=API,
+        headers={"Authorization": f"Bearer {access_token()}"},
+        timeout=httpx.Timeout(300, connect=10),
+    )
+
+
+_SHARED = {"supportsAllDrives": "true"}
 _FOLDER = "application/vnd.google-apps.folder"
 _MAX_PAGES = 20  # 이름까지 지정해 찾으므로 이보다 많으면 정상이 아니다
 
 
 class DriveFiles:
-    """ports.files.FileStore를 Drive MCP로 채운다."""
+    """ports.files.FileStore를 Drive로 채운다."""
 
     def read_til(self, file_id: str, sha256: str, sharing: Sharing) -> str:
         if sharing == "FORBIDDEN":
@@ -107,23 +121,25 @@ class DriveFiles:
                     raise FatalError(f"Drive에 {title} 폴더가 없습니다. 먼저 만들어 주세요.")
                 folder = shared
             own = await _find(client, folder, run_id, is_folder=True)
-            folder = own or await _create(client, folder, run_id, {"contentMimeType": _FOLDER})
             title = f"video-v{version:03}.mp4"
-            file_id = await _find(client, folder, title, is_folder=False)
-            created = file_id is None
-            if file_id is None:
-                file_id = await _create(
-                    client,
-                    folder,
-                    title,
-                    {
-                        "base64Content": base64.b64encode(content).decode(),
-                        "contentMimeType": "video/mp4",
-                        "disableConversionToGoogleType": True,
-                    },
-                )
-            # 방금 만든 파일은 검색에 늦게 보일 수 있어, 확인이 끊겨도 자동으로 다시 만들지 않는다
-            stored = await _download(client, file_id, unsure=created)
+            async with api() as drive:
+                folder = own or await _create(drive, folder, run_id, _FOLDER)
+                try:
+                    # 방금 만든 폴더는 비어 있다
+                    file_id = await _find(client, folder, title, is_folder=False) if own else None
+                    created = file_id is None
+                    if file_id is None:
+                        file_id = await _create(drive, folder, title, "video/mp4", content)
+                    # 방금 만든 파일은 검색에 늦게 보일 수 있어, 확인이 끊기면 사람이 확인한다
+                    stored = await _download_large(drive, file_id, unsure=created)
+                except RetryableError as error:
+                    if own:
+                        raise
+                    # 다시 부를 때 새 폴더가 아직 검색되지 않으면 폴더를 하나 더 만든다
+                    raise ManualRequiredError(
+                        f"실행 폴더를 만든 뒤 멈췄습니다. Drive에서 {run_id} 폴더가 검색되는지"
+                        f" 확인한 뒤 다시 부르세요. {error}"
+                    ) from None
             if hashlib.sha256(stored).hexdigest() != sha256:
                 raise FatalError(
                     "Drive의 같은 영상 버전에 다른 내용이 있습니다. 덮어쓰지 않습니다."
@@ -168,24 +184,107 @@ async def _find(client: Client[Any], parent: str, title: str, *, is_folder: bool
     return str(found[0]["id"])
 
 
-async def _create(client: Client[Any], parent: str, title: str, content: dict[str, Any]) -> str:
-    # 만들어졌는데 응답만 잃었을 수 있어 자동으로 다시 만들지 않는다
-    data = await call(
-        client,
-        "create_file",
-        {"parentId": parent, "title": title} | content,
-        unsure=True,
-        timeout=300,
-    )
-    if not is_id(data.get("id")):
-        raise ManualRequiredError(f"Drive에 저장됐는지 확인하세요: {title}")
-    return str(data["id"])
+async def _create(
+    drive: httpx.AsyncClient, parent: str, title: str, kind: str, content: bytes | None = None
+) -> str:
+    """파일이나 폴더를 만든다. 같은 ID로는 하나만 생겨, 응답을 잃으면 그 ID로 한 번 더 보낸다."""
+    query = {"count": 1, "space": "drive"}
+    response = await _read(drive, "drive/v3/files/generateIds", query, "파일 ID 받기")
+    try:
+        file_id = response.json()["ids"][0]
+    except (ValueError, KeyError, IndexError, TypeError):
+        file_id = None
+    if not is_id(file_id):
+        raise FatalError("Drive가 준 파일 ID를 알 수 없습니다.")
+    metadata = {"id": file_id, "name": title, "parents": [parent], "mimeType": kind}
+    unsure = False
+    for _ in range(2):
+        try:
+            response = await _send(drive, metadata, content)
+        except httpx.HTTPError:
+            unsure = True
+            continue
+        except FatalError:
+            if not unsure:
+                raise
+            break
+        if response.is_success:
+            return str(file_id)
+        # 409는 앞서 보낸 요청이 이미 저장됐다는 뜻이다. 영상 내용은 부르는 쪽이 해시로 확인한다
+        if response.status_code == 409:
+            await _check_stored(drive, metadata)
+            return str(file_id)
+        if response.status_code >= 500:
+            unsure = True
+            continue
+        if not unsure:
+            raise _refused(response, "저장")
+        break
+    # 앞 요청이 저장됐을 수 있어 새 ID로 다시 만들지 않는다
+    raise ManualRequiredError(f"Drive에 저장됐는지 확인하세요: {title}")
 
 
-async def _download(client: Client[Any], file_id: str, *, unsure: bool = False) -> bytes:
-    data = await call(
-        client, "download_file_content", {"fileId": file_id}, unsure=unsure, timeout=300
+async def _check_stored(drive: httpx.AsyncClient, metadata: dict[str, Any]) -> None:
+    query = {"fields": "id,name,parents,mimeType,trashed"} | _SHARED
+    response = await _read(
+        drive, f"drive/v3/files/{metadata['id']}", query, "저장 확인", unsure=True
     )
+    try:
+        stored = response.json()
+    except ValueError:
+        stored = None
+    if stored != metadata | {"trashed": False}:
+        raise ManualRequiredError(f"Drive에 저장된 것이 요청한 것과 다릅니다: {metadata['name']}")
+
+
+async def _send(
+    drive: httpx.AsyncClient, metadata: dict[str, Any], content: bytes | None
+) -> httpx.Response:
+    if content is None:
+        return await drive.post("drive/v3/files", params=_SHARED, json=metadata)
+    # 5MB가 넘는 파일은 올릴 주소를 먼저 받아야 한다
+    response = await drive.post(
+        "upload/drive/v3/files", params={"uploadType": "resumable"} | _SHARED, json=metadata
+    )
+    if not response.is_success:
+        return response
+    address = httpx.URL(response.headers.get("Location", ""))
+    if (address.scheme, address.host) != ("https", httpx.URL(API).host):
+        raise FatalError("Drive가 준 업로드 주소가 예상과 다릅니다.")
+    return await drive.put(address, content=content, headers={"Content-Type": metadata["mimeType"]})
+
+
+async def _read(
+    drive: httpx.AsyncClient, path: str, query: dict[str, Any], what: str, *, unsure: bool = False
+) -> httpx.Response:
+    """읽기 요청. unsure면 방금 저장한 것을 확인하는 중이라 모든 실패를 사람에게 넘긴다."""
+    try:
+        response = await drive.get(path, params=query)
+    except httpx.HTTPError as error:
+        kind = ManualRequiredError if unsure else RetryableError
+        raise kind(f"Drive {what} 응답을 받지 못했습니다: {type(error).__name__}") from None
+    if response.is_success:
+        return response
+    if unsure:
+        raise ManualRequiredError(f"Drive {what} 요청이 실패했습니다. 저장됐는지 확인하세요.")
+    raise _refused(response, what)
+
+
+def _refused(response: httpx.Response, what: str) -> RetryableError | FatalError:
+    # 서버 문구에는 파일 이름이 섞일 수 있어 넣지 않는다. 요청이 너무 많을 때는 403으로도 답한다
+    code = response.status_code
+    if code == 429 or code >= 500 or (code == 403 and "ateLimitExceeded" in response.text):
+        return RetryableError(f"Drive {what} 요청을 지금 처리하지 못했습니다: {code}")
+    return FatalError(f"Drive {what} 요청이 거절됐습니다: {code}")
+
+
+async def _download_large(drive: httpx.AsyncClient, file_id: str, *, unsure: bool) -> bytes:
+    path = f"drive/v3/files/{file_id}"
+    return (await _read(drive, path, {"alt": "media"} | _SHARED, "내려받기", unsure=unsure)).content
+
+
+async def _download(client: Client[Any], file_id: str) -> bytes:
+    data = await call(client, "download_file_content", {"fileId": file_id}, timeout=300)
     try:
         return base64.b64decode(data["content"], validate=True)
     except (KeyError, TypeError, ValueError):
