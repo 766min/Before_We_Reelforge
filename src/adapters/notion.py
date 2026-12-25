@@ -4,6 +4,8 @@ import asyncio
 import json
 import math
 import re
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -175,7 +177,11 @@ _REFUSALS: dict[str, type[ReelforgeError]] = {
     "object_not_found": FatalError,
     "rate_limited": RetryableError,
 }
-_READ_BACK_WAITS = (0, 1, 3)  # 방금 만든 행은 조회에 늦게 보일 수 있다
+_READ_BACK_WAITS = (0, 1, 3)  # 방금 쓴 값은 조회에 늦게 보일 수 있다
+# 한 번 적으면 실제로 일어난 일의 기록이라 다른 값으로 덮어쓰지 않는다
+_PUBLISH_RECORD = ("Buffer Post ID", "Instagram URL", "Published At")
+# 예약을 보내기 전의 상태. CANCELLED와 FAILED도 예약이 남아 있지 않다는 근거가 없어 넣지 않는다
+_NOT_BOOKED = ("NOT_STARTED", "READY_TO_SCHEDULE")
 
 
 class NotionRecords:
@@ -253,6 +259,88 @@ class NotionRecords:
 
         run(connect, work)
 
+    def set_publish_info(self, key: Key, values: Mapping[str, str | datetime | None]) -> None:
+        database: Database = "Publications"
+        if _identity(database, key) != key:
+            raise FatalError("게시 정보를 적을 행은 ID와 버전으로만 찾습니다.")
+        if not values:
+            raise FatalError("적을 게시 정보가 없습니다.")
+        for column, value in values.items():
+            if column not in ("Scheduled At", *_PUBLISH_RECORD):
+                raise FatalError(f"게시 정보로 적을 수 없는 컬럼입니다: {column}")
+            spec = COLUMNS[_env_name(database)][column]
+            if value is None:
+                continue
+            if isinstance(value, datetime):
+                fits = spec == "date" and value.utcoffset() is not None
+            else:
+                fits = _fits(spec, value)
+            if not fits:
+                raise FatalError(f"{database}의 {column}에 넣을 수 없는 값입니다.")
+        query = _query(database, key)
+
+        async def work(client: Client[Any]) -> None:
+            row = await _find(client, query, key)
+            if row is None:
+                raise FatalError(f"{database}에서 게시 정보를 적을 행을 찾지 못했습니다.")
+            wanted = {column: value for column, value in values.items() if value is not None}
+            new = {
+                column: value for column, value in wanted.items() if not _holds(row, column, value)
+            }
+            if not new:
+                return
+            recorded = {column for column in _PUBLISH_RECORD if _shown(row, column)}
+            if wrong := recorded & new.keys():
+                raise ManualRequiredError(
+                    f"{database}에 이미 적힌 기록과 다릅니다: {', '.join(sorted(wrong))}"
+                )
+            # 상태가 늦게 바뀌었거나 읽히지 않아도 예약된 시각을 바꾸지 않는다
+            if "Scheduled At" in new and (recorded or row.get("Publish Status") not in _NOT_BOOKED):
+                raise ManualRequiredError(
+                    "예약이 없는 것이 분명하지 않아 Scheduled At을 고치지 않았습니다. 확인하세요."
+                )
+            page = _page_ids(row["url"])
+            properties: dict[str, Any] = {}
+            for column, value in new.items():
+                if isinstance(value, datetime):
+                    start = value.astimezone(UTC).isoformat(timespec="seconds")
+                    properties[f"date:{column}:start"] = start
+                    properties[f"date:{column}:is_datetime"] = 1
+                else:
+                    properties[column] = value
+            try:
+                await call(
+                    client,
+                    "notion-update-page",
+                    {
+                        "page_id": row["url"],
+                        "command": "update_properties",
+                        "properties": properties,
+                    },
+                    unsure=True,
+                    refusals=_REFUSALS,
+                )
+            except ManualRequiredError:
+                pass  # 답을 잃었어도 바뀌었을 수 있어 아래에서 읽어 본다
+            try:
+                for wait in _READ_BACK_WAITS:
+                    await asyncio.sleep(wait)
+                    row = await _find(client, query, key)
+                    # 그사이 다른 실행이 바꿨을 수 있어 새로 적은 컬럼만 보지 않는다
+                    if (
+                        row
+                        and _page_ids(row["url"]) == page
+                        and all(_holds(row, column, value) for column, value in wanted.items())
+                    ):
+                        return
+            except (RetryableError, FatalError) as error:
+                raise ManualRequiredError(f"{database}에 적은 정보를 확인하세요. {error}") from None
+            raise ManualRequiredError(
+                f"{database}에 적은 정보가 요청과 다르게 보입니다. 확인하세요: {', '.join(wanted)}"
+            )
+
+        run(connect, work)
+
 
 def _env_name(database: Database) -> str:
     return f"NOTION_{database.upper()}_DATA_SOURCE_ID"
@@ -284,6 +372,24 @@ def _fits(spec: str, value: object) -> bool:
     if kind == "url":
         return value.startswith("https://")
     return kind in ("title", "text") or (kind in ("select", "status") and value in options)
+
+
+def _shown(row: dict[str, Any], column: str) -> Any:
+    """행에 보이는 값. 날짜가 `date:컬럼:start` 대신 컬럼 이름으로 와도 빈 값으로 보지 않는다."""
+    return row.get(f"date:{column}:start") or row.get(column)
+
+
+def _holds(row: dict[str, Any], column: str, value: str | datetime) -> bool:
+    shown = _shown(row, column)
+    if not isinstance(value, datetime):
+        return bool(shown == value)
+    try:
+        moment = datetime.fromisoformat(str(shown))
+    except ValueError:
+        return False
+    # Notion은 날짜 컬럼의 초를 버릴 수 있어 분까지만 비교한다. 시간대가 없으면 같다고 보지 않는다
+    same = moment.replace(second=0, microsecond=0) == value.replace(second=0, microsecond=0)
+    return same and not row.get(f"date:{column}:end")
 
 
 def _same_content(database: Database, row: dict[str, Any], values: Values) -> dict[str, Any]:
