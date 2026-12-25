@@ -25,7 +25,7 @@ def merge_results(left: dict[str, Result], right: dict[str, Result]) -> dict[str
 
 class Selection(TypedDict):
     selected_id: str
-    basis: Literal["SINGLE_PASS", "HUMAN_CHOICE", "ADMIN_OVERRIDE"]
+    basis: Literal["SINGLE_PASS", "TOP_SCORE", "HUMAN_CHOICE", "ADMIN_OVERRIDE"]
     selected_by: str | None
     role: Literal["USER", "ADMIN"] | None
     selected_at: str
@@ -99,7 +99,7 @@ class State(Input, total=False):
     review_round: int
 
     selected_id: str
-    basis: Literal["SINGLE_PASS", "HUMAN_CHOICE", "ADMIN_OVERRIDE"]
+    basis: Literal["SINGLE_PASS", "TOP_SCORE", "HUMAN_CHOICE", "ADMIN_OVERRIDE"]
     # 자동으로 뽑혔으면 None이다
     selected_by: str | None
     role: Literal["USER", "ADMIN"] | None

@@ -8,7 +8,7 @@
 
 > **원문** · `2026-12-24-meeting.md` 1절 「콘티 선정과 사람 검토」와 4절. 회의록 3절에 남았던 경계값은 12/24 서인의 후속 답변 “80점 포함이야”로 확정했다.
 
-80점은 통과 하한에 포함한다. 기존 평가의 최종 PASS와 필수 조건 충족을 함께 확인한다. 한 편은 자동 선정하고 여러 편이면 사람이 고른다. 최종 통과작이 없으면 마스터를 평가한다. 관리자 지정은 평가 판정이나 영상 승인을 대체하지 않는다.
+80점은 통과 하한에 포함한다. 기존 평가의 최종 PASS와 필수 조건 충족을 함께 확인한다. 한 편은 자동 선정하고 여러 편이면 최고점을 자동 선정한다. 최고점이 같으면 그중에서 관리자가 고른다. 최종 통과작이 없으면 마스터를 평가한다. 관리자 지정은 평가 판정이나 영상 승인을 대체하지 않는다.
 
 ## 상태의 소유 범위 제안
 
@@ -21,7 +21,7 @@
 | 후보 | candidate_id, revision, persona_ref, evaluation_id, score, verdict | 후보와 버전별로 병렬 결과를 합친다. 재시도 횟수와 내용 수정 횟수를 분리한다. |
 | 결정 | eligible_ids, override_ids, selected_id, basis, selected_by, role, selected_at, override_reason, production | 자동·복수 선택·관리자 예외를 구분하고 선택한 버전을 기록한다. |
 | 영상 | video_id, video_version, preview_ref, preview_sha256, qc, approval_digest, reviewer_id, reviewed_at | 승인 전후 파일과 승인 대상을 대조한다. |
-| 외부 작업 | drive_file_id, notion_id, buffer_post_id, verification_ref, permalink | 성공한 단계의 외부 ID를 재개 시 재사용한다. |
+| 외부 작업 | drive_file_id, notion_id, buffer_post_id, verification_ref, permalink | 성공한 단계의 외부 ID를 재개 시 재사용한다. drive_file_id와 notion_id는 영상을 다시 만들거나 콘티를 수정하면 비운다. |
 
 ## 노드별 읽기와 쓰기 제안
 
@@ -36,7 +36,7 @@
 | E01 독립 평가 | 후보 버전, 근거, 평가 기준 | 대상 버전별 점수·판정·사유. 호출 실패는 0점으로 처리하지 않음 |
 | E02 집계 | 최신 평가, 예상 후보 목록, 마스터 실행 여부 | eligible_ids, next_action. 단독 통과 시 selected_id |
 | P05 마스터 | 채택본, 근거, 마스터 설정 | 새 후보와 마스터 시도 이력. E01에서 다시 평가 |
-| H01 콘티 선택 | 후보·점수·근거, 선택 허용 범위 | selected_id와 결정 기록. 미달작 지정은 관리자만 허용 |
+| H01 콘티 선택 | 후보·점수·근거, 선택 허용 범위 | selected_id와 결정 기록. 관리자만 허용 |
 | M01 음성 | 선택 대본, 화자 | audio_refs, timings |
 | M02 시각 자료 | 장면, timings | visual_refs, timeline |
 | M03 렌더링 | 음성, 화면, 타임라인 | video_id, video_version, preview_ref, preview_sha256, qc와 게시안(caption, channel_id, publish_at) |

@@ -98,34 +98,38 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
         }
 
     passed = [key for key, decision in decisions.items() if decision == "PASS"]
-    if len(passed) == 1 and not (general and _replaces_edited(s, passed[0])):
+    top = max((rows[key]["score"] or 0 for key in passed), default=0)
+    best = [key for key in passed if rows[key]["score"] == top]
+    edited = _edited(s)
+    # 고치게 한 콘티 대신 다른 콘티로 제작하지 않게 한다
+    if len(best) == 1 and edited in ("", rows[best[0]]["candidate_id"]):
         return {
             **done,
             "eligible_ids": passed,
             "next_action": "PRODUCTION_CHECK",
-            "selected_id": passed[0],
-            "basis": "SINGLE_PASS",
+            "selected_id": best[0],
+            "basis": "SINGLE_PASS" if len(passed) == 1 else "TOP_SCORE",
             "selected_at": _now(),
             "selected_by": None,
             "role": None,
             "override_reason": "",
         }
     if passed:
-        return {**done, "eligible_ids": passed, "next_action": "HUMAN_SELECT"}
+        # 동점이면 최고점끼리만, 고친 콘티가 밀렸으면 통과한 콘티 모두에서 관리자가 고른다
+        choices = passed if edited else best
+        return {**done, "eligible_ids": choices, "next_action": "HUMAN_SELECT"}
     if general:
         return {**done, "master_revision_count": 1, "next_action": "NEW_MASTER"}
     override = [key for key in decisions if can_override(s, key) is True]
     return {**done, "override_ids": override, "next_action": "HUMAN_REVIEW_REQUIRED"}
 
 
-def _replaces_edited(s: State, key: str) -> bool:
-    """고친 콘티가 떨어져 다른 후보만 남았는지. 고르지 않은 콘티로 제작하지 않게 다시 묻는다."""
+def _edited(s: State) -> str:
+    """관리자가 방금 고치게 한 콘티의 후보 ID. 없으면 빈 문자열."""
     # 이력만 보면 세 편을 새로 만든 뒤에도 다시 묻게 된다
-    if s.get("decision") != "edit_conti":
-        return False
-    results = s["results"]
-    edited = results[s["closed_selections"][-1]["selected_id"]]["candidate_id"]
-    return results[key]["candidate_id"] != edited
+    if s["phase"] != "GENERAL" or s.get("decision") != "edit_conti":
+        return ""
+    return s["results"][s["closed_selections"][-1]["selected_id"]]["candidate_id"]
 
 
 def _decision(s: State, key: str, row: Result, judge: Judge) -> Decision:
@@ -154,18 +158,18 @@ def approval_digest(s: State) -> str:
 
 def select(s: State) -> Update:
     """H01. 답에 담긴 reviewer_id와 role은 서버가 로그인 정보로 채워야 한다."""
-    admin_only = s["next_action"] == "HUMAN_REVIEW_REQUIRED"
-    choices = s["override_ids"] if admin_only else s["eligible_ids"]
+    override = s["next_action"] == "HUMAN_REVIEW_REQUIRED"
+    choices = s["override_ids"] if override else s["eligible_ids"]
     reselects = s.get("reselect_count", 0)
     # 마스터를 사람이 다시 쓰게 하는 범위는 아직 정하지 않았다
-    can_regenerate = not admin_only and reselects < MAX_RESELECTS
+    can_regenerate = not override and reselects < MAX_RESELECTS
     request_id = ":".join((s["run_id"], "H01", *s["expected"]))
     answer = interrupt(
         {
             "stage": "H01",
             "request_id": request_id,
             "choices": choices,
-            "admin_only": admin_only,
+            "override": override,
             "can_regenerate": can_regenerate,
             "error": s.get("answer_error", ""),
         }
@@ -173,11 +177,11 @@ def select(s: State) -> Update:
     decisions = ("select", "discard", *(("regenerate",) if can_regenerate else ()))
     error = _answer_error(answer, request_id, decisions)
     if not error:
-        if answer.get("role") not in (("ADMIN",) if admin_only else ("USER", "ADMIN")):
-            error = "선택할 권한이 없습니다."
+        if answer.get("role") != "ADMIN":
+            error = "콘티를 정할 권한이 없습니다."
         elif answer["decision"] == "select" and answer.get("selected_id") not in choices:
             error = "고를 수 없는 콘티입니다."
-        elif admin_only and not _filled(answer.get("feedback")):
+        elif override and not _filled(answer.get("feedback")):
             error = "기준 미달 콘티를 정한 이유가 필요합니다."
     if error:
         return {"answer_error": error}
@@ -192,17 +196,20 @@ def select(s: State) -> Update:
     elif answer["decision"] == "select":
         update |= {
             "selected_id": answer["selected_id"],
-            "basis": "ADMIN_OVERRIDE" if admin_only else "HUMAN_CHOICE",
+            "basis": "ADMIN_OVERRIDE" if override else "HUMAN_CHOICE",
             "selected_by": answer["reviewer_id"],
             "role": answer["role"],
             "selected_at": _now(),
-            "override_reason": answer["feedback"] if admin_only else "",
+            "override_reason": answer["feedback"] if override else "",
         }
     return update
 
 
 def review(s: State) -> Update:
-    """H02. 요청 번호에 승인 해시가 들어 있어 다른 영상을 보고 보낸 답은 걸러진다."""
+    """H02. 요청 번호에 승인 해시가 들어 있어 다른 영상을 보고 보낸 답은 걸러진다.
+
+    승인하면서 publish_at을 보내면 그 시각으로 바꿔 승인한다. role은 H01처럼 서버가 채운다.
+    """
     digest = approval_digest(s)
     retries = s.get("video_retry", 0)
     round_ = s.get("review_round", 0)
@@ -217,21 +224,33 @@ def review(s: State) -> Update:
             "caption": s["caption"],
             "channel_id": s["channel_id"],
             "publish_at": s["publish_at"],
+            # 참이면 승인할 때 새 시각을 받아야 한다
+            "publish_at_passed": not _future(s["publish_at"]),
             "can_retry": can_retry,
             "error": s.get("answer_error", ""),
         }
     )
     decisions = ("approve", "discard", *(("redo_video", "edit_conti") if can_retry else ()))
     error = _answer_error(answer, request_id, decisions)
+    publish_at = ""
     if not error:
-        if answer["decision"] == "approve":
+        approves = answer["decision"] == "approve"
+        # 다시 만들면 제작 비용이 또 들어 관리자만 정한다
+        if answer.get("role") not in (("USER", "ADMIN") if approves else ("ADMIN",)):
+            error = "영상을 승인하거나 반려할 권한이 없습니다."
+        elif approves:
+            publish_at = _future(answer.get("publish_at", s["publish_at"]))
             if s["qc"] is not True:
                 error = "품질 검사를 통과하지 못한 영상은 승인할 수 없습니다."
+            elif not publish_at:
+                error = "게시 시각은 시간대가 있는 미래 시각이어야 합니다."
         elif not _filled(answer.get("feedback")):
             error = "반려 이유가 필요합니다."
     # 이전 승인이 남아 있으면 반려하거나 잘못 답해도 예약될 수 있다
     if error:
         return {**NOT_APPROVED, "answer_error": error}
+    if answer["decision"] == "approve":
+        digest = approval_digest({**s, "publish_at": publish_at})
     record = _record("H02", digest, answer)
     update: Update = {
         **NOT_APPROVED,
@@ -243,12 +262,14 @@ def review(s: State) -> Update:
     }
     if answer["decision"] == "approve":
         update |= {
+            "publish_at": publish_at,
             "approval_digest": digest,
             "reviewer_id": record["answered_by"],
             "reviewed_at": record["answered_at"],
         }
     if answer["decision"] in ("redo_video", "edit_conti"):
-        update["video_retry"] = retries + 1
+        # 옛 영상의 저장 ID가 남으면 새 영상을 저장하지 않고 옛 파일로 이어 갈 수 있다
+        update |= {"video_retry": retries + 1, "drive_file_id": "", "notion_id": ""}
     if answer["decision"] == "edit_conti":
         closed: Selection = {
             "selected_id": s["selected_id"],
@@ -343,8 +364,9 @@ def _after_write(name: str, s: State) -> str:
     if name == "S01":
         return "S02"
     if name == "S02":
-        # 승인한 뒤 영상이나 게시 조건이 바뀌었으면 다시 승인받는다
-        return "B01" if s["approval_digest"] == approval_digest(s) else "H02"
+        # 승인한 뒤 영상이나 게시 조건이 바뀌었거나 게시 시각이 지났으면 다시 승인받는다
+        same = s["approval_digest"] == approval_digest(s)
+        return "B01" if same and _future(s["publish_at"]) else "H02"
     return END
 
 
@@ -382,6 +404,19 @@ def _answer_error(answer: object, request_id: str, decisions: tuple[str, ...]) -
 
 def _filled(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _future(value: object) -> str:
+    """미래 시각을 UTC 초 단위로 맞춘다. 표기만 달라도 승인 해시가 바뀐다. 미래가 아니면 빈 값."""
+    try:
+        time = datetime.fromisoformat(value) if isinstance(value, str) else None
+        if time is None or time.tzinfo is None:
+            return ""
+        # 소수초를 버리면 이미 지난 시각이 될 수 있어 버린 뒤에 비교한다
+        time = time.astimezone(UTC).replace(microsecond=0)
+        return time.isoformat() if time > datetime.now(UTC) else ""
+    except (ValueError, OverflowError):
+        return ""
 
 
 def _now() -> str:
