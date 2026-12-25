@@ -31,15 +31,22 @@ def write(key: str, value: str, updated_by: str) -> None:
         )
 
 
-def advance(key: str, value: str, updated_by: str) -> bool:
-    """저장된 값보다 뒤일 때만 바꾼다. 여러 프로세스가 같은 값으로 불러도 하나만 True를 받는다."""
+def advance(key: str, value: str, updated_by: str, *, given: tuple[str, str, str]) -> bool:
+    """저장된 값보다 뒤일 때만 바꾼다. 여러 프로세스가 같은 값으로 불러도 하나만 True를 받는다.
+
+    given은 (다른 키, 있어야 할 값, 저장된 값이 없을 때 쓰는 값)이고, 값이 다르면 바꾸지 않는다.
+    """
+    other, expected, default = given
     with connect() as conn:
+        # 먼저 잠가 다른 키의 변경과 순서를 정한다. 아직 없는 행은 행 잠금으로 막을 수 없다
+        conn.execute("lock table app_settings in share row exclusive mode")
         changed = conn.execute(
-            "insert into app_settings as old (key, value, updated_by) values (%s, %s, %s)"
+            "insert into app_settings as old (key, value, updated_by) select %s, %s, %s"
+            " where coalesce((select nullif(value, '') from app_settings where key = %s), %s) = %s"
             " on conflict (key) do update set value = excluded.value,"
             " updated_by = excluded.updated_by, updated_at = now()"
             ' where old.value collate "C" < excluded.value collate "C"',
-            (key, value, updated_by),
+            (key, value, updated_by, other, default, expected),
         )
         return changed.rowcount == 1
 

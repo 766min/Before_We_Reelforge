@@ -26,8 +26,9 @@ def db(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     def write(key: str, value: str, updated_by: str) -> None:
         rows.update({key: value, "updated_by": updated_by})
 
-    def advance(key: str, value: str, updated_by: str) -> bool:
-        new = rows.get(key, "") < value
+    def advance(key: str, value: str, updated_by: str, *, given: tuple[str, str, str]) -> bool:
+        other, expected, default = given
+        new = rows.get(key, "") < value and rows.get(other, default) == expected
         if new:
             rows[key] = value
         return new
@@ -37,6 +38,11 @@ def db(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     monkeypatch.setattr(settings, "advance", advance)
     monkeypatch.delenv("SCAN_CRON", raising=False)
     return rows
+
+
+@pytest.fixture
+def midnight(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(schedule, "_slot", lambda cron, now: "2026-12-26T00:00:00+09:00")
 
 
 def _raise(error: BaseException) -> Callable[..., Any]:
@@ -170,16 +176,66 @@ def test_last_run_cannot_be_changed_by_an_admin(db: dict[str, str]) -> None:
     assert db == {}
 
 
+@pytest.mark.usefixtures("midnight")
 def test_old_time_is_skipped_after_change_elsewhere(db: dict[str, str]) -> None:
     runs: list[int] = []
     scan = ScanSchedule(lambda: runs.append(1))
     scan.start()
     db["scan_cron"] = "0 6 * * *"  # 다른 프로세스가 바꿨다
     scan._fire("0 0 * * *")
-    assert (runs, scan.status()["applied"]) == ([], "0 6 * * *")
+    assert runs == [] and "scan_last_run" not in db
+    scan.sync()
+    assert scan.status()["applied"] == "0 6 * * *"
     scan.stop()
 
 
+@pytest.mark.usefixtures("midnight")
+@pytest.mark.parametrize(("failures", "expected"), [(1, [1]), (99, [])])
+def test_short_db_failure_does_not_lose_the_run(
+    monkeypatch: pytest.MonkeyPatch, failures: int, expected: list[int]
+) -> None:
+    advance = settings.advance
+    errors = [RetryableError("x")] * failures
+
+    def flaky(*args: Any, **kwargs: Any) -> bool:
+        if errors:
+            raise errors.pop()
+        return advance(*args, **kwargs)
+
+    monkeypatch.setattr(settings, "advance", flaky)
+    monkeypatch.setattr(schedule, "RETRY_DELAYS", (0, 0))
+    runs: list[int] = []
+    ScanSchedule(lambda: runs.append(1))._fire("0 0 * * *")
+    assert runs == expected
+
+
+@pytest.mark.usefixtures("midnight")
+def test_unclear_claim_and_failed_run_are_not_repeated(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def failing_run() -> None:
+        calls.append("run")
+        raise RetryableError("x")
+
+    scan = ScanSchedule(failing_run)
+    scan._fire("0 0 * * *")
+    assert calls == ["run"]
+
+    def unclear(*args: Any, **kwargs: Any) -> bool:
+        calls.append("claim")
+        raise ManualRequiredError("x")
+
+    monkeypatch.setattr(settings, "advance", unclear)
+    scan._fire("0 0 * * *")
+    assert calls == ["run", "claim"]
+
+
+def test_no_due_time_does_not_run() -> None:
+    early = datetime(2026, 12, 25, 23, 59, 59, tzinfo=KST)
+    assert schedule._slot("0 0 * * *", early) == ""
+
+
+@pytest.mark.usefixtures("midnight")
 def test_failed_run_hides_message(caplog: pytest.LogCaptureFixture) -> None:
     scan = ScanSchedule(_raise(ValueError("비밀값")))
     scan.start()

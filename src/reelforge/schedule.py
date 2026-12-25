@@ -5,7 +5,7 @@ import traceback
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from threading import Lock
+from threading import Event, Lock
 from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
@@ -31,6 +31,8 @@ LAST_RUN_KEY = "scan_last_run"
 JOB_ID = "scan"
 # 서버가 잠깐 멈췄다 깨어나도 그날 실행을 건너뛰지 않는다 (APScheduler 기본값은 1초)
 LATE_LIMIT = timedelta(hours=1)
+# DB가 잠깐 끊겨도 그 회차를 놓치지 않게 다시 시도하기 전에 기다리는 초
+RETRY_DELAYS = (5, 30, 60)
 
 
 def _trigger(cron: str) -> CronTrigger:
@@ -44,16 +46,20 @@ def _trigger(cron: str) -> CronTrigger:
 
 
 def _slot(cron: str, now: datetime) -> str:
-    """지금 실행이 맡은 예정 시각. APScheduler는 이 값을 작업에 알려 주지 않는다."""
+    """지금 맡은 예정 시각. 없으면 빈 문자열. APScheduler는 이 값을 알려 주지 않는다."""
     trigger = _trigger(cron)
-    slot = now.astimezone(KST) - LATE_LIMIT
+    start = slot = now.astimezone(KST) - LATE_LIMIT
     while (fire := trigger.get_next_fire_time(slot, now)) and fire <= now:
         slot = fire
-    return slot.isoformat()
+    return slot.isoformat() if slot != start else ""
+
+
+def _default() -> str:
+    return optional("SCAN_CRON", DEFAULT_CRON)
 
 
 def _saved() -> str:
-    return settings.read(KEY) or optional("SCAN_CRON", DEFAULT_CRON)
+    return settings.read(KEY) or _default()
 
 
 class ScanSchedule:
@@ -62,6 +68,7 @@ class ScanSchedule:
     def __init__(self, run: Callable[[], object]) -> None:
         self._run = run
         self._lock = Lock()  # 저장과 적용 사이에 옛 값이 끼어들지 못하게 한다
+        self._stopping = Event()
         self._scheduler: Any = BackgroundScheduler(timezone=KST)
 
     def start(self) -> None:
@@ -73,6 +80,7 @@ class ScanSchedule:
         self._scheduler.start()
 
     def stop(self) -> None:
+        self._stopping.set()
         self._scheduler.shutdown(wait=False)
 
     def sync(self) -> None:
@@ -120,17 +128,28 @@ class ScanSchedule:
     def _fire(self, cron: str) -> None:
         slot = _slot(cron, datetime.now(KST))
         try:
-            self.sync()
-            if self._applied() != cron:
-                logger.info("실행 시각이 바뀌어 이전 시각의 실행을 건너뜁니다.")
             # 실행하기 전에 기록한다. 중간에 실패해도 같은 시각에 두 번 실행하지 않는다
-            elif settings.advance(LAST_RUN_KEY, slot, "scheduler"):
+            if slot and self._claim(cron, slot):
                 logger.info("TIL 정제 자동 실행 시작: %s", slot)
                 self._run()
+            else:
+                logger.info("시각이 바뀌었거나 이미 맡은 회차라 건너뜁니다: %s", slot)
         except Exception as error:
             # 예외 문구에는 비공개 자료가 섞일 수 있어 종류와 코드 위치만 남긴다
             where = "".join(traceback.format_tb(error.__traceback__))
             logger.error("TIL 정제 자동 실행 실패: %s %s\n%s", slot, type(error).__name__, where)
+
+    def _claim(self, cron: str, slot: str) -> bool:
+        """시각 변경과 겹치면 DB에 먼저 저장된 쪽을 따른다. 변경이 먼저면 실행하지 않는다."""
+        for delay in (*RETRY_DELAYS, None):
+            try:
+                return settings.advance(
+                    LAST_RUN_KEY, slot, "scheduler", given=(KEY, cron, _default())
+                )
+            except RetryableError:
+                if delay is None or self._stopping.wait(delay):
+                    raise
+        return False
 
 
 def deny() -> str:
