@@ -180,6 +180,8 @@ _REFUSALS: dict[str, type[ReelforgeError]] = {
 _READ_BACK_WAITS = (0, 1, 3)  # 방금 쓴 값은 조회에 늦게 보일 수 있다
 # 한 번 적으면 실제로 일어난 일의 기록이라 다른 값으로 덮어쓰지 않는다
 _PUBLISH_RECORD = ("Buffer Post ID", "Instagram URL", "Published At")
+# 예약을 보내기 전의 상태. CANCELLED와 FAILED도 예약이 남아 있지 않다는 근거가 없어 넣지 않는다
+_NOT_BOOKED = ("NOT_STARTED", "READY_TO_SCHEDULE")
 
 
 class NotionRecords:
@@ -281,21 +283,23 @@ class NotionRecords:
             row = await _find(client, query, key)
             if row is None:
                 raise FatalError(f"{database}에서 게시 정보를 적을 행을 찾지 못했습니다.")
+            wanted = {column: value for column, value in values.items() if value is not None}
             new = {
-                column: value
-                for column, value in values.items()
-                if value is not None and not _holds(row, column, value)
+                column: value for column, value in wanted.items() if not _holds(row, column, value)
             }
             if not new:
                 return
             recorded = {column for column in _PUBLISH_RECORD if _shown(row, column)}
-            # 예약하거나 게시한 뒤의 예약 시각은 실제로 쓴 시각의 기록이다
-            if recorded or row.get("Publish Status") == "PUBLISHED":
-                recorded.add("Scheduled At")
             if wrong := recorded & new.keys():
                 raise ManualRequiredError(
                     f"{database}에 이미 적힌 기록과 다릅니다: {', '.join(sorted(wrong))}"
                 )
+            # 상태가 늦게 바뀌었거나 읽히지 않아도 예약된 시각을 바꾸지 않는다
+            if "Scheduled At" in new and (recorded or row.get("Publish Status") not in _NOT_BOOKED):
+                raise ManualRequiredError(
+                    "예약이 없는 것이 분명하지 않아 Scheduled At을 고치지 않았습니다. 확인하세요."
+                )
+            page = _page_ids(row["url"])
             properties: dict[str, Any] = {}
             for column, value in new.items():
                 if isinstance(value, datetime):
@@ -322,12 +326,17 @@ class NotionRecords:
                 for wait in _READ_BACK_WAITS:
                     await asyncio.sleep(wait)
                     row = await _find(client, query, key)
-                    if row and all(_holds(row, column, value) for column, value in new.items()):
+                    # 그사이 다른 실행이 바꿨을 수 있어 새로 적은 컬럼만 보지 않는다
+                    if (
+                        row
+                        and _page_ids(row["url"]) == page
+                        and all(_holds(row, column, value) for column, value in wanted.items())
+                    ):
                         return
             except (RetryableError, FatalError) as error:
                 raise ManualRequiredError(f"{database}에 적은 정보를 확인하세요. {error}") from None
             raise ManualRequiredError(
-                f"{database}에 적은 정보가 보이지 않습니다. 확인하세요: {', '.join(new)}"
+                f"{database}에 적은 정보가 요청과 다르게 보입니다. 확인하세요: {', '.join(wanted)}"
             )
 
         run(connect, work)

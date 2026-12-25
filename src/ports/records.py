@@ -34,6 +34,10 @@ class RecordStore(Protocol):
 
         `Scheduled At`, `Published At`, `Buffer Post ID`, `Instagram URL`만 받는다. None은 아직
         모른다는 뜻이라 그 컬럼은 건드리지 않는다. 같은 값으로 여러 번 불러도 된다.
-        이미 적힌 게시 기록과 다르면 덮어쓰지 않고 ManualRequiredError를 낸다.
+        이미 적힌 게시 기록과 다르거나, 예약이 없는 것이 분명하지 않은데 `Scheduled At`을
+        바꾸려 하면 덮어쓰지 않고 ManualRequiredError를 낸다.
+
+        새 예약 시각이 승인받은 값인지는 여기서 알 수 없어 부르는 쪽이 확인한다. 쓰는 사이의
+        다른 변경은 다시 읽어 알아챌 뿐 막지 못한다. 부르는 쪽이 같은 행의 동시 작업을 막는다.
         """
         ...

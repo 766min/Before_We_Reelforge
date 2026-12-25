@@ -123,6 +123,8 @@ uv run python -m adapters.notion
 | 시각에 `+00:00`을 붙여 적을 수 있음 | [일반 API 문서](https://developers.notion.com/reference/page-property-values). MCP에서도 같은지, 읽을 때 어떤 시간대로 오는지는 **미확인** |
 | 초는 저장되지 않을 수 있음 | [커스텀 블록 문서](https://developers.notion.com/custom-blocks/reference/pages#notes). MCP에서는 **미확인** |
 
+**`set_publish_info`를 노드에 연결하기 전의 필수 조건:** 실제 Notion에서 시험 행을 `rows`로 조회해, 빈 컬럼과 형식이 달라 읽지 못한 컬럼을 구분할 수 있는지 확인합니다. 지금 코드는 `Published At`, `Buffer Post ID`, `Instagram URL`이 응답에 없으면 빈 칸으로 봅니다. 값이 있는데 다른 이름으로 오면 기존 기록을 덮어쓸 수 있으므로, 구분할 수 없으면 코드를 먼저 고칩니다.
+
 ## 코드에서 쓰기
 `adapters.notion.NotionRecords`가 `ports.records.RecordStore`를 채웁니다.
 
@@ -159,6 +161,11 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
   - 날짜는 시간대가 있는 `datetime`으로 넘기고 UTC로 적습니다. 같은 시각인지는 분까지만 비교합니다.
   - `None`은 아직 모른다는 뜻입니다. 그 컬럼은 적지도 지우지도 않습니다. 실제 게시 시각을 모르면 예약 시각이나 조회한 시각을 넣지 말고 `None`을 넘깁니다. 나중에 알게 되면 다시 불러 빈 칸을 채웁니다.
   - `Published At`, `Buffer Post ID`, `Instagram URL`에 이미 다른 값이 있으면 덮어쓰지 않고 `ManualRequiredError`를 냅니다.
-  - `Scheduled At`은 재승인하면 바뀌므로 고칠 수 있습니다. 위 세 값 중 하나라도 있거나 `Publish Status`가 `PUBLISHED`이면 고치지 않습니다.
-  - 바꾼 뒤 다시 읽어 확인합니다. 답을 잃었어도 값이 보이면 성공입니다. `FatalError`와 `RetryableError`는 적지 않은 것이고, `ManualRequiredError`는 이미 적혔을 수 있거나 다른 기록이 있는 것입니다.
+  - `Scheduled At`은 `Publish Status`가 `NOT_STARTED`나 `READY_TO_SCHEDULE`이고 위 세 값이 모두 비어 있을 때만 새로 적거나 고칩니다. 그 밖에는 칸이 비어 있어도 `ManualRequiredError`를 냅니다. 이미 같은 시각이면 상태와 관계없이 성공입니다.
+    - `CANCELLED`와 `FAILED`는 살아 있는 예약이 없다는 뜻으로 정한 문서가 없어 막습니다. 상태가 비었거나 읽을 수 없거나 모르는 값이어도 막습니다.
+    - 예약 시각은 예약을 보내기 전에, 상태를 `SCHEDULED`로 바꾸기 전에 적습니다.
+  - **부르는 쪽의 책임:** 새 예약 시각이 다시 승인받은 값인지 확인합니다. 예약을 보낸 뒤 Notion 상태를 바꾸지 못했을 수도 있으므로, 이 함수가 허용했다고 예약이 없다고 보지 않습니다.
+  - 바꾼 뒤 다시 읽어, 쓰기 전과 같은 페이지이고 넘긴 값이 모두 맞는지 확인합니다. 새로 적지 않은 값도 함께 봅니다. 다르면 `ManualRequiredError`를 냅니다.
+  - 이 확인은 다른 실행이나 사람이 동시에 바꾼 것을 **알아챌 뿐 막지 못합니다.** 넘기지 않은 컬럼과 `Publish Status`가 그사이 바뀐 것은 알아채지 못합니다. 부르는 쪽이 작업 잠금이나 편집 제한으로 같은 행을 동시에 고치지 않게 해야 합니다.
+  - 답을 잃었어도 다시 읽은 값이 모두 맞으면 성공입니다. `FatalError`와 `RetryableError`는 적지 않은 것이고, `ManualRequiredError`는 이미 적혔을 수 있거나 다른 기록이 있는 것입니다.
 - 네 DB에 행이 없어 연결한 페이지를 비롯한 실제 행의 값 형식은 **미확인**입니다. 예상과 다르면 고치지 않고 실패합니다.

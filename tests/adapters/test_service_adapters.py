@@ -902,7 +902,8 @@ class FakeNotion:
 
 
 def _row(**changed: Any) -> dict[str, Any]:
-    return {"url": "https://example.com/p", "Review Decision": "PENDING"} | KEY | changed
+    row = {"url": "https://example.com/p", "Review Decision": "PENDING"}
+    return row | {"Publish Status": "NOT_STARTED"} | KEY | changed
 
 
 def test_status_change_is_read_back(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1044,9 +1045,6 @@ def test_scheduled_time_changes_when_approved_again(monkeypatch: pytest.MonkeyPa
         # 읽을 수 없는 시각도 이미 적힌 값이다
         ({"date:Published At:start": "2099-01-01"}, {"sent": SENT}),
         ({"Published At": {"start": "2099-01-01"}}, {"sent": SENT}),
-        # 예약하거나 게시한 뒤에는 예약 시각이 기록이다
-        ({"Buffer Post ID": "post-1"}, {"due": DUE}),
-        ({"Publish Status": "PUBLISHED"}, {"due": DUE}),
     ],
 )
 def test_recorded_publish_info_is_never_replaced(
@@ -1056,6 +1054,86 @@ def test_recorded_publish_info_is_never_replaced(
     with pytest.raises(ManualRequiredError, match="이미"):
         _publish_info(**values)
     assert fake.updates == []
+
+
+@pytest.mark.parametrize("before", [{}, {"date:Scheduled At:start": "2098-01-01T00:00:00Z"}])
+@pytest.mark.parametrize(
+    ("shown", "allowed"),
+    [
+        ({"Publish Status": "NOT_STARTED"}, True),
+        ({"Publish Status": "READY_TO_SCHEDULE"}, True),
+        # 게시물 ID를 적지 못했어도 예약이 있을 수 있는 상태다
+        ({"Publish Status": "SCHEDULED"}, False),
+        ({"Publish Status": "PUBLISHED"}, False),
+        ({"Publish Status": "CANCELLED"}, False),
+        ({"Publish Status": "FAILED"}, False),
+        ({"Publish Status": "UNKNOWN"}, False),
+        ({"Publish Status": None}, False),
+        ({"Publish Status": ""}, False),
+        ({"Publish Status": "모르는 상태"}, False),
+        ({"Publish Status": ["NOT_STARTED"]}, False),
+        # 상태를 아직 바꾸지 못했어도 게시 기록이 있으면 예약된 것이다
+        ({"Buffer Post ID": "post-1"}, False),
+        ({"Instagram URL": REEL}, False),
+        (SENT_SAVED, False),
+    ],
+)
+def test_scheduled_time_changes_only_when_there_is_surely_no_booking(
+    monkeypatch: pytest.MonkeyPatch, before: dict[str, Any], shown: dict[str, Any], allowed: bool
+) -> None:
+    fake = FakeNotion(monkeypatch, _row(**before, **shown))
+    if allowed:
+        _publish_info(due=DUE)
+        assert fake.updates == [DUE_SENT]
+    else:
+        with pytest.raises(ManualRequiredError, match="예약"):
+            _publish_info(due=DUE)
+        assert fake.updates == []
+        fake.rows[0] |= DUE_SENT
+        _publish_info(due=DUE)  # 이미 같은 시각이면 상태와 관계없이 성공이다
+        assert fake.updates == []
+
+
+def test_row_without_a_status_keeps_its_scheduled_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    del fake.rows[0]["Publish Status"]
+    with pytest.raises(ManualRequiredError, match="예약"):
+        _publish_info(due=DUE)
+    assert fake.updates == []
+
+
+PAGE_URL = "https://www.notion.so/26ab1f9f4c5f80b18d3bd10a6b1d2f4e"
+
+
+@pytest.mark.parametrize(
+    ("changed", "same"),
+    [
+        # 게시물 ID만 적는 사이에 다른 실행이 예약 시각을 바꿨다
+        ({"date:Scheduled At:start": "2099-01-02T00:00:00Z"}, False),
+        ({"url": "https://www.notion.so/36ab1f9f4c5f80b18d3bd10a6b1d2f4e"}, False),
+        # 같은 페이지도 주소 모양이 다를 수 있다
+        ({"url": "https://app.notion.com/p/26ab1f9f-4c5f-80b1-8d3b-d10a6b1d2f4e?pvs=204"}, True),
+    ],
+)
+def test_change_by_another_run_while_writing_is_not_success(
+    monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any], same: bool
+) -> None:
+    fake = FakeNotion(monkeypatch, _row(url=PAGE_URL, **DUE_SENT))
+    find = notion._find
+
+    async def changed_after_writing(*args: Any) -> dict[str, Any] | None:
+        if fake.updates:
+            fake.rows[0] |= changed
+        return await find(*args)
+
+    monkeypatch.setattr(notion, "_find", changed_after_writing)
+    monkeypatch.setattr(notion, "_READ_BACK_WAITS", (0,))
+    if same:
+        _publish_info(due=DUE, post="post-1")
+    else:
+        with pytest.raises(ManualRequiredError, match="적은 정보"):
+            _publish_info(due=DUE, post="post-1")
+    assert fake.updates == [{"Buffer Post ID": "post-1"}]
 
 
 @pytest.mark.parametrize(
