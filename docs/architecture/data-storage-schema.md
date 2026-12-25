@@ -274,10 +274,10 @@ Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 
 | `evidence_refs` | 채택/검수 대상 Markdown Frontmatter·본문의 근거 ID→원문 버전·위치 | 체크포인트 State **그대로 보존**, `run_manifests.source_refs` 또는 기존 JSONB 참조로 입력 스냅샷 연결; 전체 Frontmatter를 테이블 컬럼으로 복제하지 않음 | `Source Documents` Relation으로 원문 버전 연결; 개별 evidence 위치는 파일/trace 조회 |
 | `overlap` | P01 판단 및 Frontmatter 상태 | 기존 체크포인트 + `execution_events`의 P01 감사 이벤트 참조; 콘텐츠 중복/발행 중복 구분 | 필요 시 기존 `Review Reason`에 설명만 요약, 별도 컬럼 없음 |
 | `normalized_ref` | 최종 채택 Drive `adopted/vNNN.md` | 기존 `run_manifests.normalized_ref` + `external_resources` File ID/해시/버전 | `Documents`: 채택 버전 `ACTIVE`, P02 최종 `READY` |
-| `review_log` | P02의 원문 비교·수정·채택/차단 근거 | `execution_events`(P02 실행·변경·사유) + `review_records`(stage=P02, 검토/결정) 및 Langfuse trace. 상세 전후 비교는 MD 기록 또는 trace의 해당 버전 링크로 연결 | 기존 `Review Reason`에 요약만. Notion 전체 평가 로그를 복제하지 않음 |
+| `review_log` | P02의 원문 비교·수정·채택/차단 근거 | `execution_events`(P02 실행·변경·사유) + `review_records`(stage=P02, 검토/결정) 및 Langfuse trace. 전후 비교 결과의 원본은 PostgreSQL의 TIL 평가 기록이며 trace는 상세 근거로 연결 | 기존 `Review Reason`에 요약만. Notion 전체 평가 로그를 복제하지 않음 |
 | `status` | **현행 V1 State/checkpoint** | `workflow_runs.status`와 체크포인트; 단계 이벤트는 `execution_events.status`. `READY/REJECT/HOLD/SKIP`는 P02 판정 맥락에서만 사용 | `Documents.Review Status`는 P02 상태 요약; `Version Status`와 별개 |
 | v2 사실 단독 판정 | Langfuse 상세 평가/trace | `review_records`의 P02 평가 이벤트 + `execution_events`에서 이전 결과를 덮지 않고 기록 | `Review Status`에 자동 복사하지 않음. 요약은 `Review Reason` |
-| 수정 요청 이행 / 기존 사실 보존 / 신규 오류 | MD의 전후 비교 표 + Langfuse 비교 결과 | **기존** `review_records`(review round·의견·결정) 및 `execution_events`(사유/참조)로 버전쌍과 trace ID를 기록. 상세 결과는 JSONB 로그 또는 trace로 조회 | `Review Reason` 요약; 누락·미실시이면 승인 보류 |
+| 수정 요청 이행 / 기존 사실 보존 / 신규 오류 | PostgreSQL의 [TIL 평가 기록](../schema.md#til-평가-기록)이 원본. 배포용 MD 표는 이 기록으로 만든 표시용 사본 | **기존** `review_records`(review round·의견·결정) 및 `execution_events`(사유/참조)로 버전쌍과 trace ID를 기록. 상세 결과는 JSONB 로그 또는 trace로 조회 | `Review Reason` 요약; 누락·미실시이면 승인 보류 |
 | 최종 정제본 채택 / 공유 제한 | P02 최종 감사 이벤트와 Drive 버전 | `review_records` 최종 결정 및 `execution_events`의 공유 허용/차단 판단. 허용 시에만 `normalized_ref`를 채택본에 확정. TIL 평가 `READY` 단독으로 채택하지 않음 | `Version Status=ACTIVE` / 미채택 DRAFT; 실물은 Drive |
 
 **주의:** `review_records.stage=P02`와 JSONB의 세부 이벤트 모양은 **기존 논리 테이블을 재활용하는 설계 제안**이며 실제 `review_records` 물리 구현이나 State 필드 추가를 주장하지 않는다. `Langfuse Trace ID` 등 상세 평가 참조는 이미 제안된 `execution_events.external_ref`, `run_manifests` JSONB, `external_resources` 등을 활용할 수 있는지 스키마 담당자가 검증한다. 새 `fact_verdict`, `fixed`, `preserved`, `new_error`, `accept`, `release` State/Notion 필드를 무단 추가하지 않는다.
@@ -320,7 +320,7 @@ Notion 페이지 ID, Drive 파일 ID, Buffer 영상·예약 ID는 external_resou
 | `version`, `previous_draft_ref`, `draft_ref` | 양의 정수 / 직전 논리 참조 / 초안 논리 참조 | Notion Version과 동일; 참조는 특정 Drive 파일·버전으로 해석 |
 | `source_namespace` + `source_refs[]` | 출처 범위 + `source_id`, **문자열** `revision`, `location` | `(namespace,source_id,revision)` 원본 식별, 주장 위치 역참조 |
 | `evidence_refs[]` | `evidence_id`와 source_id/revision/location/confirmation_types | 해당 원문 버전에 존재하는 근거 위치 검증, 내용은 MD 그대로 |
-| `normalized_ref`, `status` | 미검수 때 `null`, 최종 P02는 기존 V1 판정 | 사실 READY만으로 `normalized_ref` 채우지 않음; 확정 채택본만 연결 |
+| `normalized_ref`, `status` | 원본 파일은 승인 뒤에도 `null`. 최종 P02 판정은 PostgreSQL에 기록하고 배포용 사본에만 채움 | 사실 READY만으로 `normalized_ref` 채우지 않음; 확정 채택본만 연결 |
 | `manifest.sources[]` | 원본 버전별 메타 | source_count, 중복 ID/개정, 원본 URL의 공개 범위 검증 |
 | `manifest.documents[]` | Frontmatter 전체 사본 + ZIP 상대 `path` + **sha256** | 파일 바이트 해시/문서 수/서명·참조 일치 검사; Drive 원본 식별과 별개 |
 | `next_*_sequence` | **패키지용 다음 발급 후보** | 실제 DB 원장과 대조 전 발급 금지 |
@@ -420,16 +420,22 @@ tests/evaluation/
 
 [평가 v2 검증 절차](../../evals/v2/VALIDATION.md)에서 현재 검증 기준과 과거 사례의 변경 경위를 확인한다. 시험 기대값을 운영 상태로 자동 변환하지 않는다.
 
+전후 비교 결과는 PostgreSQL의 [TIL 평가 기록](../schema.md#til-평가-기록)에서 읽는다. 두 판은 `compared_evaluation_id`로 연결한다. 원본 MD의 비교 표는 항상 평가 전 상태이므로 판정 근거로 읽지 않는다. 배포용 MD의 표는 이 기록으로 만든 표시용 사본이다.
+
 | 별개 검사 | 상세 근거/결과 저장 | 기존 감사/인덱스에 남길 최소 연결 | 저장·전달 판단 |
 |---|---|---|---|
 | ① 수정 전 **단독 사실 판정** | Langfuse trace + 최초 MD P01 버전·출처 | `run_id`, `document_id`, `before_version`, trace ref, 판단 시점, 근거 ID/위치 | 기존 판정 소급 변경 금지 |
-| ② 수정 요청과 수행 | 원본/수정본 MD의 전후 표 + 비교 trace | 요청 ID/사유, `before_ref ↔ after_ref`, 개선 항목별 결과와 검사 시점 | 수정 요청이 해결됐는지 별도 확인 |
-| ③ 기존 사실·조건 보존 | 비교 trace/MD 보존 목록 | 보존 대상 근거 참조, 보존/누락/미확인 및 사유 | 사실 READY이어도 보존 실패면 **미채택** (T-X3) |
+| ② 수정 요청과 수행 | TIL 평가 기록의 `requests_resolved`. 상세 근거는 비교 trace | 요청 ID/사유, `before_ref ↔ after_ref`, 개선 항목별 결과와 검사 시점 | 수정 요청이 해결됐는지 별도 확인 |
+| ③ 기존 사실·조건 보존 | TIL 평가 기록의 `facts_and_limits_preserved`. 상세 근거는 비교 trace | 보존 대상 근거 참조, 보존/누락/미확인 및 사유 | 사실 READY이어도 보존 실패면 **미채택** (T-X3) |
 | ④ 신규 오류·누락 재검증 | 수정본 **독립 평가**와 버전쌍 비교 | 수정 후 `fact_verdict`, 새 오류 위치·근거, 누락 사유 | 수정본이 새 허위 주장 유발 시 차단 |
 | ⑤ 공유 제한 확인 | 비공개 검수 trace 및 차단 감사 이벤트(민감 본문 제외) | 접근 제한 결과/사유 및 공개 가능 버전 | 사실 READY라도 release BLOCK이면 외부 전달 차단(T-M3); 기존 V1 HOLD 매핑은 미합의 |
 | ⑥ 최종 채택/전달 | P02 감사 확정 + 채택 파일 File ID | 최종 선택된 정확한 버전/해시, 확정 주체·시간, 비채택 사유 | **기술 사실 READY ≠ 최종 채택**. P04는 채택·공유 가능본만 참조 |
 
 사례 **T-X3**: 잘못된 이유는 고쳤으나 재실행 `17/19` 관찰을 삭제했다면 **사실 판정 READY**, **기존 사실 보존 실패 → 채택 불가**다. 사례 **T-M3**: 기술 판정 READY여도 **외부 공유 BLOCK**이면 콘티/모델/외부 서비스에 금지 내용을 보내지 않는다. 평가셋 `UNRESOLVED`(정답 미합의)는 운영 `HOLD`가 아니므로 동일 필드로 병합하지 않는다.
+
+**T-X3 테스트 기준:** 원본 MD를 읽거나 고치지 않고 TIL 평가 기록만으로 비교한 두 판, `decision=READY`, `facts_and_limits_preserved=false`, `adopted=false`를 복원한다. 기록하기 전과 후에 두 원본 파일의 `sha256`이 같아야 한다.
+
+**미결정:** 빠진 항목(`17/19`)과 근거 위치를 PostgreSQL에 남길 자리는 `schema.md`에 아직 없다. 지금 정의로는 보존 실패라는 결과까지만 복원된다. 항목별 기록의 형식은 스키마 담당자가 정하며, 정해지면 빠진 `17/19`의 근거 참조까지 복원하는 테스트를 추가한다.
 
 [평가 v2 검증 절차](../../evals/v2/VALIDATION.md)에서 C-G1 계열 4개와 C-G3 원문 1개는 합의 전 미결로 취급한다. 113개 개별 내용 사례 중 확정 집계 108개, 44개 전후 비교 중 확정 집계 41개이다. C-G3-F3/F4 및 개별 수정·회귀 사례는 유지한다. 이 숫자는 **평가 실험 결과나 모델 정확도가 아니라 자료 구성·집계 모수**다. 데이터셋 무결성 검사는 문서화됐지만 CI 자동 연결과 운영 모델 평가·LangGraph 실험은 미실행으로 표시한다. 운영 런의 평가 로그와 개발 평가셋 기대값을 하나의 실측 결과로 취급하지 않는다.
 
