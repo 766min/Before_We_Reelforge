@@ -121,15 +121,25 @@ class DriveFiles:
                     raise FatalError(f"Drive에 {title} 폴더가 없습니다. 먼저 만들어 주세요.")
                 folder = shared
             own = await _find(client, folder, run_id, is_folder=True)
+            title = f"video-v{version:03}.mp4"
             async with api() as drive:
                 folder = own or await _create(drive, folder, run_id, _FOLDER)
-                title = f"video-v{version:03}.mp4"
-                file_id = await _find(client, folder, title, is_folder=False)
-                created = file_id is None
-                if file_id is None:
-                    file_id = await _create(drive, folder, title, "video/mp4", content)
-                # 방금 만든 파일은 검색에 늦게 보일 수 있어, 확인이 끊기면 사람이 확인한다
-                stored = await _download_large(drive, file_id, unsure=created)
+                try:
+                    # 방금 만든 폴더는 비어 있다
+                    file_id = await _find(client, folder, title, is_folder=False) if own else None
+                    created = file_id is None
+                    if file_id is None:
+                        file_id = await _create(drive, folder, title, "video/mp4", content)
+                    # 방금 만든 파일은 검색에 늦게 보일 수 있어, 확인이 끊기면 사람이 확인한다
+                    stored = await _download_large(drive, file_id, unsure=created)
+                except RetryableError as error:
+                    if own:
+                        raise
+                    # 다시 부를 때 새 폴더가 아직 검색되지 않으면 폴더를 하나 더 만든다
+                    raise ManualRequiredError(
+                        f"실행 폴더를 만든 뒤 멈췄습니다. Drive에서 {run_id} 폴더가 검색되는지"
+                        f" 확인한 뒤 다시 부르세요. {error}"
+                    ) from None
             if hashlib.sha256(stored).hexdigest() != sha256:
                 raise FatalError(
                     "Drive의 같은 영상 버전에 다른 내용이 있습니다. 덮어쓰지 않습니다."
@@ -194,8 +204,15 @@ async def _create(
         except httpx.HTTPError:
             unsure = True
             continue
-        # 409는 앞서 보낸 요청이 이미 저장됐다는 뜻이다. 내용은 부르는 쪽이 해시로 확인한다
-        if response.is_success or response.status_code == 409:
+        except FatalError:
+            if not unsure:
+                raise
+            break
+        if response.is_success:
+            return str(file_id)
+        # 409는 앞서 보낸 요청이 이미 저장됐다는 뜻이다. 영상 내용은 부르는 쪽이 해시로 확인한다
+        if response.status_code == 409:
+            await _check_stored(drive, metadata)
             return str(file_id)
         if response.status_code >= 500:
             unsure = True
@@ -205,6 +222,19 @@ async def _create(
         break
     # 앞 요청이 저장됐을 수 있어 새 ID로 다시 만들지 않는다
     raise ManualRequiredError(f"Drive에 저장됐는지 확인하세요: {title}")
+
+
+async def _check_stored(drive: httpx.AsyncClient, metadata: dict[str, Any]) -> None:
+    query = {"fields": "id,name,parents,mimeType,trashed"} | _SHARED
+    response = await _read(
+        drive, f"drive/v3/files/{metadata['id']}", query, "저장 확인", unsure=True
+    )
+    try:
+        stored = response.json()
+    except ValueError:
+        stored = None
+    if stored != metadata | {"trashed": False}:
+        raise ManualRequiredError(f"Drive에 저장된 것이 요청한 것과 다릅니다: {metadata['name']}")
 
 
 async def _send(
