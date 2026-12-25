@@ -130,7 +130,7 @@ class DriveFiles:
         async def work(drive: httpx.AsyncClient) -> None:
             # 부르는 쪽이 ID를 갖고 있어, 저장됐는지 몰라도 같은 ID로 다시 부르면 된다
             await _upload(drive, metadata, content, unknown=RetryableError)
-            stored = await _download_large(drive, file_id, unsure=False)
+            stored = await _download_large(drive, file_id, unknown=RetryableError)
             if hashlib.sha256(stored).hexdigest() != sha256:
                 raise FatalError("Drive의 같은 파일 ID에 다른 내용이 있습니다. 덮어쓰지 않습니다.")
 
@@ -159,7 +159,9 @@ class DriveFiles:
                     if file_id is None:
                         file_id = await _create(drive, folder, title, "video/mp4", content)
                     # 방금 만든 파일은 검색에 늦게 보일 수 있어, 확인이 끊기면 사람이 확인한다
-                    stored = await _download_large(drive, file_id, unsure=created)
+                    stored = await _download_large(
+                        drive, file_id, unknown=ManualRequiredError if created else None
+                    )
                 except RetryableError as error:
                     if own:
                         raise
@@ -258,7 +260,7 @@ async def _upload(
             return
         # 409는 앞서 보낸 요청이 이미 저장됐다는 뜻이다. 내용은 부르는 쪽이 해시로 확인한다
         if response.status_code == 409:
-            await _check_stored(drive, metadata, unsure=unknown is ManualRequiredError)
+            await _check_stored(drive, metadata, unknown=unknown)
             return
         if response.status_code >= 500:
             unsure = True
@@ -271,11 +273,11 @@ async def _upload(
 
 
 async def _check_stored(
-    drive: httpx.AsyncClient, metadata: dict[str, Any], *, unsure: bool
+    drive: httpx.AsyncClient, metadata: dict[str, Any], *, unknown: type[ReelforgeError]
 ) -> None:
     query = {"fields": "id,name,parents,mimeType,trashed"} | _SHARED
     response = await _read(
-        drive, f"drive/v3/files/{metadata['id']}", query, "저장 확인", unsure=unsure
+        drive, f"drive/v3/files/{metadata['id']}", query, "저장 확인", unknown=unknown
     )
     try:
         stored = response.json()
@@ -303,19 +305,30 @@ async def _send(
 
 
 async def _read(
-    drive: httpx.AsyncClient, path: str, query: dict[str, Any], what: str, *, unsure: bool = False
+    drive: httpx.AsyncClient,
+    path: str,
+    query: dict[str, Any],
+    what: str,
+    *,
+    unknown: type[ReelforgeError] | None = None,
 ) -> httpx.Response:
-    """읽기 요청. unsure면 방금 저장한 것을 확인하는 중이라 모든 실패를 사람에게 넘긴다."""
+    """읽기 요청. 저장한 것을 확인할 때는 unknown을 넘긴다.
+
+    그때는 일시 오류면 unknown을, 거절이면 ManualRequiredError를 낸다.
+    FatalError를 내면 저장되지 않은 것으로 잘못 알 수 있다.
+    """
     try:
         response = await drive.get(path, params=query)
     except httpx.HTTPError as error:
-        kind = ManualRequiredError if unsure else RetryableError
+        kind = unknown or RetryableError
         raise kind(f"Drive {what} 응답을 받지 못했습니다: {type(error).__name__}") from None
     if response.is_success:
         return response
-    if unsure:
-        raise ManualRequiredError(f"Drive {what} 요청이 실패했습니다. 저장됐는지 확인하세요.")
-    raise _refused(response, what)
+    refused = _refused(response, what)
+    if unknown:
+        kind = unknown if isinstance(refused, RetryableError) else ManualRequiredError
+        raise kind(f"Drive {what} 요청이 실패했습니다. 저장됐는지 확인하세요.")
+    raise refused
 
 
 def _refused(response: httpx.Response, what: str) -> RetryableError | FatalError:
@@ -326,9 +339,13 @@ def _refused(response: httpx.Response, what: str) -> RetryableError | FatalError
     return FatalError(f"Drive {what} 요청이 거절됐습니다: {code}")
 
 
-async def _download_large(drive: httpx.AsyncClient, file_id: str, *, unsure: bool) -> bytes:
+async def _download_large(
+    drive: httpx.AsyncClient, file_id: str, *, unknown: type[ReelforgeError] | None
+) -> bytes:
     path = f"drive/v3/files/{file_id}"
-    return (await _read(drive, path, {"alt": "media"} | _SHARED, "내려받기", unsure=unsure)).content
+    return (
+        await _read(drive, path, {"alt": "media"} | _SHARED, "내려받기", unknown=unknown)
+    ).content
 
 
 async def _download(client: Client[Any], file_id: str) -> bytes:

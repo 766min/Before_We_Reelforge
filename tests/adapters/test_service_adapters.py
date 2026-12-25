@@ -524,6 +524,28 @@ def test_unfinished_document_can_be_called_again(
     assert [file["id"] for file in fake.files] == ["doc-1"]
 
 
+@pytest.mark.parametrize(
+    "answers",
+    [
+        {"download": [403]},
+        {"download": [404]},
+        {"saved": [503], "metadata": [403]},
+        {"saved": [503], "metadata": [404]},
+        {"saved": [503], "download": [404]},
+    ],
+)
+def test_saved_document_that_cannot_be_checked_is_not_a_refusal(
+    monkeypatch: pytest.MonkeyPatch, answers: dict[str, list[Any]]
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    fake.answers = answers
+    with pytest.raises(ManualRequiredError, match="저장됐는지"):
+        _save_document()
+    assert [file["id"] for file in fake.files] == ["doc-1"]
+    _save_document()  # 사람이 확인한 뒤 같은 ID로 이어 간다
+    assert [file["id"] for file in fake.files] == ["doc-1"]
+
+
 def test_document_never_overwrites_the_same_id(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeDrive(monkeypatch)
     _save_document()

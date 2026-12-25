@@ -29,6 +29,9 @@ class FileStore(Protocol):
         """문서를 file_id로 저장하고 내용을 확인한다. 같은 인자로 다시 불러도 파일은 하나다.
 
         RetryableError면 같은 file_id로 다시 부른다. 새 ID를 받으면 파일이 두 개 생길 수 있다.
+        ManualRequiredError면 저장됐을 수 있어 사람이 확인한 뒤 같은 file_id로 다시 부른다.
+        FatalError는 이번 호출의 내용이 저장되지 않았다는 뜻이다. 앞서 RetryableError가 났다면
+        그때 저장됐을 수 있다.
         """
         ...
 

@@ -45,7 +45,7 @@ uv run python -m adapters.drive
 
 - `read_til`: 공유 허용(`ALLOWED`)인 TIL만 읽고, 저장할 때의 해시와 다르면 실패합니다. 이전 판본에서 이어진 공유 제한은 부르는 쪽이 합쳐서 넘깁니다.
 - `save_video`: 승인된 해시와 같은 영상만 `05_media/pending/{run_id}/video-vNNN.mp4`에 저장합니다. `05_media`와 `pending`은 **사람이 미리 만들어 둡니다**. 없으면 만들지 않고 실패합니다. 같은 영상이 있으면 그 파일 ID를 돌려주고, 내용이 다르면 덮어쓰지 않습니다.
-- `new_file_id`, `save_document`: Markdown과 JSON 문서를 저장합니다. 먼저 `new_file_id`로 받은 ID를 기록하고, 그 ID와 저장할 폴더의 ID를 `save_document`에 넘깁니다. `RetryableError`면 **같은 ID로** 다시 부릅니다. 같은 ID에 다른 내용이 있으면 덮어쓰지 않습니다. 폴더는 만들지 않습니다.
+- `new_file_id`, `save_document`: Markdown과 JSON 문서를 저장합니다. 먼저 `new_file_id`로 받은 ID를 기록하고, 그 ID와 저장할 폴더의 ID를 `save_document`에 넘깁니다. `RetryableError`면 **같은 ID로** 다시 부릅니다. `ManualRequiredError`는 저장됐을 수 있지만 확인하지 못했거나 저장된 정보가 요청과 다르다는 뜻이라, 사람이 확인한 뒤 같은 ID로 다시 부릅니다. `FatalError`는 이번 호출의 내용이 저장되지 않았다는 뜻입니다. 다만 앞서 `RetryableError`가 났다면 그때 저장됐을 수 있습니다. 같은 ID에 다른 내용이 있으면 덮어쓰지 않습니다. 폴더는 만들지 않습니다.
 - 저장하기 전에 파일 ID를 받아 두고, 응답을 잃으면 같은 ID로 한 번 더 보냅니다. 이미 저장됐으면 Drive가 409로 거절하므로 파일이 두 개 생기지 않습니다. 이때는 그 ID의 이름, 위치, 형식이 요청과 같은지 확인합니다. `save_video`의 ID를 DB에 남기는 일은 `external_resources` 테이블이 생긴 뒤에 연결합니다.
 - `save_video`의 `ManualRequiredError`는 저장됐을 수도 있다는 뜻입니다. Drive를 확인한 뒤 다시 부릅니다. 실행 폴더를 새로 만든 뒤 일시 오류가 나도 이 오류를 냅니다. 새 폴더가 아직 검색되지 않을 때 자동으로 다시 부르면 폴더가 두 개 생길 수 있기 때문입니다. 같은 실행의 저장을 동시에 두 번 부르지 않습니다.
 
