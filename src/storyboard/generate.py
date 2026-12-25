@@ -52,6 +52,8 @@ def generate_storyboard(
     may_send: 이 글을 지금 외부 AI에 보내도 되는가. 부를 때마다 확인하고, 확인한 글만 보낸다.
     last_version: 관리자가 "다시 생성"을 골라 새로 쓸 때, 이 화자가 이번 실행에서 쓴 마지막 버전.
     """
+    if type(last_version) is not int or last_version < 0:
+        raise FatalError("마지막 콘티 버전은 0 이상의 정수여야 합니다.")
     try:
         # 만든 뒤에 바뀐 값까지 다시 검사한 복사본. 도중에 원본이 바뀌어도 그대로다
         data = PilotInput.model_validate_json(data.model_dump_json(warnings=False))

@@ -154,6 +154,14 @@ def test_revision_is_the_next_version_of_the_same_storyboard() -> None:
 # ---- AI를 부르면 안 되는 때 ----
 
 
+@pytest.mark.parametrize("last_version", [-1, 1.5, True, "1", None])
+def test_wrong_last_version_is_not_sent(last_version: Any) -> None:
+    ai = FakeAI()
+    with pytest.raises(FatalError, match="0 이상의 정수"):
+        _run(ai, last_version=last_version)
+    assert ai.prompts == []
+
+
 def test_missing_input_is_not_sent() -> None:
     ai = FakeAI()
     assert _run(ai, _input(topic=" ", sources=[])) == NeedsInput(["topic", "sources"])
