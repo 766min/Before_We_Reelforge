@@ -1192,6 +1192,51 @@ def test_held_edit_never_reuses_an_earlier_evaluation() -> None:
     assert run.state["results"]["m@2:late:H01"]["score"] == 90
 
 
+@pytest.mark.parametrize("general", [(75, 95, 82), (95, 82, 82)])
+def test_first_evaluation_of_a_held_edit_is_not_blocked(general: tuple[int, int, int]) -> None:
+    # 자동 수정이나 재평가로 2회를 다 썼어도 관리자가 고친 새 버전의 첫 점수는 세지 않는다
+    def later(s: State) -> dict[str, Result]:
+        return {"a@1:late": result("a@1:late", 90)} if "a@1" in s["expected"] else {}
+
+    if general[0] == 75:
+        run = Run(((75, 95, "HOLD"), 70, 50), refilled=(82,)).start()
+    else:
+        run = Run(((95, "HOLD"), 70, 50), refilled=(82,), reevaluated=later).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.waiting["reason"], run.waiting["held_id"]) == (
+        "EDIT_ON_HOLD",
+        run.state["expected"][0],
+    )
+    run.resume(run.answer(decision="reevaluate"))
+    assert run.state["results"][run.state["selected_id"]]["score"] == 82
+    finish(run)
+
+
+@pytest.mark.parametrize("others", [(90, 85), (59, 58)])
+def test_held_edit_is_not_evaluated_over_the_limit(others: tuple[int, int]) -> None:
+    # 고친 버전을 두 번 채점한 뒤 보류됐다. 한 번 더 채점하면 유효 평가가 3회다
+    found = iter((("a@2:second", 84), ("a@2:third", "HOLD")))
+
+    def later(s: State) -> dict[str, Result]:
+        if "a@1" in s["expected"]:
+            return {}
+        return {key: result(key, value) for key, value in [next(found, ("", 0))] if key}
+
+    run = Run(((95, 82), *others), reevaluated=later).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.waiting["reason"], run.waiting["held_id"]) == ("EDIT_ON_HOLD", "")
+    assert run.waiting["choices"] == (["b@1", "c@1"] if others == (90, 85) else [])
+    evaluated = list(run.evaluated)
+    run.resume(run.answer(decision="reevaluate"))
+    assert "가능한 답" in run.waiting["error"] and run.evaluated == evaluated
+    if others == (90, 85):
+        run.resume(run.answer(decision="select", selected_id="b@1"))
+        finish(run)
+    else:
+        run.resume(run.answer(decision="discard"))
+        assert run.status == "DISCARDED"
+
+
 def test_first_master_on_hold_after_a_failed_edit_checks_the_input() -> None:
     run = Run(((80, 59), 59, 58), master="HOLD").start()
     run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))

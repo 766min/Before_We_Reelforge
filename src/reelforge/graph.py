@@ -157,6 +157,15 @@ def _evaluations(s: State, row: Result) -> int:
     return written + len(scored) - len(set(scored))
 
 
+def _over_limit(s: State, found: Mapping[str, Result]) -> bool:
+    """이 평가들을 더하면 유효 평가 상한을 넘는지 본다."""
+    after: State = {**s, "results": {**s["results"], **found}}
+    limit = MAX_EVALUATIONS if s["phase"] == "GENERAL" else MAX_MASTER_EVALUATIONS
+    return any(
+        row["verdict"] == "SCORED" and _evaluations(after, row) > limit for row in found.values()
+    )
+
+
 def _edited(s: State) -> str:
     """관리자가 방금 고치게 한 콘티의 후보 ID. 없으면 빈 문자열."""
     # 이력만 보면 세 편을 새로 만든 뒤에도 다시 묻게 된다
@@ -217,6 +226,9 @@ def select(s: State) -> Update:
     choices = s["override_ids"] if override else s["eligible_ids"]
     reselects = s.get("reselect_count", 0)
     held = _held_edit(s)
+    # 다시 채점하면 상한을 넘는 콘티는 다시 평가하지 않는다
+    if held and _over_limit(s, {held: {**s["results"][held], "verdict": "SCORED"}}):
+        held = ""
     # 마스터를 사람이 다시 쓰게 하는 범위는 아직 정하지 않았다
     can_regenerate = s["next_action"] == "HUMAN_SELECT" and reselects < MAX_RESELECTS
     request_id = ":".join((s["run_id"], "H01", *s["expected"]))
@@ -225,7 +237,7 @@ def select(s: State) -> Update:
             "stage": "H01",
             "request_id": request_id,
             "reason": s["next_action"],
-            # 비어 있지 않으면 자료를 채운 뒤 reevaluate로 다시 평가하게 할 수 있다
+            # 비어 있지 않을 때만 자료를 채운 뒤 reevaluate로 다시 평가하게 할 수 있다
             "held_id": held,
             "choices": choices,
             "override": override,
@@ -382,17 +394,13 @@ def _select_again(s: State, found: Mapping[str, Result]) -> Update:
     used = {row["evaluation_id"] for row in s["results"].values()}
     if len(ids) != len(found) or "" in ids or ids & used:
         raise ManualRequiredError("재평가 기록의 평가 ID가 없거나 이미 쓴 것입니다.")
-    after: State = {**s, "results": {**s["results"], **found}}
-    limit = MAX_EVALUATIONS if s["phase"] == "GENERAL" else MAX_MASTER_EVALUATIONS
     update: Update = {
         "results": dict(found),
         **_replace_keys(s, {old[target]: key for target, key in new.items()}),
         **_close_selection(s),
     }
     # 이 표시는 남아서, 관리자가 고른 뒤 재평가가 또 와도 자동으로 정하지 않고 다시 묻는다
-    if any(
-        row["verdict"] == "SCORED" and _evaluations(after, row) > limit for row in found.values()
-    ):
+    if _over_limit(s, found):
         update["next_action"] = "OVER_LIMIT"
     return update
 
