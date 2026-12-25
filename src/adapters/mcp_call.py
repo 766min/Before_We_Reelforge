@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -54,9 +54,11 @@ async def call(
     *,
     unsure: bool = False,
     timeout: float = 60,
+    refusals: Mapping[str, type[ReelforgeError]] | None = None,
 ) -> dict[str, Any]:
     """도구를 한 번 부른다. unsure면 두 번 하면 안 되는 일이라 모든 실패를 사람에게 넘긴다.
 
+    refusals는 처리하지 않고 거절했다는 뜻이 분명한 오류 코드다. unsure여도 그 예외를 낸다.
     서버가 준 문구에는 키나 본문이 섞일 수 있어 예외에 넣지 않는다.
     """
     try:
@@ -67,6 +69,9 @@ async def call(
         raise kind(f"{tool} 응답을 받지 못했습니다: {type(error).__name__}") from None
     text = getattr(result.content[0], "text", "") if result.content else ""
     if result.is_error:
+        code = _error_code(text)
+        if refused := (refusals or {}).get(code):
+            raise refused(f"{tool} 요청이 거절됐습니다: {code}")
         if unsure:
             raise ManualRequiredError(f"{tool} 요청이 실패했습니다. 처리됐는지 확인하세요.")
         raise (RetryableError if _TRY_LATER.search(text) else FatalError)(
@@ -81,6 +86,15 @@ async def call(
             f"{tool} 응답 형식이 예상과 다릅니다."
         )
     return data
+
+
+def _error_code(text: str) -> str:
+    """오류 응답의 맨 바깥 code. 안쪽 값이나 문구에 든 코드는 요청 전체의 결과가 아니라 뺀다."""
+    try:
+        code = json.loads(text)["code"]
+    except (ValueError, KeyError, TypeError):
+        return ""
+    return code if isinstance(code, str) else ""
 
 
 def is_id(value: object) -> bool:

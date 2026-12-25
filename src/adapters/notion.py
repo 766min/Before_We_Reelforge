@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -14,11 +15,11 @@ from key_value.aio.stores.filetree import (
     FileTreeV1KeySanitizationStrategy,
 )
 
-from adapters.mcp_call import call, run
+from adapters.mcp_call import call, is_id, run
 from common.config import optional, require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.private_folder import make_private_folder
-from ports.records import Database, Key
+from ports.records import Database, Key, Values
 
 # 로그인 토큰을 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://mcp.notion.com/mcp"
@@ -157,6 +158,25 @@ _IDENTITY: dict[Database, tuple[str, str]] = {
     "Publications": ("Video ID", "Video Version"),
 }
 
+# 판본마다 정해져 바뀌지 않는 컬럼. 이미 있는 행을 다시 쓸 때 비교한다.
+# 상태나 메모는 만든 뒤에 바뀌므로 넣지 않는다
+_FIXED: dict[Database, tuple[str, ...]] = {
+    "Documents": ("Type", "Drive File ID", "Content Hash", "Source Documents", "Previous Version"),
+    "Personas": ("Drive File ID", "Content Hash", "Previous Version"),
+    "Storyboards": ("Run ID", "Drive File ID", "Content Hash", "Source TIL", "Persona"),
+    "Publications": ("Drive File ID", "Video Hash", "Storyboard", "Previous Version"),
+}
+# 행을 만들지 않고 거절한 것이 분명한 코드. 그 밖의 오류는 만들어졌을 수 있다고 본다
+# https://developers.notion.com/reference/status-codes
+_REFUSALS: dict[str, type[ReelforgeError]] = {
+    "validation_error": FatalError,
+    "unauthorized": FatalError,
+    "restricted_resource": FatalError,
+    "object_not_found": FatalError,
+    "rate_limited": RetryableError,
+}
+_READ_BACK_WAITS = (0, 1, 3)  # 방금 만든 행은 조회에 늦게 보일 수 있다
+
 
 class NotionRecords:
     """ports.records.RecordStore를 Notion MCP로 채운다."""
@@ -165,18 +185,50 @@ class NotionRecords:
         query = _query(database, key)
         return run(connect, lambda client: _find(client, query, key))
 
+    def create(self, database: Database, values: Values) -> dict[str, Any]:
+        key = _identity(database, values)
+        for column, value in values.items():
+            if not _fits(COLUMNS[_env_name(database)].get(column, "없음"), value):
+                raise FatalError(f"{database}의 {column}에 넣을 수 없는 값입니다.")
+        if not any(COLUMNS[_env_name(database)][column] == "title" for column in values):
+            raise FatalError(f"{database}에 만들 행의 제목이 없습니다.")
+        optional_columns = {"Previous Version"}  # 첫 판본에는 없다
+        if values.get("Type") == "RAW":
+            optional_columns.add("Source Documents")
+        if missing := set(_FIXED[database]) - optional_columns - values.keys():
+            raise FatalError(f"{database}에 꼭 필요한 값이 없습니다: {', '.join(sorted(missing))}")
+        query = _query(database, key)
+        parent = {"type": "data_source_id", "data_source_id": _source_id(database)}
+
+        async def work(client: Client[Any]) -> dict[str, Any]:
+            if row := await _find(client, query, key):
+                return _same_content(database, row, values)
+            page = {"parent": parent, "pages": [{"properties": dict(values)}]}
+            # 뒤에서 바로 조회하므로 다 만든 뒤에 응답하게 한다
+            await call(
+                client,
+                "notion-create-pages",
+                page | {"allow_async": False},
+                unsure=True,
+                refusals=_REFUSALS,
+            )
+            try:
+                for wait in _READ_BACK_WAITS:
+                    await asyncio.sleep(wait)
+                    if row := await _find(client, query, key):
+                        return _same_content(database, row, values)
+            except (RetryableError, FatalError) as error:
+                raise ManualRequiredError(f"{database}에 만든 행을 확인하세요. {error}") from None
+            raise ManualRequiredError(f"{database}에 만든 행이 보이지 않습니다. 확인하세요.")
+
+        return run(connect, work)
+
     def set_status(self, database: Database, key: Key, column: str, value: str) -> None:
         kind, *options = COLUMNS[_env_name(database)].get(column, "없음").split()
         if kind not in ("select", "status") or value not in options:
             raise FatalError(f"{database}의 {column}에 넣을 수 없는 값입니다: {value}")
-        id_column, version_column = _IDENTITY[database]
-        logical_id, version = key.get(id_column), key.get(version_column)
-        if (
-            len(key) != 2
-            or not (isinstance(logical_id, str) and logical_id.strip())
-            or not (type(version) is int and version >= 1)
-        ):
-            raise FatalError(f"상태를 바꾸려면 {id_column}와 {version_column}을 넘겨야 합니다.")
+        if _identity(database, key) != key:
+            raise FatalError("상태를 바꿀 행은 ID와 버전으로만 찾습니다.")
         query = _query(database, key)
 
         async def work(client: Client[Any]) -> None:
@@ -206,6 +258,64 @@ def _env_name(database: Database) -> str:
     return f"NOTION_{database.upper()}_DATA_SOURCE_ID"
 
 
+def _source_id(database: Database) -> str:
+    return require(_env_name(database)).removeprefix("collection://")
+
+
+def _identity(database: Database, values: Values) -> Key:
+    id_column, version_column = _IDENTITY[database]
+    logical_id, version = values.get(id_column), values.get(version_column)
+    if not (isinstance(logical_id, str) and logical_id.strip()) or not (
+        type(version) is int and version >= 1
+    ):
+        raise FatalError(f"{database}의 행에는 {id_column}와 {version_column}이 있어야 합니다.")
+    return {id_column: logical_id, version_column: version}
+
+
+def _fits(spec: str, value: object) -> bool:
+    """컬럼에 넣을 수 있는 값인가. 사람, 날짜, 선택지를 정하지 않은 컬럼은 아직 받지 않는다."""
+    kind, *options = spec.split()
+    if kind == "number":
+        return type(value) in (int, float) and math.isfinite(value)  # type: ignore[arg-type]
+    if kind == "relation":
+        return isinstance(value, list) and bool(value) and all(map(is_id, value))
+    if not isinstance(value, str) or not value.strip():
+        return False
+    if kind == "url":
+        return value.startswith("https://")
+    return kind in ("title", "text") or (kind in ("select", "status") and value in options)
+
+
+def _same_content(database: Database, row: dict[str, Any], values: Values) -> dict[str, Any]:
+    columns = COLUMNS[_env_name(database)]
+    wrong = []
+    for name in _FIXED[database]:
+        old, new = row.get(name), values.get(name)
+        relation = columns[name].startswith("relation")
+        if _page_ids(old) != _page_ids(new) if relation else old != new:
+            wrong.append(name)
+    if wrong:
+        raise ManualRequiredError(
+            f"{database}의 같은 버전에 다른 내용이 있습니다: {', '.join(wrong)}"
+        )
+    return row
+
+
+def _page_ids(value: object) -> set[str]:
+    """연결한 페이지들의 ID. 같은 페이지도 주소 모양이 달라 ID만 꺼내 비교한다."""
+    if isinstance(value, str):  # 목록을 JSON 글로 줄 수도 있다
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = [value]
+    pages = value if isinstance(value, list) else [value] if value else []
+    ids = set()
+    for page in map(str, pages):
+        found = re.search(r"[0-9a-f]{32}$", re.split(r"[?#]", page)[0].replace("-", "").lower())
+        ids.add(found[0] if found else page)
+    return ids
+
+
 def _query(database: Database, key: Key) -> dict[str, Any]:
     name = _env_name(database)
     if not key:
@@ -226,7 +336,7 @@ def _query(database: Database, key: Key) -> dict[str, Any]:
         )
     return {
         "mode": "rows",
-        "data_source_url": f"collection://{require(name).removeprefix('collection://')}",
+        "data_source_url": f"collection://{_source_id(database)}",
         "filter": {"type": "group", "operator": "and", "filters": filters},
         "limit": 2,
     }
