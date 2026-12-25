@@ -19,7 +19,7 @@
 | 실행 | run_id, dedup_key, topic_id, config_rev, status | 실행 시점 설정을 고정한다. 시각 설정 변경과 게시 예약 변경을 구분한다. |
 | 자료 | source_refs, draft_ref, evidence_refs, normalized_ref | 원문과 초안을 유지하고 채택본만 생성 단계에 전달한다. |
 | 후보 | candidate_id, revision, persona_ref, evaluation_id, score, verdict | 후보와 버전별로 병렬 결과를 합친다. 재시도 횟수와 내용 수정 횟수를 분리한다. |
-| 결정 | eligible_ids, override_ids, selected_id, basis, selected_by, role, selected_at, override_reason, production | 자동·복수 선택·관리자 예외를 구분하고 선택한 버전을 기록한다. |
+| 결정 | eligible_ids, override_ids, selected_id, basis, selected_by, role, selected_at, override_reason, production | 단독 통과·최고점 자동 선정, 관리자 선택, 관리자 예외를 구분하고 선택한 버전을 기록한다. |
 | 영상 | video_id, video_version, preview_ref, preview_sha256, qc, approval_digest, reviewer_id, reviewed_at | 승인 전후 파일과 승인 대상을 대조한다. |
 | 외부 작업 | drive_file_id, notion_id, buffer_post_id, verification_ref, permalink | 성공한 단계의 외부 ID를 재개 시 재사용한다. drive_file_id와 notion_id는 영상을 다시 만들거나 콘티를 수정하면 비운다. |
 
@@ -34,7 +34,7 @@
 | P02 원문 대조 | 초안, 근거, 중복 정보 | review_log, 판정, 채택 시 normalized_ref. 부족한 입력도 한 번 개선 |
 | P04 일반 콘티 | 채택본, 세 화자, 수정 시 평가 의견 | 화자별 후보 버전. 수정은 해당 후보만 갱신 |
 | E01 독립 평가 | 후보 버전, 근거, 평가 기준 | 대상 버전별 점수·판정·사유. 호출 실패는 0점으로 처리하지 않음 |
-| E02 집계 | 최신 평가, 예상 후보 목록, 마스터 실행 여부 | eligible_ids, next_action. 단독 통과 시 selected_id |
+| E02 집계 | 최신 평가, 예상 후보 목록, 마스터 실행 여부 | eligible_ids, next_action. 단독 통과나 최고점으로 자동 선정하면 selected_id |
 | P05 마스터 | 채택본, 근거, 마스터 설정 | 새 후보와 마스터 시도 이력. E01에서 다시 평가 |
 | H01 콘티 선택 | 후보·점수·근거, 선택 허용 범위 | selected_id와 결정 기록. 관리자만 허용 |
 | M01 음성 | 선택 대본, 화자 | audio_refs, timings |
