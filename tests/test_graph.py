@@ -524,6 +524,60 @@ def test_time_passed_while_saving_asks_for_a_new_time(
     assert run.calls.count("B01") == 1 and run.status == "PUBLISHED"
 
 
+@pytest.mark.parametrize("confirm", [False, True])
+def test_new_time_reuses_the_saved_file_and_card(
+    monkeypatch: pytest.MonkeyPatch, confirm: bool
+) -> None:
+    monkeypatch.setattr("reelforge.graph.datetime", Clock)
+    monkeypatch.setattr(Clock, "current", Clock.current)
+    created: list[str] = []
+    seen: list[tuple[str, str]] = []
+    approvals: list[str] = []
+    videos: set[tuple[str, int, str]] = set()
+
+    def visit(name: str, s: State) -> None:
+        seen.append((name, s["publish_at"]))
+        approvals.append(s["approval_digest"])
+        videos.add((s["video_id"], s["video_version"], s["preview_sha256"]))
+
+    def save_file(s: State) -> Update:
+        visit("S01", s)
+        if s.get("drive_file_id"):
+            return {}
+        created.append("file")
+        return {"drive_file_id": f"file-{len(created)}"}
+
+    def save_card(s: State) -> Update:
+        visit("S02", s)
+        if s.get("notion_id"):
+            return {}
+        created.append("card")
+        Clock.current += timedelta(hours=1)
+        if confirm:  # 카드는 만들어졌지만 응답을 받지 못한 경우
+            raise ManualRequiredError("결과를 알 수 없습니다.")
+        return {"notion_id": f"card-{len(created)}"}
+
+    def book(s: State) -> Update:
+        visit("B01", s)
+        return {"buffer_post_id": "post"}
+
+    old, new = "2099-01-01T09:30:00+00:00", "2099-01-01T11:00:00+00:00"
+    run = Run(S01=save_file, S02=save_card, B01=book).start()
+    run.resume(run.answer(decision="approve", publish_at=old))
+    if confirm:
+        run.resume(confirmed(run, notion_id="card-2"))
+    assert run.waiting["stage"] == "H02"
+    run.resume(run.answer(decision="approve", publish_at=new))
+
+    assert created == ["file", "card"]
+    assert (run.state["drive_file_id"], run.state["notion_id"]) == ("file-1", "card-2")
+    assert seen == [("S01", old), ("S02", old), ("S01", new), ("S02", new), ("B01", new)]
+    first, again = set(approvals[:2]), set(approvals[2:])
+    assert again == {run.state["approval_digest"]} and first.isdisjoint(again)
+    assert len(videos) == 1 and run.calls.count("M03") == 1
+    assert run.status == "PUBLISHED"
+
+
 def test_planned_time_already_past_cannot_be_approved() -> None:
     late = {**VIDEO, "publish_at": "2020-01-01T09:00:00+09:00"}
     run = Run(M03=lambda s: late).start()
