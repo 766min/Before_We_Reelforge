@@ -204,7 +204,7 @@ answer(run_id, reply, build)
 proceed(run_id, build)
 ~~~
 
-- `proceed`는 멈춘 노드를 처음부터 다시 돌린다. 외부에 쓰던 중에 꺼졌을 수 있으므로 S01·S02·B01은 `external_resources` 기록으로 중복을 막아야 한다. ManualRequiredError로 멈춘 실행은 이어 가지 않는다.
+- `proceed`는 멈춘 노드를 처음부터 다시 돌린다. 외부에 쓰던 중에 꺼졌을 수 있으므로 S01·S02·B01은 `external_resources` 기록으로 중복을 막아야 한다. 오류 없이 꺼졌거나 RetryableError로 멈춘 실행만 이어 간다. ManualRequiredError면 사람이 확인하고, FatalError와 알 수 없는 오류면 원인을 고칠 때까지 다시 돌리지 않는다. 원인을 고친 뒤 다시 여는 기능은 아직 없다. `build`는 저장된 `config_rev`의 설정으로 그래프를 만들어야 하며, 이 확인은 호출하는 코드를 연결할 때 넣는다.
 
 - V01은 예약 유지 중 다음 조회 시각까지 중단하고 스케줄러가 재개한다. 확인된 게시 또는 조회 한도 도달 후 반환한다. 미확인 예약을 B01로 되돌리지 않는다. X01은 미게시·활성 예약 부재·정리 권한을 모두 확인한 경우만 cleanup_verified를 참으로 설정한다.
 - 입력 부재, 미채택, 폐기 시 END로 현재 실행을 마치고 사유를 보존한다. VERIFY_TIL과 CHECK_INPUT도 END로 마치되 next_action을 남긴다. CHECK_INPUT은 자료를 확인한 뒤 새 키를 담은 expected를 P04나 P05의 결과로 넣고(`update_state(..., as_node="P05")`) 이어서 실행하면 E01부터 다시 평가한다. VERIFY_TIL 뒤의 재개 지점은 미결정이다. 집계 예외는 실행을 중단해 조사하고 누락된 평가를 복구한 뒤 재개한다. 기술 재시도와 내용 수정은 별도 집계한다.

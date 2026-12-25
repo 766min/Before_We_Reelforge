@@ -49,17 +49,31 @@ def reply(snapshot: Any, **values: object) -> dict[str, object]:
     return {"request_id": request, "reviewer_id": "u1", "role": "ADMIN", **values}
 
 
-def _child(run_id: str, scores: tuple[int, int, int], dies_in: str) -> None:
-    nodes = {dies_in: lambda s: os._exit(9)} if dies_in else {}
-    start(first(run_id), on_db(Run(scores, **nodes)))
+def _child(
+    run_id: str, scores: tuple[int, int, int], stops_in: str, error: Exception | None
+) -> None:
+    def stop(s: Any) -> Any:
+        if error:
+            raise error
+        os._exit(9)
+
+    try:
+        start(first(run_id), on_db(Run(scores, **({stops_in: stop} if stops_in else {}))))
+    except Exception:
+        os._exit(9)
     os._exit(0)
 
 
-def in_another_process(run_id: str, scores: tuple[int, int, int], dies_in: str = "") -> None:
-    child = get_context("spawn").Process(target=_child, args=(run_id, scores, dies_in))
+def in_another_process(
+    run_id: str,
+    scores: tuple[int, int, int],
+    stops_in: str = "",
+    error: Exception | None = None,
+) -> None:
+    child = get_context("spawn").Process(target=_child, args=(run_id, scores, stops_in, error))
     child.start()
     child.join(30)
-    assert child.exitcode == (9 if dies_in else 0)
+    assert child.exitcode == (9 if stops_in else 0)
 
 
 def when_free(work: Callable[[], Any]) -> Any:
@@ -191,21 +205,41 @@ def test_finished_run_stays_finished(run_id: str, publication: str, status: str)
     assert run.calls == []
 
 
-def test_only_errors_that_can_be_retried_are_retried(run_id: str) -> None:
-    def fail(error: Exception) -> Callable[[Any], Any]:
-        def node(s: Any) -> Any:
-            raise error
-
-        return node
-
-    with pytest.raises(RetryableError):
-        start(first(run_id), on_db(Run(M01=fail(RetryableError("잠시 뒤")))))
-    with pytest.raises(ManualRequiredError):
-        proceed(run_id, on_db(Run(M01=fail(ManualRequiredError("결과 모름")))))
+@pytest.mark.parametrize(
+    ("error", "refused", "status"),
+    [
+        (ManualRequiredError("결과 모름"), ManualRequiredError, "MANUAL_REQUIRED"),
+        (FatalError("권한 없음"), FatalError, "FAILED"),
+        (FatalError("앞선 RetryableError('잠시 뒤') 뒤에 거절됨"), FatalError, "FAILED"),
+        (KeyError("알 수 없음"), FatalError, "FAILED"),
+    ],
+)
+def test_run_stopped_by_other_errors_is_not_continued(
+    run_id: str, error: Exception, refused: type[Exception], status: str
+) -> None:
+    in_another_process(run_id, (80, 59, 58), "M01", error)
     run = Run()
-    with pytest.raises(ManualRequiredError, match="사람이 확인"):
-        proceed(run_id, on_db(run))
+    config: Any = {"configurable": {"thread_id": run_id}}
+
+    def saved() -> Any:
+        with open_run(run_id) as saver:
+            return on_db(run)(saver).get_state(config)
+
+    before = when_free(saved)
+    for _ in range(2):
+        with pytest.raises(refused):
+            proceed(run_id, on_db(run))
     assert run.calls == []
+    assert saved() == before
+    assert run_status(before) == status
+    assert before.tasks[0].error == repr(error)
+
+
+def test_run_stopped_by_a_temporary_error_is_continued(run_id: str) -> None:
+    in_another_process(run_id, (80, 59, 58), "M01", RetryableError("잠시 뒤"))
+    run = Run()
+    snapshot = when_free(lambda: proceed(run_id, on_db(run)))
+    assert (run_status(snapshot), run.calls) == ("PENDING_APPROVAL", ["M01", "M02", "M03"])
 
 
 def test_lost_db_connection_can_be_continued(run_id: str) -> None:
