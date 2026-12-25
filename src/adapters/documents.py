@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from psycopg import Connection
+from psycopg.errors import UniqueViolation
 
 from common.exceptions import FatalError, ManualRequiredError
 
@@ -40,7 +41,7 @@ def setup() -> None:
             " version integer not null check (version >= 1),"
             " content_sha256 text not null,"
             " status text not null check (status in ('RESERVED', 'STORED')),"
-            " drive_file_id text,"
+            " drive_file_id text unique,"
             " created_at timestamptz not null default now(),"
             " primary key (document_id, version),"
             " check (status <> 'STORED' or drive_file_id is not null))"
@@ -121,17 +122,25 @@ def issue(topic_id: str, category_code: str, content_sha256: str, operation_key:
 
 
 def mark_stored(document_id: str, version: int, drive_file_id: str) -> None:
-    """Drive에 저장한 것을 확인한 뒤 적는다. 같은 파일 ID로 다시 불러도 된다."""
+    """Drive에 저장한 것을 확인한 뒤 적는다. 같은 파일 ID로 다시 불러도 된다.
+
+    버전마다 파일이 따로 있어야 하므로 다른 버전에 적은 파일 ID는 거절한다.
+    """
     if not re.fullmatch(r"\S+", drive_file_id):
         raise FatalError("Drive 파일 ID를 확인하세요.")
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
-        changed = conn.execute(
-            "update document_versions set status = 'STORED', drive_file_id = %s"
-            " where document_id = %s and version = %s"
-            " and (status = 'RESERVED' or drive_file_id = %s)",
-            (drive_file_id, document_id, version, drive_file_id),
-        )
+        try:
+            changed = conn.execute(
+                "update document_versions set status = 'STORED', drive_file_id = %s"
+                " where document_id = %s and version = %s"
+                " and (status = 'RESERVED' or drive_file_id = %s)",
+                (drive_file_id, document_id, version, drive_file_id),
+            )
+        except UniqueViolation:
+            raise FatalError(
+                f"다른 버전에 이미 쓴 Drive 파일입니다: {document_id}@{version}"
+            ) from None
         if not changed.rowcount:
             raise FatalError(
                 f"발급하지 않았거나 다른 파일로 저장한 버전입니다: {document_id}@{version}"

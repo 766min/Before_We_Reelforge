@@ -160,6 +160,37 @@ def test_stored_file_is_not_replaced(code: str) -> None:
 
 
 @needs_db
+def test_file_belongs_to_one_version(code: str) -> None:
+    first = issue(f"{code.lower()}-a", code, A, f"{code}-1")
+    issue(f"{code.lower()}-a", code, B, f"{code}-2")
+    other = issue(f"{code.lower()}-b", code, A, f"{code}-3")
+    mark_stored(first.document_id, 1, f"{code}-file")
+    for document_id, version in ((first.document_id, 2), (other.document_id, 1)):
+        with pytest.raises(FatalError, match="다른 버전"):
+            mark_stored(document_id, version, f"{code}-file")
+    mark_stored(first.document_id, 1, f"{code}-file")
+    # 거절된 버전은 자기 파일로 저장할 수 있다
+    assert issue(f"{code.lower()}-a", code, B, f"{code}-2").status == "RESERVED"
+    mark_stored(first.document_id, 2, f"{code}-file-2")
+
+
+@needs_db
+def test_same_file_at_once_is_stored_for_one_version(code: str) -> None:
+    topic = f"{code.lower()}-a"
+    document_id = [issue(topic, code, f"{n:064x}", f"{code}-{n}") for n in range(8)][0].document_id
+
+    def store(version: int) -> bool:
+        try:
+            mark_stored(document_id, version, f"{code}-file")
+        except FatalError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(8) as pool:
+        assert sum(pool.map(store, range(1, 9))) == 1
+
+
+@needs_db
 def test_failed_issue_leaves_no_number(code: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """요청을 기록하지 못하면 문서 ID와 버전도 남지 않는다."""
     original = documents._version
