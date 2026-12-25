@@ -15,6 +15,8 @@ from .db import failure
 from .settings import LOCK_TIMEOUT
 
 FOLDER = Path(__file__).parent / "migrations"
+# 배포에서 빠지면 표 없이도 성공으로 보이는 처음 파일. 뒤에 추가한 파일은 여기서 확인하지 않는다
+REQUIRED = {"0001_app_settings.sql", "0002_documents.sql"}
 
 # 지금 스키마에 있는 표의 컬럼과 제약. 저장된 데이터는 읽지 않는다
 SHAPE = """
@@ -108,15 +110,16 @@ def _apply_to_old_tables(conn: psycopg.Connection[DictRow], name: str, text: str
 
 def _files() -> list[tuple[str, str, str]]:
     """(이름, 해시, SQL). 번호가 0001부터 빠짐없이 하나씩 있어야 한다."""
+    paths = sorted(FOLDER.glob("*.sql"))
+    if missing := REQUIRED - {path.name for path in paths}:
+        raise FatalError(f"SQL 파일이 없습니다. 배포한 파일을 확인하세요: {sorted(missing)}")
     files = []
-    for number, path in enumerate(sorted(FOLDER.glob("*.sql")), start=1):
+    for number, path in enumerate(paths, start=1):
         if not path.name.startswith(f"{number:04d}_"):
             raise FatalError(f"파일 번호가 겹치거나 빠졌습니다: {path.name}")
         # read_text가 줄바꿈을 맞춰 줘서 Windows와 컨테이너에서 해시가 같다
         text = path.read_text(encoding="utf-8")
         files.append((path.name, sha256(text.encode()).hexdigest(), text))
-    if not files:
-        raise FatalError(f"SQL 파일이 없습니다. 배포한 파일을 확인하세요: {FOLDER}")
     return files
 
 

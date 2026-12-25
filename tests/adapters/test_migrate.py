@@ -1,6 +1,7 @@
 """표를 순서대로 만들고 바꾼다. 시험용 DB는 CI에만 있다. 시험마다 빈 DB를 새로 만든다."""
 
 import os
+import shutil
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -31,6 +32,7 @@ def empty_db(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 @pytest.fixture
 def folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(migrate, "FOLDER", tmp_path)
+    monkeypatch.setattr(migrate, "REQUIRED", set())
     add(tmp_path, "0001_a.sql", "create table a (id int); insert into a values (1);")
     return tmp_path
 
@@ -214,11 +216,17 @@ def test_real_files_follow_the_rules() -> None:
         assert name in FILES or "if not exists" not in text.lower(), name
 
 
-@pytest.mark.parametrize("exists", [True, False])
+@pytest.mark.parametrize("left", [[], FILES[:1], FILES[1:]])
 def test_missing_files_stop_before_connecting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exists: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: list[str]
 ) -> None:
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    monkeypatch.setattr(migrate, "FOLDER", tmp_path if exists else tmp_path / "none")
-    with pytest.raises(FatalError, match="SQL 파일이 없습니다"):
+    def refuse(*args: object, **kwargs: object) -> None:
+        pytest.fail("DB에 연결했다")
+
+    monkeypatch.setattr(psycopg.Connection, "connect", refuse)
+    for name in left:
+        shutil.copy(migrate.FOLDER / name, tmp_path)
+    monkeypatch.setattr(migrate, "FOLDER", tmp_path)
+    with pytest.raises(FatalError, match="SQL 파일이 없습니다") as caught:
         migrate.run()
+    assert all((name in str(caught.value)) == (name not in left) for name in FILES)
