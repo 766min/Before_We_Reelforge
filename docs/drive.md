@@ -1,6 +1,6 @@
 # Google Drive 연결
 
-Google이 운영하는 Drive MCP 서버에 각자 로그인해서 연결합니다.
+Google Drive에 각자 로그인해서 연결합니다. 검색과 TIL 읽기는 Google의 Drive MCP 서버를, 영상 저장과 확인은 일반 Drive API를 씁니다. 로그인과 권한은 같습니다.
 
 ## 준비
 1. 담당자에게 데스크톱 OAuth 클라이언트 파일을 비공개로 받아 `secrets/google.json`에 둡니다. `secrets/`는 커밋되지 않습니다.
@@ -12,7 +12,7 @@ Google이 운영하는 Drive MCP 서버에 각자 로그인해서 연결합니�
 | `DRIVE_TOKEN_PATH` | 예 | 로그인하면 생기는 토큰 파일. `secrets/drive/token.json`. 직접 만들거나 서로 복사하지 않습니다. |
 | `DRIVE_ROOT_FOLDER_ID` | 예 | 프로젝트 폴더 주소에서 `/folders/` 뒤의 값 |
 
-로그인 토큰이 다른 곳으로 가지 않도록 서버 주소는 `https://drivemcp.googleapis.com/mcp/v1`로 코드에 고정했습니다.
+로그인 토큰이 다른 곳으로 가지 않도록 서버 주소는 `https://drivemcp.googleapis.com/mcp/v1`과 `https://www.googleapis.com/`으로 코드에 고정했습니다.
 
 Google Cloud 담당자는 Google Drive API와 Drive MCP API를 켜고, 클라이언트에서 "Use this client for an AI-powered agent"를 선택합니다. 앱이 테스트 상태면 로그인할 계정을 테스트 사용자로 등록합니다.
 
@@ -45,15 +45,18 @@ uv run python -m adapters.drive
 
 - `read_til`: 공유 허용(`ALLOWED`)인 TIL만 읽고, 저장할 때의 해시와 다르면 실패합니다. 이전 판본에서 이어진 공유 제한은 부르는 쪽이 합쳐서 넘깁니다.
 - `save_video`: 승인된 해시와 같은 영상만 `05_media/pending/{run_id}/video-vNNN.mp4`에 저장합니다. `05_media`와 `pending`은 **사람이 미리 만들어 둡니다**. 없으면 만들지 않고 실패합니다. 같은 영상이 있으면 그 파일 ID를 돌려주고, 내용이 다르면 덮어쓰지 않습니다.
+- 저장하기 전에 파일 ID를 받아 두고, 응답을 잃으면 같은 ID로 한 번 더 보냅니다. 이미 저장됐으면 Drive가 409로 거절하므로 파일이 두 개 생기지 않습니다. 이 ID를 DB에 남기는 일은 `external_resources` 테이블이 생긴 뒤에 연결합니다.
 - `ManualRequiredError`는 저장됐을 수도 있다는 뜻입니다. Drive를 확인한 뒤 다시 부릅니다. 같은 실행의 저장을 동시에 두 번 부르지 않습니다.
 
-### 실제 Drive 확인 결과 (2026-12-24)
+### 실제 Drive 확인 결과 (2026-12-24, 12-25)
 
 | 항목 | 결과 |
 |---|---|
 | TIL 내려받기와 해시 대조 | 됨 |
 | 검색 | 됨. 한 번에 5개씩만 와서 끝까지 넘겨 가며 읽습니다. |
-| 공유 폴더에 저장 (`create_file`) | **안 됨.** 서버가 매번 사용자 확인을 요구해 거절합니다. 무인 실행용 주소(`/mcp/v1self`)도 같습니다. |
-| 10MB가 넘는 파일 내려받기 | **안 됨.** 서버가 거절하고 일반 Drive API를 쓰라고 안내합니다. |
+| MCP로 공유 폴더에 저장 (`create_file`) | **안 됨.** 서버가 매번 사용자 확인을 요구해 거절합니다. 무인 실행용 주소(`/mcp/v1self`)도 같습니다. |
+| MCP로 10MB가 넘는 파일 내려받기 | **안 됨.** 서버가 거절하고 일반 Drive API를 쓰라고 안내합니다. |
+| 일반 API로 공유 폴더에 저장 | 됨. 작은 텍스트 파일로 확인했고, 같은 ID로 다시 보내면 409로 거절됩니다. |
+| 일반 API로 10MB가 넘는 파일 내려받기 | 됨. 12.5MB 영상의 해시가 같았습니다. |
 
-그래서 `save_video`는 아직 실제로 쓸 수 없고 `ManualRequiredError`를 냅니다. 확인 요청에 코드가 대신 동의하게 만들지 않습니다. 저장 방식은 팀이 정해야 합니다.
+일반 API는 폴더를 소유한 계정으로만 확인했습니다. 다른 팀원 계정과 `save_video` 전체 과정(폴더 만들기, 영상 올리기)은 아직 실제로 확인하지 않았습니다.

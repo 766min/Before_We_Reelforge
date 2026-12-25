@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -34,17 +35,23 @@ def video(tmp_path: Path) -> Path:
 
 
 class FakeDrive:
-    """create_file, search_files, download_file_content만 있는 Drive."""
+    """MCP의 search_files, download_file_content와 일반 API의 저장, 내려받기만 있는 Drive."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.files: list[dict[str, Any]] = []
         self.calls: list[str] = []
         self.next_token: Callable[[str], str] | None = None  # 끝나지 않는 페이지
         self.new_id: Any = "정상"
-        self.lose: str = ""  # 이 도구는 일을 마친 뒤 응답을 잃는다
+        # 단계별로 차례로 줄 실패. 숫자는 상태 코드, 글자는 403의 이유, saved는 저장한 뒤의 실패다
+        self.answers: dict[str, list[Any]] = {}
+        self.location = f"{drive.API}session?upload_id="
+        self.sessions: dict[str, dict[str, Any]] = {}
         monkeypatch.setenv("DRIVE_ROOT_FOLDER_ID", "root")
         # 여러 스레드가 서버 객체 하나를 나눠 쓰면 멈춰서, 실제처럼 연결마다 따로 만든다
         monkeypatch.setattr(drive, "connect", lambda: Client(self._server()))
+        monkeypatch.setattr(drive, "access_token", lambda: "token-fake")
+        connect = partial(httpx.AsyncClient, transport=httpx.MockTransport(self._api))
+        monkeypatch.setattr(httpx, "AsyncClient", connect)
 
     def _server(self) -> FastMCP:
         server: FastMCP = FastMCP("fake-drive")
@@ -67,30 +74,59 @@ class FakeDrive:
             return page | ({"nextPageToken": str(start + 5)} if found[start + 5 :] else {})
 
         @server.tool()
-        def create_file(
-            parentId: str,
-            title: str,
-            contentMimeType: str,
-            base64Content: str = "",
-            disableConversionToGoogleType: bool = False,
-        ) -> dict[str, Any]:
-            self.calls.append("create_file")
-            file = self.add(parentId, title, contentMimeType, base64.b64decode(base64Content))
-            self._maybe_lose("create_file")
-            return {"id": file["id"] if self.new_id == "정상" else self.new_id}
-
-        @server.tool()
         def download_file_content(fileId: str) -> dict[str, Any]:
             self.calls.append("download_file_content")
-            self._maybe_lose("download_file_content")
             content = next(file["content"] for file in self.files if file["id"] == fileId)
             return {"content": base64.b64encode(content).decode()}
 
         return server
 
-    def _maybe_lose(self, tool: str) -> None:
-        if self.lose == tool:
-            raise ToolError("token-fake 503")
+    def _api(self, request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer token-fake"
+        path, query = request.url.path, request.url.params
+        if path == "/drive/v3/files/generateIds":
+            step = "generateIds"
+        elif request.method == "GET":
+            step = "download"
+        else:
+            step = "upload" if request.method == "PUT" else "create"
+        self.calls.append(step)
+        if failed := self._fail(step):
+            return failed
+        if step == "generateIds":
+            new_id = f"new-{uuid4().hex}" if self.new_id == "정상" else self.new_id
+            return httpx.Response(200, json={"ids": [new_id]})
+        if step == "upload":
+            return self._store(self.sessions[query["upload_id"]], request.content)
+        assert query["supportsAllDrives"] == "true"
+        if step == "download":
+            found = [file for file in self.files if path == f"/drive/v3/files/{file['id']}"]
+            return httpx.Response(200, content=found[0]["content"])
+        metadata = json.loads(request.content)
+        if query.get("uploadType") == "resumable":
+            self.sessions[metadata["id"]] = metadata
+            location = self.location + (metadata["id"] if self.location.endswith("=") else "")
+            return httpx.Response(200, headers={"Location": location} if location else {})
+        return self._store(metadata, b"")
+
+    def _store(self, metadata: dict[str, Any], content: bytes) -> httpx.Response:
+        if any(file["id"] == metadata["id"] for file in self.files):
+            return httpx.Response(409)
+        (parent,) = metadata["parents"]
+        file = self.add(parent, metadata["name"], metadata["mimeType"], content)
+        file["id"] = metadata["id"]
+        return self._fail("saved") or httpx.Response(200, json={"id": metadata["id"]})
+
+    def _fail(self, step: str) -> httpx.Response | None:
+        answers = self.answers.get(step)
+        if not answers:
+            return None
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, str):
+            return httpx.Response(403, json={"error": {"errors": [{"reason": answer}]}})
+        return httpx.Response(answer, text="secret-text")
 
     def add(self, parent: str, title: str, kind: str, content: bytes = b"") -> dict[str, Any]:
         file = {
@@ -184,7 +220,7 @@ def test_video_on_a_later_page_is_found(monkeypatch: pytest.MonkeyPatch, video: 
         fake.add(folder["id"], "video-v001.mp4", "video/mp4")["trashed"] = True
     saved = fake.add(folder["id"], "video-v001.mp4", "video/mp4", VIDEO)
     assert drive.DriveFiles().save_video(video, SHA, "run-1", 1) == saved["id"]
-    assert "create_file" not in fake.calls
+    assert not {"create", "upload"} & set(fake.calls)
 
 
 @pytest.mark.parametrize(
@@ -211,12 +247,12 @@ def test_bad_drive_id_is_not_success(
     fake = FakeDrive(monkeypatch)
     _shared_folders(fake)
     fake.new_id = bad
-    with pytest.raises(ManualRequiredError):
+    with pytest.raises(FatalError, match="파일 ID"):
         drive.DriveFiles().save_video(video, SHA, "run-1", 1)
-    fake.files[-1]["id"] = bad
+    fake.add("id-1", "run-1", drive._FOLDER)["id"] = bad
     with pytest.raises(ManualRequiredError, match="ID를 알 수 없습니다"):
         drive.DriveFiles().save_video(video, SHA, "run-1", 1)
-    assert fake.calls.count("create_file") == 1
+    assert "create" not in fake.calls
 
 
 def test_same_version_with_other_content_is_refused(
@@ -231,21 +267,91 @@ def test_same_version_with_other_content_is_refused(
     assert fake.files[-1]["content"] == VIDEO
 
 
-@pytest.mark.parametrize("tool", ["create_file", "download_file_content"])
-def test_lost_save_is_not_retried_and_is_found_later(
-    monkeypatch: pytest.MonkeyPatch, video: Path, tool: str
+def _run_folder(fake: FakeDrive) -> None:
+    _shared_folders(fake)
+    fake.add("id-1", "run-1", drive._FOLDER)
+
+
+@pytest.mark.parametrize("answer", [httpx.ReadTimeout("token-fake"), 503])
+def test_lost_answer_does_not_save_twice(
+    monkeypatch: pytest.MonkeyPatch, video: Path, answer: Exception | int
 ) -> None:
     fake = FakeDrive(monkeypatch)
     _shared_folders(fake)
-    fake.add("id-1", "run-1", drive._FOLDER)
-    fake.lose = tool
+    fake.answers["saved"] = [answer, answer]  # 폴더와 영상 모두 저장된 뒤 응답을 잃는다
+    file_id = drive.DriveFiles().save_video(video, SHA, "run-1", 1)
+    assert [file["title"] for file in fake.files[2:]] == ["run-1", "video-v001.mp4"]
+    assert fake.files[3]["id"] == file_id
+
+
+@pytest.mark.parametrize("last", [httpx.ConnectTimeout("token-fake"), 503, 400])
+def test_unknown_save_needs_a_person(
+    monkeypatch: pytest.MonkeyPatch, video: Path, last: Exception | int
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    _run_folder(fake)
+    fake.answers["upload"] = [httpx.ReadTimeout("token-fake"), last]
     with pytest.raises(ManualRequiredError) as caught:
         drive.DriveFiles().save_video(video, SHA, "run-1", 1)
     assert "token-fake" not in str(caught.value)
-    assert fake.calls.count("create_file") == 1
-    fake.lose = ""
-    assert drive.DriveFiles().save_video(video, SHA, "run-1", 1) == "id-3"
-    assert fake.calls.count("create_file") == 1
+    assert fake.calls.count("upload") == 2 and len(fake.files) == 3
+
+
+@pytest.mark.parametrize(
+    ("step", "answer", "expected"),
+    [
+        ("upload", 403, FatalError),
+        ("upload", 429, RetryableError),
+        ("upload", "userRateLimitExceeded", RetryableError),
+        ("generateIds", 401, FatalError),
+        ("generateIds", 503, RetryableError),
+        ("generateIds", httpx.ReadTimeout("token-fake"), RetryableError),
+    ],
+)
+def test_refused_save_can_be_told_from_an_unknown_one(
+    monkeypatch: pytest.MonkeyPatch,
+    video: Path,
+    step: str,
+    answer: Exception | int | str,
+    expected: type[ReelforgeError],
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    _run_folder(fake)
+    fake.answers[step] = [answer]
+    with pytest.raises(expected) as caught:
+        drive.DriveFiles().save_video(video, SHA, "run-1", 1)
+    assert "token-fake" not in str(caught.value) and "secret-text" not in str(caught.value)
+    assert fake.calls.count(step) == 1 and len(fake.files) == 3
+
+
+@pytest.mark.parametrize("answer", [httpx.ReadTimeout("token-fake"), 404, 503])
+def test_new_video_that_cannot_be_checked_is_found_later(
+    monkeypatch: pytest.MonkeyPatch, video: Path, answer: Exception | int
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    _run_folder(fake)
+    fake.answers["download"] = [answer]
+    with pytest.raises(ManualRequiredError):
+        drive.DriveFiles().save_video(video, SHA, "run-1", 1)
+    fake.answers["download"] = [503]
+    with pytest.raises(RetryableError):  # 이미 있던 파일은 읽기만 하므로 다시 해도 된다
+        drive.DriveFiles().save_video(video, SHA, "run-1", 1)
+    assert drive.DriveFiles().save_video(video, SHA, "run-1", 1) == fake.files[3]["id"]
+    assert fake.calls.count("upload") == 1
+
+
+@pytest.mark.parametrize(
+    "location", ["", "https://example.com/u?upload_id=x", "http://www.googleapis.com/u"]
+)
+def test_video_is_not_sent_to_another_address(
+    monkeypatch: pytest.MonkeyPatch, video: Path, location: str
+) -> None:
+    fake = FakeDrive(monkeypatch)
+    _run_folder(fake)
+    fake.location = location
+    with pytest.raises(FatalError, match="업로드 주소"):
+        drive.DriveFiles().save_video(video, SHA, "run-1", 1)
+    assert "upload" not in fake.calls
 
 
 def test_changed_video_is_not_sent_anywhere(monkeypatch: pytest.MonkeyPatch, video: Path) -> None:
