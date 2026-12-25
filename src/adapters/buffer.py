@@ -84,10 +84,21 @@ class BufferPublisher:
             case "scheduled" | "sending":
                 return PostResult("SCHEDULED", None)
             case "sent":
-                return PostResult("PUBLISHED", url if isinstance(url, str) else None)
+                return PostResult(
+                    "PUBLISHED", url if isinstance(url, str) else None, _moment(post.get("sentAt"))
+                )
             case "error":
                 return PostResult("FAILED", None)
         return PostResult("UNKNOWN", None)
+
+
+def _moment(value: object) -> datetime | None:
+    # 시각을 못 읽어도 게시된 것은 맞으므로 실패로 만들지 않는다
+    try:
+        moment = datetime.fromisoformat(value) if isinstance(value, str) else None
+        return moment.astimezone(UTC) if moment and moment.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
 
 
 def _iso(moment: datetime) -> str:

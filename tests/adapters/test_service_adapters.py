@@ -1474,6 +1474,28 @@ def test_post_result(monkeypatch: pytest.MonkeyPatch, status: str, expected: Pos
 
 
 @pytest.mark.parametrize(
+    ("sent_at", "expected"),
+    [
+        # 10시 예약이 7분 늦게 게시됐다
+        ("2026-12-27T10:07:30.000Z", datetime(2026, 12, 27, 10, 7, 30, tzinfo=UTC)),
+        ("2026-12-27T19:07:30+09:00", datetime(2026, 12, 27, 10, 7, 30, tzinfo=UTC)),
+        *((bad, None) for bad in (None, "", "soon", 1, "2026-12-27T10:07:30")),
+        ("0001-01-01T00:00:00+09:00", None),
+    ],
+)
+def test_published_time_is_never_filled_with_another_time(
+    monkeypatch: pytest.MonkeyPatch, sent_at: Any, expected: datetime | None
+) -> None:
+    fake = FakeBuffer(monkeypatch)
+    post = {"id": "post-1", "dueAt": "2026-12-27T10:00:00.000Z", "sentAt": sent_at}
+    fake.posts = [post | {"status": "sent"}]
+    result = buffer.BufferPublisher().result("post-1")
+    assert (result.status, result.published_at) == ("PUBLISHED", expected)
+    fake.posts = [post | {"status": "scheduled"}]
+    assert buffer.BufferPublisher().result("post-1").published_at is None
+
+
+@pytest.mark.parametrize(
     ("text", "expected"),
     [("key-fake 429", RetryableError), ("503 unavailable", RetryableError), ("없음", FatalError)],
 )

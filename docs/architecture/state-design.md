@@ -41,13 +41,15 @@
 | M02 시각 자료 | 장면, timings | visual_refs, timeline |
 | M03 렌더링 | 음성, 화면, 타임라인 | video_id, video_version, preview_ref, preview_sha256, qc와 게시안(caption, channel_id, publish_at) |
 | H02 영상 확인 | 검수본, 자막·음성, 캡션, 대상, 예약안 | 승인 기록 또는 반려 사유. 미승인 시 예약 금지 |
-| S01 영상 저장 | 승인 기록, 영상 해시 | drive_file_id, asset_ref |
-| S02 발행 카드 | 선택 버전, asset_ref, 게시 계획 | notion_id, 기록 상태 |
+| S01 영상 저장 | 승인 기록, 검수본 참조와 해시, 영상 버전 | drive_file_id |
+| S02 발행 카드 | 선택 버전, drive_file_id, 게시 계획 | notion_id |
 | B01 예약 | 승인 대상, 예약 시각, 채널 | buffer_post_id 또는 결과 불명 기록 |
 | V01 게시 검증 | 예약 ID, 채널, 예정 시각 | verification_ref, 실제 게시 상태, 다음 조회 시각, 링크 |
-| F01 결과 기록 | 검증 결과, Notion 행, 링크 | published_at, 기록·전사 공지 결과 |
+| F01 결과 기록 | 검증 결과, Notion 행, 링크 | State에 남기는 값 없음. 링크와 실제 게시 시각은 Notion에 기록하고, 게시 시각을 받지 못했으면 비워 둔다 |
 | C01 정리 | 생성 자원 목록, 미게시 및 예약 부재 증거 | 정리 내역과 남은 자원 |
 | X01 수동 복구 | 중단 단계, 오류, 외부 ID | 조사 결과와 재개 가능한 지점 |
+
+`overlap`, `timings`, `timeline`은 `state.py`에 없다. V01이 확인한 실제 게시 시각을 담을 값도 아직 없다. 다음 노드로 넘기는 방법은 노드를 만들 때 정한다. S01부터 C01까지의 저장 계약은 [저장 항목 대조표](../BEF-34-storage-mapping.md#노드별-저장-계약)에 있다.
 
 ## P02에서 P04·P05로 전달하는 값
 
@@ -102,7 +104,7 @@ E01은 생성 기록에서 확인한 작성자 ID를 `author`로 받아 입력 �
 | override_ids | 관리자가 예외로 고를 수 있는 마스터 콘티 |
 | basis, selected_by, role, selected_at, override_reason | 콘티 선정 기록. 이름과 값은 `schema.md` 3절을 따른다 |
 | answers | H01·H02·CONFIRM에서 사람이 답한 이력. reviewer_id와 reviewed_at은 H02 승인에만 쓴다 |
-| closed_selections | 콘티 수정으로 끝난 이전 선정 |
+| closed_selections | 콘티 수정이나 재평가로 끝난 이전 선정 |
 | unconfirmed, unconfirmed_error | 결과를 모르는 저장·기록·정리 노드와 그 이유 |
 | publication_error | 예약이나 게시 결과를 모르는 이유 |
 | production | 제작 인계 검증 결과. PRODUCE 또는 BLOCK |
