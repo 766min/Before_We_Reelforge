@@ -280,5 +280,6 @@ def test_changed_guide_needs_a_new_version() -> None:
         found[version] = sha256(persona.guide.encode()).hexdigest()
     assert found == {
         "doldori@1": "23b9be0ede8ec00e3446da8236801a81a963e74feb9eaa55181fb0004e365660",
+        "ieum@1": "8766074cfc68896813f5ea18cfeb60a123141331b49c394bc08fc641336b36b0",
         "master@1": "367d7d12f22eda3eba51037287a0472e7bc4c1df4e913169a3e372647b80c735",
     }

@@ -13,7 +13,7 @@ from ports.prompt import Prompt, PromptRef
 from .pilot import CHANNEL, Persona, PilotInput, SourceConflict, parse_output, to_saved
 
 # 지침 파일을 고치면 번호를 올린다. 저장한 콘티가 어떤 지침으로 쓰였는지 이 번호로 안다
-PERSONAS = {"doldori": 1, "master": 1}
+PERSONAS = {"doldori": 1, "ieum": 1, "master": 1}
 MAX_CALLS = 3  # 콘티 한 편에 AI를 부르는 횟수. 처음 부른 것까지 센다
 
 
