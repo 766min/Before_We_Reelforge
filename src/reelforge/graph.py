@@ -12,11 +12,13 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, StateSnapshot, interrupt
+from pydantic import TypeAdapter, ValidationError
 
 from common.exceptions import ManualRequiredError
 
+from .contracts.base import Sha256
 from .evaluation.scoring import Decision
-from .state import HumanAnswer, Result, Selection, State
+from .state import AdoptionCheck, AdoptionTarget, HumanAnswer, Result, Selection, State
 
 type Update = dict[str, Any]
 type Node = Callable[[State], Update]
@@ -218,6 +220,85 @@ def approval_digest(s: State) -> str:
         s["publish_at"],
     ]
     return sha256(json.dumps(target, ensure_ascii=False).encode()).hexdigest()
+
+
+def adopt(
+    s: State,
+    check: Callable[[State], AdoptionCheck],
+    save: Callable[[AdoptionTarget], None],
+) -> Update:
+    """ADOPT. P04로 가기 직전에 채택을 확인한다. 관리자가 승인한 뒤에도 다시 돈다."""
+    if not _is_sha256(s.get("til_sha256")):
+        reason = "P02가 남긴 파일 해시가 없거나 형식이 다릅니다."
+        return {"til_adoption": "BLOCK", "til_reason": reason}
+    found = check(s)
+    result, reason, evaluation_id = found["result"], found["reason"], found["evaluation_id"]
+    basis = found.get("basis_sha256", "")
+    if result != "BLOCK":
+        if not _filled(evaluation_id) or found["sha256"] != s["til_sha256"]:
+            result, reason = "BLOCK", "평가 기록이 없거나 파일이 평가한 때와 다릅니다."
+        elif not _is_sha256(basis):
+            result, reason = "BLOCK", "무엇을 보고 판단했는지 확인할 수 없습니다."
+        elif result == "ADOPTED" and (
+            s.get("til_evaluation_id", evaluation_id) != evaluation_id
+            or s.get("til_basis_sha256", basis) != basis
+        ):
+            result, reason = "ASK", "관리자에게 물은 뒤 평가나 비교 근거가 바뀌었습니다."
+    if result == "ADOPTED":
+        # 대조하기 전에 저장하면 P04를 막아도 잘못된 채택 기록이 남는다
+        answers = s.get("answers", [])
+        save(
+            {
+                "run_id": s["run_id"],
+                "normalized_ref": s["normalized_ref"],
+                "evaluation_id": evaluation_id,
+                "sha256": s["til_sha256"],
+                "basis_sha256": basis,
+                # H00에 물은 뒤 ADOPT로 돌아오는 길은 승인뿐이라 마지막 답이 이 대상의 승인이다
+                "approval": answers[-1] if answers else None,
+            }
+        )
+    return {
+        "til_adoption": result,
+        "til_evaluation_id": evaluation_id,
+        "til_basis_sha256": basis,
+        "til_reason": reason,
+    }
+
+
+def check_til(s: State) -> Command[str]:
+    """H00. 승인해도 바로 P04로 가지 않고 ADOPT에서 다시 확인한다. role은 H01처럼 서버가 채운다."""
+    round_ = s.get("review_round", 0)
+    target = (s["normalized_ref"], s["til_evaluation_id"], s["til_sha256"], s["til_basis_sha256"])
+    request_id = ":".join((s["run_id"], "H00", *target, str(round_)))
+    answer = interrupt(
+        {
+            "stage": "H00",
+            "request_id": request_id,
+            "reason": s["til_reason"],
+            "normalized_ref": s["normalized_ref"],
+            "evaluation_id": s["til_evaluation_id"],
+            "sha256": s["til_sha256"],
+            "basis_sha256": s["til_basis_sha256"],
+            "error": s.get("answer_error", ""),
+        }
+    )
+    error = _answer_error(answer, request_id, ("approve", "reject"))
+    if not error:
+        if answer.get("role") != "ADMIN":
+            error = "TIL을 확인할 권한이 없습니다."
+        elif answer["decision"] == "reject" and not _filled(answer.get("feedback")):
+            error = "반려 이유가 필요합니다."
+    if error:
+        return Command(update={"answer_error": error}, goto="H00")
+    update: Update = {
+        "answer_error": "",
+        "answers": [_record("H00", request_id, answer)],
+        "review_round": round_ + 1,
+    }
+    if answer["decision"] == "reject":
+        return Command(update={**update, "til_adoption": "REJECTED"}, goto=END)
+    return Command(update=update, goto="ADOPT")
 
 
 def select(s: State) -> Update:
@@ -497,7 +578,9 @@ def _can_clean(s: State) -> bool:
     return s.get("cleanup_verified") is True and s.get("publication") == "FAILED"
 
 
-def _record(stage: Literal["H01", "H02", "CONFIRM"], target: str, answer: Update) -> HumanAnswer:
+def _record(
+    stage: Literal["H00", "H01", "H02", "CONFIRM"], target: str, answer: Update
+) -> HumanAnswer:
     return {
         "stage": stage,
         "target": target,
@@ -522,6 +605,14 @@ def _answer_error(answer: object, request_id: str, decisions: tuple[str, ...]) -
 
 def _filled(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _is_sha256(value: object) -> bool:
+    try:
+        TypeAdapter(Sha256).validate_python(value, strict=True)
+    except ValidationError:
+        return False
+    return True
 
 
 def _future(value: object) -> str:
@@ -576,6 +667,8 @@ def build_graph(
     can_override: Callable[[State, str], bool],
     can_produce: Callable[[State], bool],
     reevaluated: Callable[[State], Mapping[str, Result]],
+    check_adoption: Callable[[State], AdoptionCheck],
+    save_adoption: Callable[[AdoptionTarget], None],
     checkpointer: BaseCheckpointSaver[Any],
 ) -> CompiledStateGraph[State, None, State, State]:
     """평가 기록을 봐야 하는 판단은 밖에서 받는다.
@@ -584,6 +677,15 @@ def build_graph(
     can_override: 필수 조건, 사실, 공유에 문제가 없고 점수만 미달했는가.
     can_produce: 제작 직전에 버전, 평가자, 필수 조건, 공유 판정이 모두 맞는가.
     reevaluated: expected의 콘티마다 그 뒤에 다시 평가한 가장 최근 기록. 키는 새로 만든다.
+    check_adoption: 가장 최근 평가, 공유, 파일 해시, 원문 비교를 읽어 판단만 한다. 아무것도 저장하지
+        않는다. 비교가 없거나 불확실하면 ASK, 관리자도 승인할 수 없으면 BLOCK이다. answers의
+        마지막 답이 지금 평가와 근거에 대한 H00 승인이면 ASK 대신 ADOPTED를 낸다. basis_sha256에는
+        읽은 근거의 해시를 담는다. 넣는 값과 순서는 graph-design.md를 따르고 관리자의 답은 뺀다.
+    save_adoption: 그래프의 대조까지 통과한 대상의 채택 기록을 저장한다. 저장하기 직전에 근거를 다시
+        읽어 조건을 통과하는지, 평가 ID와 두 해시가 넘겨받은 값과 같은지 모두 확인한다. 하나라도
+        다르면 저장하지 않고 RetryableError를 낸다. 이어서 실행하면 확인부터 다시 한다.
+        관리자 승인이면 approval의 target을 채택 ID로, answered_at을 결정 시각으로 쓴다. 다시 불려도
+        같은 기록이 하나만 남아야 한다.
     """
     if nodes.keys() != set(NODES):
         raise ValueError(f"노드 구성이 다릅니다: {sorted(nodes.keys() ^ set(NODES))}")
@@ -601,6 +703,8 @@ def build_graph(
 
     graph = StateGraph(State)
     own: dict[str, OwnNode] = {
+        "ADOPT": lambda s: adopt(s, check_adoption, save_adoption),
+        "H00": check_til,
         "E02": evaluate,
         "H01": select,
         "CHECK": check,
@@ -632,9 +736,11 @@ def build_graph(
     branch("A01", lambda s: "P01" if s["intake"] == "NEW" else END, "P01", END)
     branch(
         "P02",
-        lambda s: "P04" if s["til_status"] == "READY" and s.get("normalized_ref") else END,
-        *("P04", END),
+        lambda s: "ADOPT" if s["til_status"] == "READY" and s.get("normalized_ref") else END,
+        *("ADOPT", END),
     )
+    after_adoption = {"ADOPTED": "P04", "ASK": "H00"}
+    branch("ADOPT", lambda s: after_adoption.get(s["til_adoption"], END), "P04", "H00", END)
     after_evaluation = {
         "FINISH_ORDINARY": "P04",
         "REVISE_MASTER": "P05",
@@ -666,11 +772,13 @@ def run_status(snapshot: StateSnapshot) -> RunStatus:
     s = snapshot.values
     if snapshot.interrupts:
         waiting: dict[str, RunStatus] = {
+            "H00": "HELD",
             "H01": "PENDING_SELECT",
             "H02": "PENDING_APPROVAL",
             "CONFIRM": "MANUAL_REQUIRED",
+            "V01": "SCHEDULED",
         }
-        return waiting.get(snapshot.interrupts[0].value["stage"], "SCHEDULED")
+        return waiting[snapshot.interrupts[0].value["stage"]]
     errors = [task.error for task in snapshot.tasks if task.error]
     if errors:
         # DB에서 다시 읽으면 예외가 아니라 repr 문자열로 온다
@@ -685,4 +793,5 @@ def run_status(snapshot: StateSnapshot) -> RunStatus:
     if s.get("approval_digest"):
         return "COMPENSATED" if _can_clean(cast(State, s)) else "MANUAL_REQUIRED"
     held = s.get("next_action") in ("CHECK_INPUT", "VERIFY_TIL") or s.get("til_status") == "HOLD"
-    return "HELD" if held or s.get("production") == "BLOCK" else "DISCARDED"
+    blocked = "BLOCK" in (s.get("til_adoption"), s.get("production"))
+    return "HELD" if held or blocked else "DISCARDED"
