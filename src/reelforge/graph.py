@@ -75,9 +75,6 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
     if len(rows) != count or "ERROR" in verdicts:
         raise ManualRequiredError("끝나지 않은 평가가 있습니다.")
     held = _held_edit(s)
-    if verdicts == {"HOLD"} and not held:
-        return {**done, "next_action": "CHECK_INPUT"}
-
     decisions = {
         key: _decision(s, key, row, judge) for key, row in rows.items() if row["verdict"] != "HOLD"
     }
@@ -86,6 +83,8 @@ def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]
         # 관리자가 답하기 전에는 다른 콘티를 고르거나 고치지 않고 마스터도 부르지 않는다
         waiting = "EDIT_ON_HOLD" if held else "OVER_LIMIT"
         return {**done, "eligible_ids": passed, "next_action": waiting}
+    if verdicts == {"HOLD"}:
+        return {**done, "next_action": "CHECK_INPUT"}
     revise = [key for key, decision in decisions.items() if decision == "REVISE"]
     if general:
         counts = s.get("revision_counts", {})
@@ -259,8 +258,11 @@ def select(s: State) -> Update:
     if answer["decision"] == "regenerate":
         update |= {"to_revise": s["expected"], "reselect_count": reselects + 1}
     elif answer["decision"] == "reevaluate":
-        # E01은 results에 없는 키만 평가하므로 같은 버전에 새 키를 준다
-        update |= _replace_keys(s, {held: f"{held}:H01"})
+        # E01은 results에 없는 키만 평가하므로 같은 버전에 아직 쓰지 않은 키를 준다
+        new = f"{held}:H01"
+        while new in s["results"] or new in s.get("candidates", {}):
+            new += ":H01"
+        update |= _replace_keys(s, {held: new})
     elif answer["decision"] == "select":
         update |= {
             "selected_id": answer["selected_id"],

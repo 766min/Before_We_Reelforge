@@ -524,6 +524,17 @@ def test_reevaluation_after_choosing_over_the_limit_waits_again(
     finish(run)
 
 
+def test_hold_after_choosing_over_the_limit_waits_again() -> None:
+    found = one_by_one(("m@1", 90), ("m@1", 91), ("m@1", 99), ("m@1", "HOLD"))
+    run = Run((59, 55, 40), master=95, reevaluated=found).start()
+    run.resume(run.answer(decision="select", selected_id="m@1#2"))
+    # 후보가 모두 보류돼도 실행을 끝내지 않고 관리자에게 다시 묻는다
+    assert run.status == "PENDING_SELECT" and "M01" not in run.calls
+    assert (run.waiting["reason"], run.waiting["choices"]) == ("OVER_LIMIT", [])
+    run.resume(run.answer(decision="discard"))
+    assert run.status == "DISCARDED" and run.calls.count("P05") == 1
+
+
 def endless(key: str, score: int | str) -> Callable[[State], dict[str, Result]]:
     """조회할 때마다 새 재평가 기록을 돌려주는 고장 난 연결."""
 
@@ -1160,6 +1171,25 @@ def test_held_master_edit_waits_too() -> None:
     assert run.state["master_revision_count"] == 1 and run.calls.count("P05") == 2
     assert run.state["results"][run.state["selected_id"]]["score"] == 85
     finish(run)
+
+
+def test_held_edit_never_reuses_an_earlier_evaluation() -> None:
+    # H01이 보류된 키에 :H01을 붙이면 앞서 통과한 기록의 키와 같아진다
+    found = iter((("m@2:late:H01", 90), ("m@2:late", "HOLD")))
+
+    def later(s: State) -> dict[str, Result]:
+        if "m@1" in s["expected"]:
+            return {}
+        return {key: result(key, value) for key, value in [next(found, ("", 0))] if key}
+
+    run = Run((59, 55, 40), master=(80, 82), refilled=(81,), reevaluated=later).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert (run.waiting["reason"], run.waiting["held_id"]) == ("EDIT_ON_HOLD", "m@2:late")
+    evaluated = len(run.evaluated)
+    run.resume(run.answer(decision="reevaluate"))
+    assert len(run.evaluated) == evaluated + 1
+    assert run.state["results"][run.state["selected_id"]]["score"] == 81
+    assert run.state["results"]["m@2:late:H01"]["score"] == 90
 
 
 def test_first_master_on_hold_after_a_failed_edit_checks_the_input() -> None:
