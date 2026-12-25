@@ -4,9 +4,8 @@ from typing import Literal
 
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
-from langchain_core.runnables import RunnableConfig
 
-from adapters.tracing import tracing_callbacks
+from adapters.tracing import Step, tracing_callbacks
 from common.config import positive_int, require
 from common.exceptions import FatalError, RetryableError
 
@@ -33,17 +32,16 @@ class LangChainGenerator:
     """ports.llm.TextGenerator를 LangChain 모델로 채운다."""
 
     def __init__(
-        self, tier: Literal["LUNA", "SOL", "TERA"] = "LUNA", *, name: str = "generate-text"
+        self, tier: Literal["LUNA", "SOL", "TERA"] = "LUNA", *, trace: Step | None = None
     ) -> None:
-        """name은 Langfuse 기록에 남는 단계 이름이다. 본문이나 사람 이름을 넣지 않는다."""
+        """trace는 Langfuse 기록이 허용된 실행에서만 넣는다. 비우면 기록하지 않는다."""
         self._llm = get_llm(tier)
         # invoke 설정에 넣으면 LangGraph가 넘겨주는 callback을 덮어쓴다
-        self._llm.callbacks = tracing_callbacks()
-        self._config: RunnableConfig = {"run_name": name, "metadata": {"tier": tier}}
+        self._llm.callbacks = tracing_callbacks(trace, tier)
 
     def generate(self, prompt: str) -> str:
         try:
-            return str(self._llm.invoke(prompt, config=self._config).text)
+            return str(self._llm.invoke(prompt).text)
         except Exception as error:
             # 원래 문구와 code에는 입력이나 키 일부가 섞일 수 있어 남기지 않는다
             # 한도 소진은 요청이 몰린 것과 같은 오류로 오지만, 다시 해도 풀리지 않는다
