@@ -57,6 +57,16 @@ class HumanAnswer(TypedDict):
     feedback: str
 
 
+class AdoptionTarget(TypedDict):
+    """채택 기록을 저장할 대상. approval이 None이면 시스템 채택이다."""
+
+    run_id: str
+    normalized_ref: str
+    evaluation_id: str
+    sha256: str
+    approval: HumanAnswer | None
+
+
 class Input(TypedDict):
     run_id: str
     dedup_key: str

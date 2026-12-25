@@ -12,11 +12,13 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, StateSnapshot, interrupt
+from pydantic import TypeAdapter, ValidationError
 
 from common.exceptions import ManualRequiredError
 
+from .contracts.base import Sha256
 from .evaluation.scoring import Decision
-from .state import AdoptionCheck, HumanAnswer, Result, Selection, State
+from .state import AdoptionCheck, AdoptionTarget, HumanAnswer, Result, Selection, State
 
 type Update = dict[str, Any]
 type Node = Callable[[State], Update]
@@ -220,16 +222,35 @@ def approval_digest(s: State) -> str:
     return sha256(json.dumps(target, ensure_ascii=False).encode()).hexdigest()
 
 
-def adopt(s: State, adopt_til: Callable[[State], AdoptionCheck]) -> Update:
+def adopt(
+    s: State,
+    check: Callable[[State], AdoptionCheck],
+    save: Callable[[AdoptionTarget], None],
+) -> Update:
     """ADOPT. P04로 가기 직전에 채택을 확인한다. 관리자가 승인한 뒤에도 다시 돈다."""
-    found = adopt_til(s)
-    result, reason = found["result"], found["reason"]
-    evaluation_id, sha256 = found["evaluation_id"], found["sha256"]
+    if not _is_sha256(s.get("til_sha256")):
+        reason = "P02가 남긴 파일 해시가 없거나 형식이 다릅니다."
+        return {"til_adoption": "BLOCK", "til_reason": reason}
+    found = check(s)
+    result, reason, evaluation_id = found["result"], found["reason"], found["evaluation_id"]
     if result != "BLOCK":
-        if not _filled(evaluation_id) or not _filled(sha256) or sha256 != s.get("til_sha256"):
+        if not _filled(evaluation_id) or found["sha256"] != s["til_sha256"]:
             result, reason = "BLOCK", "평가 기록이 없거나 파일이 평가한 때와 다릅니다."
         elif result == "ADOPTED" and s.get("til_evaluation_id", evaluation_id) != evaluation_id:
             result, reason = "ASK", "관리자에게 물은 뒤 다시 평가했습니다."
+    if result == "ADOPTED":
+        # 대조하기 전에 저장하면 P04를 막아도 잘못된 채택 기록이 남는다
+        answers = s.get("answers", [])
+        save(
+            {
+                "run_id": s["run_id"],
+                "normalized_ref": s["normalized_ref"],
+                "evaluation_id": evaluation_id,
+                "sha256": s["til_sha256"],
+                # H00에 물은 뒤 ADOPT로 돌아오는 길은 승인뿐이라 마지막 답이 이 대상의 승인이다
+                "approval": answers[-1] if answers else None,
+            }
+        )
     return {"til_adoption": result, "til_evaluation_id": evaluation_id, "til_reason": reason}
 
 
@@ -573,6 +594,14 @@ def _filled(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _is_sha256(value: object) -> bool:
+    try:
+        TypeAdapter(Sha256).validate_python(value, strict=True)
+    except ValidationError:
+        return False
+    return True
+
+
 def _future(value: object) -> str:
     """미래 시각을 UTC 초 단위로 맞춘다. 표기만 달라도 승인 해시가 바뀐다. 미래가 아니면 빈 값."""
     try:
@@ -625,7 +654,8 @@ def build_graph(
     can_override: Callable[[State, str], bool],
     can_produce: Callable[[State], bool],
     reevaluated: Callable[[State], Mapping[str, Result]],
-    adopt_til: Callable[[State], AdoptionCheck],
+    check_adoption: Callable[[State], AdoptionCheck],
+    save_adoption: Callable[[AdoptionTarget], None],
     checkpointer: BaseCheckpointSaver[Any],
 ) -> CompiledStateGraph[State, None, State, State]:
     """평가 기록을 봐야 하는 판단은 밖에서 받는다.
@@ -634,11 +664,14 @@ def build_graph(
     can_override: 필수 조건, 사실, 공유에 문제가 없고 점수만 미달했는가.
     can_produce: 제작 직전에 버전, 평가자, 필수 조건, 공유 판정이 모두 맞는가.
     reevaluated: expected의 콘티마다 그 뒤에 다시 평가한 가장 최근 기록. 키는 새로 만든다.
-    adopt_til: 가장 최근 평가, 공유, 파일 해시, 원문 비교를 확인한다. 채택 기록을 저장한 뒤에만
-        ADOPTED를 낸다. 비교가 없거나 불확실하면 ASK, 관리자도 승인할 수 없으면 BLOCK이다.
-        answers의 마지막 답이 지금 평가에 대한 H00 승인이면 그 target을 채택 ID로, answered_at을
-        결정 시각으로 써서 기록한다. 다시 불려도 같은 기록이 하나만 남아야 한다.
-        이미 관리자에게 물었으면(til_evaluation_id가 있음) 그 뒤의 새 평가는 ASK로 다시 묻는다.
+    check_adoption: 가장 최근 평가, 공유, 파일 해시, 원문 비교를 읽어 판단만 한다. 아무것도 저장하지
+        않는다. 비교가 없거나 불확실하면 ASK, 관리자도 승인할 수 없으면 BLOCK이다. answers의
+        마지막 답이 지금 평가에 대한 H00 승인이면 ASK 대신 ADOPTED를 낸다.
+    save_adoption: 그래프의 대조까지 통과한 대상의 채택 기록을 저장한다. 한 트랜잭션에서 최신 평가,
+        파일 해시, 승인 대상, 공유와 자동 채택의 원문 비교를 다시 확인하고 그대로일 때만 저장한다.
+        달라졌으면 저장하지 않고 RetryableError를 낸다. 이어서 실행하면 확인부터 다시 한다.
+        관리자 승인이면 approval의 target을 채택 ID로, answered_at을 결정 시각으로 쓴다. 다시 불려도
+        같은 기록이 하나만 남아야 한다.
     """
     if nodes.keys() != set(NODES):
         raise ValueError(f"노드 구성이 다릅니다: {sorted(nodes.keys() ^ set(NODES))}")
@@ -656,7 +689,7 @@ def build_graph(
 
     graph = StateGraph(State)
     own: dict[str, OwnNode] = {
-        "ADOPT": lambda s: adopt(s, adopt_til),
+        "ADOPT": lambda s: adopt(s, check_adoption, save_adoption),
         "H00": check_til,
         "E02": evaluate,
         "H01": select,
