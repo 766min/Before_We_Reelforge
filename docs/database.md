@@ -41,8 +41,29 @@ docker compose run --rm --build app python -m adapters.migrate
 docker compose exec db psql -U postgres -d reelforge -c "select name, applied_at from schema_migrations order by name"
 ```
 
+## 실행 기록 보기
+[`runs.py`](../src/reelforge/runs.py)로 실행을 시작하거나 이어 하면 두 표에 기록이 남습니다. 표의 형식은 아직 성수님 확인을 받지 않았습니다.
+
+- `workflow_runs`: 실행마다 한 줄. 지금 상태(`status`)가 있습니다.
+- `execution_events`: 있었던 일을 차례로 쌓습니다. 단계의 시작과 결과, 사람의 결정과 답한 사람의 ID, 보내려고 한 알림입니다.
+
+```bash
+docker compose exec db psql -U postgres -d reelforge -c "select node, status, decision, actor, error, created_at from execution_events where run_id = '실행 ID' order by event_log_id"
+```
+
+| `status` | 뜻 |
+|---|---|
+| `STARTED`, `SUCCEEDED`, `FAILED` | 단계를 시작함, 끝냄, 오류로 멈춤 |
+| `WAITING` | 사람의 답이나 다음 확인 시각을 기다림 |
+| `UNKNOWN` | 저장이나 게시가 됐는지 몰라 사람이 확인해야 함 |
+| `NOTIFIED` | Slack 알림을 보내려고 함. 실제로 갔는지는 모름 |
+
+TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에는 우리 코드가 낸 예외의 문구만 키와 이메일을 가려 남기고, 다른 예외는 종류만 남깁니다. 그래서 우리 예외의 문구에 본문을 넣으면 안 됩니다. `STARTED` 뒤에 결과가 없으면 단계 중간에 꺼졌거나 결과를 적지 못한 것입니다.
+
+`external_resources`, `storyboard_candidates`, `til_adoptions`에 새로 넣는 행은 `run_id`가 `workflow_runs`에 있어야 합니다. `runs.py`로 돌리면 먼저 만들어집니다. 테스트에서 직접 넣을 때는 `run_records.set_status(run_id, "DRAFT")`를 먼저 부릅니다.
+
 ## 표를 추가하거나 바꾸기
-1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0007_videos.sql`
+1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0008_videos.sql`
 2. SQL을 적습니다. 컬럼과 규칙은 [공통 스키마](schema.md)에서 정한 것을 따릅니다.
 3. `src/adapters/migrate.py`의 `REQUIRED`에 파일 이름을 넣습니다. 배포에서 그 파일이 빠지면 DB에 연결하기 전에 멈춥니다. 넣지 않으면 테스트가 실패합니다.
 4. 표를 읽고 쓰는 코드의 테스트는 먼저 `migrate.run()`을 부릅니다.
