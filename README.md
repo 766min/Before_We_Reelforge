@@ -68,6 +68,21 @@ result = evaluate(
 assert result.report.evidence[0].ref == source.ref
 assert result.score.decision == "PASS" and result.warnings
 print(result.score.decision, result.warnings)
+
+# In-memory example of a selected first attempt. Rebuild the current input.
+from reelforge.evaluation.workflow import Attempt, Context, decide, handoff, record
+
+message = record(result)
+assert decide([Attempt(result.score)], master=False).action == "PASS"
+current = IndependentInput(target, generation, saved, author="writer1",
+                           request_id=original.request_id, aliases=packet.aliases)
+context = Context(
+    target=target, author=current.author, state="selected", selected_id="ev1",
+    saved=ledger[original.request_id], current=current.request,
+    sharing="ALLOWED", til_release="CLEAR", board_release="CLEAR",
+    master=False, history=(), revision_required=False, waiting_reason=None,
+)
+assert handoff(message, result, context) == {"action": "PRODUCE", "auto_publish": False}
 PY
 ```
 
@@ -96,6 +111,81 @@ Keep observations separate from TIL references when exporting feedback.
 The judge assesses meaning, including whether an uncited scene is purely a
 question. Run `uv run --locked pytest -q tests/evaluation/test_persona.py` for
 pilot, practice, boundary and replay cases.
+
+### Evaluation records and production checks
+
+`record` returns internal JSON including evidence text. Keep it within the
+authorized application boundary. Never forward it to a judge or tracing service.
+The score describes one evaluation. Replay the candidate's ordered events with
+`decide` for the next action. For example, an ordinary 75 means `REVISE`,
+then an explicit `"edit"` and another 75 with a rejected comparison mean
+`EXCLUDE`. Count edits from these events independently of version numbers.
+Use `"error", "retry"` for a technical retry and `"hold", "attach"` for
+missing material during independent evaluation. Neither pair spends an
+evaluation. A completed score still counts when only the comparison is pending.
+Complete that comparison on the same attempt and replay the updated history.
+A pending comparison cannot cancel a scored failure or grant another attempt.
+An ordinary candidate gets one automatic edit and a master gets up to three
+counted attempts including the first.
+Final master failure requires human review. S11, W10 and W11 remain provisional.
+
+After a selected pass, append `AdminEdit(previous_version, version)` only for a
+new version actually requested by an administrator. The caller verifies the
+selection and request authority. Keep the full history. Its first completed
+score is exempt from the cap even after holds or errors. For a newly issued evaluation
+on the same version, append `"rescore"` before its result, including while
+an edit is due. The new score counts but cannot substitute for the requested
+edit. A bare duplicate result is invalid. Completing a pending comparison
+on the original result requires no new score.
+Report a newly issued reassessment with `"rescore"` even if the candidate
+failed on its first attempt. Each completed reassessment counts toward the
+limit but cannot undo exclusion or a required human review. For example,
+ordinary scores of 59, 55 and 52 on three distinct requests for one version
+give `EXCLUDE` at counts one and two, then `OVER_LIMIT` for the group.
+After an administrator's edit, a subsequent automatic edit consumes its normal
+allowance. A hold on that candidate still triggers `EDIT_ON_HOLD`. Compare
+the automatic edit with its immediate predecessor.
+
+For example, replay the first pass, the administrator's edit, a hold and
+a successful comparison after supplying the missing material.
+
+```python
+from reelforge.evaluation.scoring import StoryboardScore
+from reelforge.evaluation.workflow import AdminEdit, Attempt, decide
+
+first = Attempt(StoryboardScore(85, "PASS"))
+edited = Attempt(StoryboardScore(80, "PASS"), "ACCEPT")
+history = [first, AdminEdit(1, 7), "hold"]
+assert decide(history, master=False).action == "EDIT_ON_HOLD"
+history.extend(["attach", edited])
+assert decide(history, master=False).valid == 1
+history.extend(["rescore", edited])
+assert decide(history, master=False).valid == 2
+assert decide([*history, "rescore", edited], master=False).action == "OVER_LIMIT"
+```
+
+Pass the group waiting reason (`EDIT_ON_HOLD` or `OVER_LIMIT`) to every
+candidate's `Context` until the administrator resolves the wait. Only pass
+`None` when no group decision is pending. Neither a different passing candidate
+nor a prior selection can bypass the wait.
+
+Before each production attempt, including resume, retrieve the current selection,
+actual writer, latest issued request, its evaluation (or `None` if pending),
+original sharing permission and latest TIL and storyboard releases. Supply them
+independently of the message. Rebuild the current request from live inputs as
+above. Use the greatest issued order as in `latest_evaluation`, never response
+arrival order. When the newest request has no result, pass `None` and block.
+The caller supplies the matching full persona result, not a stored summary.
+Pass the complete trusted history **before** this evaluation.
+For revisions set `revision_required=True` and supply
+`revision=(previous_result, review)` to `handoff`. For earlier attempts use
+`Attempt(score, comparison)` with the corresponding `RevisionReview.decide`
+result. The caller owns provenance, history, selection and fresh lookups.
+The contract performs no storage, rendering or publishing.
+
+Run `uv run --locked pytest -q tests/evaluation/test_workflow.py` to check
+25 ordinary, 29 master and 29 handoff cases plus stale inputs, release changes
+and regression checks. Additional tests cover administrator edits and rescoring.
 
 ### Scoring one pilot storyboard
 
