@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 from . import persona
-from .domain import StoryboardIdentity, _identifier
+from .domain import EvaluationEvent, StoryboardIdentity, _identifier
 from .revision import RevisionReview, _bind
 from .scoring import StoryboardScore
 
@@ -26,8 +26,18 @@ class AdminEdit:
     version: int
 
 
+@dataclass(frozen=True)
+class Regenerate:
+    """Trusted H01 group decision to write fresh content for the same candidate."""
+
+    previous_version: int
+    version: int
+    group_action: str
+
+
 type Event = (
-    AdminEdit
+    Regenerate
+    | AdminEdit
     | Literal["rescore"]
     | Attempt
     | Literal["edit", "error", "retry", "hold", "attach", "warn", "source_conflict", "self"]
@@ -39,8 +49,9 @@ class Outcome:
     action: str
     valid: int
     edits: int
-    admin_edit: AdminEdit | None = None
-    automatic_after_admin: int = 0
+    version_change: AdminEdit | Regenerate | None = None
+    automatic_since_change: int = 0
+    eligible_for_reselection: bool = False
 
 
 def _action(attempt: Attempt, master: bool, valid: int, revision_due: bool) -> str:
@@ -58,9 +69,12 @@ def _action(attempt: Attempt, master: bool, valid: int, revision_due: bool) -> s
 def decide(events: Sequence[Event], *, master: bool) -> Outcome:
     """Replay trusted, chronological events for a single lane, including explicit edits."""
     limit = 3 if master else 2
-    admin = None
-    automatic_after_admin = 0
+    change: AdminEdit | Regenerate | None = None
+    regenerations = 0
+    needs_comparison = False
+    automatic_since_change = 0
     exempt = False
+    over_limit = False
     terminal_failure: str | None = None
     revision_due = False
     comparison_pending = False
@@ -69,24 +83,46 @@ def decide(events: Sequence[Event], *, master: bool) -> Outcome:
     if type(master) is not bool:
         return Outcome("BLOCK", 0, 0)
     for event in events:
-        if action in ("PASS", "PRODUCTION_CHECK") and isinstance(event, AdminEdit):
+        if isinstance(event, AdminEdit | Regenerate):
+            if isinstance(event, Regenerate):
+                if (
+                    master
+                    or regenerations >= 2
+                    # Another candidate may have resolved this lane’s old wait.
+                    or event.group_action != "HUMAN_SELECT"
+                    or action not in ("PASS", "EXCLUDE", "HOLD", "EDIT_ON_HOLD")
+                ):
+                    return Outcome("BLOCK", valid, edits)
+            elif action not in ("PASS", "PRODUCTION_CHECK"):
+                return Outcome("BLOCK", valid, edits)
             if (
                 type(event.previous_version) is not int
                 or type(event.version) is not int
                 or not 0 < event.previous_version < event.version
                 or (
-                    admin is not None
+                    change is not None
                     and (
-                        event.previous_version < admin.version + automatic_after_admin
-                        if automatic_after_admin
-                        else event.previous_version != admin.version
+                        event.previous_version < change.version + automatic_since_change
+                        if automatic_since_change
+                        else event.previous_version != change.version
                     )
                 )
             ):
                 return Outcome("BLOCK", valid, edits)
-            admin = event
-            automatic_after_admin = 0
-            exempt = True
+            change = event
+            automatic_since_change = 0
+            needs_comparison = isinstance(change, AdminEdit)
+            if isinstance(change, Regenerate):
+                regenerations += 1
+                comparison_pending = False
+                revision_due = False
+                terminal_failure = None
+            # A trusted H02 edit follows a completed selection. Clear that wait,
+            # keeping the existing counts. A fresh H01 generation also retains them.
+            over_limit = False
+            # A held automatic edit spent the edit but has no score yet.
+            # Its replacement fills that slot on the first valid assessment.
+            exempt = valid > edits if isinstance(change, Regenerate) else valid > 0
             action = "EVALUATE"
         elif event == "rescore" and action not in ("EVALUATE", "VERIFY_TIL", "RETRY_SAME"):
             # Count each newly issued assessment regardless of the previous verdict.
@@ -95,8 +131,9 @@ def decide(events: Sequence[Event], *, master: bool) -> Outcome:
             action = "EVALUATE"
         elif action in ("REVISE", "REVISE_MASTER") and event == "edit":
             # The first-score exemption is spent, but the group still waits on this candidate.
-            if admin is not None:
-                automatic_after_admin += 1
+            if change is not None:
+                automatic_since_change += 1
+            needs_comparison = True
             revision_due = False
             edits += 1
             action = "EVALUATE"
@@ -115,7 +152,7 @@ def decide(events: Sequence[Event], *, master: bool) -> Outcome:
         elif event == "source_conflict":
             action = "VERIFY_TIL"
         elif event == "hold":
-            action = "EDIT_ON_HOLD" if admin else "HOLD"
+            action = "EDIT_ON_HOLD" if isinstance(change, AdminEdit) else "HOLD"
         elif isinstance(event, Attempt):
             score = event.score
             if (
@@ -129,12 +166,12 @@ def decide(events: Sequence[Event], *, master: bool) -> Outcome:
             ):
                 return Outcome("BLOCK", valid, edits)
             if score.decision == "HOLD":
-                action = "EDIT_ON_HOLD" if admin else "HOLD"
+                action = "EDIT_ON_HOLD" if isinstance(change, AdminEdit) else "HOLD"
                 continue
             if exempt:
                 exempt = False
             elif valid >= limit:
-                return Outcome("OVER_LIMIT", valid, edits)
+                over_limit = True
             else:
                 valid += 1
             if terminal_failure is not None:
@@ -144,10 +181,10 @@ def decide(events: Sequence[Event], *, master: bool) -> Outcome:
             if (
                 not revision_due
                 and score.decision == "PASS"
-                and (event.comparison == "HOLD" or ((edits or admin) and event.comparison is None))
+                and (event.comparison == "HOLD" or (needs_comparison and event.comparison is None))
             ):
                 comparison_pending = True
-                action = "EDIT_ON_HOLD" if admin else "HOLD"
+                action = "EDIT_ON_HOLD" if isinstance(change, AdminEdit) else "HOLD"
             else:
                 action = _action(event, master, valid, revision_due)
             if action in ("EXCLUDE", "HUMAN_REVIEW_REQUIRED"):
@@ -155,7 +192,27 @@ def decide(events: Sequence[Event], *, master: bool) -> Outcome:
             revision_due = action in ("REVISE", "REVISE_MASTER")
         else:
             return Outcome("BLOCK", valid, edits)
-    return Outcome(action, valid, edits, admin, automatic_after_admin)
+    if over_limit and action not in ("EDIT_ON_HOLD", "VERIFY_TIL", "RETRY_SAME"):
+        # Replay the entire history. Only the latest passing result may be selected by H01.
+        return Outcome(
+            "OVER_LIMIT",
+            valid,
+            edits,
+            change,
+            automatic_since_change,
+            eligible_for_reselection=action in ("PASS", "PRODUCTION_CHECK"),
+        )
+    return Outcome(action, valid, edits, change, automatic_since_change)
+
+
+@dataclass(frozen=True)
+class Reselection:
+    """Server-verified H01 decision for the current over-limit wait."""
+
+    role: str
+    selected_by: str
+    basis: str
+    event: EvaluationEvent
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -175,6 +232,8 @@ class Context:
     history: tuple[Event, ...]
     revision_required: bool
     waiting_reason: str | None
+    revision_basis: EvaluationEvent | None = None
+    reselection: Reselection | None = None
 
 
 def record(result: persona.Result) -> str:
@@ -262,27 +321,46 @@ def handoff(
         comparison = None
         if revision is not None:
             previous, review = revision
+            if not isinstance(ctx.revision_basis, persona.PersonaEvent) or (
+                ctx.revision_basis != review.previous
+            ):
+                return block
             comparison = review.decide(previous, latest)
             if comparison != "ACCEPT":
                 return block
-        elif ctx.revision_required or "edit" in ctx.history:
+        elif ctx.revision_required or ctx.revision_basis is not None:
             return block
         outcome = decide((*ctx.history, Attempt(latest.score, comparison)), master=ctx.master)
-        edit = outcome.admin_edit
-        if edit is not None:
+        edit = outcome.version_change
+        if isinstance(edit, Regenerate) and not outcome.automatic_since_change:
+            if ctx.target.version != edit.version or revision is not None:
+                return block
+        elif edit is not None:
             if revision is None or not isinstance(revision[1].previous.target, StoryboardIdentity):
                 return block
             previous_version = revision[1].previous.target.version
-            if outcome.automatic_after_admin:
+            if outcome.automatic_since_change:
                 # Versions may skip numbers. The first automatic edit must compare to
-                # the administrator's version, and any later edit to a newer version.
-                if outcome.automatic_after_admin == 1 and previous_version != edit.version:
+                # the new version, and any later edit to a newer version.
+                if outcome.automatic_since_change == 1 and previous_version != edit.version:
                     return block
-                if previous_version < edit.version + outcome.automatic_after_admin - 1:
+                if previous_version < edit.version + outcome.automatic_since_change - 1:
                     return block
             elif ctx.target.version != edit.version or previous_version != edit.previous_version:
                 return block
-        if outcome.action in ("PASS", "PRODUCTION_CHECK"):
+        choice = ctx.reselection
+        if choice is not None:
+            if (
+                not isinstance(choice, Reselection)
+                or choice.role != "ADMIN"
+                or choice.basis != "HUMAN_CHOICE"
+                or choice.event != event
+            ):
+                return block
+            _identifier(choice.selected_by, "selected_by")
+        if outcome.action in ("PASS", "PRODUCTION_CHECK") or (
+            outcome.eligible_for_reselection and choice is not None
+        ):
             return {"action": "PRODUCE", "auto_publish": False}
     except (ValueError, TypeError, AttributeError, RecursionError):
         return block

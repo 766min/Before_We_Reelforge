@@ -14,6 +14,8 @@ from reelforge.evaluation.workflow import (
     Attempt,
     Context,
     Event,
+    Regenerate,
+    Reselection,
     decide,
     handoff,
     record,
@@ -96,10 +98,13 @@ REQUEST = persona.Request("req", "a" * 64, "b" * 64)
 
 
 def assessment(
-    target: StoryboardIdentity = TARGET, request: persona.Request = REQUEST, gate: str = "YES"
+    target: StoryboardIdentity = TARGET,
+    request: persona.Request = REQUEST,
+    gate: str = "YES",
+    visual: int = 10,
 ) -> persona.Result:
     ev = persona.PersonaEvent(target, "e" + str(target.version), "judge-01", request)
-    areas = (("facts", 35), ("flow", 25), ("visual", 10), ("persona", 5), ("common", 5))
+    areas = (("facts", 35), ("flow", 25), ("visual", visual), ("persona", 5), ("common", 5))
     gates = dict.fromkeys("Q1 Q2 Q3 Q4 Q5 speaker evidence template screen_match".split(), "YES")
     gates["Q1"] = gate
     score = score_storyboard(
@@ -190,7 +195,12 @@ def test_recheck_latest_and_reject_corruption() -> None:
 def test_comparison_bound_to_latest() -> None:
     old = assessment(replace(TARGET, version=1), persona.Request("old", "c" * 64, "d" * 64), "NO")
     review = RevisionReview(old.report.event, LATEST.report.event, (), True, False)
-    ctx = replace(CTX, history=(Attempt(old.score), "edit"), revision_required=True)
+    ctx = replace(
+        CTX,
+        history=(Attempt(old.score), "edit"),
+        revision_required=True,
+        revision_basis=old.report.event,
+    )
     for check, expected in [
         (review, "PRODUCE"),
         (replace(review, new_error=True), "BLOCK"),
@@ -256,7 +266,7 @@ def test_admin_edit_after_automatic_limit_and_reselection() -> None:
         Attempt(old.score, "ACCEPT"),
         AdminEdit(1, 2),
     )
-    ctx = replace(CTX, master=False, history=history)
+    ctx = replace(CTX, master=False, history=history, revision_basis=old.report.event)
     assert handoff(record(LATEST), LATEST, ctx)["action"] == "BLOCK"
     assert handoff(record(LATEST), LATEST, ctx, revision=(old, review))["action"] == "PRODUCE"
     retries: list[tuple[Event, ...]] = [("rescore",), ("rescore", "hold", "attach")]
@@ -317,6 +327,7 @@ def test_admin_wait_survives_automatic_edit(master: bool) -> None:
         history=(*history, "hold", "attach"),
         target=replace(TARGET, version=3),
         selected_id="e3",
+        revision_basis=assessment(TARGET, gate="NO").report.event,
         saved=persona.Request("new", "c" * 64, "d" * 64),
         current=persona.Request("new", "c" * 64, "d" * 64),
     )
@@ -419,3 +430,252 @@ def test_fresh_request_after_pending_comparison_counts_but_attach_cannot_rescore
     accepted = Attempt(LATEST.score, "ACCEPT")
     assert decide([*history, "attach", accepted], master=False).action == "BLOCK"
     assert decide([*history, "rescore", accepted], master=False).action == "OVER_LIMIT"
+
+
+def test_over_limit_requires_new_admin_selection_of_current_pass() -> None:
+    current = assessment(visual=20)
+    assert current.score.total == 90
+    first = Attempt(StoryboardScore(85, "PASS"))
+    second = Attempt(StoryboardScore(86, "PASS"))
+    history: tuple[Event, ...] = (first, "rescore", second, "rescore")
+    choice = Reselection("ADMIN", "lead", "HUMAN_CHOICE", current.report.event)
+    ctx = replace(CTX, master=False, history=history, reselection=choice)
+    payload = record(current)
+    assert decide([*history, Attempt(current.score)], master=False).action == "OVER_LIMIT"
+    assert handoff(payload, current, ctx)["action"] == "PRODUCE"
+    for invalid in (
+        None,
+        replace(choice, role="USER"),
+        replace(choice, selected_by=" "),
+        replace(choice, basis="ADMIN_OVERRIDE"),
+        replace(choice, event=replace(current.report.event, evaluation_id="old")),
+    ):
+        assert handoff(payload, current, replace(ctx, reselection=invalid))["action"] == "BLOCK"
+    for key, value in (
+        ("waiting_reason", "OVER_LIMIT"),
+        ("sharing", "UNKNOWN"),
+        ("selected_id", "old"),
+        ("board_release", "BLOCK"),
+    ):
+        assert (
+            handoff(payload, current, replace(ctx, **cast(dict[str, Any], {key: value})))["action"]
+            == "BLOCK"
+        )
+    failed = assessment(gate="NO", visual=20)
+    assert handoff(record(failed), failed, ctx)["action"] == "BLOCK"
+    assert handoff(payload, current, replace(ctx, history=(*history, first)))["action"] == "BLOCK"
+    assert (
+        handoff(payload, current, replace(ctx, history=(*history, first, "rescore")))["action"]
+        == "PRODUCE"
+    )
+    excluded = Attempt(StoryboardScore(59, "EXCLUDE"))
+    assert (
+        handoff(payload, current, replace(ctx, history=(excluded, "rescore", excluded, "rescore")))[
+            "action"
+        ]
+        == "BLOCK"
+    )
+
+
+def test_revision_requires_the_evaluation_pinned_when_the_edit_was_requested() -> None:
+    target = replace(TARGET, version=1)
+    saved = persona.Request("basis", "c" * 64, "d" * 64)
+    old = assessment(target, saved, "NO")
+    ctx = replace(CTX, history=(Attempt(old.score), "edit"), revision_required=True)
+    check = RevisionReview(old.report.event, LATEST.report.event, (), True, False)
+    assert handoff(record(LATEST), LATEST, ctx, revision=(old, check))["action"] == "BLOCK"
+    pinned = replace(ctx, revision_basis=old.report.event)
+    assert handoff(record(LATEST), LATEST, pinned, revision=(old, check))["action"] == "PRODUCE"
+    for wrong in (
+        replace(old.report.event, evaluation_id="earlier"),
+        assessment(target, replace(saved, request_id="other"), "NO").report.event,
+        assessment(target, replace(saved, input_sha256="f" * 64), "NO").report.event,
+        assessment(target, replace(saved, content_sha256="f" * 64), "NO").report.event,
+    ):
+        assert (
+            handoff(
+                record(LATEST), LATEST, replace(ctx, revision_basis=wrong), revision=(old, check)
+            )["action"]
+            == "BLOCK"
+        )
+
+
+def test_admin_hold_takes_priority_after_an_over_limit_selection() -> None:
+    passed = Attempt(LATEST.score)
+    events: list[Event] = [passed, "rescore", passed, "rescore", passed, AdminEdit(2, 3), "hold"]
+    assert decide(events, master=False).action == "EDIT_ON_HOLD"
+
+
+def test_new_admin_version_after_over_limit_selection_clears_wait_only() -> None:
+    old = assessment(replace(TARGET, version=1), persona.Request("old", "c" * 64, "d" * 64))
+    check = RevisionReview(old.report.event, LATEST.report.event, (), True, False)
+    history: tuple[Event, ...] = (
+        Attempt(StoryboardScore(95, "PASS")),
+        "rescore",
+        Attempt(StoryboardScore(90, "PASS")),
+        "rescore",
+        Attempt(StoryboardScore(99, "PASS")),
+        AdminEdit(1, 2),
+    )
+    accepted = Attempt(LATEST.score, "ACCEPT")
+    result = decide([*history, accepted], master=False)
+    assert (result.action, result.valid) == ("PASS", 2)
+    ctx = replace(CTX, master=False, history=history, revision_basis=old.report.event)
+    assert handoff(record(LATEST), LATEST, ctx, revision=(old, check))["action"] == "PRODUCE"
+    assert decide([*history, accepted, "rescore", accepted], master=False).action == "OVER_LIMIT"
+
+
+def test_h01_regeneration_preserves_previous_automatic_edit_and_cap() -> None:
+    first = Attempt(StoryboardScore(75, "REVISE"))
+    passed = Attempt(LATEST.score)
+    history: tuple[Event, ...] = (
+        first,
+        "edit",
+        replace(passed, comparison="ACCEPT"),
+        Regenerate(1, 2, group_action="HUMAN_SELECT"),
+    )
+    result = decide([*history, passed], master=False)
+    assert (result.action, result.valid, result.edits) == ("PASS", 2, 1)
+    assert decide([*history, first], master=False).action == "EXCLUDE"
+    assert decide([*history, passed, "rescore", passed], master=False).action == "OVER_LIMIT"
+    ctx = replace(CTX, master=False, history=history)
+    assert handoff(record(LATEST), LATEST, ctx)["action"] == "PRODUCE"
+    stale = replace(ctx, history=(*history[:-1], Regenerate(1, 3, group_action="HUMAN_SELECT")))
+    assert handoff(record(LATEST), LATEST, stale)["action"] == "BLOCK"
+
+
+def test_h01_new_generation_starts_fresh_content_not_a_new_quota() -> None:
+    passed = Attempt(LATEST.score)
+    history: list[Event] = [
+        passed,
+        AdminEdit(1, 2),
+        Attempt(StoryboardScore(59, "EXCLUDE"), "REJECT"),
+        Regenerate(2, 3, group_action="HUMAN_SELECT"),
+    ]
+    assert decide([*history, "hold"], master=False).action == "HOLD"
+    result = decide([*history, "hold", "attach", passed], master=False)
+    assert (result.action, result.valid, result.edits) == ("PASS", 1, 0)
+    assert decide([*history, passed, "rescore", passed], master=False).valid == 2
+    assert (
+        decide(
+            [
+                *history,
+                passed,
+                Regenerate(3, 4, group_action="HUMAN_SELECT"),
+                passed,
+                Regenerate(4, 5, group_action="HUMAN_SELECT"),
+            ],
+            master=False,
+        ).action
+        == "BLOCK"
+    )
+    assert (
+        decide([passed, Regenerate(1, 2, group_action="HUMAN_SELECT")], master=True).action
+        == "BLOCK"
+    )
+    assert (
+        decide([passed, Regenerate(1, 1, group_action="HUMAN_SELECT")], master=False).action
+        == "BLOCK"
+    )
+    assert (
+        decide(
+            [
+                passed,
+                Regenerate(1, 2, group_action="HUMAN_SELECT"),
+                passed,
+                Regenerate(1, 2, group_action="HUMAN_SELECT"),
+            ],
+            master=False,
+        ).action
+        == "BLOCK"
+    )
+
+
+def test_regeneration_after_held_rescore_drops_only_old_edit_requirement() -> None:
+    history: tuple[Event, ...] = (
+        Attempt(StoryboardScore(75, "REVISE")),
+        "rescore",
+        "hold",
+        Regenerate(1, 2, group_action="HUMAN_SELECT"),
+    )
+    assert (
+        handoff(record(LATEST), LATEST, replace(CTX, master=False, history=history))["action"]
+        == "PRODUCE"
+    )
+
+
+def test_automatic_edit_after_regeneration_requires_new_comparison() -> None:
+    old = assessment(gate="NO")
+    req = persona.Request("latest", "f" * 64, "d" * 64)
+    current = assessment(replace(TARGET, version=3), req)
+    history: tuple[Event, ...] = (
+        Attempt(LATEST.score),
+        Regenerate(1, 2, group_action="HUMAN_SELECT"),
+        Attempt(old.score),
+        "edit",
+    )
+    ctx = replace(
+        CTX,
+        master=False,
+        history=history,
+        target=replace(TARGET, version=3),
+        saved=req,
+        current=req,
+        selected_id="e3",
+    )
+    assert handoff(record(current), current, ctx)["action"] == "BLOCK"
+    review = RevisionReview(old.report.event, current.report.event, (), True, False)
+    pinned = replace(ctx, revision_basis=old.report.event)
+    assert handoff(record(current), current, pinned, revision=(old, review))["action"] == "PRODUCE"
+
+
+def test_group_regeneration_after_another_candidate_resolves_over_limit() -> None:
+    passed = Attempt(LATEST.score)
+    history: tuple[Event, ...] = (passed, "rescore", passed, "rescore", passed)
+    assert decide(history, master=False).action == "OVER_LIMIT"
+    for reason in ("OVER_LIMIT", "EDIT_ON_HOLD", ""):
+        assert (
+            decide([*history, Regenerate(1, 2, group_action=reason), passed], master=False).action
+            == "BLOCK"
+        )
+    fresh = (*history, Regenerate(1, 2, group_action="HUMAN_SELECT"))
+    result = decide([*fresh, passed], master=False)
+    assert (result.action, result.valid, result.edits) == ("PASS", 2, 0)
+    assert (
+        handoff(record(LATEST), LATEST, replace(CTX, master=False, history=fresh))["action"]
+        == "PRODUCE"
+    )
+    assert decide([*fresh, passed, "rescore", passed], master=False).action == "OVER_LIMIT"
+
+
+def test_group_regeneration_after_another_candidate_resolves_edit_hold() -> None:
+    passed = Attempt(LATEST.score)
+    for held in ("hold", replace(passed, comparison="HOLD")):
+        history: tuple[Event, ...] = (passed, AdminEdit(1, 2), held)
+        assert decide(history, master=False).action == "EDIT_ON_HOLD"
+        assert (
+            decide([*history, Regenerate(2, 3, group_action="EDIT_ON_HOLD")], master=False).action
+            == "BLOCK"
+        )
+        fresh = Regenerate(2, 3, group_action="HUMAN_SELECT")
+        result = decide([*history, fresh, "hold", "attach", passed], master=False)
+        assert (result.action, result.valid, result.edits) == ("PASS", 1, 0)
+
+
+def test_regeneration_after_unscored_automatic_edit_preserves_spent_edit() -> None:
+    revise = Attempt(StoryboardScore(75, "REVISE"))
+    passed = Attempt(StoryboardScore(85, "PASS"))
+    history: tuple[Event, ...] = (
+        revise,
+        "edit",
+        "hold",
+        Regenerate(2, 3, group_action="HUMAN_SELECT"),
+    )
+    waiting = decide(history, master=False)
+    assert (waiting.valid, waiting.edits) == (1, 1)
+    failed = decide([*history, revise], master=False)
+    assert (failed.action, failed.valid, failed.edits) == ("EXCLUDE", 2, 1)
+    assert decide([*history, revise, "edit"], master=False).action == "BLOCK"
+    success = decide([*history, "hold", "attach", passed], master=False)
+    assert (success.action, success.valid, success.edits) == ("PASS", 2, 1)
+    assert decide([*history, passed, "rescore", passed], master=False).action == "OVER_LIMIT"

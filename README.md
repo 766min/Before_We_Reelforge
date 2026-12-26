@@ -167,7 +167,35 @@ assert decide([*history, "rescore", edited], master=False).action == "OVER_LIMIT
 Pass the group waiting reason (`EDIT_ON_HOLD` or `OVER_LIMIT`) to every
 candidate's `Context` until the administrator resolves the wait. Only pass
 `None` when no group decision is pending. Neither a different passing candidate
-nor a prior selection can bypass the wait.
+nor a prior selection can bypass the wait. After an over-limit wait, the
+caller must verify the current H01 request, authenticated administrator and
+eligible choice. Supply the resulting trusted
+`reselection=Reselection("ADMIN", reviewer_id, "HUMAN_CHOICE", selected_event)`
+on the context for a passing candidate over its cap. Keep the full history.
+The selected event must match the latest evaluation and request. This never
+authorizes a failed score or an administrator override.
+
+A verified H02 edit after reselection clears the earlier wait, keeping the
+count at its cap. Its first score is exempt and a further score can exceed
+the cap again. Supply the new version's selection, not the old H01 decision.
+
+For H01 **regenerate**, verify the administrator and current group request,
+the regenerate decision and `can_regenerate`. Append
+`Regenerate(previous_version, version, group_action=request["reason"])` to
+each ordinary candidate history. Only `HUMAN_SELECT` permits regeneration.
+Selecting another candidate can resolve the group's wait while this
+candidate's history still ends in `OVER_LIMIT` or `EDIT_ON_HOLD`.
+Use the verified group reason even in that case. Regeneration creates
+fresh content under the same candidate ID. Preserve all earlier scores and
+automatic edits. As in the graph, the first score on a new generation does
+not add a rescore to an existing count. A second score on that version does.
+For example, 75 → automatic edit → 85 → regenerate → 90 leaves two counted
+scores and one automatic edit. If the automatic edit instead received only
+a hold, the first valid score after regeneration fills the second assessment
+slot. A 75 at that point excludes the candidate because the edit is spent.
+No revision comparison against the discarded
+content is needed. An automatic edit of the new content requires a new
+comparison. H01 permits at most two regenerations and none for a master.
 
 Before each production attempt, including resume, retrieve the current selection,
 actual writer, latest issued request, its evaluation (or `None` if pending),
@@ -177,7 +205,10 @@ above. Use the greatest issued order as in `latest_evaluation`, never response
 arrival order. When the newest request has no result, pass `None` and block.
 The caller supplies the matching full persona result, not a stored summary.
 Pass the complete trusted history **before** this evaluation.
-For revisions set `revision_required=True` and supply
+For revisions pin the exact prior `PersonaEvent` when requesting the edit.
+Retrieve it separately as `Context.revision_basis`, including its evaluation
+ID, target, request ID and hashes. Never infer the basis from the comparison
+submitted for approval. Set `revision_required=True` and supply
 `revision=(previous_result, review)` to `handoff`. For earlier attempts use
 `Attempt(score, comparison)` with the corresponding `RevisionReview.decide`
 result. The caller owns provenance, history, selection and fresh lookups.
