@@ -362,6 +362,16 @@ def test_regeneration_does_not_need_a_comment(run_id: str, comment: str | None) 
 
 
 @needs_db
+def test_regeneration_comment_is_not_given_to_the_master(run_id: str) -> None:
+    world = World()
+    run = start(world, run_id, (90, 50), (90, 50), (50, 50), master=(85,))
+    run.resume(run.answer(decision="regenerate", feedback="도입이 지루함"))
+    assert run.state["feedback"] == "도입이 지루함"
+    (asked,) = world.asked("master")
+    assert (asked["comment"], asked["revision"]) == (None, None)
+
+
+@needs_db
 def test_blocked_comment_is_not_sent(run_id: str) -> None:
     """의견도 전송 검사를 거친다. 거절되면 AI를 부르지 않고, 오류에 의견을 남기지 않는다."""
     world = World()
