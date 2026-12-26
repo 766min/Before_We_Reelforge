@@ -13,7 +13,7 @@ from common.exceptions import FatalError
 from ports.storyboards import StoredEvaluation, StoredStoryboard
 from reelforge.contracts.documents import DocumentRef
 from reelforge.evaluation.domain import Finding, StoryboardIdentity
-from reelforge.evaluation.persona import IndependentInput, PersonaEvent, Request, Result
+from reelforge.evaluation.persona import IndependentInput, PersonaEvent, Result
 from storyboard.pilot import validate_saved
 
 from .db import connect
@@ -165,26 +165,27 @@ def request_evaluation(packet: IndependentInput) -> None:
         if not old:
             conn.execute(
                 "insert into storyboard_evaluation_requests"
-                " (candidate_id, version, input_sha256, request_id) values (%s, %s, %s, %s)",
-                (*new, request.request_id),
+                " (candidate_id, version, input_sha256, request_id, target)"
+                " values (%s, %s, %s, %s, %s)",
+                (*new, request.request_id, Jsonb(asdict(target))),
             )
 
 
 def save_evaluation(result: Result) -> StoredEvaluation:
-    new, asked = _evaluation(result)
+    new, event = _evaluation(result)
+    asked = event.request
     key = f"{new.candidate_id}@{new.version}"
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
         # 요청만 믿지 않고 결과에 적힌 값도 등록한 콘티와 대조한다
         request = conn.execute(
-            "select r.input_sha256, v.content_sha256, v.til_version, c.run_id"
+            "select r.target, r.input_sha256, v.content_sha256"
             " from storyboard_evaluation_requests r"
             " join storyboard_versions v using (candidate_id, version)"
-            " join storyboard_candidates c using (candidate_id)"
-            " where r.request_id = %s and r.candidate_id = %s and r.version = %s for update of r",
-            (new.request_id, new.candidate_id, new.version),
+            " where r.request_id = %s for update of r",
+            (new.request_id,),
         ).fetchone()
-        expected = (asked.input_sha256, asked.content_sha256, new.til_version, new.run_id)
+        expected = (asdict(event.target), asked.input_sha256, asked.content_sha256)
         if request != expected or result.content_sha256 != asked.content_sha256:
             raise FatalError(f"등록한 요청의 평가가 아닙니다: {key}")
         old = conn.execute(
@@ -247,8 +248,8 @@ def _last(conn: Connection[tuple[Any, ...]], candidate_id: str) -> int:
     return int(row[0])
 
 
-def _evaluation(result: Result) -> tuple[StoredEvaluation, Request]:
-    """저장할 평가와 그 평가가 답한 요청."""
+def _evaluation(result: Result) -> tuple[StoredEvaluation, PersonaEvent]:
+    """저장할 평가와 그 평가가 답한 요청, 대상."""
     event = result.report.event
     if not isinstance(event, PersonaEvent) or not isinstance(event.target, StoryboardIdentity):
         raise FatalError("콘티 평가가 아닙니다.")
@@ -267,7 +268,7 @@ def _evaluation(result: Result) -> tuple[StoredEvaluation, Request]:
         findings=[_finding(finding) for finding in result.report.findings],
         requests=[asdict(request) for request in result.report.requests],
     )
-    return stored, event.request
+    return stored, event
 
 
 def _finding(finding: Finding) -> dict[str, Any]:

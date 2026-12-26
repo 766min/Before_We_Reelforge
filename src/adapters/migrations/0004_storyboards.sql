@@ -20,13 +20,15 @@ create table storyboard_versions (
     check (status <> 'STORED' or drive_file_id is not null)
 );
 
--- 평가를 맡긴 순서를 남긴다. 늦게 도착한 예전 평가를 최신으로 쓰지 않기 위해서다
+-- 평가를 맡긴 순서와 대상을 남긴다. 늦게 온 예전 평가나 다른 대상의 결과를 가려내기 위해서다
+-- target은 평가 코드의 StoryboardIdentity 전체다
 create table storyboard_evaluation_requests (
     request_id text primary key,
     issued_order bigint generated always as identity unique,
     candidate_id text not null,
     version integer not null,
     input_sha256 text not null check (input_sha256 ~ '^[0-9a-f]{64}$'),
+    target jsonb not null,
     foreign key (candidate_id, version) references storyboard_versions
 );
 

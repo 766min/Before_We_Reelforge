@@ -551,14 +551,23 @@ def test_result_must_match_the_saved_storyboard(run: str) -> None:
     asked = replace(packet.request, content_sha256="0" * 64)
     event = PersonaEvent(packet.target, f"{run}-e", "judge", asked)
     other = replace(right, report=replace(right.report, event=event))
+    # 대상은 같고 평가에 넘긴 입력만 다르다
+    rewritten = IndependentInput(
+        packet.target, SOURCE, saved, author="other", request_id=f"{run}-r"
+    )
     for wrong in (
         replace(right, content_sha256="0" * 64),
         other,
         replace(other, content_sha256="0" * 64),
+        judge(rewritten, f"{run}-e"),
         aimed_at(run_id=f"{run}-other"),
         aimed_at(til_version=TIL_2.key),
         aimed_at(version=2),
         aimed_at(candidate_id=f"{run}-ieum"),
+        aimed_at(persona_version="doldori@2"),
+        aimed_at(template_version="v0"),
+        aimed_at(rubric_version="v3"),
+        aimed_at(selection_policy_version="p2"),
     ):
         with pytest.raises(FatalError, match="등록한 요청"):
             STORE.save_evaluation(wrong)
