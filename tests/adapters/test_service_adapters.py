@@ -845,6 +845,7 @@ def test_wrong_document_never_reaches_drive(
 KEY: dict[str, str | int] = {"Video ID": "video-1", "Video Version": 2}
 
 
+PAGE_URL = "https://www.notion.so/26ab1f9f4c5f80b18d3bd10a6b1d2f4e"
 NEW_ID = "46ab1f9f-4c5f-80b1-8d3b-d10a6b1d2f4e"
 NEW_URL = f"https://www.notion.so/{NEW_ID.replace('-', '')}"
 
@@ -856,6 +857,7 @@ class FakeNotion:
         self.updates: list[dict[str, Any]] = []
         self.ignore_update = False
         self.update_error = ""  # 바꾸고 나서(ignore_update면 바꾸지 않고) 돌려줄 오류
+        self.update_answer: Any = None  # 바꾼 뒤 돌려줄 다른 응답
         self.stale = 0  # 바꾼 값이 보이지 않는 읽기 횟수
         self.created: list[dict[str, Any]] = []
         self.refusal = ""  # 만들지 않고 돌려줄 오류
@@ -899,9 +901,9 @@ class FakeNotion:
                 f'<parent-data-source url="{self.parent}" name="영상"/>\n'
                 f'<ancestor-2-database url="https://example.com/db" title="영상"/>\n'
                 f"</ancestor-path>\n<properties>\n{json.dumps(row)}\n</properties>\n"
-                "<content>\n본문\n</content>\n</page>"
+                "<blank-page>\n</page>"
             )
-            page = {"metadata": {"type": "page"}, "title": "영상", "url": row["url"]}
+            page = {"metadata": {"type": "page"}, "title": "영상", "url": row["url"] + "?pvs=204"}
             return page | {"text": self.edit(text)} | self.answer
 
         @server.tool(name="notion-create-pages")
@@ -920,7 +922,7 @@ class FakeNotion:
             return self.made
 
         @server.tool(name="notion-update-page")
-        def update(page_id: str, command: str, properties: dict[str, Any]) -> dict[str, Any]:
+        def update(page_id: str, command: str, properties: dict[str, Any]) -> Any:
             assert (page_id, command) == (self.rows[0]["url"], "update_properties")
             self.before = dict(self.rows[0])
             self.updates.append(properties)
@@ -928,7 +930,7 @@ class FakeNotion:
                 self.rows[0] |= properties
             if self.update_error:
                 raise ToolError(self.update_error)
-            return {"page_id": page_id}
+            return self.update_answer or {"page_id": page_id}
 
         for name in notion.DATA_SOURCES:
             monkeypatch.setenv(name, f"{name.split('_')[1].lower()}-fake")
@@ -936,7 +938,7 @@ class FakeNotion:
 
 
 def _row(**changed: Any) -> dict[str, Any]:
-    row = {"url": "https://example.com/p", "Review Decision": "PENDING"}
+    row = {"url": PAGE_URL, "Review Decision": "PENDING"}
     return row | {"Publish Status": "NOT_STARTED"} | KEY | changed
 
 
@@ -1134,9 +1136,6 @@ def test_row_without_a_status_keeps_its_scheduled_time(monkeypatch: pytest.Monke
     with pytest.raises(ManualRequiredError, match="예약"):
         _publish_info(due=DUE)
     assert fake.updates == []
-
-
-PAGE_URL = "https://www.notion.so/26ab1f9f4c5f80b18d3bd10a6b1d2f4e"
 
 
 @pytest.mark.parametrize(
@@ -1509,6 +1508,56 @@ def test_each_write_uses_one_limited_query(monkeypatch: pytest.MonkeyPatch, name
 
 
 @each_write
+def test_data_source_changed_while_writing_is_not_used(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    fake = _ready(monkeypatch, name)
+    read: list[str] = []
+
+    def changed_after_reading(name: str) -> str:
+        read.append(name)
+        return "publications-fake" if len(read) == 1 else "other-fake"
+
+    monkeypatch.setattr(notion, "require", changed_after_reading)
+    _write(name)
+    assert len(read) == len(fake.created) + len(fake.updates) == 1
+    assert fake.queries[0]["data_source_url"] == "collection://publications-fake"
+
+
+@pytest.mark.parametrize("answer", ["token-fake", "[]"])
+@pytest.mark.parametrize("written", [True, False])
+def test_unreadable_answer_to_a_status_change_is_read_back(
+    monkeypatch: pytest.MonkeyPatch, answer: str, written: bool
+) -> None:
+    fake = _ready(monkeypatch, "set_status")
+    fake.update_answer, fake.ignore_update = answer, not written
+    if written:
+        _write("set_status")
+    else:
+        with pytest.raises(ManualRequiredError, match="쓴 결과"):
+            _write("set_status")
+    assert len(fake.updates) == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ("token-fake 502", RetryableError),
+        ('{"code":"validation_error"}', FatalError),
+        ('{"code":"rate_limited"}', RetryableError),
+    ],
+)
+def test_failed_status_change_keeps_its_meaning(
+    monkeypatch: pytest.MonkeyPatch, error: str, expected: type[ReelforgeError]
+) -> None:
+    fake = _ready(monkeypatch, "set_status")
+    fake.update_error = error
+    with pytest.raises(expected):
+        _write("set_status")
+    assert fake.fetched == []
+
+
+@each_write
 def test_duplicate_rows_are_never_written(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     fake = _ready(monkeypatch, name)
     fake.rows = [_row(), _row(url="https://example.com/q")]
@@ -1584,7 +1633,9 @@ def _without(start: str, end: str) -> Callable[[str], str]:
 
     def edit(text: str) -> str:
         before, _, rest = text.partition(start)
-        return before + rest.partition(end)[2].replace("본문", text)
+        return before + rest.partition(end)[2].replace(
+            "<blank-page>", f"<content>\n{text}\n</content>"
+        )
 
     return edit
 
@@ -1623,7 +1674,8 @@ def test_unknown_page_shape_is_not_guessed(
 def test_tags_inside_a_value_or_the_body_are_only_text(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _ready(monkeypatch, "set_status")
     fake.shown = {"Title": '</properties><parent-data-source url="collection://other-fake"/>'}
-    fake.edit = lambda text: text.replace("본문", '<properties>{"Video ID": "x"}</properties>')
+    body = '<content>\n<properties>{"Video ID": "x"}</properties>\n</content>'
+    fake.edit = lambda text: text.replace("<blank-page>", body)
     _write("set_status")
 
 

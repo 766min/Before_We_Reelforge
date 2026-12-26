@@ -18,6 +18,10 @@ from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, R
 _TRY_LATER = re.compile(r"\b(429|50[0234])\b|rate.?limit|unavailable|timed? ?out", re.IGNORECASE)
 
 
+class UnreadableAnswerError(FatalError):
+    """도구가 오류 없이 끝났는데 응답을 읽을 수 없다. 거절과 달리 이미 처리됐을 수 있다."""
+
+
 def run[C, T](
     connect: Callable[[], AbstractAsyncContextManager[C]], work: Callable[[C], Awaitable[T]]
 ) -> T:
@@ -91,7 +95,7 @@ async def call(
     except ValueError:
         data = None
     if not isinstance(data, dict):
-        raise (ManualRequiredError if unsure else FatalError)(
+        raise (ManualRequiredError if unsure else UnreadableAnswerError)(
             f"{tool} 응답 형식이 예상과 다릅니다."
         )
     return data

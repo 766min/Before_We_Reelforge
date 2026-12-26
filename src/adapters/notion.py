@@ -17,7 +17,7 @@ from key_value.aio.stores.filetree import (
     FileTreeV1KeySanitizationStrategy,
 )
 
-from adapters.mcp_call import call, is_id, run
+from adapters.mcp_call import UnreadableAnswerError, call, is_id, run
 from common.config import optional, require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.private_folder import make_private_folder
@@ -192,7 +192,7 @@ class NotionRecords:
 
     def find(self, database: Database, key: Key) -> dict[str, Any] | None:
         query = _query(database, key)
-        return run(connect, lambda client: _find(client, database, query, key))
+        return run(connect, lambda client: _find(client, query, key))
 
     def create(self, database: Database, values: Values) -> dict[str, Any]:
         key = _identity(database, values)
@@ -207,10 +207,12 @@ class NotionRecords:
         if missing := set(_FIXED[database]) - optional_columns - values.keys():
             raise FatalError(f"{database}에 꼭 필요한 값이 없습니다: {', '.join(sorted(missing))}")
         query = _query(database, key)
-        parent = {"type": "data_source_id", "data_source_id": _source_id(database)}
+        # 설정은 _query에서 한 번만 읽는다. 도중에 바뀌어도 찾은 곳에만 만든다
+        source = query["data_source_url"].removeprefix("collection://")
+        parent = {"type": "data_source_id", "data_source_id": source}
 
         async def work(client: Client[Any]) -> dict[str, Any]:
-            if row := await _find(client, database, query, key):
+            if row := await _find(client, query, key):
                 return _same_content(database, row, values)
             page = {"parent": parent, "pages": [{"properties": dict(values)}]}
             # 뒤에서 바로 조회하므로 다 만든 뒤에 응답하게 한다
@@ -227,7 +229,7 @@ class NotionRecords:
                 raise ManualRequiredError(
                     f"{database}에 만든 행의 ID를 받지 못했습니다. 확인하세요."
                 )
-            row = await _read_back(client, database, key, made["id"], {})
+            row = await _read_back(client, database, query, key, made["id"], {})
             return _same_content(database, row, values)
 
         return run(connect, work)
@@ -241,23 +243,26 @@ class NotionRecords:
         query = _query(database, key)
 
         async def work(client: Client[Any]) -> None:
-            row = await _find(client, database, query, key)
+            row = await _find(client, query, key)
             if row is None:
                 raise FatalError(f"{database}에서 상태를 바꿀 행을 찾지 못했습니다.")
             if row.get(column) == value:
                 return
             # 같은 값을 다시 넣어도 결과가 같아, 응답을 잃으면 다시 해도 된다
-            await call(
-                client,
-                "notion-update-page",
-                {
-                    "page_id": row["url"],
-                    "command": "update_properties",
-                    "properties": {column: value},
-                },
-                refusals=_REFUSALS,
-            )
-            await _read_back(client, database, key, row["url"], {column: value})
+            try:
+                await call(
+                    client,
+                    "notion-update-page",
+                    {
+                        "page_id": row["url"],
+                        "command": "update_properties",
+                        "properties": {column: value},
+                    },
+                    refusals=_REFUSALS,
+                )
+            except UnreadableAnswerError:
+                pass  # 처리한 뒤의 응답이라 이미 바뀌었을 수 있어 아래에서 읽어 본다
+            await _read_back(client, database, query, key, row["url"], {column: value})
 
         run(connect, work)
 
@@ -282,7 +287,7 @@ class NotionRecords:
         query = _query(database, key)
 
         async def work(client: Client[Any]) -> None:
-            row = await _find(client, database, query, key)
+            row = await _find(client, query, key)
             if row is None:
                 raise FatalError(f"{database}에서 게시 정보를 적을 행을 찾지 못했습니다.")
             wanted = {column: value for column, value in values.items() if value is not None}
@@ -324,7 +329,7 @@ class NotionRecords:
             except ManualRequiredError:
                 pass  # 답을 잃었어도 바뀌었을 수 있어 아래에서 읽어 본다
             # 그사이 다른 실행이 바꿨을 수 있어 새로 적은 컬럼만 보지 않는다
-            await _read_back(client, database, key, row["url"], wanted)
+            await _read_back(client, database, query, key, row["url"], wanted)
 
         run(connect, work)
 
@@ -435,9 +440,7 @@ def _query(database: Database, key: Key) -> dict[str, Any]:
     }
 
 
-async def _find(
-    client: Client[Any], database: Database, query: dict[str, Any], key: Key
-) -> dict[str, Any] | None:
+async def _find(client: Client[Any], query: dict[str, Any], key: Key) -> dict[str, Any] | None:
     data = await call(
         client, "notion-query-data-sources", {"data": query}, refusals=_QUERY_REFUSALS
     )
@@ -455,7 +458,9 @@ async def _find(
     return row
 
 
-def _read_page(data: dict[str, Any], database: Database, key: Key, page: str) -> dict[str, Any]:
+def _read_page(
+    data: dict[str, Any], database: Database, query: dict[str, Any], key: Key, page: str
+) -> dict[str, Any]:
     """notion-fetch로 읽은 페이지의 컬럼 값. 요청한 페이지와 DB, 행이 아니면 실패한다."""
     try:
         # 본문이나 컬럼 값에 같은 태그가 있어도 속지 않게 맨 앞부터 순서대로만 읽는다
@@ -475,7 +480,7 @@ def _read_page(data: dict[str, Any], database: Database, key: Key, page: str) ->
             raise ValueError
         same = (
             _page_ids(data["url"]) == _page_ids(found[1]) == _page_ids(page)
-            and _same_id(found[2]) == _same_id(_source_id(database))
+            and _same_id(found[2]) == _same_id(query["data_source_url"])
             and all(str(row.get(name)) == str(value) for name, value in key.items())
         )
     except (KeyError, TypeError, AttributeError, ValueError):
@@ -490,6 +495,7 @@ def _read_page(data: dict[str, Any], database: Database, key: Key, page: str) ->
 async def _read_back(
     client: Client[Any],
     database: Database,
+    query: dict[str, Any],
     key: Key,
     page: str,
     wanted: Mapping[str, str | datetime],
@@ -508,7 +514,7 @@ async def _read_back(
         except FatalError as error:  # 방금 만든 페이지는 아직 없다고 나올 수 있다
             problem = str(error)
             continue
-        row = _read_page(data, database, key, page)
+        row = _read_page(data, database, query, key, page)
         if all(_holds(row, column, value) for column, value in wanted.items()):
             return row
     raise ManualRequiredError(f"{database}에 쓴 결과를 확인하세요. {problem}")

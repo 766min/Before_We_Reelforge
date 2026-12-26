@@ -112,7 +112,7 @@ uv run python -m adapters.notion
 - `Category`, `Keywords`, `Channel`의 값 목록: 선택지 없이 만들었고, 연결 확인도 형식만 봅니다.
 
 ## 아직 확인하지 않은 것
-시험용 행을 만들거나 상태를 바꾸고 다시 읽는 일은 하지 않았습니다. 지금까지의 확인은 읽기뿐입니다.
+코드로 행을 만들거나 상태를 바꾸고 다시 읽는 일은 하지 않았습니다. 지금까지의 확인은 읽기뿐이고, 확인한 응답 모양은 [코드에서 쓰기](#코드에서-쓰기) 끝에 있습니다.
 
 날짜를 적고 읽는 형식은 이렇게 나뉩니다.
 
@@ -148,12 +148,13 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
 - 조건으로 행을 찾는 조회(`rows`)는 `find`, `create`, `set_status`, `set_publish_info` 모두 한 번 부를 때 1번만 씁니다. Business와 Enterprise 요금제에 Notion AI가 있는 경우가 아니면 이 조회는 시간당 횟수가 정해져 있고, 작업 공간의 모든 사람과 앱이 함께 씁니다([Notion 안내](https://developers.notion.com/guides/mcp/tools-databases-reference#query-across-data-sources)). 저장된 보기(`view`)에는 이 한도가 없지만, 다른 DB의 보기거나 필터가 행을 가려도 응답으로 알 수 없어 쓰지 않습니다.
 - 쓴 뒤에는 `notion-fetch`로 그 페이지를 ID로 직접 읽습니다. 안내에는 시간당 한도가 `rows`와 SQL 조회에만 있습니다. 분당 요청 수 같은 [일반 한도](https://developers.notion.com/reference/request-limits)는 똑같이 적용됩니다.
   - 페이지 ID, 페이지가 속한 데이터 소스, ID와 버전이 모두 맞아야 성공입니다. 하나라도 다르거나 응답을 읽지 못하면 `ManualRequiredError`를 냅니다.
+  - 데이터 소스 설정은 호출마다 한 번만 읽습니다. 도중에 설정이 바뀌어도 처음 읽은 값으로 찾고, 만들고, 대조합니다.
   - 쓰는 사이에 다른 실행이 같은 키의 행을 더 만든 것은 이 확인으로 알 수 없습니다. 다음에 그 행을 찾을 때 멈춥니다.
 - `create`는 한 번의 호출 안에서만 중복을 막습니다. 재시작과 동시 실행의 중복은 BEF-50과 BEF-51에서 `external_resources` 기록으로 막습니다.
 - 사람, 날짜, 선택지를 정하지 않은 컬럼(`Category`, `Keywords`, `Channel`)은 `create`에 넣을 수 없습니다.
 - 상태를 바꿀 때는 ID와 버전을 함께 넘깁니다. Documents는 `Document ID`, Personas는 `Persona ID`, Storyboards는 `Candidate ID`와 `Version`이고, Publications는 `Video ID`와 `Video Version`입니다.
 - 같은 행이 여러 개거나 결과가 더 남아 있으면 고치지 않고 `ManualRequiredError`를 냅니다.
-- 위 표에 있는 선택지만 넣을 수 있고, 바꾼 뒤 다시 읽어 확인합니다. `set_status`에서 `ManualRequiredError`가 나면 이미 바뀌었을 수 있습니다.
+- 위 표에 있는 선택지만 넣을 수 있고, 바꾼 뒤 다시 읽어 확인합니다. `set_status`에서 `ManualRequiredError`가 나면 이미 바뀌었을 수 있습니다. 오류는 아닌데 응답을 읽을 수 없을 때도 다시 읽어 보고 판단합니다.
 - `set_publish_info`는 이미 있는 Publications 행에 `Scheduled At`, `Published At`, `Buffer Post ID`, `Instagram URL`만 적습니다.
 
   ```python
@@ -173,11 +174,12 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
   - 바꾼 뒤 다시 읽어, 쓰기 전과 같은 페이지이고 넘긴 값이 모두 맞는지 확인합니다. 새로 적지 않은 값도 함께 봅니다. 다르면 `ManualRequiredError`를 냅니다.
   - 이 확인은 다른 실행이나 사람이 동시에 바꾼 것을 **알아챌 뿐 막지 못합니다.** 넘기지 않은 컬럼과 `Publish Status`가 그사이 바뀐 것은 알아채지 못합니다. 부르는 쪽이 작업 잠금이나 편집 제한으로 같은 행을 동시에 고치지 않게 해야 합니다.
   - 답을 잃었어도 다시 읽은 값이 모두 맞으면 성공입니다. `FatalError`와 `RetryableError`는 적지 않은 것이고, `ManualRequiredError`는 이미 적혔을 수 있거나 다른 기록이 있는 것입니다.
-- 행을 `notion-fetch`로 읽은 응답은 실제로 받아 보지 않았고 공개 문서에도 전체 모양이 없어 **미확인**입니다. 코드는 아래 모양만 받고, 다르면 추측하지 않고 `ManualRequiredError`를 냅니다. 그러면 쓰기는 됐는데도 매번 사람이 확인해야 하므로, 노드에 연결하기 전에 시험 행으로 확인합니다.
+- 2026-12-26에 Documents의 시험 행 하나를 `rows`와 `notion-fetch`로 한 번씩 읽어 아래를 확인했습니다. 코드는 이 모양만 받고, 다르면 추측하지 않고 `ManualRequiredError`를 냅니다.
 
   ```text
-  {"metadata": {"type": "page"}, "url": "페이지 주소", "text": "아래 글"}
+  {"metadata": {"type": "page"}, "url": "페이지 주소?pvs=204", "text": "아래 글"}
 
+  안내 한 줄
   <page url="페이지 주소">
   <ancestor-path>
   <parent-data-source url="collection://데이터 소스 ID" name="..."/>
@@ -185,9 +187,12 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
   <properties>
   {"컬럼": "값"}
   </properties>
-  <content>
+  <content> (본문이 없으면 <blank-page>)
   ```
 
-  - 날짜, 연결한 페이지, 숫자, 빈 컬럼이 `rows`와 같은 이름과 형식으로 오는지도 **미확인**입니다. 날짜는 `date:컬럼:start`와 컬럼 이름을 모두 보고, 연결한 페이지는 목록과 JSON 글을 모두 읽습니다.
+  - 페이지 주소는 `https://app.notion.com/p/페이지 ID` 모양입니다.
+  - 글, 숫자, 선택지, `created_time`은 두 조회의 이름과 값이 같습니다.
+  - 빈 글과 URL 컬럼은 `""`로 오고, 빈 관계, 선택지, 사람 컬럼은 응답에서 빠집니다.
+  - 글에 든 특수 문자 앞에는 두 조회 모두 `\[시험\]`처럼 `\`가 붙습니다. 대상은 ``\ * ~ ` $ [ ] < > { } | ^``이고 `_`와 `-`는 아닙니다([Notion 안내](https://developers.notion.com/guides/data-apis/enhanced-markdown)). 지금 비교하는 ID와 해시에는 이런 글자가 없습니다. 제목이나 메모를 비교하려면 이 차이를 먼저 처리해야 합니다.
   - 이름이 `url`이나 `id`인 컬럼만 `userDefined:URL`처럼 바뀝니다(MCP `notion-update-page` 도구 설명). 네 DB에는 그런 이름이 없습니다.
-- 네 DB에 행이 없어 연결한 페이지를 비롯한 실제 행의 값 형식은 **미확인**입니다. 예상과 다르면 고치지 않고 실패합니다.
+- 아직 **미확인**입니다: 날짜 컬럼의 이름과 모양(값이 있을 때와 비었을 때), 값이 있는 관계 컬럼의 형식, 쓴 직후에 새 값이 바로 보이는지, 한도를 넘었을 때의 실제 응답. 날짜는 `date:컬럼:start`와 컬럼 이름을 모두 보고, 연결한 페이지는 목록과 JSON 글을 모두 읽습니다. 예상과 다르면 성공으로 보지 않습니다.
