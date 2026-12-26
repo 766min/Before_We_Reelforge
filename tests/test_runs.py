@@ -10,7 +10,8 @@ from typing import Any, cast
 import pytest
 from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 
-from adapters.checkpoint import open_run, setup
+from adapters import migrate
+from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge.graph import run_status
@@ -22,7 +23,7 @@ pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험�
 
 @pytest.fixture
 def run_id() -> Iterator[str]:
-    setup()
+    migrate.run()
     name = "bef66_" + os.urandom(4).hex()
     yield name
     for each in (name, name + "_other"):

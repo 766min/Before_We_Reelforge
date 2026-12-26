@@ -7,7 +7,7 @@ from time import monotonic, sleep
 
 import pytest
 
-from adapters import settings
+from adapters import migrate, settings
 from adapters.db import connect
 from common.exceptions import RetryableError
 
@@ -18,7 +18,7 @@ SLOT = "2026-12-26T00:00:00+09:00"
 
 @pytest.fixture
 def prefix() -> Iterator[str]:
-    settings.setup()
+    migrate.run()
     name = "bef37_" + os.urandom(4).hex()
     yield name
     with connect() as conn:
@@ -48,8 +48,7 @@ def _while_locked(
 
 
 def test_saves_and_advances() -> None:
-    settings.setup()
-    settings.setup()  # 다시 배포해도 된다
+    migrate.run()
     key = "bef37_" + os.urandom(4).hex()
     try:
         assert settings.read(key) is None
@@ -75,7 +74,7 @@ def test_saves_and_advances() -> None:
 
 
 def test_first_advance_wins() -> None:
-    settings.setup()
+    migrate.run()
     key = "bef37_" + os.urandom(4).hex()
     try:
         assert [settings.advance(key, "a", "test", given=NO_GUARD) for _ in range(2)] == [

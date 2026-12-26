@@ -14,7 +14,9 @@ from .db import failure
 
 
 @contextmanager
-def _connect() -> Iterator[psycopg.Connection[DictRow]]:
+def open_locked(name: str, busy: str) -> Iterator[psycopg.Connection[DictRow]]:
+    """이름마다 한 곳에서만 여는 연결. 이미 열려 있으면 기다리지 않고 busy를 알린다."""
+    query = "select pg_try_advisory_lock(hashtextextended(%s, 0)) as locked"
     url = require("DATABASE_URL")
     timeout = positive_int("DB_CONNECT_TIMEOUT", 5)
     try:
@@ -26,29 +28,17 @@ def _connect() -> Iterator[psycopg.Connection[DictRow]]:
             prepare_threshold=0,
             row_factory=dict_row,
         ) as conn:
+            # 잠금은 연결이 끊기면 풀리므로 프로그램이 죽어도 남지 않는다
+            row = conn.execute(query, (name,)).fetchone()
+            if not row or not row["locked"]:
+                raise RetryableError(busy)
             yield conn
     except psycopg.Error as error:
         raise failure(error) from None
 
 
-def setup() -> None:
-    """표를 만들거나 새 버전에 맞춘다. 배포할 때 한 번만 실행한다."""
-    with _connect() as conn:
-        PostgresSaver(conn).setup()
-
-
 @contextmanager
 def open_run(run_id: str) -> Iterator[PostgresSaver]:
     """실행 하나를 시작하거나 재개하는 동안 연다. 같은 실행을 동시에 두 번 열 수 없다."""
-    query = "select pg_try_advisory_lock(hashtextextended(%s, 0)) as locked"
-    with _connect() as conn:
-        # 잠금은 연결이 끊기면 풀리므로 프로그램이 죽어도 남지 않는다
-        row = conn.execute(query, (run_id,)).fetchone()
-        if not row or not row["locked"]:
-            raise RetryableError(f"이미 진행 중인 실행입니다: {run_id}")
+    with open_locked(run_id, f"이미 진행 중인 실행입니다: {run_id}") as conn:
         yield PostgresSaver(conn)
-
-
-if __name__ == "__main__":
-    setup()
-    print("체크포인트 표 준비 완료")

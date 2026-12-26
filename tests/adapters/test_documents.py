@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from psycopg import errors
 
-from adapters import documents
+from adapters import documents, migrate
 from adapters.db import connect
 from adapters.documents import Issued, issue, mark_stored
 from common.exceptions import FatalError, ManualRequiredError
@@ -20,8 +20,7 @@ A, B = "a" * 64, "b" * 64
 @pytest.fixture
 def code() -> Iterator[str]:
     """시험마다 다른 대주제 코드. 주제와 작업 키의 앞에도 붙인다."""
-    documents.setup()
-    documents.setup()  # 다시 배포해도 된다
+    migrate.run()
     name = "T" + os.urandom(4).hex().upper()
     yield name
     with connect() as conn:

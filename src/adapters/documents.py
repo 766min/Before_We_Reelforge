@@ -23,39 +23,6 @@ class Issued:
     drive_file_id: str | None
 
 
-def setup() -> None:
-    """표를 만든다. 배포할 때 한 번만 실행한다."""
-    with connect() as conn:
-        conn.execute(
-            "create table if not exists document_registry ("
-            " document_id text primary key,"
-            " topic_id text not null unique,"
-            " category_code text not null,"
-            " last_issued_version integer not null check (last_issued_version >= 0),"
-            " created_at timestamptz not null default now(),"
-            " retired_at timestamptz)"
-        )
-        conn.execute(
-            "create table if not exists document_versions ("
-            " document_id text not null references document_registry,"
-            " version integer not null check (version >= 1),"
-            " content_sha256 text not null,"
-            " status text not null check (status in ('RESERVED', 'STORED')),"
-            " drive_file_id text unique,"
-            " created_at timestamptz not null default now(),"
-            " primary key (document_id, version),"
-            " check (status <> 'STORED' or drive_file_id is not null))"
-        )
-        conn.execute(
-            "create table if not exists document_version_requests ("
-            " operation_key text primary key,"
-            " document_id text not null,"
-            " version integer not null,"
-            " created_at timestamptz not null default now(),"
-            " foreign key (document_id, version) references document_versions)"
-        )
-
-
 def issue(topic_id: str, category_code: str, content_sha256: str, operation_key: str) -> Issued:
     """문서 ID와 버전을 발급한다. 같은 요청이면 언제 다시 불러도 처음 받은 버전을 돌려준다.
 
@@ -168,8 +135,3 @@ def _version(
     ).fetchone()
     assert row  # 외래키와 last_issued_version이 가리키는 행이라 항상 있다
     return row[0], Issued(document_id, version, row[1], row[2])
-
-
-if __name__ == "__main__":
-    setup()
-    print("문서 발급 표 준비 완료")

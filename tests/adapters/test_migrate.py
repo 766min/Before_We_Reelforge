@@ -1,0 +1,232 @@
+"""표를 순서대로 만들고 바꾼다. 시험용 DB는 CI에만 있다. 시험마다 빈 DB를 새로 만든다."""
+
+import os
+import shutil
+from collections.abc import Iterator
+from pathlib import Path
+
+import psycopg
+import pytest
+from psycopg.conninfo import make_conninfo
+
+from adapters import migrate
+from adapters.checkpoint import open_locked
+from adapters.db import connect
+from common.exceptions import FatalError, RetryableError
+
+needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+FILES = ["0001_app_settings.sql", "0002_documents.sql"]
+
+
+@pytest.fixture
+def empty_db(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    url = os.environ["DATABASE_URL"]
+    name = "bef65_" + os.urandom(4).hex()
+    with psycopg.connect(url, autocommit=True) as conn:
+        conn.execute(f"create database {name}".encode())
+        monkeypatch.setenv("DATABASE_URL", make_conninfo(url, dbname=name))
+        yield
+        conn.execute(f"drop database {name} with (force)".encode())
+
+
+@pytest.fixture
+def folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(migrate, "FOLDER", tmp_path)
+    monkeypatch.setattr(migrate, "REQUIRED", set())
+    add(tmp_path, "0001_a.sql", "create table a (id int); insert into a values (1);")
+    return tmp_path
+
+
+def add(folder: Path, name: str, sql: str) -> None:
+    (folder / name).write_text(sql, encoding="utf-8")
+
+
+def rows(query: str) -> list[tuple[object, ...]]:
+    with connect() as conn:
+        return conn.execute(query.encode()).fetchall()
+
+
+def tables() -> set[object]:
+    return {row[0] for row in rows("select tablename from pg_tables where schemaname = 'public'")}
+
+
+@needs_db
+def test_empty_db_gets_every_table_once(empty_db: None) -> None:
+    assert migrate.run()[:2] == FILES
+    assert {"app_settings", "document_registry", "document_versions"} <= tables()
+    assert {"document_version_requests", "checkpoints", "checkpoint_writes"} <= tables()
+    before = rows("select * from schema_migrations")
+    assert migrate.run() == []
+    assert rows("select * from schema_migrations") == before
+
+
+OLD_DOCUMENTS = """
+create table document_registry (
+    document_id text primary key,
+    topic_id text not null unique,
+    category_code text not null,
+    last_issued_version integer not null check (last_issued_version >= 0),
+    created_at timestamptz not null default now(),
+    retired_at timestamptz);
+create table document_versions (
+    document_id text not null references document_registry,
+    version integer not null check (version >= 1),
+    content_sha256 text not null,
+    status text not null check (status in ('RESERVED', 'STORED')),
+    drive_file_id text,
+    created_at timestamptz not null default now(),
+    primary key (document_id, version),
+    check (status <> 'STORED' or drive_file_id is not null));
+create table document_version_requests (
+    operation_key text primary key,
+    document_id text not null,
+    version integer not null,
+    created_at timestamptz not null default now(),
+    foreign key (document_id, version) references document_versions);
+insert into document_registry values ('TIL-DOC-001', 't', 'DOC', 2);
+"""
+
+
+def old_documents(*file_ids: str, ddl: str = OLD_DOCUMENTS) -> None:
+    """Drive 파일 ID의 고유 규칙이 생기기 전 setup()(989b8d7)이 만든 표와 데이터."""
+    with connect() as conn:
+        conn.execute(ddl.encode())
+        for number, file_id in enumerate(file_ids, start=1):
+            conn.execute(
+                "insert into document_versions values ('TIL-DOC-001', %s, 'a', 'STORED', %s)",
+                (number, file_id),
+            )
+
+
+@needs_db
+def test_old_tables_keep_data_and_get_the_new_rule(empty_db: None) -> None:
+    old_documents("file-1", "file-2")
+    migrate.run()
+    query = "select version, drive_file_id from document_versions order by version"
+    assert rows(query) == [(1, "file-1"), (2, "file-2")]
+    with pytest.raises(FatalError, match="UniqueViolation"):
+        rows("update document_versions set drive_file_id = 'file-1' returning 1")
+
+
+@needs_db
+def test_old_duplicates_stop_the_change_without_losing_data(empty_db: None) -> None:
+    old_documents("file-1", "file-1")
+    with pytest.raises(FatalError, match="0002_documents.sql.*UniqueViolation"):
+        migrate.run()
+    assert rows("select count(*) from document_versions") == [(2,)]
+    assert rows("select name from schema_migrations") == [(FILES[0],)]
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("old", "new", "shown"),
+    [
+        (" check (version >= 1)", "", "CHECK ((version >= 1))"),
+        ("content_sha256 text not null", "content_sha256 text", "content_sha256 text not null"),
+        ("drive_file_id text,", "drive_file_id text, memo text,", "document_versions.memo text"),
+    ],
+)
+def test_old_tables_of_another_shape_are_refused(
+    empty_db: None, old: str, new: str, shown: str
+) -> None:
+    assert old in OLD_DOCUMENTS
+    old_documents("file-1", ddl=OLD_DOCUMENTS.replace(old, new))
+    with pytest.raises(FatalError, match="모양이 다릅니다") as caught:
+        migrate.run()
+    assert shown in str(caught.value)
+    assert rows("select drive_file_id from document_versions") == [("file-1",)]
+    assert rows("select name from schema_migrations") == [(FILES[0],)]
+
+
+@needs_db
+def test_failed_file_is_undone_and_can_be_run_again(empty_db: None, folder: Path) -> None:
+    add(folder, "0002_b.sql", "create table b (id int); insert into b values ('비밀값');")
+    with pytest.raises(FatalError, match="0002_b.sql") as caught:
+        migrate.run()
+    assert "비밀값" not in str(caught.value)
+    assert rows("select * from a") == [(1,)]
+    assert "b" not in tables()
+
+    add(folder, "0002_b.sql", "create table b (id int);")
+    assert migrate.run() == ["0002_b.sql"]
+    assert rows("select * from a") == [(1,)]
+
+
+@needs_db
+@pytest.mark.parametrize("control", ["commit", "END", "rollback", "/* 저장 */ commit and chain"])
+def test_file_cannot_save_halfway(empty_db: None, folder: Path, control: str) -> None:
+    add(folder, "0002_b.sql", f"create table b (id int);\n{control};\nselect 1/0;")
+    with pytest.raises(FatalError, match="0002_b.sql.*FeatureNotSupported"):
+        migrate.run()
+    assert "b" not in tables()
+    assert rows("select name from schema_migrations") == [("0001_a.sql",)]
+
+
+@needs_db
+def test_function_body_and_quotes_are_allowed(empty_db: None, folder: Path) -> None:
+    body = "create function f() returns text language plpgsql as $$ begin return 'commit;'; end; $$"
+    add(folder, "0002_b.sql", body + r"; create table b (v text default '100% \n it''s');")
+    migrate.run()
+    assert rows("insert into b default values returning f(), v") == [("commit;", r"100% \n it's")]
+
+
+@needs_db
+@pytest.mark.parametrize("change", ["edited", "removed", "inserted"])
+def test_applied_files_must_not_change(empty_db: None, folder: Path, change: str) -> None:
+    add(folder, "0002_b.sql", "create table b (id int);")
+    migrate.run()
+    if change == "edited":
+        add(folder, "0002_b.sql", "create table b (id text);")
+    else:
+        (folder / "0002_b.sql").unlink()
+    if change == "inserted":  # 다른 브랜치의 파일이 같은 번호로 먼저 들어왔다
+        add(folder, "0002_other.sql", "create table other (id int);")
+        add(folder, "0003_b.sql", "create table b (id int);")
+    with pytest.raises(FatalError, match="0002_b.sql"):
+        migrate.run()
+    assert "other" not in tables()
+
+
+@needs_db
+def test_second_run_at_the_same_time_is_refused(empty_db: None, folder: Path) -> None:
+    with open_locked("schema_migrations", ""), pytest.raises(RetryableError, match="다른 곳"):
+        migrate.run()
+    assert migrate.run() == ["0001_a.sql"]
+
+
+@pytest.mark.parametrize("name", ["0001_b.sql", "0003_b.sql", "b.sql"])
+def test_numbers_must_be_in_order(folder: Path, name: str) -> None:
+    add(folder, name, "select 1")
+    with pytest.raises(FatalError, match="번호"):
+        migrate.run()
+
+
+def test_line_endings_do_not_change_the_hash(folder: Path) -> None:
+    (folder / "0001_a.sql").write_bytes(b"select 1;\n")
+    unix = migrate._files()
+    (folder / "0001_a.sql").write_bytes(b"select 1;\r\n")
+    assert migrate._files() == unix
+
+
+def test_real_files_follow_the_rules() -> None:
+    files = migrate._files()
+    assert [name for name, _, _ in files[:2]] == FILES
+    for name, _, text in files:
+        # 모양이 다른 표가 이미 있어도 조용히 지나간다
+        assert name in FILES or "if not exists" not in text.lower(), name
+
+
+@pytest.mark.parametrize("left", [[], FILES[:1], FILES[1:]])
+def test_missing_files_stop_before_connecting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: list[str]
+) -> None:
+    def refuse(*args: object, **kwargs: object) -> None:
+        pytest.fail("DB에 연결했다")
+
+    monkeypatch.setattr(psycopg.Connection, "connect", refuse)
+    for name in left:
+        shutil.copy(migrate.FOLDER / name, tmp_path)
+    monkeypatch.setattr(migrate, "FOLDER", tmp_path)
+    with pytest.raises(FatalError, match="SQL 파일이 없습니다") as caught:
+        migrate.run()
+    assert all((name in str(caught.value)) == (name not in left) for name in FILES)
