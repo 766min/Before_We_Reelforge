@@ -16,13 +16,16 @@ from typing import Any
 
 import pytest
 from test_graph import TIL_SHA256, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+from test_runs import first, on_db  # type: ignore[import-not-found]
 
 from adapters import migrate, storyboards
+from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from common.private_folder import make_private_folder, others_allowed
 from ports.prompt import Prompt
 from ports.storyboards import StoredStoryboard
+from reelforge import runs
 from reelforge.contracts.documents import DocumentRef
 from reelforge.evaluation import (
     EvaluationFindings,
@@ -33,7 +36,7 @@ from reelforge.evaluation import (
 )
 from reelforge.evaluation.domain import ImprovementRequest
 from reelforge.evaluation.persona import IndependentInput, PersonaEvent, evaluate
-from reelforge.graph import Update
+from reelforge.graph import Update, run_status
 from reelforge.state import State
 from reelforge.storyboard_node import MASTER, AdoptedTil, FoundBody, StoryboardNode, _location
 from storyboard.generate import MAX_CALLS, PERSONAS
@@ -85,6 +88,8 @@ def run_id() -> Iterator[str]:
     migrate.run()
     name = "run-" + os.urandom(4).hex()
     yield name
+    with open_run(name) as saver:
+        saver.delete_thread(name)
     with connect() as conn:
         for table in ("evaluations", "evaluation_requests", "versions", "candidates"):
             conn.execute(
@@ -219,6 +224,15 @@ def _evaluate(world: World, scores: dict[str, tuple[int, ...]], s: State) -> Upd
     return {"results": found}
 
 
+def make_run(world: World, *scores: tuple[int, ...], master: tuple[int, ...] = ()) -> Run:
+    by_speaker = dict(zip((*SPEAKERS, "master"), (*scores, master), strict=True))
+    return Run(
+        P04=world.node,
+        P05=replace(world.node, speakers=MASTER),
+        E01=lambda s: _evaluate(world, by_speaker, s),
+    )
+
+
 def start(
     world: World,
     run_id: str,
@@ -226,29 +240,19 @@ def start(
     master: tuple[int, ...] = (),
     error: type[Exception] | None = None,
 ) -> Run:
-    by_speaker = dict(zip((*SPEAKERS, "master"), (*scores, master), strict=True))
-    run = Run(
-        P04=world.node,
-        P05=replace(world.node, speakers=MASTER),
-        E01=lambda s: _evaluate(world, by_speaker, s),
-    )
-    first = {
-        "run_id": run_id,
-        "dedup_key": run_id,
-        "config_rev": "1",
-        "topic_id": "topic",
-        "source_refs": ["source"],
-    }
+    run = make_run(world, *scores, master=master)
     if error is None:
-        run.app.invoke(first, run.config)
+        run.app.invoke(first(run_id), run.config)
     else:
         with pytest.raises(error):
-            run.app.invoke(first, run.config)
+            run.app.invoke(first(run_id), run.config)
     return run
 
 
 def again(run: Run) -> Run:
-    """runs.proceed처럼 멈춘 단계부터 다시 돌린다."""
+    """멈춘 단계부터 다시 돌린다. runs.proceed처럼 일시 오류로 멈췄을 때만 쓸 수 있다."""
+    errors = [str(task.error) for task in run.app.get_state(run.config).tasks]
+    assert errors and all(error.startswith("RetryableError(") for error in errors)
     run.app.invoke(None, run.config)
     return run
 
@@ -455,44 +459,62 @@ def test_admin_can_edit_the_master_storyboard(run_id: str) -> None:
 
 @needs_db
 @pytest.mark.parametrize(
-    ("reply", "expected", "status"),
+    ("reply", "error", "status"),
     [
         (FatalError("AI 사용 한도를 다 썼습니다."), FatalError, "FAILED"),
         (CONFLICT, ManualRequiredError, "MANUAL_REQUIRED"),
+        (None, ManualRequiredError, "MANUAL_REQUIRED"),  # 마스터의 지침이 비었다
     ],
 )
-def test_failed_master_leaves_nothing_and_can_be_run_again(
-    run_id: str, reply: str | Exception, expected: type[Exception], status: str
+def test_failed_master_is_not_continued(
+    run_id: str,
+    reply: str | Exception | None,
+    error: type[Exception],
+    status: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """원인을 고친 뒤 다시 여는 기능은 아직 없어, 운영에서 이어서 실행하면 거절한다."""
     world, name = World(), f"{run_id}-master"
-    world.replies["master"] = [reply]
-    run = start(world, run_id, *FAILED, master=(85,), error=expected)
-    assert run.status == status
+    if reply:
+        world.replies["master"] = [reply]
+    else:
+        monkeypatch.setattr(
+            "reelforge.storyboard_node.load_persona",
+            lambda speaker: (
+                (Persona(speaker_id=speaker, guide=" "), "1")
+                if speaker == "master"
+                else _persona(speaker)
+            ),
+        )
+    build = on_db(make_run(world, *FAILED, master=(85,)))
+    with pytest.raises(error):
+        runs.start(first(run_id), build)
+    for _ in range(2):
+        with pytest.raises(error, match="실행입니다"):
+            runs.proceed(run_id, build)
+    with open_run(run_id) as saver:
+        stopped = build(saver).get_state({"configurable": {"thread_id": run_id}})
+    assert (stopped.next, run_status(stopped)) == (("P05",), status)
+    assert len(world.asked("master")) == (1 if reply else 0)
     assert storyboards.last_version(name) == 0
     assert f"file-{name}@1" not in world.bodies
-    assert again(run).state["selected_id"] == f"{name}@1"
-    assert [len(world.asked(speaker)) for speaker in (*SPEAKERS, "master")] == [1, 1, 1, 2]
 
 
 @needs_db
-def test_master_without_a_guide_does_not_call_the_ai(
-    run_id: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("version", "calls"),
+    [
+        (0, MAX_CALLS + 2),  # AI가 답하지 않아 남긴 것이 없으면 1판부터 다시 쓴다
+        (1, 2),  # 1판이나 2판을 Drive에 저장하지 못했으면 AI를 다시 부르지 않는다
+        (2, 2),
+    ],
+)
+def test_master_stopped_by_a_temporary_error_is_continued(
+    run_id: str, version: int, calls: int
 ) -> None:
-    def empty(speaker_id: str) -> tuple[Persona, str]:
-        persona, version = _persona(speaker_id)
-        return persona.model_copy(update={"guide": " "} if speaker_id == "master" else {}), version
-
-    monkeypatch.setattr("reelforge.storyboard_node.load_persona", empty)
-    world = World()
-    run = start(world, run_id, *FAILED, master=(85,), error=ManualRequiredError)
-    assert run.status == "MANUAL_REQUIRED"
-    assert not world.asked("master")
-
-
-@needs_db
-@pytest.mark.parametrize("version", [1, 2])
-def test_stopped_master_continues_without_the_ai(run_id: str, version: int) -> None:
     world, name, left = World(), f"{run_id}-master", [version]
+    if not version:
+        world.replies["master"] = [RetryableError("AI 호출 실패")] * MAX_CALLS
 
     def save_body(storyboard: dict[str, Any]) -> str:
         if storyboard["speaker_id"] == "master" and storyboard["version"] in left:
@@ -501,9 +523,14 @@ def test_stopped_master_continues_without_the_ai(run_id: str, version: int) -> N
         return world.save_body(storyboard)
 
     world.node = replace(world.node, save_body=save_body)
-    run = start(world, run_id, *FAILED, master=(70, 85), error=RetryableError)
-    assert again(run).state["selected_id"] == f"{name}@2"
-    assert [len(world.asked(speaker)) for speaker in (*SPEAKERS, "master")] == [1, 1, 1, 2]
+    with pytest.raises(RetryableError):
+        runs.start(first(run_id), on_db(make_run(world, *FAILED, master=(70, 85))))
+    # 서버를 다시 켠 것처럼 그래프를 새로 만들어 DB에 남은 상태에서 이어 간다
+    done = runs.proceed(run_id, on_db(make_run(world, *FAILED, master=(70, 85))))
+    assert (run_status(done), done.values["selected_id"]) == ("PENDING_APPROVAL", f"{name}@2")
+    assert storyboards.last_version(name) == 2
+    assert [len(world.asked(speaker)) for speaker in SPEAKERS] == [1, 1, 1]
+    assert len(world.asked("master")) == calls
 
 
 # ---- 멈췄다가 이어서 실행할 때 ----
