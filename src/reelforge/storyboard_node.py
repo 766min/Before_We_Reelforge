@@ -2,6 +2,8 @@
 
 import json
 import os
+import sys
+import tempfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -10,10 +12,10 @@ from typing import Any, Literal, NamedTuple, Protocol
 from urllib.parse import quote
 
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
-from common.private_folder import make_private_folder
+from common.private_folder import make_private_folder, others_allowed
 from ports.llm import TextGenerator
 from ports.prompt import Prompt
-from ports.storyboards import StoredStoryboard, StoryboardStore
+from ports.storyboards import StoredEvaluation, StoredStoryboard, StoryboardStore
 from storyboard.generate import (
     PERSONAS,
     Draft,
@@ -88,7 +90,8 @@ class StoryboardNode:
     """build_graph에 넣는 P04. 세 편을 동시에 쓰므로 넘기는 것은 여러 스레드에서 써도 되어야 한다.
 
     load_til: 채택, 공유 여부, 파일 해시를 다시 확인하고 정제본을 읽는다. P04가 돌 때마다 부른다.
-    folder: AI가 쓴 콘티를 DB와 Drive보다 먼저 남기는 폴더. 서버를 다시 켜도 남아 있어야 한다.
+    folder: AI가 쓴 콘티를 DB와 Drive보다 먼저 남기는 폴더. 서버를 다시 켜도 남아 있어야
+        하고, 승인 전 콘티라 다른 사용자가 들어올 수 없어야 한다 (0700).
     save_body: 콘티 JSON을 Drive에 저장하고 파일 ID를 돌려준다. 다시 불러도 파일은 하나다.
     find_body: save_body가 Drive에 저장한 콘티의 파일 ID와 원문을 찾는다. DB에 파일 ID를 적기 전에
         멈췄어도 외부 작업 기록으로 찾는다. 저장하지 않은 것이 확실할 때만 None이고, 저장됐는지
@@ -112,6 +115,10 @@ class StoryboardNode:
             raise FatalError("등록한 일반 화자 세 명이 필요합니다.")
 
     def __call__(self, s: State) -> Update:
+        make_private_folder(self.folder)
+        # 토큰 폴더와 달리 목록을 보는 것도 막는다. Windows는 make_private_folder가 이미 막는다
+        if sys.platform != "win32" and self.folder.stat().st_mode & 0o077:
+            raise FatalError(f"{self.folder} 폴더를 본인만 열 수 있게 하세요 (chmod 700).")
         til = self.load_til(s)
         if (til.ref.key, til.sha256) != (s["normalized_ref"], s["til_sha256"]):
             raise ManualRequiredError(f"채택한 정제본이 아닙니다: {til.ref.key}")
@@ -163,6 +170,11 @@ class StoryboardNode:
         revising = bool(old_key and s["next_action"] != "HUMAN_SELECT")
         by_admin = bool(old_key and _asked_by_admin(s, old_key))
         by_evaluation = revising and not by_admin
+        # 고쳐 쓰고 멈춘 사이에 이전 콘티의 공유가 금지되거나 평가가 바뀌었을 수 있어 매번 본다
+        if revising:
+            self._row(til, candidate_id, before)
+        if old_key and by_evaluation:
+            self._evaluation(s, til, old_key)
 
         # 아래 두 경우는 이 노드가 앞서 돌다가 멈춘 것이다. 써 둔 콘티가 있으면 AI를 부르지 않는다
         row = self._row(til, candidate_id, version) if last == version else None
@@ -229,8 +241,14 @@ class StoryboardNode:
 
     def _read_local(self, til: AdoptedTil, candidate_id: str, version: int) -> _Local | None:
         key = f"{candidate_id}@{version}"
+        path = self._path(key)
         try:
-            local = _Local(**json.loads(self._path(key).read_bytes()))
+            text = (
+                path.read_bytes()
+            )  # 파일이 없으면 others_allowed의 오류가 OS마다 달라 먼저 읽는다
+            if others_allowed(path):
+                raise ManualRequiredError(f"다른 사용자도 열 수 있던 콘티 파일입니다: {key}")
+            local = _Local(**json.loads(text))
         except FileNotFoundError:
             return None
         except (ValueError, TypeError):  # 원래 오류에는 콘티 내용이 들어 있을 수 있다
@@ -244,11 +262,10 @@ class StoryboardNode:
             raise ManualRequiredError(f"서버에 남긴 콘티의 내용이 바뀌었습니다: {key}")
         return local
 
-    def _findings(self, s: State, til: AdoptedTil, key: str) -> list[Feedback]:
-        """이 콘티의 마지막 평가에서 나온 고칠 점."""
+    def _evaluation(self, s: State, til: AdoptedTil, key: str) -> StoredEvaluation:
+        """고치라고 한 평가. 그사이 다시 평가를 맡겼거나 판정이 바뀌었으면 멈춘다."""
         result = s["results"][key]
         found = self.store.latest_evaluation(result["candidate_id"], result["revision"])
-        # 그사이 다시 평가를 맡겼거나 판정이 바뀌었으면 예전 의견으로 고치지 않는다
         if found is None or (
             found.evaluation_id,
             found.run_id,
@@ -258,6 +275,10 @@ class StoryboardNode:
             raise ManualRequiredError(f"고치라고 한 평가가 마지막 평가가 아닙니다: {key}")
         if not found.findings:
             raise ManualRequiredError(f"평가에 고칠 점이 없습니다: {key}")
+        return found
+
+    def _findings(self, s: State, til: AdoptedTil, key: str) -> list[Feedback]:
+        found = self._evaluation(s, til, key)
         return [
             Feedback(
                 location=_location(finding["location"]),
@@ -307,7 +328,6 @@ class StoryboardNode:
                 version=old.previous_version if old else til.ref.version,
             )
 
-        make_private_folder(self.folder)  # 남길 수 없으면 AI를 부르기 전에 멈춘다
         draft = generate_storyboard(
             data,
             run_id=run_id,
@@ -322,11 +342,11 @@ class StoryboardNode:
             raise ManualRequiredError(f"정제본의 사실끼리 결론이 다릅니다: {til.ref.key} {refs}")
         assert isinstance(draft, Draft)  # 빠진 자료는 _plan에서 확인했다
         local = _Local(til.ref.key, draft.technical_retry_count, draft.storyboard)
-        # 쓰다가 멈춰도 반쯤 쓴 파일이 남지 않게 이름을 나중에 바꾼다
-        path = self._path(f"{draft.storyboard['candidate_id']}@{version}")
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(asdict(local), ensure_ascii=False), encoding="utf-8")
-        os.replace(temporary, path)
+        # 본인만 여는 임시 파일에 다 쓴 뒤 이름을 바꾼다. 쓰다가 멈춰도 반쯤 쓴 파일을 읽지 않는다
+        handle, temporary = tempfile.mkstemp(dir=self.folder)
+        with os.fdopen(handle, "wb") as file:
+            file.write(json.dumps(asdict(local), ensure_ascii=False).encode())
+        os.replace(temporary, self._path(f"{draft.storyboard['candidate_id']}@{version}"))
         return local
 
 
