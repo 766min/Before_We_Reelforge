@@ -1,0 +1,33 @@
+// 사용법: node render.mjs <값이 든 JSON> <나올 MP4> <제한 시간(초)>
+// 소리는 넣지 않는다. 콘티 글이 로그에 남지 않게 오류 내용도 출력하지 않는다
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { renderMedia, selectComposition } from "@remotion/renderer";
+
+const [props, output, seconds] = process.argv.slice(2);
+const DOES_NOT_FIT = 2;
+const TIMEOUT = 3;
+
+// 끝낼 때 리모션이 띄운 브라우저도 함께 닫힌다
+setTimeout(() => process.exit(TIMEOUT), Number(seconds) * 1000).unref();
+
+try {
+  const inputProps = JSON.parse(await readFile(props, "utf8"));
+  const options = {
+    serveUrl: fileURLToPath(new URL("build", import.meta.url)),
+    inputProps,
+    logLevel: "error",
+    onBrowserLog: () => {},
+  };
+  const composition = await selectComposition({ ...options, id: "Video" });
+  await renderMedia({
+    ...options,
+    composition,
+    codec: "h264",
+    muted: true,
+    outputLocation: output,
+  });
+} catch (error) {
+  if (process.env.DEBUG_RENDER) console.error(error);
+  process.exit(String(error).includes("DOES_NOT_FIT") ? DOES_NOT_FIT : 1);
+}
