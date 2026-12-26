@@ -3,6 +3,8 @@
 import os
 import sys
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from time import monotonic, sleep
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -141,6 +143,49 @@ def test_session_ends_on_logout_expiry_and_password_change(email: str) -> None:
     with _client() as client:
         assert _login(client, email) == 401
         assert _login(client, email, "another-password") == 204
+
+
+def _wait_for_locks(count: int) -> None:
+    """다른 연결 count개가 잠금을 기다릴 때까지 기다린다."""
+    waiting = 0
+    limit = monotonic() + 10
+    while waiting < count and monotonic() < limit:
+        sleep(0.02)
+        with connect() as conn:
+            row = conn.execute(
+                "select count(distinct pid) from pg_locks where not granted"
+            ).fetchone()
+        waiting = row[0] if row else 0
+    assert waiting == count
+
+
+@needs_db
+def test_login_during_a_password_change_is_refused(email: str) -> None:
+    user_id = _join(email)
+    with ThreadPoolExecutor(1) as pool:
+        with connect() as conn:
+            conn.execute(
+                "update users set password_hash = 'new$hash' where user_id = %s", (user_id,)
+            )
+            old = pool.submit(users.login, email, PASSWORD)
+            _wait_for_locks(1)
+        assert old.result(timeout=10) is None
+
+
+@needs_db
+def test_password_change_ends_a_login_in_progress(email: str) -> None:
+    user_id = _join(email)
+    with ThreadPoolExecutor(2) as pool:
+        with connect() as conn:
+            # 로그인이 비밀번호를 확인하고 저장하기 직전에 멈추게 한다
+            conn.execute("lock table login_sessions in share mode")
+            old = pool.submit(users.login, email, PASSWORD)
+            _wait_for_locks(1)
+            change = pool.submit(users.set_password, user_id, "another-password")
+            _wait_for_locks(2)
+        token = old.result(timeout=10)
+        assert change.result(timeout=10)
+    assert token and users.find(token) is None
 
 
 @needs_db

@@ -74,7 +74,7 @@ def login(email: str, password: str) -> str | None:
     user_id, saved = row or ("", "00" * 16 + "$")
     if not secrets.compare_digest(_hash(password, saved.split("$")[0]), saved):
         return None
-    return _open_session(user_id)
+    return _open_session(user_id, saved)
 
 
 def google_login(sub: str, email: str) -> str | None:
@@ -91,12 +91,21 @@ def google_login(sub: str, email: str) -> str | None:
             (_new_id(), email.lower(), sub),
         )
         row = conn.execute("select user_id from users where google_sub = %s", (sub,)).fetchone()
-    return _open_session(row[0]) if row else None
+    return _open_session(row[0], None) if row else None
 
 
-def _open_session(user_id: str) -> str:
+def _open_session(user_id: str, password_hash: str | None) -> str | None:
+    """확인한 비밀번호가 그사이 바뀌었으면 None."""
     token = secrets.token_urlsafe(32)
     with connect() as conn:
+        # 계정을 잠가, 비밀번호를 바꾸면서 로그인을 끊는 일과 겹쳐도 옛 로그인이 남지 않게 한다
+        current = conn.execute(
+            "select 1 from users where user_id = %s"
+            " and password_hash is not distinct from %s for share",
+            (user_id, password_hash),
+        ).fetchone()
+        if current is None:
+            return None
         conn.execute("delete from login_sessions where expires_at <= now()")
         conn.execute(
             "insert into login_sessions (token_hash, user_id, expires_at)"
@@ -147,6 +156,7 @@ def set_password(user_id: str, password: str) -> bool:
             "update users set password_hash = %s where user_id = %s and password_hash is not null",
             (hashed, user_id),
         )
+        # 위에서 계정을 잠근 뒤에 지운다. 순서를 바꾸면 그사이 한 로그인이 남는다
         conn.execute("delete from login_sessions where user_id = %s", (user_id,))
         return changed.rowcount == 1
 
