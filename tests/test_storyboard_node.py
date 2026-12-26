@@ -983,6 +983,35 @@ def test_local_file_is_used_only_for_the_same_reason(
     assert not world.inputs
 
 
+def test_local_file_keeps_the_template_version_it_was_written_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """멈춘 사이에 템플릿이 바뀌어도 새 버전으로 쓴 콘티처럼 등록하지 않는다."""
+    with monkeypatch.context() as before:
+        before.setattr("storyboard.pilot.TEMPLATE_VERSION", "pilot@0.9.7")
+        old = to_saved(
+            Storyboard.model_validate_json(OUTPUT),
+            candidate_id="run-1-ieum",
+            version=2,
+            speaker_id="ieum",
+            persona_version="ieum@1",
+        )
+    store: Any = Store()
+    registered: list[dict[str, Any]] = []
+
+    def stop(storyboard: dict[str, Any], **options: Any) -> None:
+        registered.append(storyboard)
+        raise RetryableError("등록까지 왔다")
+
+    store.reserve = stop
+    world = World(store)
+    keep(world, "run-1-ieum@2", LOCAL | {"basis": "EVALUATION ev", "storyboard": old})
+    with pytest.raises(RetryableError, match="등록까지"):
+        world.node(revise_state())
+    assert [board["template_version"] for board in registered] == ["pilot@0.9.7"]
+    assert not world.inputs
+
+
 @posix
 @pytest.mark.parametrize("mode", [0o755, 0o750, 0o711])
 def test_open_folder_is_refused(mode: int) -> None:

@@ -16,7 +16,7 @@ from reelforge.evaluation.persona import IndependentInput
 from reelforge.prompts import BUNDLED
 from storyboard.generate import MAX_CALLS, PERSONAS, Draft, NeedsInput, load_persona
 from storyboard.generate import generate_storyboard as generate
-from storyboard.pilot import PilotInput, SourceConflict, validate_saved
+from storyboard.pilot import TEMPLATE_VERSION, PilotInput, SourceConflict, validate_saved
 
 _DOC = Path(__file__).parents[2] / "docs/storyboard/파일럿_콘티_입출력예시.md"
 _INPUT, OUTPUT, *_ = re.findall(r"```json\n(.*?)\n```", _DOC.read_text(encoding="utf-8"), re.S)
@@ -152,6 +152,17 @@ def test_revision_is_the_next_version_of_the_same_storyboard() -> None:
         assert validate_saved(saved).title == f"제목 {version}"
 
 
+def test_template_version_is_the_one_it_was_written_with(monkeypatch: pytest.MonkeyPatch) -> None:
+    with monkeypatch.context() as before:
+        before.setattr("storyboard.pilot.TEMPLATE_VERSION", "pilot@0.9.7")
+        old = _draft(FakeAI(OUTPUT)).storyboard
+    revised = _draft(FakeAI(OUTPUT), _revision(old)).storyboard
+    assert (old["template_version"], revised["template_version"]) == (
+        "pilot@0.9.7",
+        TEMPLATE_VERSION,
+    )
+
+
 # ---- AI를 부르면 안 되는 때 ----
 
 
@@ -239,9 +250,19 @@ def _point_to_missing_place(data: PilotInput) -> None:
     data.revision.feedback[0].location = "scenes[99].narration"
 
 
+def _add_comment(data: PilotInput) -> None:
+    data.comment = "비공개 의견"
+
+
 @pytest.mark.parametrize(
     "change",
-    [_add_other_version, _repeat_source, _change_previous_title, _point_to_missing_place],
+    [
+        _add_other_version,
+        _repeat_source,
+        _change_previous_title,
+        _point_to_missing_place,
+        _add_comment,
+    ],
 )
 def test_input_changed_after_it_was_made_is_not_sent(change: Callable[[PilotInput], None]) -> None:
     data = _revision(_draft(FakeAI(OUTPUT)).storyboard)
