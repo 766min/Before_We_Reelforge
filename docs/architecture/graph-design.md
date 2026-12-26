@@ -239,7 +239,7 @@ P02의 READY는 자료 판정이고 채택이 아니다. P04로 가기 직전에
 
 ### 연결 조건과 재개
 
-- judge, can_override, can_produce, reevaluated, check_adoption, save_adoption은 밖에서 받는 함수다. 평가 저장소와 연결하는 방식은 미합의다. judge는 평가 ID와 대상 버전을 대조한 뒤 PASS, REVISE, EXCLUDE를 돌려주고 어긋나면 예외를 낸다. can_produce는 자동 선정과 H01 모두에서 위 제작 인계 검증과 콘티의 공유 판정을 확인한다.
+- judge, can_override, can_produce, reevaluated, check_adoption, save_adoption은 밖에서 받는 함수다. 콘티 평가를 저장하고 찾는 코드는 [`src/adapters/storyboards.py`](../../src/adapters/storyboards.py)에 있지만 그래프와 연결하는 방식은 미합의다. judge는 평가 ID와 대상 버전을 대조한 뒤 PASS, REVISE, EXCLUDE를 돌려주고 어긋나면 예외를 낸다. can_produce는 자동 선정과 H01 모두에서 위 제작 인계 검증과 콘티의 공유 판정을 확인한다.
 - TIL은 문제가 있을 때만 관리자가 확인한다(12/25 팀 합의). 원문과 첫 정제본의 비교를 포함한 자동 검사를 모두 통과하면 사람을 기다리지 않고 P04로 간다. 공유 금지와 파일 변경은 관리자도 승인할 수 없다.
 - 자동 검사 결과와 채택 결정은 따로 남긴다. 자동으로 통과해도 시스템이 채택했다는 기록이 있어야 P04로 간다. 기록 형식은 `schema.md`의 "TIL 채택 결정"을 따른다. 시스템 채택과 관리자 결정이 같은 형식을 쓴다.
 - 실제 `check_adoption`과 `save_adoption`을 연결할 때 세 경우를 다시 시험한다. 정상인 최초 정제본은 사람을 기다리지 않고 채택 기록을 남긴 뒤 P04로 간다. 원문의 사실이 빠진 최초 정제본은 관리자를 기다린다. 공유 금지이거나 해시가 다른 판본은 관리자가 승인해도 P04로 가지 않는다.

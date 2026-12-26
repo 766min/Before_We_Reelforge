@@ -37,6 +37,7 @@ class RecordStore(Protocol):
         """상태를 바꾸고 다시 읽어 확인한다. 같은 값으로 여러 번 불러도 된다.
 
         key에는 그 DB의 ID와 버전을 함께 넣는다. 하나라도 빠지면 실패한다.
+        바꾼 뒤 확인하지 못하면 ManualRequiredError다. 이미 바뀌었을 수 있다.
         """
         ...
 

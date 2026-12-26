@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +16,10 @@ from fastmcp import Client
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 
 _TRY_LATER = re.compile(r"\b(429|50[0234])\b|rate.?limit|unavailable|timed? ?out", re.IGNORECASE)
+
+
+class UnreadableAnswerError(FatalError):
+    """도구가 오류 없이 끝났는데 응답을 읽을 수 없다. 거절과 달리 이미 처리됐을 수 있다."""
 
 
 def run[C, T](
@@ -61,7 +66,8 @@ async def call(
 ) -> dict[str, Any]:
     """도구를 한 번 부른다. unsure면 두 번 하면 안 되는 일이라 모든 실패를 사람에게 넘긴다.
 
-    refusals는 처리하지 않고 거절했다는 뜻이 분명한 오류 코드다. unsure여도 그 예외를 낸다.
+    refusals는 처리하지 않고 거절했다는 뜻이 분명한 오류 코드다. unsure여도 그 예외를 내고,
+    다시 해도 되는 오류면 기다리라고 한 시간도 넘긴다.
     서버가 준 문구에는 키나 본문이 섞일 수 있어 예외에 넣지 않는다.
     """
     try:
@@ -72,9 +78,13 @@ async def call(
         raise kind(f"{tool} 응답을 받지 못했습니다: {type(error).__name__}") from None
     text = getattr(result.content[0], "text", "") if result.content else ""
     if result.is_error:
-        code = _error_code(text)
+        body = _error(result.structured_content, text)
+        code = body.get("code", "")
         if refused := (refusals or {}).get(code):
-            raise refused(f"{tool} 요청이 거절됐습니다: {code}")
+            failure = refused(f"{tool} 요청이 거절됐습니다: {code}")
+            if isinstance(failure, RetryableError):
+                failure.retry_after = _wait(body.get("retry_after_seconds"))
+            raise failure
         if unsure:
             raise ManualRequiredError(f"{tool} 요청이 실패했습니다. 처리됐는지 확인하세요.")
         raise (RetryableError if _TRY_LATER.search(text) else FatalError)(
@@ -85,19 +95,35 @@ async def call(
     except ValueError:
         data = None
     if not isinstance(data, dict):
-        raise (ManualRequiredError if unsure else FatalError)(
+        raise (ManualRequiredError if unsure else UnreadableAnswerError)(
             f"{tool} 응답 형식이 예상과 다릅니다."
         )
     return data
 
 
-def _error_code(text: str) -> str:
-    """오류 응답의 맨 바깥 code. 안쪽 값이나 문구에 든 코드는 요청 전체의 결과가 아니라 뺀다."""
+def _error(structured: object, text: str) -> dict[str, Any]:
+    """오류 응답에서 요청 전체의 결과를 말하는 맨 바깥 code가 든 부분. 없으면 빈 값이다.
+
+    Notion MCP는 이 부분을 error로 한 번 감싼다. 그 밖의 안쪽 값이나 문구에 든 코드는 뺀다.
+    https://developers.notion.com/guides/mcp/rate-limits
+    """
     try:
-        code = json.loads(text)["code"]
-    except (ValueError, KeyError, TypeError):
-        return ""
-    return code if isinstance(code, str) else ""
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    for body in (structured, parsed):
+        if isinstance(body, dict) and "code" not in body:
+            body = body.get("error")
+        if isinstance(body, dict) and isinstance(body.get("code"), str):
+            return body
+    return {}
+
+
+def _wait(seconds: object) -> int:
+    """기다리라고 한 시간(초). 읽을 수 없으면 알려 주지 않은 것과 같은 0이다."""
+    if isinstance(seconds, bool) or not isinstance(seconds, int | float):
+        return 0
+    return math.ceil(seconds) if 0 < seconds < math.inf else 0
 
 
 def is_id(value: object) -> bool:

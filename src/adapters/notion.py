@@ -17,7 +17,7 @@ from key_value.aio.stores.filetree import (
     FileTreeV1KeySanitizationStrategy,
 )
 
-from adapters.mcp_call import call, is_id, run
+from adapters.mcp_call import UnreadableAnswerError, call, is_id, run
 from common.config import optional, require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.private_folder import make_private_folder
@@ -177,7 +177,10 @@ _REFUSALS: dict[str, type[ReelforgeError]] = {
     "object_not_found": FatalError,
     "rate_limited": RetryableError,
 }
-_READ_BACK_WAITS = (0, 1, 3)  # 방금 쓴 값은 조회에 늦게 보일 수 있다
+# 요금제에 따라 시간당 정해진 조회 횟수를 다 쓴 것. 조회에만 있다고 안내돼 쓰기에는 넣지 않는다
+# https://developers.notion.com/guides/mcp/tools-databases-reference
+_QUERY_REFUSALS = _REFUSALS | {"usage_limit_reached": RetryableError}
+_READ_BACK_WAITS = (0, 1, 3)  # 방금 쓴 값은 늦게 보일 수 있다
 # 한 번 적으면 실제로 일어난 일의 기록이라 다른 값으로 덮어쓰지 않는다
 _PUBLISH_RECORD = ("Buffer Post ID", "Instagram URL", "Published At")
 # 예약을 보내기 전의 상태. CANCELLED와 FAILED도 예약이 남아 있지 않다는 근거가 없어 넣지 않는다
@@ -221,21 +224,21 @@ class NotionRecords:
                 return _same_content(database, row, values)
             page = {"parent": parent, "pages": [{"properties": dict(values)}]}
             # 뒤에서 바로 조회하므로 다 만든 뒤에 응답하게 한다
-            await call(
+            answer = await call(
                 client,
                 "notion-create-pages",
                 page | {"allow_async": False},
                 unsure=True,
                 refusals=_REFUSALS,
             )
-            try:
-                for wait in _READ_BACK_WAITS:
-                    await asyncio.sleep(wait)
-                    if row := await _find(client, query, key):
-                        return _same_content(database, row, values)
-            except (RetryableError, FatalError) as error:
-                raise ManualRequiredError(f"{database}에 만든 행을 확인하세요. {error}") from None
-            raise ManualRequiredError(f"{database}에 만든 행이 보이지 않습니다. 확인하세요.")
+            pages = answer.get("pages")
+            made = pages[0] if isinstance(pages, list) and len(pages) == 1 else None
+            if not isinstance(made, dict) or not is_id(made.get("id")):
+                raise ManualRequiredError(
+                    f"{database}에 만든 행의 ID를 받지 못했습니다. 확인하세요."
+                )
+            row = await _read_back(client, database, query, key, made["id"], {})
+            return _same_content(database, row, values)
 
         _check_source(database, query, source_id)
         return run(connect, work)
@@ -255,18 +258,20 @@ class NotionRecords:
             if row.get(column) == value:
                 return
             # 같은 값을 다시 넣어도 결과가 같아, 응답을 잃으면 다시 해도 된다
-            await call(
-                client,
-                "notion-update-page",
-                {
-                    "page_id": row["url"],
-                    "command": "update_properties",
-                    "properties": {column: value},
-                },
-            )
-            row = await _find(client, query, key)
-            if row is None or row.get(column) != value:
-                raise ManualRequiredError(f"{database}의 {column}이 바뀌었는지 확인하세요.")
+            try:
+                await call(
+                    client,
+                    "notion-update-page",
+                    {
+                        "page_id": row["url"],
+                        "command": "update_properties",
+                        "properties": {column: value},
+                    },
+                    refusals=_REFUSALS,
+                )
+            except UnreadableAnswerError:
+                pass  # 처리한 뒤의 응답이라 이미 바뀌었을 수 있어 아래에서 읽어 본다
+            await _read_back(client, database, query, key, row["url"], {column: value})
 
         run(connect, work)
 
@@ -310,7 +315,6 @@ class NotionRecords:
                 raise ManualRequiredError(
                     "예약이 없는 것이 분명하지 않아 Scheduled At을 고치지 않았습니다. 확인하세요."
                 )
-            page = _page_ids(row["url"])
             properties: dict[str, Any] = {}
             for column, value in new.items():
                 if isinstance(value, datetime):
@@ -333,22 +337,8 @@ class NotionRecords:
                 )
             except ManualRequiredError:
                 pass  # 답을 잃었어도 바뀌었을 수 있어 아래에서 읽어 본다
-            try:
-                for wait in _READ_BACK_WAITS:
-                    await asyncio.sleep(wait)
-                    row = await _find(client, query, key)
-                    # 그사이 다른 실행이 바꿨을 수 있어 새로 적은 컬럼만 보지 않는다
-                    if (
-                        row
-                        and _page_ids(row["url"]) == page
-                        and all(_holds(row, column, value) for column, value in wanted.items())
-                    ):
-                        return
-            except (RetryableError, FatalError) as error:
-                raise ManualRequiredError(f"{database}에 적은 정보를 확인하세요. {error}") from None
-            raise ManualRequiredError(
-                f"{database}에 적은 정보가 요청과 다르게 보입니다. 확인하세요: {', '.join(wanted)}"
-            )
+            # 그사이 다른 실행이 바꿨을 수 있어 새로 적은 컬럼만 보지 않는다
+            await _read_back(client, database, query, key, row["url"], wanted)
 
         run(connect, work)
 
@@ -470,7 +460,9 @@ def _query(database: Database, key: Key) -> dict[str, Any]:
 
 
 async def _find(client: Client[Any], query: dict[str, Any], key: Key) -> dict[str, Any] | None:
-    data = await call(client, "notion-query-data-sources", {"data": query})
+    data = await call(
+        client, "notion-query-data-sources", {"data": query}, refusals=_QUERY_REFUSALS
+    )
     rows, has_more = data.get("results"), data.get("has_more")
     if not isinstance(rows, list) or not isinstance(has_more, bool):
         raise FatalError("Notion 조회 응답 형식이 예상과 다릅니다.")
@@ -478,11 +470,84 @@ async def _find(client: Client[Any], query: dict[str, Any], key: Key) -> dict[st
         raise ManualRequiredError("Notion에 조건이 같은 행이 여러 개 있습니다.")
     if not rows:
         return None
-    row: dict[str, Any] = rows[0]
+    row = dict(rows[0])
     # 필터가 무시되면 엉뚱한 행을 고칠 수 있어 받은 값도 대조한다
-    if "url" not in row or any(str(row.get(name)) != str(value) for name, value in key.items()):
+    if any(str(row.get(name)) != str(value) for name, value in key.items()):
         raise FatalError("Notion이 돌려준 행이 찾는 행과 다릅니다.")
-    return row
+    url = row.get("url")
+    page_id, *others = _page_ids(url) or {""}
+    # _page_ids는 ID를 찾지 못하면 받은 글자를 그대로 돌려준다
+    if not isinstance(url, str) or others or not re.fullmatch(r"[0-9a-f]{32}", page_id):
+        raise ManualRequiredError("Notion의 행에서 페이지 ID를 알 수 없습니다. 확인하세요.")
+    # 조회 결과에는 실제 부모가 없고 그 뒤에 바뀌었을 수도 있어, 직접 읽은 값으로만 판단하고 쓴다
+    return await _read_page(client, query, key, url)
+
+
+async def _read_page(
+    client: Client[Any], query: dict[str, Any], key: Key, page: str
+) -> dict[str, Any]:
+    """페이지를 ID로 직접 읽은 컬럼 값. 시간당 조회 한도를 쓰지 않는다.
+
+    요청한 페이지, 조회한 데이터 소스, 찾는 행이 아니거나 모르는 형식이면 ManualRequiredError다.
+    """
+    unreadable = "Notion 페이지의 응답 형식이 예상과 다릅니다. 확인하세요."
+    try:
+        data = await call(client, "notion-fetch", {"id": page}, refusals=_QUERY_REFUSALS)
+    except UnreadableAnswerError:
+        raise ManualRequiredError(unreadable) from None
+    try:
+        # 본문이나 컬럼 값에 같은 태그가 있어도 속지 않게 맨 앞부터 순서대로만 읽는다
+        head, _, rest = data["text"].partition("</ancestor-path>")
+        found = re.match(
+            r'[^<]*<page url="([^"]+)"[^>]*>\s*'
+            r'<ancestor-path>\s*<parent-data-source url="(collection://[^"]+)"',
+            head,
+        )
+        start = re.match(r"\s*<properties>\s*", rest)
+        if data["metadata"]["type"] != "page" or found is None or start is None:
+            raise ValueError
+        if re.search("<(properties|content)>", head):  # 맨 앞의 태그가 아니라 값이나 본문의 글이다
+            raise ValueError
+        row, end = json.JSONDecoder().raw_decode(rest, start.end())
+        if not isinstance(row, dict) or not re.match(r"\s*</properties>", rest[end:]):
+            raise ValueError
+        same = (
+            _page_ids(data["url"]) == _page_ids(found[1]) == _page_ids(page)
+            and _same_id(found[2]) == _same_id(query["data_source_url"])
+            and all(str(row.get(name)) == str(value) for name, value in key.items())
+        )
+    except (KeyError, TypeError, AttributeError, ValueError):
+        raise ManualRequiredError(unreadable) from None
+    if not same:
+        raise ManualRequiredError("Notion에서 찾는 행과 다른 페이지가 왔습니다. 확인하세요.")
+    return row | {"url": found[1]}
+
+
+async def _read_back(
+    client: Client[Any],
+    database: Database,
+    query: dict[str, Any],
+    key: Key,
+    page: str,
+    wanted: Mapping[str, str | datetime],
+) -> dict[str, Any]:
+    """쓴 페이지를 다시 읽어 wanted가 모두 보이는지 확인한다.
+
+    이미 쓴 뒤라 확인하지 못하면 모두 ManualRequiredError다.
+    """
+    problem = f"적은 정보가 요청과 다르게 보입니다: {', '.join(wanted)}"
+    for wait in _READ_BACK_WAITS:
+        await asyncio.sleep(wait)
+        try:
+            row = await _read_page(client, query, key, page)
+        except FatalError as error:  # 방금 만든 페이지는 아직 없다고 나올 수 있다
+            problem = str(error)
+            continue
+        except ReelforgeError as error:
+            raise ManualRequiredError(f"{database}에 쓴 결과를 확인하세요. {error}") from None
+        if all(_holds(row, column, value) for column, value in wanted.items()):
+            return row
+    raise ManualRequiredError(f"{database}에 쓴 결과를 확인하세요. {problem}")
 
 
 def _same_id(value: str) -> str:

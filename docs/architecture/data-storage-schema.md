@@ -6,13 +6,13 @@
 
 **확정** — Markdown 파일럿 입력, UI의 상태 변경을 Notion에 반영, 관리자와 이용자 구분, APScheduler 설정 저장, 콘티 선정과 최종 영상 검토, Slack 알림.
 
-**설계 제안** — 아래 저장 위치, 관계, 필드명, 제약, 처리 순서는 구현 검토안이다. PostgreSQL 물리 스키마와 체크포인트 구조는 미결정이다. 영상은 승인한 뒤 2절의 `pending`에 저장하고, 예약하면 `approved`, 승인 후 폐기하면 `rejected`로 옮긴다(12/25 서인·민지 합의). 지금 코드는 `pending` 저장까지만 한다. 자세한 규칙은 [영상 파일의 생명주기](../BEF-34-storage-mapping.md#영상-파일의-생명주기)에 있다.
+**설계 제안** — 아래 저장 위치, 관계, 필드명, 제약, 처리 순서는 구현 검토안이다. PostgreSQL은 앱 설정, 문서 ID·버전 발급, `external_resources`, 콘티와 콘티 평가, TIL 채택 결정 테이블을 [SQL 파일](../../src/adapters/migrations/)로 만들고, 체크포인트는 LangGraph 공식 체크포인터가 관리한다. 나머지 테이블의 물리 스키마는 미결정이다. 영상은 승인한 뒤 2절의 `pending`에 저장하고, 예약하면 `approved`, 승인 후 폐기하면 `rejected`로 옮긴다(12/25 서인·민지 합의). 저장, 이동, 휴지통 기능은 있지만 부르는 노드는 아직 없다. 자세한 규칙은 [영상 파일의 생명주기](../BEF-34-storage-mapping.md#영상-파일의-생명주기)에 있다.
 
 ## 1. 저장소별 책임
 
 | 저장소 | 원본 또는 책임 | 버전 및 식별 |
 |---|---|---|
-| Google Drive | 페르소나 MD, TIL 원본·정제본 MD, 콘티 MD, 검수·승인·반려 MP4 | 논리 ID, 버전, Drive File ID, SHA-256 |
+| Google Drive | 페르소나 MD, TIL 원본·정제본 MD, 콘티 JSON 원본과 MD 사본, 검수·승인·반려 MP4 | 논리 ID, 버전, Drive File ID, SHA-256 |
 | Notion | 문서 목록, 관계, 검수 결정 표시, 평가 요약, 게시 현황 | Notion page ID, Relation, 외부 ID 및 URL |
 | PostgreSQL | 실행 상태, 체크포인트, 승인 확정, 중복 방지, 외부 작업 및 복구 이력 | run_id, thread_id, 업무 키 |
 | GitHub | 코드, MD 템플릿, YAML 정책, 스키마, 평가 테스트셋 | Git commit SHA, 정책 버전 |
@@ -43,7 +43,7 @@ flowchart TD
 
 | 구분 | 담당 원본 | 기존/연결 식별자 | 확정 또는 제안 |
 |---|---|---|---|
-| TIL 논리 문서 식별자 | **서버/DB의 원자적 발급 원장** | `document_id` = `TIL-{대주제코드}-{3자리 이상 순번}` | V2.2에서 유지한 문서 ID 규격. 번호 중복/재사용 금지. 원장 구조는 [공통 스키마](../schema.md#6-id-발급-테이블)를 따른다. 테이블은 아직 없다 |
+| TIL 논리 문서 식별자 | **서버/DB의 원자적 발급 원장** | `document_id` = `TIL-{대주제코드}-{3자리 이상 순번}` | V2.2에서 유지한 문서 ID 규격. 번호 중복/재사용 금지. 원장 구조는 [공통 스키마](../schema.md#6-id-발급-테이블)를 따른다. 테이블과 [발급 코드](../../src/adapters/documents.py)는 있고 부르는 노드는 아직 없다 |
 | 원문 | 원본 등록 범위 + 원본 시스템 | `(source_namespace, source_id, revision)` | 템플릿/Manifest의 출처 참조. `revision`은 **문자열** |
 | 정제 TIL 버전 | 문서 원장 + Drive 파일 | `(document_id, version)` | `version`은 **양의 정수**, 버전별 MD 및 Notion 행 하나 |
 | 파일 위치 | Google Drive | `drive_file_id` + 부모 폴더 ID | Drive 경로명보다 File ID가 외부 참조의 기준 |
@@ -109,7 +109,7 @@ Before-We-Reelforge/
 
 예: `TIL-DOC-001`의 P01 초안 v1 → P02 보완본 v2 → **v2 최종 채택**. 이 예시는 단계와 문서 버전을 구분하기 위한 **제안**이며 P02의 실제 반복 횟수/재개 조건을 확정하지 않는다. 동일 저장 요청 재시도는 기존 버전을 재사용하고 내용 변경 없는 평가·채택 이벤트만으로 버전을 올리지 않는다. `normalized_ref`는 **시스템이 최종 READY로 확인한 채택본의 실제 File ID+버전**을 해석 가능하게 기록하며, 사실 판정만 READY인 미채택본에 연결하지 않는다.
 
-폴더 경로는 논리적 예시이며 실제 Drive 폴더 ID를 설정에 등록한다. 영상 이동 시 동일 파일의 부모 폴더를 변경한다. 원본 TIL은 변경하지 않으며 새 버전은 신규 파일로 저장한다. 승인 후 폐기한 영상은 `rejected`에서 7일 보존한 뒤 휴지통으로 보낸다(12/25 서인·민지 합의, 영구 삭제 기본 금지).
+폴더 경로는 논리적 예시이며 실제 Drive 폴더 ID를 설정에 등록한다. 영상 이동 시 동일 파일의 부모 폴더를 변경한다. 원본 TIL은 변경하지 않으며 새 버전은 신규 파일로 저장한다. 승인 후 폐기한 영상은 `rejected`로 옮긴다. 폐기를 결정한 시점부터 7일이 지나면 그 결정을 한 관리자에게 알리고, 확인을 받은 뒤에만 휴지통으로 옮긴다(성수·서인 결정, 12월 26일). 자동으로 휴지통에 보내지 않고 영구 삭제도 하지 않는다. 승인 전에 반려·폐기한 영상은 Drive에 올리지 않는다. 지우거나 버리기 전에 확인할 조건은 [대조표](../BEF-34-storage-mapping.md#영상-파일을-지우거나-버리기-전-조건)를 따른다. 알림과 호출 코드는 아직 없다.
 
 ## 3. Notion DB 관계
 
@@ -192,14 +192,14 @@ Notion Relation은 SQL FK와 달리 유일성·참조 무결성을 강제하지 
 | Mode | Select | pilot |
 | Source TIL | Relation → Documents | 근거 TIL 버전들 |
 | Persona | Relation → Personas | 화자별 버전 |
-| Drive File ID | Text | 콘티 MD ID |
-| Drive URL | URL | 콘티 링크 |
+| Drive File ID | Text | 콘티 JSON 원본의 파일 ID |
+| Drive URL | URL | 사람이 읽을 콘티 MD 링크 |
 | Content Hash | Text | SHA-256 |
 | Template Version | Text | Git SHA 및 템플릿 경로 |
 | Prompt Version | Text | 생성·평가 프롬프트 버전 참조 |
 | Rubric Version | Text | 평가 정책 버전 |
 | Evaluation Score | Number | 채점된 경우에만 기록 |
-| Verdict | Select | PASS / REVISE / EXCLUDE / REJECT / HOLD / INVALID |
+| Verdict | Select | PASS / REVISE / EXCLUDE / HOLD |
 | Evaluation Reason | Text | 평가 사유 요약 |
 | Langfuse Trace ID | Text | 상세 평가 trace |
 | Langfuse URL | URL | 상세 조회 링크 |
@@ -255,7 +255,7 @@ Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 
 
 ## 4. PostgreSQL 논리 스키마 (구현 제안)
 
-아래는 논리 모델이며 기존 마이그레이션 또는 실제 State 구현을 확인한 물리 스키마가 아니다. 문서 식별자 발급 원장은 4.2에 따로 적는다. PK/FK/UQ는 기본키/외래키/유일성 제약을 의미한다. 시각은 timestamptz(UTC), 외부 ID는 text를 권장한다.
+아래는 논리 모델이며 기존 마이그레이션 또는 실제 State 구현을 확인한 물리 스키마가 아니다. 이 중 `external_resources`는 [SQL 파일](../../src/adapters/migrations/0003_external_resources.sql)로 만들었고 컬럼은 [공통 스키마 1절](../schema.md#콘티-저장과-수정)을 따른다. `workflow_runs`가 없어 `run_id`의 FK는 아직 없다. 체크포인트 테이블은 `python -m adapters.migrate`가 함께 만든다. 나머지 네 테이블은 아직 없다. 문서 식별자 발급 원장은 4.2에 따로 적는다. PK/FK/UQ는 기본키/외래키/유일성 제약을 의미한다. 시각은 timestamptz(UTC), 외부 ID는 text를 권장한다.
 
 | 테이블 | 주요 컬럼 | 제약 및 책임 |
 |---|---|---|
@@ -278,13 +278,13 @@ Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 
 | `status` | **현행 V1 State/checkpoint** | `workflow_runs.status`와 체크포인트; 단계 이벤트는 `execution_events.status`. `READY/REJECT/HOLD/SKIP`는 P02 판정 맥락에서만 사용 | `Documents.Review Status`는 P02 상태 요약; `Version Status`와 별개 |
 | v2 사실 단독 판정 | Langfuse 상세 평가/trace | `review_records`의 P02 평가 이벤트 + `execution_events`에서 이전 결과를 덮지 않고 기록 | `Review Status`에 자동 복사하지 않음. 요약은 `Review Reason` |
 | 수정 요청 이행 / 기존 사실 보존 / 신규 오류 | PostgreSQL의 [TIL 평가 기록](../schema.md#til-평가-기록)이 원본. 배포용 MD 표는 이 기록으로 만든 표시용 사본 | **기존** `review_records`(review round·의견·결정) 및 `execution_events`(사유/참조)로 버전쌍과 trace ID를 기록. 상세 결과는 JSONB 로그 또는 trace로 조회 | `Review Reason` 요약; 누락·미실시이면 승인 보류 |
-| 최종 정제본 채택 / 공유 제한 | P02 최종 감사 이벤트와 Drive 버전 | `review_records` 최종 결정 및 `execution_events`의 공유 허용/차단 판단. 허용 시에만 `normalized_ref`를 채택본에 확정. TIL 평가 `READY` 단독으로 채택하지 않음 | `Version Status=ACTIVE` / 미채택 DRAFT; 실물은 Drive |
+| 최종 정제본 채택 / 공유 제한 | P02 최종 감사 이벤트와 Drive 버전 | [TIL 채택 결정](../schema.md#til-채택-결정) 기록(`til_adoptions`) 및 `execution_events`의 공유 허용/차단 판단. 허용 시에만 `normalized_ref`를 채택본에 확정. TIL 평가 `READY` 단독으로 채택하지 않음 | `Version Status=ACTIVE` / 미채택 DRAFT; 실물은 Drive |
 
 **주의:** `review_records.stage=P02`와 JSONB의 세부 이벤트 모양은 **기존 논리 테이블을 재활용하는 설계 제안**이며 실제 `review_records` 물리 구현이나 State 필드 추가를 주장하지 않는다. `Langfuse Trace ID` 등 상세 평가 참조는 이미 제안된 `execution_events.external_ref`, `run_manifests` JSONB, `external_resources` 등을 활용할 수 있는지 스키마 담당자가 검증한다. 새 `fact_verdict`, `fixed`, `preserved`, `new_error`, `accept`, `release` State/Notion 필드를 무단 추가하지 않는다.
 
 #### 4.2 기존 구조로 보장할 수 없는 저장 계약
 
-1. **문서 ID/버전 발급 원장:** `document_registry`, `document_versions`, `document_version_requests`를 둔다. 컬럼과 발급 순서는 [공통 스키마](../schema.md#6-id-발급-테이블)를 따른다. 성수 결정 (2026-12-24). 테이블을 만들 이슈는 정해지지 않았다.
+1. **문서 ID/버전 발급 원장:** `document_registry`, `document_versions`, `document_version_requests`를 둔다. 컬럼과 발급 순서는 [공통 스키마](../schema.md#6-id-발급-테이블)를 따른다. 성수 결정 (2026-12-24). 테이블은 [SQL 파일](../../src/adapters/migrations/0002_documents.sql)로 만들었다.
 2. **RAW 원문 revision 문자열 참조:** Notion `Version`은 Number이며 원문 `revision`은 String이다. RAW마다 그 대응을 기존 `run_manifests.source_refs`/`external_resources`로 확실히 복원할 수 있는 경우 새 속성은 불필요하다. Notion에서 RAW 버전 단독 조회가 반드시 필요할 때만 `Documents.Source Revision`(Text) 1개를 제안한다. `source_namespace`는 RAW의 `Document ID`에 이름공간을 내장하므로 별도 컬럼은 추가하지 않는다.
 3. **평가 비교·공유 제한 정보:** 두 판의 비교 결과와 공유 판정은 [TIL 평가 기록](../schema.md#til-평가-기록)에 남긴다. 빠진 항목별 기록 형식은 7절의 미결정 사항을 따른다.
 
@@ -315,7 +315,7 @@ Notion 페이지 ID, Drive 파일 ID, Buffer 영상·예약 ID는 external_resou
 | 항목 | 작성·저장 계약 | 저장 동기화 검증 |
 |---|---|---|
 | Frontmatter `schema_version` | 문자열 `'1.0'` | 문서 스키마 버전, 문서 `version`과 혼동 금지 |
-| `template_version` | 작성본은 문자열 '2.2' | manifest 루트와 개별 문서의 버전을 대조한다. 기존 JSON Schema는 2.2 미지원 |
+| `template_version` | 작성본은 문자열 '2.2' | manifest 루트와 개별 문서의 버전을 대조한다. JSON Schema는 2.0, 2.1, 2.2를 허용한다 |
 | `document_id`, `topic_id`, `category` | 시스템 발급 ID / 안정 slug / 등록 분류 | DB 원장의 논리 ID, 주제 유일성, 카테고리 코드 검증 |
 | `version`, `previous_draft_ref`, `draft_ref` | 양의 정수 / 직전 논리 참조 / 초안 논리 참조 | Notion Version과 동일; 참조는 특정 Drive 파일·버전으로 해석 |
 | `source_namespace` + `source_refs[]` | 출처 범위 + `source_id`, **문자열** `revision`, `location` | `(namespace,source_id,revision)` 원본 식별, 주장 위치 역참조 |
@@ -339,7 +339,7 @@ Notion 페이지 ID, Drive 파일 ID, Buffer 영상·예약 ID는 external_resou
 
 fact ref는 같은 승인 판본의 `document_id@version#번호`로 1부터 순서대로 부여한다. 개정 시 해당 판본 기준으로 재발급한다. 파일 해시와 평가 fixture의 내용 해시는 계산 대상이 다르다.
 
-**호환성 검토 중** — V2.1 패키지는 2.0과 2.1을 허용한다. [BEF-44 제안](https://github.com/766min/Before_We_Reelforge/pull/55)은 Frontmatter와 Manifest 루트 및 documents[]에 2.2를 추가하고 schema_version 1.0을 유지한다. 운영 적용은 담당자 검토 후 결정한다.
+**호환성** — [BEF-44](https://github.com/766min/Before_We_Reelforge/pull/55)에서 Frontmatter와 Manifest 루트 및 documents[]에 2.2를 추가했다. 2.0과 2.1도 계속 허용하고 schema_version 1.0을 유지한다. 운영 적용은 담당자 검토 후 결정한다.
 
 **공통 스키마 제안** — document_id와 version을 결합한다. 예를 들어 TIL-DOC-001의 채택 버전이 2라면 til_version은 TIL-DOC-001@2다. 실제 저장 판본과의 연결은 BEF-34에서 검증한다. draft_ref나 원문 revision으로 대체하지 않는다.
 
@@ -445,7 +445,7 @@ tests/evaluation/
 
 - **실행** — 마감 후 제출 회차, 놓친 회차 처리, 수동 실행, 유효 입력 0건 알림.
 - **검토** — 일반 후보와 마스터 재평가 한도 및 HOLD 분기의 변경 여부(합의 전까지 `evals/v2` 유지).
-- **저장** — PostgreSQL 컬럼·체크포인트, Notion 상태 매핑과 직접 편집 충돌 처리, 영상 테이블 여부.
+- **저장** — 아직 만들지 않은 PostgreSQL 테이블의 컬럼, Notion 상태 매핑과 직접 편집 충돌 처리, 영상 테이블 여부.
 - **연동** — Buffer·Instagram 권한과 예약 화면, Slack 채널·수신자, 재시도 한도 및 수동 복구 담당.
 
 ## 9. 구현 전 검증 사례

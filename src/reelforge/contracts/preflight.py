@@ -15,12 +15,41 @@ type Purpose = Literal[
     "REVISE_STORYBOARD",
     "LANGFUSE",
 ]
-TRACE_FIELDS = frozenset({"step", "model", "tokens", "duration", "error_type"})
+TRACE_FIELDS = frozenset(
+    {"step", "model", "tokens", "duration", "error_type", "tier", "environment"}
+)
 
 
 def check_fields(allowed: tuple[str, ...], actual: set[str]) -> bool:
     """실제 입력과 출력의 필드 경로를 합쳐 대조한다. 값은 받지 않는다."""
     return bool(actual) and actual.issubset(allowed)
+
+
+def check_trace_fields(
+    allowed: tuple[str, ...],
+    actual: set[str],
+    *,
+    tier: str | None = None,
+    environment: str | None = None,
+    approved_environments: frozenset[str] = frozenset(),
+) -> bool:
+    """이번에 보낼 논리 필드와 두 설정값을 확인한다. 검사 기록에는 값이 남지 않는다."""
+    if not TRACE_FIELDS.issuperset(allowed) or not check_fields(allowed, actual):
+        return False
+    if ("tier" in actual) != (tier is not None):
+        return False
+    if tier is not None and tier not in ("LUNA", "SOL", "TERA"):
+        return False
+    if ("environment" in actual) != (environment is not None):
+        return False
+    if environment is None:
+        return True
+    return (
+        isinstance(environment, str)
+        and bool(environment.strip())
+        and isinstance(approved_environments, frozenset)
+        and environment in approved_environments
+    )
 
 
 class TransmissionCheck(Contract):
@@ -52,7 +81,7 @@ class TransmissionCheck(Contract):
         return self
 
     @property
-    def reason(self) -> str | None:
+    def _common_reason(self) -> str | None:
         if self.sharing_ok is not True:
             return "SHARING_UNVERIFIED"
         if not self.allowed_fields or self.fields_ok is not True:
@@ -62,6 +91,35 @@ class TransmissionCheck(Contract):
         if self.redaction_ok is not True:
             return "REDACTION_UNVERIFIED"
         return None
+
+    @property
+    def reason(self) -> str | None:
+        if reason := self._common_reason:
+            return reason
+        if self.purpose == "LANGFUSE" and {"tier", "environment"}.intersection(self.allowed_fields):
+            return "TRACE_VALUES_UNVERIFIED"
+        return None
+
+    def allows_trace(
+        self,
+        actual: set[str],
+        *,
+        tier: str | None = None,
+        environment: str | None = None,
+        approved_environments: frozenset[str] = frozenset(),
+    ) -> bool:
+        """저장된 검사 결과와 이번 전송의 실제 항목 및 설정값을 함께 확인한다."""
+        return (
+            self.purpose == "LANGFUSE"
+            and self._common_reason is None
+            and check_trace_fields(
+                self.allowed_fields,
+                actual,
+                tier=tier,
+                environment=environment,
+                approved_environments=approved_environments,
+            )
+        )
 
     @property
     def allowed(self) -> bool:

@@ -106,24 +106,24 @@ uv run python -m adapters.notion
 | relation | `Previous Version` | → Publications |
 
 ### 아직 정하지 않은 것
-- Documents의 `Source Revision` 컬럼: 추가 여부를 BEF-34에서 정합니다. 지금은 없습니다.
-- Storyboards `Verdict`의 `REJECT`, `INVALID`: BEF-34에서 정합니다. 지금은 없습니다.
-- Publications에서 화면의 "재처리"를 나타낼 상태값: 정해지지 않았습니다.
+- Documents의 `Source Revision` 컬럼: [공통 스키마 5절](schema.md#5-v11-93절-검토-답변)에 제안으로 남아 있습니다. 지금은 없습니다.
 - `Category`, `Keywords`, `Channel`의 값 목록: 선택지 없이 만들었고, 연결 확인도 형식만 봅니다.
 
+Storyboards `Verdict`에 `REJECT`, `INVALID`는 넣지 않고([공통 스키마 4절](schema.md#4-v11에서-바꿀-내용)), 화면의 "재처리"는 새 상태값으로 만들지 않습니다([공통 스키마 3절](schema.md#실행)).
+
 ## 아직 확인하지 않은 것
-시험용 행을 만들거나 상태를 바꾸고 다시 읽는 일은 하지 않았습니다. 지금까지의 확인은 읽기뿐입니다.
+2026-12-25에 Documents에 시험 행 하나를 코드로 만들어, 같은 키로 다시 요청하면 그 행을 쓰고 해시가 다르면 막는 것을 확인했습니다. 이때는 만든 행을 `rows`로 확인했습니다. 쓴 뒤 `notion-fetch`로 확인하는 지금 방식의 쓰기와 상태 변경은 아직 실제로 해 보지 않았습니다. 확인한 응답 모양은 [코드에서 쓰기](#코드에서-쓰기) 끝에 있습니다.
 
 날짜를 적고 읽는 형식은 이렇게 나뉩니다.
 
 | 항목 | 근거 |
 |---|---|
 | 날짜는 `date:컬럼:start`와 `date:컬럼:is_datetime`(시각이 있으면 1)으로 나눠 적음 | MCP `notion-update-page` 도구 설명 |
-| 저장한 날짜가 `date:컬럼:start`라는 이름으로 돌아옴 | [페이지 도구 문서](https://developers.notion.com/guides/mcp/tools-pages-reference)의 행 생성 응답과 MCP `notion-query-data-sources` 도구 설명의 SQL 조회. 우리가 쓰는 `rows` 조회의 날짜 이름은 문서에 없어 **미확인** |
+| 저장한 날짜가 `date:컬럼:start`라는 이름으로 돌아옴 | [페이지 도구 문서](https://developers.notion.com/guides/mcp/tools-pages-reference)의 행 생성 응답과 MCP `notion-query-data-sources` 도구 설명의 SQL 조회. 우리가 쓰는 `rows` 조회와 `notion-fetch`의 날짜 이름은 문서에 없어 **미확인** |
 | 시각에 `+00:00`을 붙여 적을 수 있음 | [일반 API 문서](https://developers.notion.com/reference/page-property-values). MCP에서도 같은지, 읽을 때 어떤 시간대로 오는지는 **미확인** |
 | 초는 저장되지 않을 수 있음 | [커스텀 블록 문서](https://developers.notion.com/custom-blocks/reference/pages#notes). MCP에서는 **미확인** |
 
-**`set_publish_info`를 노드에 연결하기 전의 필수 조건:** 실제 Notion에서 시험 행을 `rows`로 조회해, 빈 컬럼과 형식이 달라 읽지 못한 컬럼을 구분할 수 있는지 확인합니다. 지금 코드는 `Published At`, `Buffer Post ID`, `Instagram URL`이 응답에 없으면 빈 칸으로 봅니다. 값이 있는데 다른 이름으로 오면 기존 기록을 덮어쓸 수 있으므로, 구분할 수 없으면 코드를 먼저 고칩니다.
+**`set_publish_info`를 노드에 연결하기 전의 필수 조건:** 실제 Notion에서 시험 행을 `rows`와 `notion-fetch`로 각각 읽어, 빈 컬럼과 형식이 달라 읽지 못한 컬럼을 구분할 수 있는지 확인합니다. 지금 코드는 `Published At`, `Buffer Post ID`, `Instagram URL`이 `notion-fetch` 응답에 없으면 빈 칸으로 봅니다. 값이 있는데 다른 이름으로 오면 기존 기록을 덮어쓸 수 있으므로, 구분할 수 없으면 코드를 먼저 고칩니다.
 
 ## 코드에서 쓰기
 `adapters.notion.NotionRecords`가 `ports.records.RecordStore`를 채웁니다.
@@ -144,12 +144,22 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
 
 - 연결한 페이지는 주소가 아니라 페이지 ID로 비교합니다. 연결한 행이 맞는 버전인지는 부르는 쪽이 정합니다.
 - `create`에서 `FatalError`나 `RetryableError`가 나면 만들어지지 않은 것이고, `ManualRequiredError`면 이미 만들어졌거나 내용이 다른 행이 있을 수 있어 **다시 부르지 않습니다.** 사람이 Notion에서 확인합니다.
+- 조회 한도(`usage_limit_reached`)나 요청 한도(`rate_limited`)를 넘으면 `RetryableError`를 냅니다. Notion이 기다릴 시간을 알려 주면 `retry_after`에 초로 넣습니다. 조회 한도는 한 시간 가까이 기다려야 할 수도 있으므로, 부르는 쪽이 이 값을 보고 다시 시도합니다. 쓴 뒤 확인하다가 한도를 넘으면 이미 반영됐으므로 `ManualRequiredError`입니다.
+- 조건으로 행을 찾는 조회(`rows`)는 `find`, `create`, `set_status`, `set_publish_info` 모두 한 번 부를 때 1번만 씁니다. Business와 Enterprise 요금제에 Notion AI가 있는 경우가 아니면 이 조회는 시간당 횟수가 정해져 있고, 작업 공간의 모든 사람과 앱이 함께 씁니다([Notion 안내](https://developers.notion.com/guides/mcp/tools-databases-reference#query-across-data-sources)). 저장된 보기(`view`)에는 이 한도가 없지만, 다른 DB의 보기거나 필터가 행을 가려도 응답으로 알 수 없어 쓰지 않습니다.
+- ID와 버전이 맞아도 행의 `url`에서 페이지 ID 하나를 확인할 수 없으면 직접 읽거나 쓰기 전에 `ManualRequiredError`를 냅니다. `save_once.create_row`는 이때 작업을 `UNKNOWN`으로 기록합니다.
+- `rows`로 찾은 행은 `notion-fetch`로 그 페이지를 직접 읽어 확인한 뒤에만 돌려주거나 고칩니다. 이미 적힌 값과 상태도 이때 읽은 값으로 판단합니다. 쓴 뒤에도 같은 페이지를 다시 읽습니다. 안내에는 시간당 한도가 `rows`와 SQL 조회에만 있습니다. 분당 요청 수 같은 [일반 한도](https://developers.notion.com/reference/request-limits)는 똑같이 적용됩니다.
+  - 페이지 ID, 페이지가 속한 데이터 소스, ID와 버전이 모두 맞아야 성공입니다. 하나라도 다르거나 응답 형식을 모르면 `ManualRequiredError`를 냅니다. 쓰기 전이면 아무것도 쓰지 않습니다.
+  - 쓰기 전에 페이지를 읽다가 한도를 넘거나 일시 오류가 나면 `RetryableError`, 읽을 수 없다고 거절되면 `FatalError`입니다. 둘 다 쓰지 않은 것입니다.
+  - 직접 읽는 횟수는 `find`와 이미 있는 행을 쓰는 `create`가 1번, 새 행을 만드는 `create`가 1번, 값을 바꾸는 `set_status`와 `set_publish_info`가 2번입니다. 이미 같은 값이면 1번입니다. 새 값이 늦게 보이면 2번까지 더 읽습니다.
+  - 읽고 나서 쓰기까지의 아주 짧은 사이에 페이지를 옮기거나 고치는 것은 막지 못합니다. 부르는 쪽이 같은 행을 동시에 고치지 않게 해야 합니다.
+  - 데이터 소스 설정은 호출마다 한 번만 읽습니다. 도중에 설정이 바뀌어도 처음 읽은 값으로 찾고, 만들고, 대조합니다.
+  - 쓰는 사이에 다른 실행이 같은 키의 행을 더 만든 것은 이 확인으로 알 수 없습니다. 다음에 그 행을 찾을 때 멈춥니다.
 - `create`는 한 번의 호출 안에서만 중복을 막습니다. 재시작과 동시 실행의 중복은 BEF-50과 BEF-51에서 `external_resources` 기록으로 막습니다.
 - 사람, 날짜, 선택지를 정하지 않은 컬럼(`Category`, `Keywords`, `Channel`)은 `create`에 넣을 수 없습니다.
 - `find`와 `create`에 `source_id`를 넘기면 지금 설정된 데이터 소스가 그것과 같을 때만 요청을 보내고, 다르면 `FatalError`를 냅니다. 하이픈, 대소문자, `collection://` 표기만 다른 것은 같은 ID로 봅니다. 설정은 호출마다 한 번만 읽고, 비교한 그 값으로 조회하고 만듭니다.
 - 상태를 바꿀 때는 ID와 버전을 함께 넘깁니다. Documents는 `Document ID`, Personas는 `Persona ID`, Storyboards는 `Candidate ID`와 `Version`이고, Publications는 `Video ID`와 `Video Version`입니다.
 - 같은 행이 여러 개거나 결과가 더 남아 있으면 고치지 않고 `ManualRequiredError`를 냅니다.
-- 위 표에 있는 선택지만 넣을 수 있고, 바꾼 뒤 다시 읽어 확인합니다.
+- 위 표에 있는 선택지만 넣을 수 있고, 바꾼 뒤 다시 읽어 확인합니다. `set_status`에서 `ManualRequiredError`가 나면 이미 바뀌었을 수 있습니다. 오류는 아닌데 응답을 읽을 수 없을 때도 다시 읽어 보고 판단합니다.
 - `set_publish_info`는 이미 있는 Publications 행에 `Scheduled At`, `Published At`, `Buffer Post ID`, `Instagram URL`만 적습니다.
 
   ```python
@@ -168,5 +178,26 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
   - **부르는 쪽의 책임:** 새 예약 시각이 다시 승인받은 값인지 확인합니다. 예약을 보낸 뒤 Notion 상태를 바꾸지 못했을 수도 있으므로, 이 함수가 허용했다고 예약이 없다고 보지 않습니다.
   - 바꾼 뒤 다시 읽어, 쓰기 전과 같은 페이지이고 넘긴 값이 모두 맞는지 확인합니다. 새로 적지 않은 값도 함께 봅니다. 다르면 `ManualRequiredError`를 냅니다.
   - 이 확인은 다른 실행이나 사람이 동시에 바꾼 것을 **알아챌 뿐 막지 못합니다.** 넘기지 않은 컬럼과 `Publish Status`가 그사이 바뀐 것은 알아채지 못합니다. 부르는 쪽이 작업 잠금이나 편집 제한으로 같은 행을 동시에 고치지 않게 해야 합니다.
-  - 답을 잃었어도 다시 읽은 값이 모두 맞으면 성공입니다. `FatalError`와 `RetryableError`는 적지 않은 것이고, `ManualRequiredError`는 이미 적혔을 수 있거나 다른 기록이 있는 것입니다.
-- 네 DB에 행이 없어 연결한 페이지를 비롯한 실제 행의 값 형식은 **미확인**입니다. 예상과 다르면 고치지 않고 실패합니다.
+  - 답을 잃었어도 다시 읽은 값이 모두 맞으면 성공입니다. `FatalError`와 `RetryableError`는 적지 않은 것이고, `ManualRequiredError`는 이미 적혔을 수 있거나, 다른 기록이 있거나, 찾은 페이지를 확인하지 못한 것입니다.
+- 2026-12-26에 Documents의 시험 행 하나를 `rows`와 `notion-fetch`로 한 번씩 읽어 아래를 확인했습니다. 코드는 이 모양만 받고, 다르면 추측하지 않고 `ManualRequiredError`를 냅니다.
+
+  ```text
+  {"metadata": {"type": "page"}, "url": "페이지 주소?pvs=204", "text": "아래 글"}
+
+  안내 한 줄
+  <page url="페이지 주소">
+  <ancestor-path>
+  <parent-data-source url="collection://데이터 소스 ID" name="..."/>
+  </ancestor-path>
+  <properties>
+  {"컬럼": "값"}
+  </properties>
+  <content> (본문이 없으면 <blank-page>)
+  ```
+
+  - 페이지 주소는 `https://app.notion.com/p/페이지 ID` 모양입니다.
+  - 글, 숫자, 선택지, `created_time`은 두 조회의 이름과 값이 같습니다.
+  - 빈 글과 URL 컬럼은 `""`로 오고, 빈 관계, 선택지, 사람 컬럼은 응답에서 빠집니다.
+  - 글에 든 특수 문자 앞에는 두 조회 모두 `\[시험\]`처럼 `\`가 붙습니다. 대상은 ``\ * ~ ` $ [ ] < > { } | ^``이고 `_`와 `-`는 아닙니다([Notion 안내](https://developers.notion.com/guides/data-apis/enhanced-markdown)). 지금 비교하는 ID와 해시에는 이런 글자가 없습니다. 제목이나 메모를 비교하려면 이 차이를 먼저 처리해야 합니다.
+  - 이름이 `url`이나 `id`인 컬럼만 `userDefined:URL`처럼 바뀝니다(MCP `notion-update-page` 도구 설명). 네 DB에는 그런 이름이 없습니다.
+- 아직 **미확인**입니다: 날짜 컬럼의 이름과 모양(값이 있을 때와 비었을 때), 값이 있는 관계 컬럼의 형식, 쓴 직후에 새 값이 바로 보이는지, 한도를 넘었을 때의 실제 응답. 날짜는 `date:컬럼:start`와 컬럼 이름을 모두 보고, 연결한 페이지는 목록과 JSON 글을 모두 읽습니다. 쓴 뒤 확인할 때 값이 예상과 다르면 성공으로 보지 않습니다. 쓰기 전에 날짜가 다른 이름으로 오면 빈 칸으로 볼 수 있어, 위의 `set_publish_info` 필수 조건은 그대로 남아 있습니다.

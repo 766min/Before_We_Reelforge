@@ -3,7 +3,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from reelforge.contracts.preflight import TransmissionCheck
+from reelforge.contracts.preflight import TransmissionCheck, check_trace_fields
 
 CHECK = dict(
     target_id="A",
@@ -125,3 +125,70 @@ def test_refinement_requires_every_input_exactly_once() -> None:
         assert not RefinementBatch(
             sources=inputs, service="ai", project="pilot", checks=(first,)
         ).allowed
+
+
+def test_trace_fields_match_recorder_without_permitting_payloads() -> None:
+    fields = ("step", "model", "tokens", "duration", "error_type", "tier", "environment")
+    trace = CHECK | {"purpose": "LANGFUSE", "allowed_fields": fields}
+    record = TransmissionCheck.model_validate(trace)
+    assert not record.allowed
+    assert record.reason == "TRACE_VALUES_UNVERIFIED"
+    assert record.allows_trace(
+        set(fields), tier="SOL", environment="dev", approved_environments=frozenset({"dev"})
+    )
+    assert not record.allows_trace({"tier"}, tier="UNKNOWN")
+    assert not record.allows_trace({"environment"}, environment="dev")
+    assert not record.allows_trace(
+        {"environment"}, environment="other", approved_environments=frozenset({"dev"})
+    )
+    assert not record.allows_trace({"step", "input"})
+    assert not TransmissionCheck.model_validate(CHECK).allows_trace({"step"})
+    for extra in ("APP_ENV", "input", "output", "prompt", "error_message", "metadata"):
+        denied = TransmissionCheck.model_validate(trace | {"allowed_fields": (*fields, extra)})
+        assert denied.reason == "TRACE_FIELD_DENIED"
+    for flag in ("sharing_ok", "fields_ok", "redaction_ok"):
+        unchecked = TransmissionCheck.model_validate(trace | {flag: None})
+        assert not unchecked.allowed
+        assert not unchecked.allows_trace({"tier"}, tier="SOL")
+
+
+@pytest.mark.parametrize("tier", ["LUNA", "SOL", "TERA"])
+def test_trace_metadata_uses_approved_values_only(tier: str) -> None:
+    fields = ("step", "tier", "environment")
+    assert check_trace_fields(
+        fields, set(fields), tier=tier, environment="dev", approved_environments=frozenset({"dev"})
+    )
+    assert check_trace_fields(fields, {"step", "tier"}, tier=tier)
+    assert check_trace_fields(("step",), {"step"})
+
+
+@pytest.mark.parametrize(
+    "actual,tier,environment",
+    [
+        ({"tier"}, "SECRET", None),
+        ({"tier"}, None, None),
+        ({"step"}, "SOL", None),
+        ({"environment"}, None, "other"),
+        ({"environment"}, None, ""),
+        ({"environment"}, None, None),
+        ({"step"}, None, "dev"),
+        ({"step", "body"}, None, None),
+        ({"tokens"}, None, None),
+        (set(), None, None),
+    ],
+)
+def test_trace_metadata_cannot_bypass_scope(
+    actual: set[str], tier: str | None, environment: str | None
+) -> None:
+    assert not check_trace_fields(
+        ("step", "tier", "environment"),
+        actual,
+        tier=tier,
+        environment=environment,
+        approved_environments=frozenset({"dev"}),
+    )
+
+
+def test_trace_environment_needs_policy() -> None:
+    assert not check_trace_fields(("environment",), {"environment"}, environment="dev")
+    assert not check_trace_fields(("body",), {"body"})

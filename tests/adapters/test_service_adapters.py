@@ -16,6 +16,7 @@ import httpx
 import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.tools import ToolResult
 
 from adapters import buffer, drive, mcp_call, notion
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
@@ -919,6 +920,11 @@ def test_wrong_check_never_reaches_drive(saved_document: FakeDrive) -> None:
 KEY: dict[str, str | int] = {"Video ID": "video-1", "Video Version": 2}
 
 
+PAGE_URL = "https://www.notion.so/26ab1f9f4c5f80b18d3bd10a6b1d2f4e"
+NEW_ID = "46ab1f9f-4c5f-80b1-8d3b-d10a6b1d2f4e"
+NEW_URL = f"https://www.notion.so/{NEW_ID.replace('-', '')}"
+
+
 class FakeNotion:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, *rows: dict[str, Any]) -> None:
         self.rows = list(rows)
@@ -926,24 +932,63 @@ class FakeNotion:
         self.updates: list[dict[str, Any]] = []
         self.ignore_update = False
         self.update_error = ""  # 바꾸고 나서(ignore_update면 바꾸지 않고) 돌려줄 오류
-        self.stale = 0  # 바꾼 값이 보이지 않는 조회 횟수
+        self.update_answer: Any = None  # 바꾼 뒤 돌려줄 다른 응답
+        self.stale = 0  # 바꾼 값이 보이지 않는 읽기 횟수
         self.created: list[dict[str, Any]] = []
         self.refusal = ""  # 만들지 않고 돌려줄 오류
         self.lost = False  # 만든 뒤 응답을 잃는다
-        self.hidden = 0  # 만든 행이 보이지 않는 조회 횟수
+        self.hidden = 0  # 만든 행이 보이지 않는 읽기 횟수
         self.more: dict[str, Any] = {"has_more": False}
+        self.query_error = ""  # 조회에 돌려줄 오류
+        self.fetched: list[str] = []  # 직접 읽은 페이지
+        # 아래 값은 쓴 뒤의 읽기에만 쓴다. early면 쓰기 전의 읽기에도 쓴다
+        self.early = False
+        self.fetch_error = ""  # 페이지를 읽을 때 돌려줄 오류
+        self.raw = ""  # 페이지 대신 돌려줄 글
+        self.parent = ""  # 읽은 페이지가 속한 데이터 소스. 비우면 조회한 곳
+        self.shown: dict[str, Any] = {}  # 읽은 페이지에서만 다르게 보일 값
+        self.edit: Callable[[str], str] = lambda text: text  # 읽은 페이지의 글을 바꾼다
+        self.answer: dict[str, Any] = {}  # 읽은 페이지 응답의 바깥 값을 바꾼다
+        self.made: dict[str, Any] = {"pages": [{"id": NEW_ID, "url": NEW_URL}]}
         server = FastMCP("fake-notion")
 
         @server.tool(name="notion-query-data-sources")
         def query(data: dict[str, Any]) -> dict[str, Any]:
             self.queries.append(data)
+            if self.query_error:
+                raise ToolError(self.query_error)
+            return {"results": self.rows} | self.more
+
+        @server.tool(name="notion-fetch")
+        def fetch(id: str) -> Any:
+            self.fetched.append(id)
+            changed = self.early or bool(self.created or self.updates)
+            if changed and self.fetch_error:
+                raise ToolError(self.fetch_error)
+            if changed and self.raw:
+                return self.raw
+            if self.hidden:
+                self.hidden -= 1
+                raise ToolError('{"code":"object_not_found"}')
+            row = next(
+                row for row in self.rows if notion._page_ids(row["url"]) == notion._page_ids(id)
+            )
             if self.updates and self.stale:
                 self.stale -= 1
-                return {"results": [self.before]} | self.more
-            if self.created and self.hidden:
-                self.hidden -= 1
-                return {"results": [], "has_more": False}
-            return {"results": self.rows} | self.more
+                row = self.before
+            row = row | (self.shown if changed else {})
+            parent = (changed and self.parent) or self.queries[-1]["data_source_url"]
+            text = (
+                f'Here is the result:\n<page url="{row["url"]}">\n<ancestor-path>\n'
+                f'<parent-data-source url="{parent}" name="영상"/>\n'
+                f'<ancestor-2-database url="https://example.com/db" title="영상"/>\n'
+                f"</ancestor-path>\n<properties>\n{json.dumps(row)}\n</properties>\n"
+                "<blank-page>\n</page>"
+            )
+            page = {"metadata": {"type": "page"}, "title": "영상", "url": row["url"] + "?pvs=204"}
+            if not changed:
+                return page | {"text": text}
+            return page | {"text": self.edit(text)} | self.answer
 
         @server.tool(name="notion-create-pages")
         def create(
@@ -955,13 +1000,13 @@ class FakeNotion:
                 raise ToolError(self.refusal)
             (page,) = pages
             self.created.append(page["properties"])
-            self.rows.append({"url": "https://example.com/new"} | page["properties"])
+            self.rows.append({"url": NEW_URL} | page["properties"])
             if self.lost:
                 raise ToolError("token-fake 502")
-            return {"pages": [{"id": "new", "url": "https://example.com/new"}]}
+            return self.made
 
         @server.tool(name="notion-update-page")
-        def update(page_id: str, command: str, properties: dict[str, Any]) -> dict[str, Any]:
+        def update(page_id: str, command: str, properties: dict[str, Any]) -> Any:
             assert (page_id, command) == (self.rows[0]["url"], "update_properties")
             self.before = dict(self.rows[0])
             self.updates.append(properties)
@@ -969,7 +1014,7 @@ class FakeNotion:
                 self.rows[0] |= properties
             if self.update_error:
                 raise ToolError(self.update_error)
-            return {"page_id": page_id}
+            return self.update_answer or {"page_id": page_id}
 
         for name in notion.DATA_SOURCES:
             monkeypatch.setenv(name, f"{name.split('_')[1].lower()}-fake")
@@ -977,7 +1022,7 @@ class FakeNotion:
 
 
 def _row(**changed: Any) -> dict[str, Any]:
-    row = {"url": "https://example.com/p", "Review Decision": "PENDING"}
+    row = {"url": PAGE_URL, "Review Decision": "PENDING"}
     return row | {"Publish Status": "NOT_STARTED"} | KEY | changed
 
 
@@ -1216,9 +1261,6 @@ def test_row_without_a_status_keeps_its_scheduled_time(monkeypatch: pytest.Monke
     assert fake.updates == []
 
 
-PAGE_URL = "https://www.notion.so/26ab1f9f4c5f80b18d3bd10a6b1d2f4e"
-
-
 @pytest.mark.parametrize(
     ("changed", "same"),
     [
@@ -1233,19 +1275,12 @@ def test_change_by_another_run_while_writing_is_not_success(
     monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any], same: bool
 ) -> None:
     fake = FakeNotion(monkeypatch, _row(url=PAGE_URL, **DUE_SENT))
-    find = notion._find
-
-    async def changed_after_writing(*args: Any) -> dict[str, Any] | None:
-        if fake.updates:
-            fake.rows[0] |= changed
-        return await find(*args)
-
-    monkeypatch.setattr(notion, "_find", changed_after_writing)
+    fake.shown = changed
     monkeypatch.setattr(notion, "_READ_BACK_WAITS", (0,))
     if same:
         _publish_info(due=DUE, post="post-1")
     else:
-        with pytest.raises(ManualRequiredError, match="적은 정보"):
+        with pytest.raises(ManualRequiredError, match="쓴"):
             _publish_info(due=DUE, post="post-1")
     assert fake.updates == [{"Buffer Post ID": "post-1"}]
 
@@ -1326,27 +1361,6 @@ def test_publish_info_that_appears_late_is_looked_up_again(
     assert fake.updates == [DUE_SENT]
 
 
-@pytest.mark.parametrize("broken", [FatalError("형식"), RetryableError("연결"), None])
-def test_publish_info_that_cannot_be_read_back_is_not_a_refusal(
-    monkeypatch: pytest.MonkeyPatch, broken: ReelforgeError | None
-) -> None:
-    fake = FakeNotion(monkeypatch, _row())
-    find = notion._find
-
-    async def broken_after_writing(*args: Any) -> dict[str, Any] | None:
-        if fake.updates:
-            if broken is None:
-                return None
-            raise broken
-        return await find(*args)
-
-    monkeypatch.setattr(notion, "_find", broken_after_writing)
-    monkeypatch.setattr(notion, "_READ_BACK_WAITS", (0,))
-    with pytest.raises(ManualRequiredError, match="적은 정보"):
-        _publish_info(url=REEL)
-    assert len(fake.updates) == 1
-
-
 @pytest.mark.parametrize(
     ("rows", "expected"),
     [
@@ -1393,6 +1407,36 @@ def test_wrong_publish_info_never_reaches_notion(
     assert fake.queries == fake.updates == []
 
 
+def _limit(code: str, wait: Any) -> str:
+    return json.dumps(
+        {"error": {"code": code, "message": "secret-text", "retry_after_seconds": wait}}
+    )
+
+
+@pytest.mark.parametrize("code", ["usage_limit_reached", "rate_limited"])
+@pytest.mark.parametrize(
+    ("wait", "expected"),
+    [(3540, 3540), (1.2, 2), *((bad, 0) for bad in (None, "3540", -1, True, float("nan")))],
+)
+def test_query_limit_can_be_retried_after_the_given_wait(
+    monkeypatch: pytest.MonkeyPatch, code: str, wait: Any, expected: int
+) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    fake.query_error = _limit(code, wait)
+    with pytest.raises(RetryableError) as caught:
+        notion.NotionRecords().find("Publications", KEY)
+    assert caught.value.retry_after == expected
+    assert "secret-text" not in str(caught.value)
+
+
+def test_status_refused_by_a_limit_tells_how_long_to_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    fake.update_error, fake.ignore_update = _limit("rate_limited", 5), True
+    with pytest.raises(RetryableError) as caught:
+        notion.NotionRecords().set_status("Publications", KEY, "Review Decision", "APPROVED")
+    assert caught.value.retry_after == 5
+
+
 def test_missing_row_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
     FakeNotion(monkeypatch)
     assert notion.NotionRecords().find("Publications", KEY) is None
@@ -1413,7 +1457,7 @@ def test_row_is_created_once(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeNotion(monkeypatch)
     store: RecordStore = notion.NotionRecords()
     first = store.create("Publications", NEW)
-    assert first["url"] == "https://example.com/new"
+    assert first["url"] == NEW_URL
     fake.rows[0]["Review Decision"] = "APPROVED"  # 만든 뒤 바뀐 상태는 다른 내용이 아니다
     assert store.create("Publications", NEW)["Review Decision"] == "APPROVED"
     assert fake.created == [NEW]
@@ -1480,7 +1524,7 @@ def test_row_without_its_references_never_reaches_notion(
 def test_existing_row_with_other_references_is_not_reused(
     monkeypatch: pytest.MonkeyPatch, database: Database, changed: dict[str, Any]
 ) -> None:
-    row = {"url": "https://example.com/row"} | FIXED[database]
+    row = {"url": PAGE_URL} | FIXED[database]
     fake = FakeNotion(monkeypatch, row)
     assert notion.NotionRecords().create(database, FIXED[database]) == row
     fake.rows[0] = row | changed
@@ -1499,17 +1543,8 @@ def test_existing_row_with_other_references_is_not_reused(
 )
 def test_same_page_is_recognized_in_any_form(monkeypatch: pytest.MonkeyPatch, shown: Any) -> None:
     values = FIXED["Documents"]
-    FakeNotion(
-        monkeypatch, {"url": "https://example.com/row"} | values | {"Source Documents": shown}
-    )
+    FakeNotion(monkeypatch, {"url": PAGE_URL} | values | {"Source Documents": shown})
     assert notion.NotionRecords().create("Documents", values)["url"]
-
-
-def test_duplicate_rows_stop_before_creating(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = FakeNotion(monkeypatch, _row(), _row())
-    with pytest.raises(ManualRequiredError):
-        notion.NotionRecords().create("Publications", NEW)
-    assert fake.created == []
 
 
 @pytest.mark.parametrize(
@@ -1517,6 +1552,10 @@ def test_duplicate_rows_stop_before_creating(monkeypatch: pytest.MonkeyPatch) ->
     [
         ('{"code":"validation_error","message":"secret-text"}', FatalError),
         ('{"status": 429, "code": "rate_limited"}', RetryableError),
+        ('{"error":{"code":"rate_limited","retry_after_seconds":7}}', RetryableError),
+        # 조회에만 있다고 안내된 한도라 쓰기에서 오면 결과를 모른다고 본다
+        ('{"error":{"code":"usage_limit_reached"}}', ManualRequiredError),
+        ('{"code":"internal_server_error","error":{"code":"rate_limited"}}', ManualRequiredError),
         ('{"code":"internal_server_error"}', ManualRequiredError),
         ("rate_limited 429", ManualRequiredError),
         # 안쪽 코드는 요청 전체의 결과가 아니다
@@ -1558,27 +1597,373 @@ def test_new_row_that_appears_late_is_looked_up_again(
     if found:
         assert notion.NotionRecords().create("Publications", NEW)["url"]
     else:
-        with pytest.raises(ManualRequiredError, match="보이지"):
+        with pytest.raises(ManualRequiredError, match="쓴 결과"):
             notion.NotionRecords().create("Publications", NEW)
     assert fake.created == [NEW]
 
 
-@pytest.mark.parametrize("more", [{}, {"has_more": True}])
-def test_row_created_twice_or_unreadable_needs_a_person(
-    monkeypatch: pytest.MonkeyPatch, more: dict[str, Any]
+def _write(name: str) -> None:
+    store = notion.NotionRecords()
+    if name == "create":
+        store.create("Publications", NEW)
+    elif name == "set_status":
+        store.set_status("Publications", KEY, "Review Decision", "APPROVED")
+    else:
+        _publish_info(url=REEL)
+
+
+def _ready(monkeypatch: pytest.MonkeyPatch, name: str) -> FakeNotion:
+    monkeypatch.setattr(notion, "_READ_BACK_WAITS", (0, 0))
+    return FakeNotion(monkeypatch, *([] if name == "create" else [_row(url=PAGE_URL)]))
+
+
+each_write = pytest.mark.parametrize("name", ["create", "set_status", "set_publish_info"])
+
+
+@each_write
+def test_each_write_uses_one_limited_query(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    fake = _ready(monkeypatch, name)
+    _write(name)
+    assert len(fake.queries) == len(fake.created) + len(fake.updates) == 1
+    assert fake.fetched == ([NEW_ID] if name == "create" else [PAGE_URL] * 2)
+
+
+@each_write
+def test_data_source_changed_while_writing_is_not_used(
+    monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
-    fake = FakeNotion(monkeypatch)
-    find = notion._find
+    fake = _ready(monkeypatch, name)
+    read: list[str] = []
 
-    async def broken_after_creating(*args: Any) -> dict[str, Any] | None:
-        if fake.created:
-            fake.more = more
-        return await find(*args)
+    def changed_after_reading(name: str) -> str:
+        read.append(name)
+        return "publications-fake" if len(read) == 1 else "other-fake"
 
-    monkeypatch.setattr(notion, "_find", broken_after_creating)
-    with pytest.raises(ManualRequiredError):
-        notion.NotionRecords().create("Publications", NEW)
-    assert fake.created == [NEW]
+    monkeypatch.setattr(notion, "require", changed_after_reading)
+    _write(name)
+    assert len(read) == len(fake.created) + len(fake.updates) == 1
+    assert fake.queries[0]["data_source_url"] == "collection://publications-fake"
+
+
+@pytest.mark.parametrize("answer", ["token-fake", "[]"])
+@pytest.mark.parametrize("written", [True, False])
+def test_unreadable_answer_to_a_status_change_is_read_back(
+    monkeypatch: pytest.MonkeyPatch, answer: str, written: bool
+) -> None:
+    fake = _ready(monkeypatch, "set_status")
+    fake.update_answer, fake.ignore_update = answer, not written
+    if written:
+        _write("set_status")
+    else:
+        with pytest.raises(ManualRequiredError, match="쓴 결과"):
+            _write("set_status")
+    assert len(fake.updates) == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ("token-fake 502", RetryableError),
+        ('{"code":"validation_error"}', FatalError),
+        ('{"code":"rate_limited"}', RetryableError),
+    ],
+)
+def test_failed_status_change_keeps_its_meaning(
+    monkeypatch: pytest.MonkeyPatch, error: str, expected: type[ReelforgeError]
+) -> None:
+    fake = _ready(monkeypatch, "set_status")
+    fake.update_error = error
+    with pytest.raises(expected):
+        _write("set_status")
+    assert fake.fetched == [PAGE_URL]  # 쓰기 전에 읽은 것뿐이다
+
+
+@each_write
+def test_duplicate_rows_are_never_written(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    fake = _ready(monkeypatch, name)
+    fake.rows = [_row(), _row(url="https://example.com/q")]
+    with pytest.raises(ManualRequiredError, match="여러 개"):
+        _write(name)
+    assert fake.created == fake.updates == []
+
+
+@each_write
+@pytest.mark.parametrize("code", ["usage_limit_reached", "rate_limited"])
+def test_limit_before_writing_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch, name: str, code: str
+) -> None:
+    fake = _ready(monkeypatch, name)
+    fake.query_error = _limit(code, 60)
+    with pytest.raises(RetryableError) as caught:
+        _write(name)
+    assert caught.value.retry_after == 60
+    assert fake.created == fake.updates == []
+
+
+@each_write
+@pytest.mark.parametrize(
+    "error",
+    [
+        json.dumps({"error": {"code": "usage_limit_reached"}}),
+        json.dumps({"error": {"code": "rate_limited", "retry_after_seconds": 5}}),
+        json.dumps({"code": "object_not_found"}),
+        "token-fake 502",
+        "token-fake",
+    ],
+)
+def test_write_that_cannot_be_read_back_needs_a_person(
+    monkeypatch: pytest.MonkeyPatch, name: str, error: str
+) -> None:
+    fake = _ready(monkeypatch, name)
+    fake.fetch_error = error
+    with pytest.raises(ManualRequiredError, match="쓴 결과") as caught:
+        _write(name)
+    assert "token-fake" not in str(caught.value)
+    assert len(fake.created) + len(fake.updates) == 1
+
+
+OTHER_URL = "https://www.notion.so/36ab1f9f4c5f80b18d3bd10a6b1d2f4e"
+
+
+@each_write
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"parent": "collection://other-fake"},  # 컬럼과 키가 같은 다른 DB
+        {"shown": {"url": OTHER_URL}},
+        {"answer": {"url": OTHER_URL}},
+        {"answer": {"url": None}},
+        {"edit": lambda text: text.replace(text.split('"')[1], OTHER_URL, 1)},
+        {"shown": {"Video ID": "video-2"}},
+        {"shown": {"Video Version": 1}},
+        {"shown": {"Video Version": None}},
+    ],
+)
+def test_other_page_read_back_is_not_success(
+    monkeypatch: pytest.MonkeyPatch, name: str, changed: dict[str, Any]
+) -> None:
+    fake = _ready(monkeypatch, name)
+    vars(fake).update(changed)
+    with pytest.raises(ManualRequiredError, match="다른 페이지"):
+        _write(name)
+    assert len(fake.created) + len(fake.updates) == 1
+
+
+def _without(start: str, end: str) -> Callable[[str], str]:
+    """첫 부분에서 start부터 end까지를 빼고, 본문에 원래 글을 그대로 붙인다."""
+
+    def edit(text: str) -> str:
+        before, _, rest = text.partition(start)
+        return before + rest.partition(end)[2].replace(
+            "<blank-page>", f"<content>\n{text}\n</content>"
+        )
+
+    return edit
+
+
+@each_write
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"answer": {"metadata": {"type": "database"}}},
+        {"answer": {"metadata": None}},
+        {"answer": {"text": None}},
+        {"answer": {"text": "ok"}},
+        # 본문에 맞는 태그가 있어도 첫 부분에 없으면 믿지 않는다
+        {"edit": _without("<page", ">")},
+        {"edit": _without("<ancestor-path>", "</ancestor-path>")},
+        {"edit": _without("</ancestor-path>", "\n")},
+        {"edit": _without("<parent-data-source", "/>")},
+        {"edit": _without("<properties>", "</properties>")},
+        {"edit": lambda text: text.replace("</properties>", "")},
+        # 데이터 소스가 바로 위 부모가 아니거나 페이지 앞에 모르는 태그가 있다
+        {"edit": lambda text: text.replace("<parent-data", '<parent-page url="x"/><parent-data')},
+        {"edit": lambda text: "<other/>" + text},
+        {"edit": lambda text: text.replace("<properties>\n{", "<properties>\n[{")},
+    ],
+)
+def test_unknown_page_shape_is_not_guessed(
+    monkeypatch: pytest.MonkeyPatch, name: str, changed: dict[str, Any]
+) -> None:
+    fake = _ready(monkeypatch, name)
+    vars(fake).update(changed)
+    with pytest.raises(ManualRequiredError, match="형식"):
+        _write(name)
+    assert len(fake.created) + len(fake.updates) == 1
+
+
+def test_tags_inside_a_value_or_the_body_are_only_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _ready(monkeypatch, "set_status")
+    fake.shown = {"Title": '</properties><parent-data-source url="collection://other-fake"/>'}
+    body = '<content>\n<properties>{"Video ID": "x"}</properties>\n</content>'
+    fake.edit = lambda text: text.replace("<blank-page>", body)
+    fake.early = True
+    _write("set_status")
+    assert len(fake.updates) == 1
+
+
+def _use_existing(name: str) -> None:
+    """이미 있는 행을 쓰는 모든 경로. same_은 값이 이미 같아 쓰지 않는다."""
+    store = notion.NotionRecords()
+    if name == "find":
+        store.find("Publications", KEY)
+    elif name == "create":
+        store.create("Publications", NEW)
+    elif name.endswith("status"):
+        value = "PENDING" if name == "same_status" else "APPROVED"
+        store.set_status("Publications", KEY, "Review Decision", value)
+    elif name == "same_info":
+        _publish_info(url=REEL)
+    else:
+        _publish_info(url=REEL, post="post-1", due=DUE)
+
+
+def _existing(monkeypatch: pytest.MonkeyPatch, name: str) -> FakeNotion:
+    saved = {"Instagram URL": REEL} if name == "same_info" else {}
+    fake = FakeNotion(monkeypatch, _row(**NEW, **saved))
+    fake.early = True
+    return fake
+
+
+each_existing = pytest.mark.parametrize(
+    "name", ["find", "create", "set_status", "same_status", "set_publish_info", "same_info"]
+)
+
+
+@each_existing
+@pytest.mark.parametrize(
+    "address",
+    [{}, {"url": None}, {"url": ""}, {"url": "https://www.notion.so/new"}]
+    + [{"url": json.dumps([PAGE_URL, NEW_URL])}],
+)
+def test_unidentified_row_is_never_fetched_or_written(
+    monkeypatch: pytest.MonkeyPatch, name: str, address: dict[str, Any]
+) -> None:
+    fake = _existing(monkeypatch, name)
+    del fake.rows[0]["url"]
+    fake.rows[0].update(address)
+    fake.fetch_error = '{"code":"validation_error"}'
+    with pytest.raises(ManualRequiredError, match="페이지 ID"):
+        _use_existing(name)
+    assert not (fake.fetched or fake.created or fake.updates)
+
+
+@each_existing
+@pytest.mark.parametrize("wrong", [{"Video ID": "other"}, {"Video Version": 1}])
+def test_wrong_key_is_fatal_even_without_address(
+    monkeypatch: pytest.MonkeyPatch, name: str, wrong: dict[str, Any]
+) -> None:
+    fake = _existing(monkeypatch, name)
+    del fake.rows[0]["url"]
+    fake.rows[0].update(wrong)
+    with pytest.raises(FatalError, match="찾는 행과 다릅니다"):
+        _use_existing(name)
+    assert not (fake.fetched or fake.created or fake.updates)
+
+
+@each_existing
+def test_existing_row_is_read_directly(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    fake = _existing(monkeypatch, name)
+    _use_existing(name)
+    writes = int(name.startswith("set_"))
+    assert (len(fake.queries), len(fake.updates), fake.created) == (1, writes, [])
+    assert fake.fetched == [PAGE_URL] * (1 + writes)
+
+
+@each_existing
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"parent": "collection://other-fake"},  # 처음부터 다른 DB였거나 조회한 뒤 옮겨졌다
+        {"shown": {"url": OTHER_URL}},
+        {"answer": {"url": OTHER_URL}},
+        {"shown": {"Video ID": "video-2"}},
+        {"shown": {"Video Version": 1}},
+        {"answer": {"text": "ok"}},
+        {"raw": "token-fake"},
+    ],
+)
+def test_other_page_is_never_used_or_written(
+    monkeypatch: pytest.MonkeyPatch, name: str, changed: dict[str, Any]
+) -> None:
+    fake = _existing(monkeypatch, name)
+    vars(fake).update(changed)
+    with pytest.raises(ManualRequiredError, match="다른 페이지|형식") as caught:
+        _use_existing(name)
+    assert "쓴" not in str(caught.value) and "token-fake" not in str(caught.value)
+    assert fake.created == fake.updates == []
+    assert len(fake.queries) == len(fake.fetched) == 1
+
+
+@each_existing
+@pytest.mark.parametrize(
+    ("error", "expected", "wait"),
+    [
+        ('{"error":{"code":"rate_limited","retry_after_seconds":5}}', RetryableError, 5),
+        ('{"error":{"code":"usage_limit_reached","retry_after_seconds":60}}', RetryableError, 60),
+        ("token-fake 502", RetryableError, 0),
+        ('{"code":"object_not_found"}', FatalError, None),
+    ],
+)
+def test_page_that_cannot_be_read_is_not_written(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    error: str,
+    expected: type[ReelforgeError],
+    wait: int | None,
+) -> None:
+    fake = _existing(monkeypatch, name)
+    fake.fetch_error = error
+    with pytest.raises(expected) as caught:
+        _use_existing(name)
+    assert getattr(caught.value, "retry_after", None) == wait
+    assert "쓴" not in str(caught.value) and "token-fake" not in str(caught.value)
+    assert fake.created == fake.updates == []
+
+
+@pytest.mark.parametrize(
+    ("name", "shown", "refused"),
+    [
+        ("create", {"Video Hash": "other"}, True),
+        ("set_status", {"Review Decision": "APPROVED"}, False),  # 이미 같은 값이 됐다
+        ("set_publish_info", {"Buffer Post ID": "post-2"}, True),
+        ("set_publish_info", {"Instagram URL": REEL + "other"}, True),
+        ("set_publish_info", SENT_SAVED, True),  # 게시 시각이 있으면 예약 시각을 못 적는다
+        ("set_publish_info", {"Publish Status": "SCHEDULED"}, True),
+    ],
+)
+def test_row_changed_after_the_query_is_judged_by_its_latest_values(
+    monkeypatch: pytest.MonkeyPatch, name: str, shown: dict[str, Any], refused: bool
+) -> None:
+    fake = _existing(monkeypatch, name)
+    fake.shown = shown
+    if refused:
+        with pytest.raises(ManualRequiredError):
+            _use_existing(name)
+    else:
+        _use_existing(name)
+    assert fake.created == fake.updates == []
+
+
+@pytest.mark.parametrize(
+    "made",
+    [{}, {"pages": []}, {"pages": [{"id": None}]}, {"pages": [{"id": NEW_ID}] * 2}, {"pages": "x"}],
+)
+def test_created_row_without_an_id_needs_a_person(
+    monkeypatch: pytest.MonkeyPatch, made: dict[str, Any]
+) -> None:
+    fake = _ready(monkeypatch, "create")
+    fake.made = made
+    with pytest.raises(ManualRequiredError, match="ID"):
+        _write("create")
+    assert len(fake.created) == 1
+
+
+def test_created_row_with_other_content_needs_a_person(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _ready(monkeypatch, "create")
+    fake.shown = {"Video Hash": "other"}
+    with pytest.raises(ManualRequiredError, match="Video Hash"):
+        _write("create")
 
 
 @pytest.mark.parametrize(
@@ -1925,6 +2310,23 @@ def test_refusal_is_sorted_without_server_text(text: str, expected: type[Reelfor
     with pytest.raises(expected) as caught:
         mcp_call.run(lambda: Client(server), lambda client: mcp_call.call(client, "read", {}))
     assert text not in str(caught.value)
+
+
+def test_refusal_code_is_read_from_structured_content() -> None:
+    server = FastMCP("fake")
+
+    @server.tool()
+    def read() -> ToolResult:
+        body = {"error": {"code": "usage_limit_reached", "retry_after_seconds": 9}}
+        return ToolResult(content="한도를 다 썼습니다", structured_content=body, is_error=True)
+
+    refusals: dict[str, type[ReelforgeError]] = {"usage_limit_reached": RetryableError}
+    with pytest.raises(RetryableError) as caught:
+        mcp_call.run(
+            lambda: Client(server),
+            lambda client: mcp_call.call(client, "read", {}, refusals=refusals),
+        )
+    assert caught.value.retry_after == 9
 
 
 def test_connection_failure_is_retryable_but_later_surprise_is_not() -> None:
