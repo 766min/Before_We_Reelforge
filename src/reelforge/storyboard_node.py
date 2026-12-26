@@ -75,12 +75,14 @@ class _Local:
     """서버 폴더에 남기는 파일. AI가 쓴 콘티와, 이어서 등록할 때 필요한 값이다."""
 
     til: str
+    basis: str  # 왜 썼는지. 평가 ID나 관리자의 의견이고, 새로 썼으면 "NEW"다
     technical_retry_count: int
     storyboard: dict[str, Any]
 
 
 class _Job(NamedTuple):
     version: int
+    basis: str
     write: PilotInput | _Local  # 새로 쓸 입력, 또는 앞서 써 둔 콘티
     after_evaluation: bool
 
@@ -173,14 +175,15 @@ class StoryboardNode:
         # 고쳐 쓰고 멈춘 사이에 이전 콘티의 공유가 금지되거나 평가가 바뀌었을 수 있어 매번 본다
         if revising:
             self._row(til, candidate_id, before)
+        basis = f"ADMIN {s['feedback']}" if revising and by_admin else "NEW"
         if old_key and by_evaluation:
-            self._evaluation(s, til, old_key)
+            basis = f"EVALUATION {self._evaluation(s, til, old_key).evaluation_id}"
 
         # 아래 두 경우는 이 노드가 앞서 돌다가 멈춘 것이다. 써 둔 콘티가 있으면 AI를 부르지 않는다
         row = self._row(til, candidate_id, version) if last == version else None
-        local = self._read_local(til, candidate_id, version)
+        local = self._read_local(til, candidate_id, version, basis)
         if local and (row is None or row.status == "RESERVED"):
-            return _Job(version, local, by_evaluation)
+            return _Job(version, basis, local, by_evaluation)
         if row:
             found = self._find(row)
             self.store.mark_stored(candidate_id, version, found.file_id)
@@ -201,7 +204,7 @@ class StoryboardNode:
             raise ManualRequiredError(f"콘티 입력을 만들 수 없습니다: {candidate_id}") from None
         if missing := data.missing():
             raise ManualRequiredError(f"콘티를 만들 자료가 빠졌습니다: {candidate_id} {missing}")
-        return _Job(version, data, by_evaluation)
+        return _Job(version, basis, data, by_evaluation)
 
     def _revision(self, s: State, til: AdoptedTil, key: str, by_admin: bool) -> Revision:
         """고칠 콘티의 원문과 고칠 점."""
@@ -239,7 +242,9 @@ class StoryboardNode:
     def _path(self, key: str) -> Path:
         return self.folder / f"{quote(key, safe='@')}.json"
 
-    def _read_local(self, til: AdoptedTil, candidate_id: str, version: int) -> _Local | None:
+    def _read_local(
+        self, til: AdoptedTil, candidate_id: str, version: int, basis: str
+    ) -> _Local | None:
         key = f"{candidate_id}@{version}"
         path = self._path(key)
         try:
@@ -260,6 +265,8 @@ class StoryboardNode:
             version,
         ):
             raise ManualRequiredError(f"서버에 남긴 콘티의 내용이 바뀌었습니다: {key}")
+        if local.basis != basis:  # 멈춘 사이에 평가나 관리자의 의견을 새로 정했다
+            raise ManualRequiredError(f"지금과 다른 평가나 의견으로 쓴 콘티입니다: {key}")
         return local
 
     def _evaluation(self, s: State, til: AdoptedTil, key: str) -> StoredEvaluation:
@@ -303,7 +310,7 @@ class StoryboardNode:
         local = (
             job.write
             if isinstance(job.write, _Local)
-            else self._ask(run_id, til, job.version, job.write)
+            else self._ask(run_id, til, job.version, job.basis, job.write)
         )
         row = self.store.reserve(
             local.storyboard,
@@ -317,7 +324,9 @@ class StoryboardNode:
         self.store.mark_stored(row.candidate_id, row.version, file_id)
         return _Saved(f"{row.candidate_id}@{row.version}", file_id)
 
-    def _ask(self, run_id: str, til: AdoptedTil, version: int, data: PilotInput) -> _Local:
+    def _ask(
+        self, run_id: str, til: AdoptedTil, version: int, basis: str, data: PilotInput
+    ) -> _Local:
         old = data.revision
 
         def allowed(text: str) -> bool:
@@ -341,7 +350,7 @@ class StoryboardNode:
             refs = sorted({ref for item in draft.conflicts for ref in item.evidence_refs})
             raise ManualRequiredError(f"정제본의 사실끼리 결론이 다릅니다: {til.ref.key} {refs}")
         assert isinstance(draft, Draft)  # 빠진 자료는 _plan에서 확인했다
-        local = _Local(til.ref.key, draft.technical_retry_count, draft.storyboard)
+        local = _Local(til.ref.key, basis, draft.technical_retry_count, draft.storyboard)
         # 본인만 여는 임시 파일에 다 쓴 뒤 이름을 바꾼다. 쓰다가 멈춰도 반쯤 쓴 파일을 읽지 않는다
         handle, temporary = tempfile.mkstemp(dir=self.folder)
         with os.fdopen(handle, "wb") as file:
