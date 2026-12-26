@@ -65,6 +65,13 @@ class StoryboardStore(Protocol):
         """Drive에 저장한 것을 확인한 뒤 JSON 원본의 파일 ID를 적는다. 다시 불러도 된다."""
         ...
 
+    def block(self, candidate_id: str, version: int) -> None:
+        """공유 금지 표시를 찾으면 release를 BLOCK으로 남긴다. 평가하기 전에도 부른다.
+
+        shortcut: CLEAR로 바꾸는 함수가 없다. 확인하는 방법을 정하는 BEF-16에서 추가한다
+        """
+        ...
+
     def read(self, candidate_id: str, version: int) -> StoredStoryboard | None: ...
 
     def last_version(self, candidate_id: str) -> int:

@@ -110,6 +110,18 @@ def mark_stored(candidate_id: str, version: int, drive_file_id: str) -> None:
             )
 
 
+def block(candidate_id: str, version: int) -> None:
+    with connect() as conn:
+        conn.execute(LOCK_TIMEOUT)
+        changed = conn.execute(
+            "update storyboard_versions set release = 'BLOCK'"
+            " where candidate_id = %s and version = %s",
+            (candidate_id, version),
+        )
+        if not changed.rowcount:
+            raise FatalError(f"등록하지 않은 콘티입니다: {candidate_id}@{version}")
+
+
 def read(candidate_id: str, version: int) -> StoredStoryboard | None:
     with connect() as conn:
         return _version(conn, candidate_id, version)

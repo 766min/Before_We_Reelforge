@@ -341,6 +341,22 @@ def test_stored_file_is_not_replaced_or_shared(run: str) -> None:
     assert second and second.status == "RESERVED"
 
 
+@needs_db
+def test_block_is_kept_without_an_evaluation(run: str) -> None:
+    first = reserve(board(run), run)
+    second = reserve(board(run, 2), run)
+    for _ in range(2):
+        STORE.block(first.candidate_id, 1)
+    STORE.mark_stored(first.candidate_id, 1, f"{run}-file")
+    blocked = replace(first, status="STORED", drive_file_id=f"{run}-file", release="BLOCK")
+    # 다시 등록해도 차단이 풀리지 않고 다른 버전은 그대로다
+    assert reserve(board(run), run) == blocked
+    assert STORE.read(first.candidate_id, 2) == second
+    assert STORE.latest_evaluation(first.candidate_id, 1) is None
+    with pytest.raises(FatalError, match="등록하지 않은"):
+        STORE.block(first.candidate_id, 3)
+
+
 # ---- 평가 ----
 
 
