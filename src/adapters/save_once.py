@@ -11,7 +11,7 @@ from typing import Any, get_args
 from adapters import resources
 from adapters.notion import _fixed, _identity, _page_ids, _same_content
 from adapters.resources import DocumentType
-from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.files import DocumentKind, FileStore
 from ports.records import Database, RecordStore, Values
 
@@ -41,7 +41,13 @@ def save_document(
         run_id=run_id,
         parent_id=folder_id,
     )
-    file_id = claim.external_id or files.new_file_id()
+    file_id = claim.external_id
+    if not file_id:
+        try:
+            file_id = files.new_file_id()
+        except ReelforgeError:
+            resources.release(claim)  # 보낸 것이 없어 맡은 시간을 기다리지 않아도 된다
+            raise
     if claim.status == "DONE":
         try:
             files.check_document(sha256, kind=kind, folder_id=folder_id, name=name, file_id=file_id)

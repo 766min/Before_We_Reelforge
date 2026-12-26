@@ -86,7 +86,8 @@ Before-We-Reelforge/
 │       ├── reviewed/v{version:03}.md          # P02 수정·검수본 (미채택 포함)
 │       └── adopted/v{version:03}.md           # 최종 채택된 실제 파일 (이동 가능)
 ├── 04_storyboards/
-│   └── {run_id}/{candidate_id}/v{version:03}.md
+│   ├── {candidate_id}-v{version:03}.json      # 원본
+│   └── {run_id}/{candidate_id}/v{version:03}.md  # 사람이 읽을 사본 (아직 구현하지 않음)
 └── 05_media/
     ├── pending/{run_id}/video-v001.mp4
     ├── approved/{run_id}/video-v001.mp4

@@ -34,6 +34,15 @@ class Resource:
 
 
 @dataclass(frozen=True)
+class Record(Resource):
+    """맡지 않고 읽기만 한 작업 기록."""
+
+    parent_id: str | None
+    content_hash: str | None  # 보낸 바이트의 해시
+    in_progress: bool  # 맡은 쪽이 아직 요청을 보낼 수 있는가
+
+
+@dataclass(frozen=True)
 class Claim(Resource):
     """맡은 작업. DONE이면 이미 끝난 것이라, 실제 파일이나 행의 내용이 맞는지 확인하고
     external_id를 그대로 쓴다. 없거나 다르면 unknown을 부르고, 조회가 실패했으면 그대로 둔다.
@@ -66,14 +75,15 @@ def operation_key(provider: Provider, resource_type: str, target_id: str, versio
     return f"{provider}:{resource_type}:{target_id}:v{version}"
 
 
-def read(key: str) -> Resource | None:
+def read(key: str) -> Record | None:
     with connect() as conn:
         row = conn.execute(
-            "select operation_key, status, external_id, url from external_resources"
+            "select operation_key, status, external_id, url, parent_id, content_hash,"
+            " coalesce(claim_expires_at > clock_timestamp(), false) from external_resources"
             " where operation_key = %s",
             (key,),
         ).fetchone()
-    return Resource(*row) if row else None
+    return Record(*row) if row else None
 
 
 def claim(
@@ -172,6 +182,17 @@ def mark_sent(claim: Claim) -> Sent:
         if not sent:
             raise _lost(claim)
     return Sent(claim, sent[0], first=row["sent_at"] is None)
+
+
+def release(claim: Claim) -> None:
+    """맡은 뒤 아무것도 보내지 않았을 때 내려놓는다. 상태와 ID는 그대로다."""
+    with connect() as conn:
+        conn.execute(LOCK_TIMEOUT)
+        conn.execute(
+            "update external_resources set claim_expires_at = clock_timestamp(),"
+            " updated_at = now() where operation_key = %s and claimed_by = %s",
+            (claim.operation_key, claim.owner),
+        )
 
 
 def rejected(sent: Sent) -> None:
