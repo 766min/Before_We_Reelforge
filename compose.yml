@@ -29,6 +29,7 @@ services:
       MCP_SERVER_URL: http://mcp:8000/mcp
     volumes:
       - logs:/app/logs
+      - videos:/app/videos  # 승인 전 영상은 여기에만 있다
 
   mcp:
     build: .
@@ -42,3 +43,4 @@ services:
 volumes:
   pgdata:
   logs:
+  videos:
