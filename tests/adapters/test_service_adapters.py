@@ -866,8 +866,11 @@ class FakeNotion:
         self.more: dict[str, Any] = {"has_more": False}
         self.query_error = ""  # 조회에 돌려줄 오류
         self.fetched: list[str] = []  # 직접 읽은 페이지
+        # 아래 값은 쓴 뒤의 읽기에만 쓴다. early면 쓰기 전의 읽기에도 쓴다
+        self.early = False
         self.fetch_error = ""  # 페이지를 읽을 때 돌려줄 오류
-        self.parent = "collection://publications-fake"  # 읽은 페이지가 속한 데이터 소스
+        self.raw = ""  # 페이지 대신 돌려줄 글
+        self.parent = ""  # 읽은 페이지가 속한 데이터 소스. 비우면 조회한 곳
         self.shown: dict[str, Any] = {}  # 읽은 페이지에서만 다르게 보일 값
         self.edit: Callable[[str], str] = lambda text: text  # 읽은 페이지의 글을 바꾼다
         self.answer: dict[str, Any] = {}  # 읽은 페이지 응답의 바깥 값을 바꾼다
@@ -882,28 +885,34 @@ class FakeNotion:
             return {"results": self.rows} | self.more
 
         @server.tool(name="notion-fetch")
-        def fetch(id: str) -> dict[str, Any]:
+        def fetch(id: str) -> Any:
             self.fetched.append(id)
-            if self.fetch_error:
+            changed = self.early or bool(self.created or self.updates)
+            if changed and self.fetch_error:
                 raise ToolError(self.fetch_error)
+            if changed and self.raw:
+                return self.raw
             if self.hidden:
                 self.hidden -= 1
                 raise ToolError('{"code":"object_not_found"}')
             row = next(
                 row for row in self.rows if notion._page_ids(row["url"]) == notion._page_ids(id)
             )
-            if self.stale:
+            if self.updates and self.stale:
                 self.stale -= 1
                 row = self.before
-            row = row | self.shown
+            row = row | (self.shown if changed else {})
+            parent = (changed and self.parent) or self.queries[-1]["data_source_url"]
             text = (
                 f'Here is the result:\n<page url="{row["url"]}">\n<ancestor-path>\n'
-                f'<parent-data-source url="{self.parent}" name="영상"/>\n'
+                f'<parent-data-source url="{parent}" name="영상"/>\n'
                 f'<ancestor-2-database url="https://example.com/db" title="영상"/>\n'
                 f"</ancestor-path>\n<properties>\n{json.dumps(row)}\n</properties>\n"
                 "<blank-page>\n</page>"
             )
             page = {"metadata": {"type": "page"}, "title": "영상", "url": row["url"] + "?pvs=204"}
+            if not changed:
+                return page | {"text": text}
             return page | {"text": self.edit(text)} | self.answer
 
         @server.tool(name="notion-create-pages")
@@ -1401,7 +1410,7 @@ def test_row_without_its_references_never_reaches_notion(
 def test_existing_row_with_other_references_is_not_reused(
     monkeypatch: pytest.MonkeyPatch, database: Database, changed: dict[str, Any]
 ) -> None:
-    row = {"url": "https://example.com/row"} | FIXED[database]
+    row = {"url": PAGE_URL} | FIXED[database]
     fake = FakeNotion(monkeypatch, row)
     assert notion.NotionRecords().create(database, FIXED[database]) == row
     fake.rows[0] = row | changed
@@ -1420,9 +1429,7 @@ def test_existing_row_with_other_references_is_not_reused(
 )
 def test_same_page_is_recognized_in_any_form(monkeypatch: pytest.MonkeyPatch, shown: Any) -> None:
     values = FIXED["Documents"]
-    FakeNotion(
-        monkeypatch, {"url": "https://example.com/row"} | values | {"Source Documents": shown}
-    )
+    FakeNotion(monkeypatch, {"url": PAGE_URL} | values | {"Source Documents": shown})
     assert notion.NotionRecords().create("Documents", values)["url"]
 
 
@@ -1504,7 +1511,7 @@ def test_each_write_uses_one_limited_query(monkeypatch: pytest.MonkeyPatch, name
     fake = _ready(monkeypatch, name)
     _write(name)
     assert len(fake.queries) == len(fake.created) + len(fake.updates) == 1
-    assert fake.fetched == [NEW_ID if name == "create" else PAGE_URL]
+    assert fake.fetched == ([NEW_ID] if name == "create" else [PAGE_URL] * 2)
 
 
 @each_write
@@ -1554,7 +1561,7 @@ def test_failed_status_change_keeps_its_meaning(
     fake.update_error = error
     with pytest.raises(expected):
         _write("set_status")
-    assert fake.fetched == []
+    assert fake.fetched == [PAGE_URL]  # 쓰기 전에 읽은 것뿐이다
 
 
 @each_write
@@ -1676,7 +1683,121 @@ def test_tags_inside_a_value_or_the_body_are_only_text(monkeypatch: pytest.Monke
     fake.shown = {"Title": '</properties><parent-data-source url="collection://other-fake"/>'}
     body = '<content>\n<properties>{"Video ID": "x"}</properties>\n</content>'
     fake.edit = lambda text: text.replace("<blank-page>", body)
+    fake.early = True
     _write("set_status")
+    assert len(fake.updates) == 1
+
+
+def _use_existing(name: str) -> None:
+    """이미 있는 행을 쓰는 모든 경로. same_은 값이 이미 같아 쓰지 않는다."""
+    store = notion.NotionRecords()
+    if name == "find":
+        store.find("Publications", KEY)
+    elif name == "create":
+        store.create("Publications", NEW)
+    elif name.endswith("status"):
+        value = "PENDING" if name == "same_status" else "APPROVED"
+        store.set_status("Publications", KEY, "Review Decision", value)
+    elif name == "same_info":
+        _publish_info(url=REEL)
+    else:
+        _publish_info(url=REEL, post="post-1", due=DUE)
+
+
+def _existing(monkeypatch: pytest.MonkeyPatch, name: str) -> FakeNotion:
+    saved = {"Instagram URL": REEL} if name == "same_info" else {}
+    fake = FakeNotion(monkeypatch, _row(**NEW, **saved))
+    fake.early = True
+    return fake
+
+
+each_existing = pytest.mark.parametrize(
+    "name", ["find", "create", "set_status", "same_status", "set_publish_info", "same_info"]
+)
+
+
+@each_existing
+def test_existing_row_is_read_directly(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    fake = _existing(monkeypatch, name)
+    _use_existing(name)
+    writes = int(name.startswith("set_"))
+    assert (len(fake.queries), len(fake.updates), fake.created) == (1, writes, [])
+    assert fake.fetched == [PAGE_URL] * (1 + writes)
+
+
+@each_existing
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"parent": "collection://other-fake"},  # 처음부터 다른 DB였거나 조회한 뒤 옮겨졌다
+        {"shown": {"url": OTHER_URL}},
+        {"answer": {"url": OTHER_URL}},
+        {"shown": {"Video ID": "video-2"}},
+        {"shown": {"Video Version": 1}},
+        {"answer": {"text": "ok"}},
+        {"raw": "token-fake"},
+    ],
+)
+def test_other_page_is_never_used_or_written(
+    monkeypatch: pytest.MonkeyPatch, name: str, changed: dict[str, Any]
+) -> None:
+    fake = _existing(monkeypatch, name)
+    vars(fake).update(changed)
+    with pytest.raises(ManualRequiredError, match="다른 페이지|형식") as caught:
+        _use_existing(name)
+    assert "쓴" not in str(caught.value) and "token-fake" not in str(caught.value)
+    assert fake.created == fake.updates == []
+    assert len(fake.queries) == len(fake.fetched) == 1
+
+
+@each_existing
+@pytest.mark.parametrize(
+    ("error", "expected", "wait"),
+    [
+        ('{"error":{"code":"rate_limited","retry_after_seconds":5}}', RetryableError, 5),
+        ('{"error":{"code":"usage_limit_reached","retry_after_seconds":60}}', RetryableError, 60),
+        ("token-fake 502", RetryableError, 0),
+        ('{"code":"object_not_found"}', FatalError, None),
+    ],
+)
+def test_page_that_cannot_be_read_is_not_written(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    error: str,
+    expected: type[ReelforgeError],
+    wait: int | None,
+) -> None:
+    fake = _existing(monkeypatch, name)
+    fake.fetch_error = error
+    with pytest.raises(expected) as caught:
+        _use_existing(name)
+    assert getattr(caught.value, "retry_after", None) == wait
+    assert "쓴" not in str(caught.value) and "token-fake" not in str(caught.value)
+    assert fake.created == fake.updates == []
+
+
+@pytest.mark.parametrize(
+    ("name", "shown", "refused"),
+    [
+        ("create", {"Video Hash": "other"}, True),
+        ("set_status", {"Review Decision": "APPROVED"}, False),  # 이미 같은 값이 됐다
+        ("set_publish_info", {"Buffer Post ID": "post-2"}, True),
+        ("set_publish_info", {"Instagram URL": REEL + "other"}, True),
+        ("set_publish_info", SENT_SAVED, True),  # 게시 시각이 있으면 예약 시각을 못 적는다
+        ("set_publish_info", {"Publish Status": "SCHEDULED"}, True),
+    ],
+)
+def test_row_changed_after_the_query_is_judged_by_its_latest_values(
+    monkeypatch: pytest.MonkeyPatch, name: str, shown: dict[str, Any], refused: bool
+) -> None:
+    fake = _existing(monkeypatch, name)
+    fake.shown = shown
+    if refused:
+        with pytest.raises(ManualRequiredError):
+            _use_existing(name)
+    else:
+        _use_existing(name)
+    assert fake.created == fake.updates == []
 
 
 @pytest.mark.parametrize(

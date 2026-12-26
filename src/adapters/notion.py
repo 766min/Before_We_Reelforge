@@ -455,13 +455,22 @@ async def _find(client: Client[Any], query: dict[str, Any], key: Key) -> dict[st
     # 필터가 무시되면 엉뚱한 행을 고칠 수 있어 받은 값도 대조한다
     if "url" not in row or any(str(row.get(name)) != str(value) for name, value in key.items()):
         raise FatalError("Notion이 돌려준 행이 찾는 행과 다릅니다.")
-    return row
+    # 조회 결과에는 실제 부모가 없고 그 뒤에 바뀌었을 수도 있어, 직접 읽은 값으로만 판단하고 쓴다
+    return await _read_page(client, query, key, row["url"])
 
 
-def _read_page(
-    data: dict[str, Any], database: Database, query: dict[str, Any], key: Key, page: str
+async def _read_page(
+    client: Client[Any], query: dict[str, Any], key: Key, page: str
 ) -> dict[str, Any]:
-    """notion-fetch로 읽은 페이지의 컬럼 값. 요청한 페이지와 DB, 행이 아니면 실패한다."""
+    """페이지를 ID로 직접 읽은 컬럼 값. 시간당 조회 한도를 쓰지 않는다.
+
+    요청한 페이지, 조회한 데이터 소스, 찾는 행이 아니거나 모르는 형식이면 ManualRequiredError다.
+    """
+    unreadable = "Notion 페이지의 응답 형식이 예상과 다릅니다. 확인하세요."
+    try:
+        data = await call(client, "notion-fetch", {"id": page}, refusals=_QUERY_REFUSALS)
+    except UnreadableAnswerError:
+        raise ManualRequiredError(unreadable) from None
     try:
         # 본문이나 컬럼 값에 같은 태그가 있어도 속지 않게 맨 앞부터 순서대로만 읽는다
         head, _, rest = data["text"].partition("</ancestor-path>")
@@ -484,11 +493,9 @@ def _read_page(
             and all(str(row.get(name)) == str(value) for name, value in key.items())
         )
     except (KeyError, TypeError, AttributeError, ValueError):
-        raise ManualRequiredError(
-            f"{database}에 쓴 페이지의 응답 형식이 예상과 다릅니다. 확인하세요."
-        ) from None
+        raise ManualRequiredError(unreadable) from None
     if not same:
-        raise ManualRequiredError(f"{database}에 쓴 페이지와 다른 페이지가 왔습니다. 확인하세요.")
+        raise ManualRequiredError("Notion에서 찾는 행과 다른 페이지가 왔습니다. 확인하세요.")
     return row | {"url": found[1]}
 
 
@@ -500,7 +507,7 @@ async def _read_back(
     page: str,
     wanted: Mapping[str, str | datetime],
 ) -> dict[str, Any]:
-    """쓴 페이지를 ID로 직접 읽어 wanted가 모두 보이는지 확인한다. 시간당 조회 한도를 쓰지 않는다.
+    """쓴 페이지를 다시 읽어 wanted가 모두 보이는지 확인한다.
 
     이미 쓴 뒤라 확인하지 못하면 모두 ManualRequiredError다.
     """
@@ -508,13 +515,12 @@ async def _read_back(
     for wait in _READ_BACK_WAITS:
         await asyncio.sleep(wait)
         try:
-            data = await call(client, "notion-fetch", {"id": page}, refusals=_REFUSALS)
-        except RetryableError as error:
-            raise ManualRequiredError(f"{database}에 쓴 결과를 확인하세요. {error}") from None
+            row = await _read_page(client, query, key, page)
         except FatalError as error:  # 방금 만든 페이지는 아직 없다고 나올 수 있다
             problem = str(error)
             continue
-        row = _read_page(data, database, query, key, page)
+        except ReelforgeError as error:
+            raise ManualRequiredError(f"{database}에 쓴 결과를 확인하세요. {error}") from None
         if all(_holds(row, column, value) for column, value in wanted.items()):
             return row
     raise ManualRequiredError(f"{database}에 쓴 결과를 확인하세요. {problem}")
