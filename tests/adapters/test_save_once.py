@@ -1,6 +1,7 @@
 """재시작, 동시 실행, 응답 유실에도 파일과 행은 하나다. 시험용 DB는 CI에만 있다."""
 
 import hashlib
+import json
 import os
 import time
 from collections.abc import Callable, Iterator
@@ -9,6 +10,8 @@ from contextlib import nullcontext, suppress
 from typing import Any, cast
 
 import pytest
+from fastmcp import Client, FastMCP
+from fastmcp.exceptions import ToolError
 
 from adapters import migrate, notion, resources, save_once
 from adapters.db import connect
@@ -392,6 +395,86 @@ def test_lost_row_is_not_looked_up_in_another_data_source(
         save_once.create_row(notion.NotionRecords(), "Documents", values)
     assert asked == [SOURCE, SOURCE]  # 만들기 전 조회와 생성
     assert service.saved()[0] == "SENT"
+
+
+@only_notion
+@pytest.mark.parametrize("start", ["SENT", "PENDING", "DONE"])
+@pytest.mark.parametrize(
+    "address",
+    [{}, {"url": None}, {"url": ""}, {"url": "https://www.notion.so/secret-text"}],
+)
+def test_notion_query_page_id_is_unknown(
+    service: Service, monkeypatch: pytest.MonkeyPatch, start: str, address: dict[str, Any]
+) -> None:
+    values: dict[str, Any] = {
+        "Title": "secret-text",
+        "Document ID": service.target,
+        "Version": 1,
+        "Type": "RAW",
+        "Drive File ID": "file-1",
+        "Content Hash": "a",
+    }
+    rows = [values] if start == "PENDING" else []
+    broken = start != "DONE"
+    calls: list[str] = []
+    server = FastMCP("fake-notion")
+    monkeypatch.setenv("NOTION_DOCUMENTS_DATA_SOURCE_ID", SOURCE)
+    monkeypatch.setattr(notion, "connect", lambda: Client(server))
+
+    @server.tool(name="notion-query-data-sources")
+    def query(data: dict[str, Any]) -> dict[str, Any]:
+        calls.append("query")
+        return {
+            "results": [row | (address if broken else {"url": URL}) for row in rows],
+            "has_more": False,
+        }
+
+    @server.tool(name="notion-create-pages")
+    def create(
+        parent: dict[str, str], pages: list[dict[str, Any]], allow_async: bool
+    ) -> dict[str, Any]:
+        calls.append("create")
+        rows.append(pages[0]["properties"])
+        if start == "SENT":
+            raise ToolError("token-fake 502")
+        return {"pages": [{"id": PAGE}]}
+
+    @server.tool(name="notion-fetch")
+    def fetch(id: str) -> dict[str, Any]:
+        calls.append("fetch")
+        if broken:
+            raise ToolError('{"code":"validation_error","message":"token-fake secret-text"}')
+        return {
+            "metadata": {"type": "page"},
+            "url": URL,
+            "text": (
+                f'<page url="{URL}"><ancestor-path>'
+                f'<parent-data-source url="collection://{SOURCE}"/></ancestor-path>'
+                f"<properties>{json.dumps(rows[0])}</properties>"
+            ),
+        }
+
+    def save() -> dict[str, Any]:
+        return save_once.create_row(notion.NotionRecords(), "Documents", values)
+
+    if start == "DONE":
+        for _ in range(2):
+            assert save()["url"] == URL
+            assert service.saved() == ("DONE", PAGE)
+        broken = True
+        calls.clear()
+    for _ in range(2):
+        with pytest.raises(ManualRequiredError) as caught:
+            save()
+        assert "token-fake" not in str(caught.value) and "secret-text" not in str(caught.value)
+        assert service.saved() == ("UNKNOWN", PAGE if start == "DONE" else None)
+    assert rows == [values]
+    expected = {
+        "SENT": ["query", "create", "query"],
+        "PENDING": ["query", "query"],
+        "DONE": ["query"],
+    }
+    assert calls == expected[start]
 
 
 @only_notion
