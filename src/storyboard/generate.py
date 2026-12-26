@@ -50,6 +50,14 @@ def load_persona(speaker_id: str) -> tuple[Persona, str]:
     return persona, f"{speaker_id}@{PERSONAS[speaker_id]}"
 
 
+def same_guides(previous: dict[str, Any], persona_version: str) -> bool:
+    """지금과 같은 템플릿과 화자 지침으로 썼는가. 다르면 고치기 전과 후의 평가를 비교할 수 없다."""
+    return (previous["template_version"], previous["persona_version"]) == (
+        TEMPLATE_VERSION,
+        persona_version,
+    )
+
+
 def generate_storyboard(
     data: PilotInput,
     *,
@@ -83,11 +91,7 @@ def generate_storyboard(
     candidate_id = make_candidate_id(run_id, persona.speaker_id)
     if old and old.candidate_id != candidate_id:
         raise FatalError("다른 실행의 콘티는 고칠 수 없습니다.")
-    if old and (
-        old.previous_storyboard["template_version"],
-        old.previous_storyboard["persona_version"],
-    ) != (TEMPLATE_VERSION, persona_version):
-        # 기준이 달라지면 고치기 전과 후의 평가를 비교할 수 없다 (evaluation/revision.py)
+    if old and not same_guides(old.previous_storyboard, persona_version):
         raise FatalError("다른 템플릿이나 화자 지침으로 쓴 콘티는 고칠 수 없습니다.")
 
     text = f"{prompt.text}\n\n## 입력\n\n{data.model_dump_json()}"

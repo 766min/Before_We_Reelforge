@@ -23,6 +23,7 @@ from storyboard.generate import (
     generate_storyboard,
     load_persona,
     make_candidate_id,
+    same_guides,
 )
 from storyboard.pilot import (
     Feedback,
@@ -225,10 +226,15 @@ class StoryboardNode:
     def _revision(self, s: State, til: AdoptedTil, key: str, by_admin: bool) -> Revision:
         """고칠 콘티의 원문과 고칠 점."""
         candidate_id, version = s["results"][key]["candidate_id"], s["results"][key]["revision"]
+        previous = self._find(self._row(til, candidate_id, version)).storyboard
+        if not same_guides(previous, load_persona(previous["speaker_id"])[1]):
+            raise ManualRequiredError(
+                f"다른 템플릿이나 지침으로 쓴 콘티는 고칠 수 없습니다: {candidate_id}@{version}"
+            )
         return Revision(
             candidate_id=candidate_id,
             previous_version=version,
-            previous_storyboard=self._find(self._row(til, candidate_id, version)).storyboard,
+            previous_storyboard=previous,
             feedback=[Feedback(location="전체", detail=s["feedback"], evidence_refs=[])]
             if by_admin
             else self._findings(s, til, key),

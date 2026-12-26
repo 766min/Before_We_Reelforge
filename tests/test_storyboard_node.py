@@ -40,7 +40,7 @@ from reelforge.graph import Update, run_status
 from reelforge.state import State
 from reelforge.storyboard_node import MASTER, AdoptedTil, FoundBody, StoryboardNode, _location
 from storyboard.generate import MAX_CALLS, PERSONAS
-from storyboard.pilot import Persona, PilotInput, Storyboard, to_saved
+from storyboard.pilot import TEMPLATE_VERSION, Persona, PilotInput, Storyboard, to_saved
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 windows = pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL 전용")
@@ -839,6 +839,72 @@ def test_unusable_storyboard_stops_everything(
         world.node(revise_state() if revising else state())
     assert "비밀" not in str(error.value)
     assert not world.inputs
+
+
+@pytest.mark.parametrize(
+    ("template_version", "persona_version", "stops"),
+    [
+        (TEMPLATE_VERSION, "ieum@1", False),
+        ("pilot@0.9.7", "ieum@1", True),
+        (TEMPLATE_VERSION, "ieum@0", True),
+    ],
+)
+def test_one_storyboard_from_other_guides_stops_all_revisions(
+    template_version: str, persona_version: str, stops: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """섞여 있으면 지금 지침으로 쓴 콘티도 고치지 않는다."""
+    versions = {
+        "doldori": (TEMPLATE_VERSION, "doldori@1"),
+        "ieum": (template_version, persona_version),
+    }
+    rows, bodies, results = {}, {}, {}
+    for speaker, (template, persona) in versions.items():
+        name = f"run-1-{speaker}"
+        with monkeypatch.context() as before:
+            before.setattr("storyboard.pilot.TEMPLATE_VERSION", template)
+            body = to_saved(
+                Storyboard.model_validate_json(OUTPUT),
+                candidate_id=name,
+                version=1,
+                speaker_id=speaker,
+                persona_version=persona,
+            )
+        file_id = f"file-{name}@1"
+        bodies[file_id] = body
+        rows[name] = StoredStoryboard(
+            name, 1, body["content_sha256"], "STORED", file_id, REF.key, "UNKNOWN"
+        )
+        results[speaker] = {"candidate_id": name, "revision": 1, "evaluation_id": "ev"}
+
+    finding = {
+        "finding_id": "F1",
+        "location": {"scene_id": None, "field": "title"},
+        "description": "문제",
+        "suggestion": "쉽게 쓴다",
+        "evidence_refs": [],
+    }
+    evaluation = SimpleNamespace(**EVALUATION | {"findings": [finding], "requests": []})
+
+    def stop(*args: Any, **options: Any) -> None:
+        raise RetryableError("등록까지 왔다")
+
+    world = World(
+        SimpleNamespace(
+            last_version=lambda name: 1,
+            read=lambda name, version: rows[name],
+            latest_evaluation=lambda name, version: evaluation,
+            reserve=stop,
+        )
+    )
+    world.bodies = bodies
+    keys = list(results)
+    s = state(expected=keys, to_revise=keys, next_action="FINISH_ORDINARY", results=results)
+    with pytest.raises(
+        ManualRequiredError if stops else RetryableError,
+        match="지침으로 쓴 콘티.*run-1-ieum@1" if stops else "등록까지",
+    ):
+        world.node(s)
+    assert len(world.inputs) == (0 if stops else 2)
 
 
 def test_only_a_registered_storyboard_is_revised() -> None:
