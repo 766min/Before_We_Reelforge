@@ -859,10 +859,17 @@ class FakeNotion:
         self.hidden = 0  # 만든 행이 보이지 않는 조회 횟수
         self.more: dict[str, Any] = {"has_more": False}
         self.query_error = ""  # 조회에 돌려줄 오류
+        self.views: list[dict[str, Any]] = []  # 받은 보기 조회
+        self.view_pages: list[dict[str, Any]] | None = None  # 보기가 줄 쪽. None이면 모든 행
         server = FastMCP("fake-notion")
 
         @server.tool(name="notion-query-data-sources")
         def query(data: dict[str, Any]) -> dict[str, Any]:
+            if data["mode"] == "view":
+                self.views.append(data)
+                if self.view_pages is None:
+                    return {"results": self.rows, "has_more": False}
+                return self.view_pages[int(data.get("start_cursor", 0))]
             self.queries.append(data)
             if self.query_error:
                 raise ToolError(self.query_error)
@@ -902,6 +909,7 @@ class FakeNotion:
 
         for name in notion.DATA_SOURCES:
             monkeypatch.setenv(name, f"{name.split('_')[1].lower()}-fake")
+            monkeypatch.delenv(name.replace("DATA_SOURCE_ID", "VIEW_URL"), raising=False)
         monkeypatch.setattr(notion, "connect", lambda: Client(server))
 
 
@@ -1281,6 +1289,140 @@ def test_wrong_publish_info_never_reaches_notion(
     with pytest.raises(FatalError):
         notion.NotionRecords().set_publish_info(key, values)
     assert fake.queries == fake.updates == []
+
+
+VIEW = "https://www.notion.so/team/0123456789abcdef0123456789abcdef?v=" + "a" * 32
+
+
+def _with_view(monkeypatch: pytest.MonkeyPatch, *rows: dict[str, Any]) -> FakeNotion:
+    fake = FakeNotion(monkeypatch, *rows)
+    monkeypatch.setenv("NOTION_PUBLICATIONS_VIEW_URL", VIEW)
+    return fake
+
+
+def _other(number: int) -> dict[str, Any]:
+    return _row(**{"url": f"https://example.com/{number}", "Video ID": f"other-{number}"})
+
+
+def test_view_saves_the_limited_queries(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _with_view(monkeypatch, _row(), _other(1))
+    notion.NotionRecords().set_status("Publications", KEY, "Review Decision", "APPROVED")
+    _publish_info(url=REEL)
+    assert fake.updates == [{"Review Decision": "APPROVED"}, {"Instagram URL": REEL}]
+    assert fake.queries == []
+    assert fake.views[0] == {
+        "mode": "view",
+        "view_url": VIEW,
+        "page_size": 100,
+        "filter_properties": "all",
+    }
+
+
+def test_new_row_uses_one_limited_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _with_view(monkeypatch)
+    assert notion.NotionRecords().create("Publications", NEW)["url"] == "https://example.com/new"
+    assert fake.created == [NEW] and len(fake.queries) == 1
+
+
+def test_row_on_a_later_page_of_the_view_is_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _with_view(monkeypatch)
+    fake.view_pages = [
+        {"results": [_other(1)], "has_more": True, "next_cursor": "1"},
+        {"results": [_row(**NEW)], "has_more": False, "request_status": {"type": "complete"}},
+    ]
+    assert notion.NotionRecords().create("Publications", NEW)["url"] == "https://example.com/p"
+    assert fake.created == fake.queries == []
+
+
+@pytest.mark.parametrize(
+    "seen",
+    [
+        [],  # 보기의 필터가 행을 숨긴다
+        [{"url": "https://example.com/p", "Title": "영상"}],  # 찾을 컬럼이 없다
+        [_other(1), {"url": "https://example.com/p"} | KEY | {"Video ID": None}],
+    ],
+)
+def test_row_hidden_by_the_view_is_not_created_again(
+    monkeypatch: pytest.MonkeyPatch, seen: list[dict[str, Any]]
+) -> None:
+    fake = _with_view(monkeypatch, _row(**NEW))
+    fake.view_pages = [{"results": seen, "has_more": False}]
+    assert notion.NotionRecords().create("Publications", NEW)["url"] == "https://example.com/p"
+    assert fake.created == []
+
+
+def test_row_missing_from_the_view_is_not_created_when_the_limit_is_used_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _with_view(monkeypatch)
+    fake.query_error = _limit("usage_limit_reached", 60)
+    with pytest.raises(RetryableError):
+        notion.NotionRecords().create("Publications", NEW)
+    assert fake.created == []
+
+
+def test_one_match_beside_an_unreadable_row_is_looked_up_exactly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _with_view(monkeypatch, _row(), _row())
+    fake.view_pages = [{"results": [_row(), {"url": "https://example.com/q"}], "has_more": False}]
+    with pytest.raises(ManualRequiredError, match="여러 개"):
+        notion.NotionRecords().set_status("Publications", KEY, "Review Decision", "APPROVED")
+    assert fake.updates == []
+
+
+def test_view_of_another_database_is_not_trusted(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _with_view(monkeypatch, _row(**{"Drive File ID": "file-1"}))
+    document = {"url": "https://example.com/doc", "Document ID": "TIL-1", "Version": 1}
+    fake.view_pages = [{"results": [document | {"Drive File ID": "file-1"}], "has_more": False}]
+    row = notion.NotionRecords().find("Publications", {"Drive File ID": "file-1"})
+    assert row is not None and row["url"] == "https://example.com/p"
+
+
+def test_same_key_on_different_pages_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _with_view(monkeypatch)
+    fake.view_pages = [
+        {"results": [_row()], "has_more": True, "next_cursor": "1"},
+        {"results": [_row(url="https://example.com/q")], "has_more": False},
+    ]
+    with pytest.raises(ManualRequiredError, match="여러 개"):
+        notion.NotionRecords().set_status("Publications", KEY, "Review Decision", "APPROVED")
+    assert fake.updates == []
+
+
+@pytest.mark.parametrize(
+    "last",
+    [
+        {"has_more": True},
+        {"has_more": True, "next_cursor": None},
+        {"has_more": True, "next_cursor": "0"},  # 끝나지 않는다
+        {},
+        {"has_more": False, "request_status": {"type": "incomplete"}},
+        {"has_more": False, "results": None},
+    ],
+)
+def test_view_not_read_to_the_end_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch, last: dict[str, Any]
+) -> None:
+    fake = _with_view(monkeypatch)
+    fake.view_pages = [{"results": [_other(1)]} | last]
+    with pytest.raises(FatalError, match="끝까지"):
+        notion.NotionRecords().create("Publications", NEW)
+    fake.view_pages = [{"results": [_row()]} | last]
+    with pytest.raises(FatalError, match="끝까지"):
+        notion.NotionRecords().set_status("Publications", KEY, "Review Decision", "APPROVED")
+    assert fake.created == fake.updates == []
+
+
+@pytest.mark.parametrize("url", ["a" * 32, VIEW.split("?")[0], VIEW.replace("https", "http")])
+def test_address_that_is_not_a_view_never_reaches_notion(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    monkeypatch.setenv("NOTION_PUBLICATIONS_VIEW_URL", url)
+    with pytest.raises(FatalError, match="NOTION_PUBLICATIONS_VIEW_URL"):
+        notion.NotionRecords().find("Publications", KEY)
+    assert fake.views == fake.queries == []
 
 
 def _limit(code: str, wait: Any) -> str:

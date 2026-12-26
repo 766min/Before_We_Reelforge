@@ -192,7 +192,7 @@ class NotionRecords:
 
     def find(self, database: Database, key: Key) -> dict[str, Any] | None:
         query = _query(database, key)
-        return run(connect, lambda client: _find(client, query, key))
+        return run(connect, lambda client: _find(client, database, query, key))
 
     def create(self, database: Database, values: Values) -> dict[str, Any]:
         key = _identity(database, values)
@@ -210,7 +210,7 @@ class NotionRecords:
         parent = {"type": "data_source_id", "data_source_id": _source_id(database)}
 
         async def work(client: Client[Any]) -> dict[str, Any]:
-            if row := await _find(client, query, key):
+            if row := await _find(client, database, query, key):
                 return _same_content(database, row, values)
             page = {"parent": parent, "pages": [{"properties": dict(values)}]}
             # 뒤에서 바로 조회하므로 다 만든 뒤에 응답하게 한다
@@ -224,7 +224,7 @@ class NotionRecords:
             try:
                 for wait in _READ_BACK_WAITS:
                     await asyncio.sleep(wait)
-                    if row := await _find(client, query, key):
+                    if row := await _find(client, database, query, key):
                         return _same_content(database, row, values)
             except (RetryableError, FatalError) as error:
                 raise ManualRequiredError(f"{database}에 만든 행을 확인하세요. {error}") from None
@@ -241,7 +241,7 @@ class NotionRecords:
         query = _query(database, key)
 
         async def work(client: Client[Any]) -> None:
-            row = await _find(client, query, key)
+            row = await _find(client, database, query, key)
             if row is None:
                 raise FatalError(f"{database}에서 상태를 바꿀 행을 찾지 못했습니다.")
             if row.get(column) == value:
@@ -257,7 +257,7 @@ class NotionRecords:
                 },
                 refusals=_REFUSALS,
             )
-            row = await _find(client, query, key)
+            row = await _find(client, database, query, key)
             if row is None or row.get(column) != value:
                 raise ManualRequiredError(f"{database}의 {column}이 바뀌었는지 확인하세요.")
 
@@ -284,7 +284,7 @@ class NotionRecords:
         query = _query(database, key)
 
         async def work(client: Client[Any]) -> None:
-            row = await _find(client, query, key)
+            row = await _find(client, database, query, key)
             if row is None:
                 raise FatalError(f"{database}에서 게시 정보를 적을 행을 찾지 못했습니다.")
             wanted = {column: value for column, value in values.items() if value is not None}
@@ -329,7 +329,7 @@ class NotionRecords:
             try:
                 for wait in _READ_BACK_WAITS:
                     await asyncio.sleep(wait)
-                    row = await _find(client, query, key)
+                    row = await _find(client, database, query, key)
                     # 그사이 다른 실행이 바꿨을 수 있어 새로 적은 컬럼만 보지 않는다
                     if (
                         row
@@ -452,7 +452,54 @@ def _query(database: Database, key: Key) -> dict[str, Any]:
     }
 
 
-async def _find(client: Client[Any], query: dict[str, Any], key: Key) -> dict[str, Any] | None:
+def _view_url(database: Database) -> str:
+    """조회용 보기의 주소. 설정하지 않았으면 빈 값이다."""
+    name = f"NOTION_{database.upper()}_VIEW_URL"
+    url = optional(name, "")
+    if url and not re.fullmatch(r"https://\S+[?&]v=[0-9a-f-]{32,36}(&\S*)?", url):
+        raise FatalError(f"{name}에는 보기를 연 주소(?v=가 있는 https 주소)를 넣으세요.")
+    return url
+
+
+async def _find_in_view(
+    client: Client[Any], database: Database, key: Key, url: str
+) -> dict[str, Any] | None:
+    """조회 한도가 없는 보기에서 찾는다. None이면 행이 없다는 뜻이 아니라 보기로는 모른다는 뜻이다.
+
+    보기 조회는 조건을 받지 않아 모든 행을 읽어 고른다.
+    """
+    data = {"mode": "view", "view_url": url, "page_size": 100, "filter_properties": "all"}
+    # ID 컬럼은 DB마다 이름이 달라, 이것까지 있어야 다른 DB의 보기가 아니다
+    needed = {"url", *key, *_IDENTITY[database]}
+    rows: list[dict[str, Any]] = []
+    for _ in range(100):  # Notion은 조회 하나에 10,000행까지만 준다
+        page = await call(
+            client, "notion-query-data-sources", {"data": data}, refusals=_QUERY_REFUSALS
+        )
+        found, has_more, cursor = page.get("results"), page.get("has_more"), page.get("next_cursor")
+        status = page.get("request_status") or {"type": "complete"}
+        if not isinstance(found, list) or status != {"type": "complete"}:
+            break
+        rows += found
+        if has_more is False:
+            if any(needed - row.keys() for row in rows):
+                return None
+            same = [row for row in rows if all(str(row[name]) == str(key[name]) for name in key)]
+            if len(same) > 1:
+                raise ManualRequiredError("Notion에 조건이 같은 행이 여러 개 있습니다.")
+            return same[0] if same else None
+        if has_more is not True or not is_id(cursor):
+            break
+        data["start_cursor"] = cursor
+    raise FatalError(f"{database}의 보기를 끝까지 읽지 못했습니다.")
+
+
+async def _find(
+    client: Client[Any], database: Database, query: dict[str, Any], key: Key
+) -> dict[str, Any] | None:
+    if (url := _view_url(database)) and (row := await _find_in_view(client, database, key, url)):
+        return row
+    # 보기에 필터가 걸려 있어도 응답으로는 알 수 없어, 없다는 답은 한도가 있는 이 조회로만 낸다
     data = await call(
         client, "notion-query-data-sources", {"data": query}, refusals=_QUERY_REFUSALS
     )
@@ -463,7 +510,7 @@ async def _find(client: Client[Any], query: dict[str, Any], key: Key) -> dict[st
         raise ManualRequiredError("Notion에 조건이 같은 행이 여러 개 있습니다.")
     if not rows:
         return None
-    row: dict[str, Any] = rows[0]
+    row = dict(rows[0])
     # 필터가 무시되면 엉뚱한 행을 고칠 수 있어 받은 값도 대조한다
     if "url" not in row or any(str(row.get(name)) != str(value) for name, value in key.items()):
         raise FatalError("Notion이 돌려준 행이 찾는 행과 다릅니다.")

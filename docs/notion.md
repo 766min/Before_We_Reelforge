@@ -11,12 +11,30 @@ Notion이 운영하는 MCP 서버로 콘티와 영상의 상태를 관리합니�
 | `NOTION_PERSONAS_DATA_SOURCE_ID` | 예 | 페르소나 |
 | `NOTION_STORYBOARDS_DATA_SOURCE_ID` | 예 | 콘티 |
 | `NOTION_PUBLICATIONS_DATA_SOURCE_ID` | 예 | 영상과 게시 |
+| `NOTION_DOCUMENTS_VIEW_URL`, `NOTION_PERSONAS_VIEW_URL`, `NOTION_STORYBOARDS_VIEW_URL`, `NOTION_PUBLICATIONS_VIEW_URL` | 아니요 | DB마다 만든 [조회용 보기](#조회용-보기)의 주소. 비우면 한도가 있는 방식으로만 조회합니다. |
 | `NOTION_TOKEN_DIR` | 아니요 | 로그인하면 토큰이 저장되는 폴더. 비우면 `secrets/notion`. 커밋되지 않으며 서로 복사하지 않습니다. |
 
 - 로그인 토큰이 다른 곳으로 가지 않도록 서버 주소는 `https://mcp.notion.com/mcp`로 코드에 고정했습니다.
 - 요금제와 관계없이 쓸 수 있도록 각자 Notion 계정으로 로그인(OAuth)합니다. 그 계정이 네 DB를 볼 수 있어야 하고, 게스트 계정은 연결할 수 없습니다.
 - 일반 API용 통합(integration) 토큰으로는 이 서버에 연결되지 않습니다.
 - 데이터 소스 ID는 데이터베이스 ID나 보기(view) ID와 다릅니다.
+
+## 조회용 보기
+Business와 Enterprise 요금제에 Notion AI가 있는 경우가 아니면, 조건으로 행을 찾는 조회(`rows`)는 시간당 횟수가 정해져 있고 작업 공간의 모든 사람과 앱이 함께 씁니다. 저장된 보기를 읽는 조회(`view`)에는 이 한도가 없습니다([Notion 안내](https://developers.notion.com/guides/mcp/tools-databases-reference#query-across-data-sources)). 분당 요청 수 같은 [일반 한도](https://developers.notion.com/reference/request-limits)는 똑같이 적용됩니다.
+
+네 DB에 사람이 보기를 하나씩 만들고, 그 보기를 연 주소(`?v=`가 있는 전체 주소)를 `.env`에 넣습니다.
+
+| 항목 | 값 |
+|---|---|
+| 이름 | `ReelForge 조회` |
+| 종류 | 표. 원래 DB에 만들고, 다른 페이지에 연결한 보기는 쓰지 않습니다. |
+| 필터, 그룹, 하위 항목 | 없음 |
+| 정렬 | `Created At` 오름차순. 읽는 동안 행이 늘어도 앞쪽 순서가 바뀌지 않게 합니다. |
+| 컬럼 | 숨겨도 됩니다. 조회할 때 모든 컬럼을 달라고 합니다. |
+
+- **필터를 걸지 않습니다.** 필터가 걸려도 코드는 알 수 없습니다. 새 행을 중복으로 만들지는 않지만, 가려진 행이 있으면 같은 키의 행이 여러 개인 것을 놓칠 수 있습니다.
+- 보기 조회는 조건을 받지 않아 모든 행을 100개씩 끝까지 읽고 코드에서 고릅니다. 끝까지 읽지 못하면 멈춥니다. 행이 100개 늘 때마다 요청이 한 번씩 늘고, 10,000개를 넘으면 쓸 수 없습니다.
+- 보기에서 못 찾거나 필요한 컬럼이 빠진 행이 있으면 `rows`로 한 번 더 찾습니다. 그래서 새 행을 만들 때는 한도가 있는 조회를 보통 1번 씁니다. 이미 있는 행의 상태나 게시 정보를 바꿀 때는 쓰지 않습니다.
 
 ## 연결 확인
 ```bash
@@ -119,11 +137,11 @@ uv run python -m adapters.notion
 | 항목 | 근거 |
 |---|---|
 | 날짜는 `date:컬럼:start`와 `date:컬럼:is_datetime`(시각이 있으면 1)으로 나눠 적음 | MCP `notion-update-page` 도구 설명 |
-| 저장한 날짜가 `date:컬럼:start`라는 이름으로 돌아옴 | [페이지 도구 문서](https://developers.notion.com/guides/mcp/tools-pages-reference)의 행 생성 응답과 MCP `notion-query-data-sources` 도구 설명의 SQL 조회. 우리가 쓰는 `rows` 조회의 날짜 이름은 문서에 없어 **미확인** |
+| 저장한 날짜가 `date:컬럼:start`라는 이름으로 돌아옴 | [페이지 도구 문서](https://developers.notion.com/guides/mcp/tools-pages-reference)의 행 생성 응답과 MCP `notion-query-data-sources` 도구 설명의 SQL 조회. 우리가 쓰는 `rows`와 `view` 조회의 날짜 이름은 문서에 없어 **미확인** |
 | 시각에 `+00:00`을 붙여 적을 수 있음 | [일반 API 문서](https://developers.notion.com/reference/page-property-values). MCP에서도 같은지, 읽을 때 어떤 시간대로 오는지는 **미확인** |
 | 초는 저장되지 않을 수 있음 | [커스텀 블록 문서](https://developers.notion.com/custom-blocks/reference/pages#notes). MCP에서는 **미확인** |
 
-**`set_publish_info`를 노드에 연결하기 전의 필수 조건:** 실제 Notion에서 시험 행을 `rows`로 조회해, 빈 컬럼과 형식이 달라 읽지 못한 컬럼을 구분할 수 있는지 확인합니다. 지금 코드는 `Published At`, `Buffer Post ID`, `Instagram URL`이 응답에 없으면 빈 칸으로 봅니다. 값이 있는데 다른 이름으로 오면 기존 기록을 덮어쓸 수 있으므로, 구분할 수 없으면 코드를 먼저 고칩니다.
+**`set_publish_info`를 노드에 연결하기 전의 필수 조건:** 실제 Notion에서 시험 행을 `rows`와 `view`로 각각 조회해, 빈 컬럼과 형식이 달라 읽지 못한 컬럼을 구분할 수 있는지 확인합니다. 지금 코드는 `Published At`, `Buffer Post ID`, `Instagram URL`이 응답에 없으면 빈 칸으로 봅니다. 값이 있는데 다른 이름으로 오면 기존 기록을 덮어쓸 수 있으므로, 구분할 수 없으면 코드를 먼저 고칩니다.
 
 ## 코드에서 쓰기
 `adapters.notion.NotionRecords`가 `ports.records.RecordStore`를 채웁니다.
@@ -169,4 +187,5 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
   - 바꾼 뒤 다시 읽어, 쓰기 전과 같은 페이지이고 넘긴 값이 모두 맞는지 확인합니다. 새로 적지 않은 값도 함께 봅니다. 다르면 `ManualRequiredError`를 냅니다.
   - 이 확인은 다른 실행이나 사람이 동시에 바꾼 것을 **알아챌 뿐 막지 못합니다.** 넘기지 않은 컬럼과 `Publish Status`가 그사이 바뀐 것은 알아채지 못합니다. 부르는 쪽이 작업 잠금이나 편집 제한으로 같은 행을 동시에 고치지 않게 해야 합니다.
   - 답을 잃었어도 다시 읽은 값이 모두 맞으면 성공입니다. `FatalError`와 `RetryableError`는 적지 않은 것이고, `ManualRequiredError`는 이미 적혔을 수 있거나 다른 기록이 있는 것입니다.
+- 보기 조회의 실제 응답 모양과, 방금 바꾼 값이 보기 조회에 바로 보이는지는 **미확인**입니다. `results`, `has_more`, `next_cursor`가 예상과 다르면 멈춥니다.
 - 네 DB에 행이 없어 연결한 페이지를 비롯한 실제 행의 값 형식은 **미확인**입니다. 예상과 다르면 고치지 않고 실패합니다.
