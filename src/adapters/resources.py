@@ -33,7 +33,8 @@ class Resource:
 
 @dataclass(frozen=True)
 class Claim(Resource):
-    """맡은 작업. DONE이면 이미 끝난 것이라 external_id를 그대로 쓴다.
+    """맡은 작업. DONE이면 이미 끝난 것이라, 실제 파일이나 행의 내용이 맞는지 확인하고
+    external_id를 그대로 쓴다. 다르거나 확인할 수 없으면 unknown을 부른다.
 
     SENT면 이전 요청의 결과를 모른다. Drive는 같은 파일 ID로 다시 보내고, 그 밖에는 조회해서
     있으면 done, 없으면 unknown을 부른다.
@@ -243,13 +244,19 @@ def done(claim: Claim, external_id: str, url: str | None = None) -> None:
 
 
 def unknown(claim: Claim) -> None:
-    """만들어졌는지 확인할 수 없을 때 적는다. 사람이 확인할 때까지 아무도 다시 맡지 못한다."""
+    """만들어졌는지 확인할 수 없거나, 끝난 작업의 실제 내용이 기록과 다를 때 적는다.
+
+    상태만 바꾸고 ID와 해시는 남긴다. 사람이 확인할 때까지 아무도 다시 맡지 못한다. 끝난 작업은
+    claim이 DONE으로 돌려준 것으로만 바꿀 수 있다.
+    """
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
         row = _locked(conn, claim.operation_key)
         if row["status"] == "UNKNOWN":
             return
-        if row["claimed_by"] != claim.owner:
+        # 끝난 작업은 소유자가 없다. 완료 전에 맡은 쪽의 늦은 응답은 받지 않는다
+        finished = row["status"] == claim.status == "DONE"
+        if not finished and row["claimed_by"] != claim.owner:
             raise _lost(claim)
         conn.execute(
             "update external_resources set status = 'UNKNOWN', claimed_by = null,"

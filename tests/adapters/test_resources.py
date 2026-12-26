@@ -4,6 +4,7 @@ import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
 
 import psycopg
@@ -155,7 +156,8 @@ def test_result_can_be_saved_late_if_nobody_took_over(target: str) -> None:
 def saved(claim: Claim) -> tuple[Any, ...] | None:
     with connect() as conn:
         return conn.execute(
-            "select status, external_id, url, sent_at, claimed_by, claim_expires_at"
+            "select status, external_id, url, sent_at, claimed_by, claim_expires_at,"
+            " parent_id, content_hash, version, run_id"
             " from external_resources where operation_key = %s",
             (claim.operation_key,),
         ).fetchone()
@@ -177,6 +179,41 @@ def test_work_without_a_sent_record_cannot_be_finished(
         resources.done(claim, "made-1", "https://example.com/made-1")
     assert before and before[0] == "PENDING"
     assert saved(claim) == before
+
+
+@needs_db
+@pytest.mark.parametrize("provider", ["drive", "notion", "buffer"])
+def test_finished_work_that_no_longer_matches_becomes_unknown(
+    target: str, provider: Provider
+) -> None:
+    first = take(target, provider, run_id="run-1", parent_id="folder-1")
+    if provider == "drive":
+        resources.reserve_id(first, "made-1")
+    resources.mark_sent(first)
+    expire(first)
+    second = take(target, provider, parent_id="folder-1")
+    resources.done(second, "made-1", "https://example.com/made-1")
+    before = saved(first)
+    assert before and before[0] == "DONE"
+    assert (first.status, second.status) == ("PENDING", "SENT")
+    for late in (first, second):  # 완료 전에 맡은 쪽의 늦은 응답은 완료 기록을 뒤집지 못한다
+        with pytest.raises(RetryableError):
+            resources.unknown(late)
+    assert saved(first) == before
+    again = take(target, provider, parent_id="folder-1")
+    resources.unknown(again)
+    resources.unknown(again)
+    assert saved(first) == ("UNKNOWN", *before[1:])
+    with pytest.raises(ManualRequiredError):
+        take(target, provider, parent_id="folder-1")
+
+
+@needs_db
+def test_finished_claim_cannot_stop_work_in_progress(target: str) -> None:
+    claim = take(target)
+    with pytest.raises(RetryableError):
+        resources.unknown(replace(claim, status="DONE", owner="nobody"))
+    assert status(claim) == "PENDING"
 
 
 @needs_db
