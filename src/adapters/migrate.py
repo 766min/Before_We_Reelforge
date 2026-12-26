@@ -15,8 +15,8 @@ from .db import failure
 from .settings import LOCK_TIMEOUT
 
 FOLDER = Path(__file__).parent / "migrations"
-# 배포에서 빠지면 표 없이도 성공으로 보이는 처음 파일. 뒤에 추가한 파일은 여기서 확인하지 않는다
-REQUIRED = {"0001_app_settings.sql", "0002_documents.sql"}
+# 배포에서 빠지면 표 없이도 성공으로 보인다. SQL 파일을 추가하면 여기에도 넣는다
+REQUIRED = {"0001_app_settings.sql", "0002_documents.sql", "0003_external_resources.sql"}
 
 # 지금 스키마에 있는 표의 컬럼과 제약. 저장된 데이터는 읽지 않는다
 SHAPE = """

@@ -42,10 +42,11 @@ docker compose exec db psql -U postgres -d reelforge -c "select name, applied_at
 ```
 
 ## 표를 추가하거나 바꾸기
-1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0003_storyboards.sql`
+1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0005_storyboards.sql`
 2. SQL을 적습니다. 컬럼과 규칙은 [공통 스키마](schema.md)에서 정한 것을 따릅니다.
-3. 표를 읽고 쓰는 코드의 테스트는 먼저 `migrate.run()`을 부릅니다.
-4. 적용해 보고 PR을 올립니다.
+3. `src/adapters/migrate.py`의 `REQUIRED`에 파일 이름을 넣습니다. 배포에서 그 파일이 빠지면 DB에 연결하기 전에 멈춥니다. 넣지 않으면 테스트가 실패합니다.
+4. 표를 읽고 쓰는 코드의 테스트는 먼저 `migrate.run()`을 부릅니다.
+5. 적용해 보고 PR을 올립니다.
 
 지킬 것:
 - **`dev`에 머지된 파일은 고치거나 지우지 않습니다.** 바꿀 것이 있으면 다음 번호로 새 파일을 만듭니다.

@@ -102,7 +102,8 @@ jobs:
           migrate() { docker compose -p reelforge run --rm -T --no-deps app python -m adapters.migrate; }
           query() { docker compose -p reelforge exec -T db psql -U postgres -d reelforge -Atc "$1"; }
           docker compose -p reelforge up -d --wait db
-          migrate | grep -q "0001_app_settings.sql, 0002_documents.sql"
+          files=$(ls src/adapters/migrations | paste -sd, | sed "s/,/, /g")
+          migrate | grep -qF "새로 적용한 파일: $files"  # 이미지에서 빠진 파일이 없어야 한다
           query "insert into app_settings values ('ci', 'kept', 'ci')"
           docker compose -p reelforge down  # 볼륨은 남는다
           docker compose -p reelforge up -d --wait db
