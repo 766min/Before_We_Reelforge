@@ -187,11 +187,19 @@ _NOT_BOOKED = ("NOT_STARTED", "READY_TO_SCHEDULE")
 class NotionRecords:
     """ports.records.RecordStore를 Notion MCP로 채운다."""
 
-    def find(self, database: Database, key: Key) -> dict[str, Any] | None:
+    def source_id(self, database: Database) -> str:
+        return _same_id(_source_id(database))
+
+    def find(
+        self, database: Database, key: Key, *, source_id: str | None = None
+    ) -> dict[str, Any] | None:
         query = _query(database, key)
+        _check_source(database, query, source_id)
         return run(connect, lambda client: _find(client, query, key))
 
-    def create(self, database: Database, values: Values) -> dict[str, Any]:
+    def create(
+        self, database: Database, values: Values, *, source_id: str | None = None
+    ) -> dict[str, Any]:
         key = _identity(database, values)
         for column, value in values.items():
             if not _fits(COLUMNS[_env_name(database)].get(column, "없음"), value):
@@ -204,7 +212,9 @@ class NotionRecords:
         if missing := set(_FIXED[database]) - optional_columns - values.keys():
             raise FatalError(f"{database}에 꼭 필요한 값이 없습니다: {', '.join(sorted(missing))}")
         query = _query(database, key)
-        parent = {"type": "data_source_id", "data_source_id": _source_id(database)}
+        # 설정은 _query에서 한 번만 읽는다. 도중에 바뀌어도 찾은 곳에만 만든다
+        source = query["data_source_url"].removeprefix("collection://")
+        parent = {"type": "data_source_id", "data_source_id": source}
 
         async def work(client: Client[Any]) -> dict[str, Any]:
             if row := await _find(client, query, key):
@@ -227,6 +237,7 @@ class NotionRecords:
                 raise ManualRequiredError(f"{database}에 만든 행을 확인하세요. {error}") from None
             raise ManualRequiredError(f"{database}에 만든 행이 보이지 않습니다. 확인하세요.")
 
+        _check_source(database, query, source_id)
         return run(connect, work)
 
     def set_status(self, database: Database, key: Key, column: str, value: str) -> None:
@@ -350,6 +361,11 @@ def _source_id(database: Database) -> str:
     return require(_env_name(database)).removeprefix("collection://")
 
 
+def _check_source(database: Database, query: dict[str, Any], source_id: str | None) -> None:
+    if source_id is not None and _same_id(source_id) != _same_id(query["data_source_url"]):
+        raise FatalError(f"{database}의 데이터 소스가 작업을 등록할 때와 바뀌었습니다.")
+
+
 def _identity(database: Database, values: Values) -> Key:
     id_column, version_column = _IDENTITY[database]
     logical_id, version = values.get(id_column), values.get(version_column)
@@ -392,15 +408,20 @@ def _holds(row: dict[str, Any], column: str, value: str | datetime) -> bool:
     return same and not row.get(f"date:{column}:end")
 
 
-def _same_content(database: Database, row: dict[str, Any], values: Values) -> dict[str, Any]:
+def _fixed(database: Database, values: Mapping[str, Any]) -> dict[str, Any]:
+    """바뀌지 않는 컬럼의 값. 연결한 페이지는 순서와 주소 모양이 달라도 같은 값이 된다."""
     columns = COLUMNS[_env_name(database)]
-    wrong = []
-    for name in _FIXED[database]:
-        old, new = row.get(name), values.get(name)
-        relation = columns[name].startswith("relation")
-        if _page_ids(old) != _page_ids(new) if relation else old != new:
-            wrong.append(name)
-    if wrong:
+    return {
+        name: sorted(_page_ids(values.get(name)))
+        if columns[name].startswith("relation")
+        else values.get(name)
+        for name in _FIXED[database]
+    }
+
+
+def _same_content(database: Database, row: dict[str, Any], values: Values) -> dict[str, Any]:
+    old, new = _fixed(database, row), _fixed(database, values)
+    if wrong := [name for name in new if old[name] != new[name]]:
         raise ManualRequiredError(
             f"{database}의 같은 버전에 다른 내용이 있습니다: {', '.join(wrong)}"
         )

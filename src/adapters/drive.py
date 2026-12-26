@@ -124,16 +124,36 @@ class DriveFiles:
     ) -> None:
         if hashlib.sha256(content).hexdigest() != sha256:
             raise FatalError("문서 내용이 넘겨받은 해시와 다릅니다.")
-        if kind not in get_args(DocumentKind) or not all(map(is_id, (folder_id, name, file_id))):
-            raise FatalError("문서의 형식, 폴더 ID, 이름, 파일 ID를 확인하세요.")
-        metadata = {"id": file_id, "name": name, "parents": [folder_id], "mimeType": kind}
+        metadata = _document(kind, folder_id, name, file_id)
 
         async def work(drive: httpx.AsyncClient) -> None:
             # 부르는 쪽이 ID를 갖고 있어, 저장됐는지 몰라도 같은 ID로 다시 부르면 된다
             await _upload(drive, metadata, content, unknown=RetryableError)
             stored = await _download_large(drive, file_id, unknown=RetryableError)
             if hashlib.sha256(stored).hexdigest() != sha256:
-                raise FatalError("Drive의 같은 파일 ID에 다른 내용이 있습니다. 덮어쓰지 않습니다.")
+                # 파일이 이미 있어, 저장되지 않았다는 뜻의 FatalError를 내지 않는다
+                raise ManualRequiredError(
+                    "Drive의 같은 파일 ID에 다른 내용이 있습니다. 덮어쓰지 않습니다."
+                )
+
+        run(api, work)
+
+    def check_document(
+        self, sha256: str, *, kind: DocumentKind, folder_id: str, name: str, file_id: str
+    ) -> None:
+        metadata = _document(kind, folder_id, name, file_id)
+
+        async def work(drive: httpx.AsyncClient) -> None:
+            try:
+                await _check_stored(drive, metadata, unknown=None)
+                stored = await _download_large(drive, file_id, unknown=None)
+            except _NotFound:
+                # 계정이나 권한이 바뀌어도 404가 온다. 폴더가 보일 때만 파일이 없다고 본다
+                path, query = f"drive/v3/files/{folder_id}", {"fields": "id"} | _SHARED
+                await _read(drive, path, query, "폴더 확인")
+                raise ManualRequiredError(f"Drive에 저장한 문서가 없습니다: {name}") from None
+            if hashlib.sha256(stored).hexdigest() != sha256:
+                raise ManualRequiredError(f"Drive에 저장한 문서의 내용이 다릅니다: {name}")
 
         run(api, work)
 
@@ -240,6 +260,16 @@ class DriveFiles:
                 )
 
         run(connect, work)
+
+
+class _NotFound(FatalError):
+    """404. 없거나 볼 권한이 없다."""
+
+
+def _document(kind: DocumentKind, folder_id: str, name: str, file_id: str) -> dict[str, Any]:
+    if kind not in get_args(DocumentKind) or not all(map(is_id, (folder_id, name, file_id))):
+        raise FatalError("문서의 형식, 폴더 ID, 이름, 파일 ID를 확인하세요.")
+    return {"id": file_id, "name": name, "parents": [folder_id], "mimeType": kind}
 
 
 def _video_name(version: int) -> str:
@@ -415,7 +445,7 @@ async def _upload(
 
 
 async def _check_stored(
-    drive: httpx.AsyncClient, metadata: dict[str, Any], *, unknown: type[ReelforgeError]
+    drive: httpx.AsyncClient, metadata: dict[str, Any], *, unknown: type[ReelforgeError] | None
 ) -> None:
     query = {"fields": "id,name,parents,mimeType,trashed"} | _SHARED
     response = await _read(
@@ -424,6 +454,8 @@ async def _check_stored(
     try:
         stored = response.json()
     except ValueError:
+        if unknown is None:
+            raise FatalError("Drive 저장 확인 응답 형식이 예상과 다릅니다.") from None
         stored = None
     if stored != metadata | {"trashed": False}:
         raise ManualRequiredError(f"Drive에 저장된 것이 요청한 것과 다릅니다: {metadata['name']}")
@@ -478,7 +510,8 @@ def _refused(response: httpx.Response, what: str) -> RetryableError | FatalError
     code = response.status_code
     if code == 429 or code >= 500 or (code == 403 and "ateLimitExceeded" in response.text):
         return RetryableError(f"Drive {what} 요청을 지금 처리하지 못했습니다: {code}")
-    return FatalError(f"Drive {what} 요청이 거절됐습니다: {code}")
+    kind = _NotFound if code == 404 else FatalError
+    return kind(f"Drive {what} 요청이 거절됐습니다: {code}")
 
 
 async def _download_large(

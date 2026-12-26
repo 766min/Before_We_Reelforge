@@ -18,6 +18,8 @@ from .db import connect
 from .settings import LOCK_TIMEOUT
 
 Provider = Literal["drive", "notion", "buffer"]
+# Drive 문서의 resource_type. 작업 키에 들어가므로 한번 쓴 이름은 바꾸지 않는다
+DocumentType = Literal["til_raw", "til_normalized", "storyboard_json", "storyboard_markdown"]
 Status = Literal["PENDING", "SENT", "DONE", "UNKNOWN"]
 
 CLAIM_MINUTES = 10
@@ -34,7 +36,7 @@ class Resource:
 @dataclass(frozen=True)
 class Claim(Resource):
     """맡은 작업. DONE이면 이미 끝난 것이라, 실제 파일이나 행의 내용이 맞는지 확인하고
-    external_id를 그대로 쓴다. 다르거나 확인할 수 없으면 unknown을 부른다.
+    external_id를 그대로 쓴다. 없거나 다르면 unknown을 부르고, 조회가 실패했으면 그대로 둔다.
 
     SENT면 이전 요청의 결과를 모른다. Drive는 같은 파일 ID로 다시 보내고, 그 밖에는 조회해서
     있으면 done, 없으면 unknown을 부른다.

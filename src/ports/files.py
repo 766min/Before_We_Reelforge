@@ -36,6 +36,16 @@ class FileStore(Protocol):
         """
         ...
 
+    def check_document(
+        self, sha256: str, *, kind: DocumentKind, folder_id: str, name: str, file_id: str
+    ) -> None:
+        """저장이 끝난 문서가 그대로 있는지 읽어서만 확인한다.
+
+        ManualRequiredError면 없거나, 휴지통에 있거나, 위치나 이름, 내용이 다르다.
+        RetryableError와 FatalError는 확인하지 못했다는 뜻이라 문서의 상태를 알 수 없다.
+        """
+        ...
+
     def save_video(self, video: Path, sha256: str, run_id: str, version: int) -> str:
         """영상을 저장하고 파일 ID를 돌려준다. 같은 영상이 이미 있으면 그 ID를 돌려준다."""
         ...
