@@ -133,7 +133,10 @@ class DriveFiles:
             await _upload(drive, metadata, content, unknown=RetryableError)
             stored = await _download_large(drive, file_id, unknown=RetryableError)
             if hashlib.sha256(stored).hexdigest() != sha256:
-                raise FatalError("Drive의 같은 파일 ID에 다른 내용이 있습니다. 덮어쓰지 않습니다.")
+                # 파일이 이미 있어, 저장되지 않았다는 뜻의 FatalError를 내지 않는다
+                raise ManualRequiredError(
+                    "Drive의 같은 파일 ID에 다른 내용이 있습니다. 덮어쓰지 않습니다."
+                )
 
         run(api, work)
 

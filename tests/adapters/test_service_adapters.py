@@ -808,7 +808,7 @@ def test_saved_document_that_cannot_be_checked_is_not_a_refusal(
 def test_document_never_overwrites_the_same_id(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeDrive(monkeypatch)
     _save_document()
-    with pytest.raises(FatalError, match="덮어쓰지"):
+    with pytest.raises(ManualRequiredError, match="덮어쓰지"):
         _save_document(b"other")
     with pytest.raises(ManualRequiredError, match="요청한 것과"):
         _save_document(name="v002.md")
