@@ -535,6 +535,34 @@ def test_result_must_answer_a_registered_request(run: str) -> None:
 
 
 @needs_db
+def test_result_must_match_the_saved_storyboard(run: str) -> None:
+    """요청 ID와 입력 해시가 맞아도 결과에 적힌 값이 등록한 콘티와 다르면 저장하지 않는다."""
+    saved = board(run)
+    candidate_id = store(saved, run)
+    store(board(run, 2), run)
+    packet = packet_for(saved, run, f"{run}-r")
+    STORE.request_evaluation(packet)
+    right = judge(packet, f"{run}-e")
+
+    def aimed_at(**change: Any) -> Result:
+        event = replace(right.report.event, target=replace(packet.target, **change))
+        return replace(right, report=EvaluationFindings(event, ()))
+
+    for wrong in (
+        replace(right, content_sha256="0" * 64),
+        aimed_at(run_id=f"{run}-other"),
+        aimed_at(til_version=TIL_2.key),
+        aimed_at(version=2),
+        aimed_at(candidate_id=f"{run}-ieum"),
+    ):
+        with pytest.raises(FatalError, match="등록한 요청"):
+            STORE.save_evaluation(wrong)
+    assert STORE.read_evaluation(f"{run}-e") is None
+    assert STORE.latest_evaluation(candidate_id, 1) is None
+    STORE.save_evaluation(right)
+
+
+@needs_db
 def test_blocked_storyboard_is_not_sent_but_keeps_its_result(run: str) -> None:
     saved = board(run)
     candidate_id = store(saved, run)

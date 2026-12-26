@@ -175,13 +175,16 @@ def save_evaluation(result: Result) -> StoredEvaluation:
     key = f"{new.candidate_id}@{new.version}"
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
-        # 콘티의 내용, TIL, 실행은 요청을 등록할 때 확인했고 입력 해시에 들어 있다
+        # 요청만 믿지 않고 결과에 적힌 값도 등록한 콘티와 대조한다
         request = conn.execute(
-            "select candidate_id, version, input_sha256 from storyboard_evaluation_requests"
-            " where request_id = %s for update",
-            (new.request_id,),
+            "select r.input_sha256, v.content_sha256, v.til_version, c.run_id"
+            " from storyboard_evaluation_requests r"
+            " join storyboard_versions v using (candidate_id, version)"
+            " join storyboard_candidates c using (candidate_id)"
+            " where r.request_id = %s and r.candidate_id = %s and r.version = %s for update of r",
+            (new.request_id, new.candidate_id, new.version),
         ).fetchone()
-        if request != (new.candidate_id, new.version, input_sha256):
+        if request != (input_sha256, result.content_sha256, new.til_version, new.run_id):
             raise FatalError(f"등록한 요청의 평가가 아닙니다: {key}")
         old = conn.execute(
             f"select {EVALUATION} from storyboard_evaluations"
