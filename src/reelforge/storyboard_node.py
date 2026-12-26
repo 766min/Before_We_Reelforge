@@ -1,4 +1,4 @@
-"""P04. 채택한 TIL 하나로 세 화자의 콘티를 함께 쓰고 저장한다. 평가는 E01이 한다."""
+"""P04와 P05. 채택한 TIL 하나로 세 화자나 마스터의 콘티를 쓰고 저장한다. 평가는 E01이 한다."""
 
 import json
 import os
@@ -36,6 +36,8 @@ from storyboard.pilot import (
 from .contracts.documents import DocumentRef
 from .graph import Update
 from .state import State
+
+MASTER = ("master",)
 
 
 @dataclass(frozen=True)
@@ -90,9 +92,12 @@ class _Job(NamedTuple):
 
 @dataclass(frozen=True)
 class StoryboardNode:
-    """build_graph에 넣는 P04. 세 편을 동시에 쓰므로 넘기는 것은 여러 스레드에서 써도 되어야 한다.
+    """build_graph에 넣는 P04와 P05.
 
-    load_til: 채택, 공유 여부, 파일 해시를 다시 확인하고 정제본을 읽는다. P04가 돌 때마다 부른다.
+    P04는 세 편을 동시에 쓰므로 넘기는 것은 여러 스레드에서 써도 되어야 한다.
+
+    speakers: P04는 일반 화자 세 명, P05는 MASTER.
+    load_til: 채택, 공유 여부, 파일 해시를 다시 확인하고 정제본을 읽는다. 노드가 돌 때마다 부른다.
     folder: AI가 쓴 콘티를 DB와 Drive보다 먼저 남기는 폴더. 서버를 다시 켜도 남아 있어야
         하고, 승인 전 콘티라 다른 사용자가 들어올 수 없어야 한다 (0700).
     save_body: 콘티 JSON을 Drive에 저장하고 파일 ID를 돌려준다. 다시 불러도 파일은 하나다.
@@ -103,7 +108,7 @@ class StoryboardNode:
         고칠 때 보내는 글에는 TIL의 사실과 고칠 점도 들어 있다.
     """
 
-    speakers: tuple[str, str, str]
+    speakers: tuple[str, ...]
     load_til: Callable[[State], AdoptedTil]
     store: StoryboardStore
     folder: Path
@@ -114,8 +119,11 @@ class StoryboardNode:
     may_send: MaySend
 
     def __post_init__(self) -> None:
-        if len(set(self.speakers)) != 3 or not set(self.speakers) <= PERSONAS.keys() - {"master"}:
-            raise FatalError("등록한 일반 화자 세 명이 필요합니다.")
+        general = PERSONAS.keys() - set(MASTER)
+        if self.speakers != MASTER and not (
+            len(self.speakers) == len(set(self.speakers) & general) == 3
+        ):
+            raise FatalError("등록한 일반 화자 세 명이나 마스터 한 명이 필요합니다.")
 
     def __call__(self, s: State) -> Update:
         make_private_folder(self.folder)
@@ -129,10 +137,10 @@ class StoryboardNode:
             raise ManualRequiredError(f"사실 번호가 1부터 이어지지 않습니다: {til.ref.key}")
 
         speakers = {make_candidate_id(s["run_id"], name): name for name in self.speakers}
-        # 고치거나 다시 쓸 콘티의 지금 키. 비어 있으면 처음이라 세 편을 모두 쓴다
+        # 고치거나 다시 쓸 콘티의 지금 키. 비어 있으면 처음이라 화자마다 새로 쓴다
         old = {s["results"][key]["candidate_id"]: key for key in s.get("to_revise", [])}
         if not old.keys() <= speakers.keys():
-            raise ManualRequiredError("이 실행의 일반 콘티가 아닙니다.")
+            raise ManualRequiredError("이 실행에서 이 노드가 쓰는 콘티가 아닙니다.")
         # 한 편이라도 입력이 잘못됐으면 AI를 한 번도 부르지 않는다
         plans = {
             id_: self._plan(s, til, id_, speakers[id_], old.get(id_)) for id_ in old or speakers
@@ -152,7 +160,7 @@ class StoryboardNode:
         }
         new_keys = {key: saved[id_].key for id_, key in old.items()}
         return {
-            "phase": "GENERAL",
+            "phase": "MASTER" if self.speakers == MASTER else "GENERAL",
             "expected": [new_keys.get(key, key) for key in s["expected"]]
             if old
             else [row.key for row in saved.values()],
