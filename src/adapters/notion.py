@@ -193,14 +193,13 @@ class NotionRecords:
     def find(
         self, database: Database, key: Key, *, source_id: str | None = None
     ) -> dict[str, Any] | None:
-        _check_source(database, source_id)
         query = _query(database, key)
+        _check_source(database, query, source_id)
         return run(connect, lambda client: _find(client, query, key))
 
     def create(
         self, database: Database, values: Values, *, source_id: str | None = None
     ) -> dict[str, Any]:
-        _check_source(database, source_id)
         key = _identity(database, values)
         for column, value in values.items():
             if not _fits(COLUMNS[_env_name(database)].get(column, "없음"), value):
@@ -213,7 +212,11 @@ class NotionRecords:
         if missing := set(_FIXED[database]) - optional_columns - values.keys():
             raise FatalError(f"{database}에 꼭 필요한 값이 없습니다: {', '.join(sorted(missing))}")
         query = _query(database, key)
-        parent = {"type": "data_source_id", "data_source_id": _source_id(database)}
+        # 설정은 _query에서 한 번만 읽는다. 도중에 바뀌어도 찾은 곳에만 만든다
+        source = query["data_source_url"].removeprefix("collection://")
+        parent = {"type": "data_source_id", "data_source_id": source}
+
+        _check_source(database, query, source_id)
 
         async def work(client: Client[Any]) -> dict[str, Any]:
             if row := await _find(client, query, key):
@@ -359,8 +362,8 @@ def _source_id(database: Database) -> str:
     return require(_env_name(database)).removeprefix("collection://")
 
 
-def _check_source(database: Database, source_id: str | None) -> None:
-    if source_id is not None and _same_id(source_id) != _same_id(_source_id(database)):
+def _check_source(database: Database, query: dict[str, Any], source_id: str | None) -> None:
+    if source_id is not None and _same_id(source_id) != _same_id(query["data_source_url"]):
         raise FatalError(f"{database}의 데이터 소스가 작업을 등록할 때와 바뀌었습니다.")
 
 

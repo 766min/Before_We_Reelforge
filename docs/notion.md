@@ -146,7 +146,7 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
 - `create`에서 `FatalError`나 `RetryableError`가 나면 만들어지지 않은 것이고, `ManualRequiredError`면 이미 만들어졌거나 내용이 다른 행이 있을 수 있어 **다시 부르지 않습니다.** 사람이 Notion에서 확인합니다.
 - `create`는 한 번의 호출 안에서만 중복을 막습니다. 재시작과 동시 실행의 중복은 BEF-50과 BEF-51에서 `external_resources` 기록으로 막습니다.
 - 사람, 날짜, 선택지를 정하지 않은 컬럼(`Category`, `Keywords`, `Channel`)은 `create`에 넣을 수 없습니다.
-- `find`와 `create`에 `source_id`를 넘기면 지금 설정된 데이터 소스가 그것과 같을 때만 요청을 보내고, 다르면 `FatalError`를 냅니다. 하이픈, 대소문자, `collection://` 표기만 다른 것은 같은 ID로 봅니다.
+- `find`와 `create`에 `source_id`를 넘기면 지금 설정된 데이터 소스가 그것과 같을 때만 요청을 보내고, 다르면 `FatalError`를 냅니다. 하이픈, 대소문자, `collection://` 표기만 다른 것은 같은 ID로 봅니다. 설정은 호출마다 한 번만 읽고, 비교한 그 값으로 조회하고 만듭니다.
 - 상태를 바꿀 때는 ID와 버전을 함께 넘깁니다. Documents는 `Document ID`, Personas는 `Persona ID`, Storyboards는 `Candidate ID`와 `Version`이고, Publications는 `Video ID`와 `Video Version`입니다.
 - 같은 행이 여러 개거나 결과가 더 남아 있으면 고치지 않고 `ManualRequiredError`를 냅니다.
 - 위 표에 있는 선택지만 넣을 수 있고, 바꾼 뒤 다시 읽어 확인합니다.

@@ -981,6 +981,28 @@ def _row(**changed: Any) -> dict[str, Any]:
     return row | {"Publish Status": "NOT_STARTED"} | KEY | changed
 
 
+@pytest.mark.parametrize("source_id", [None, "publications-fake"])
+def test_data_source_changed_while_working_is_not_used(
+    monkeypatch: pytest.MonkeyPatch, source_id: str | None
+) -> None:
+    fake = FakeNotion(monkeypatch)
+    read: list[str] = []
+
+    def changed_after_reading(name: str) -> str:
+        read.append(name)
+        return "publications-fake" if len(read) == 1 else "other-fake"
+
+    monkeypatch.setattr(notion, "require", changed_after_reading)
+    store: RecordStore = notion.NotionRecords()
+    store.create("Publications", NEW, source_id=source_id)
+    read.clear()
+    assert store.find("Publications", KEY, source_id=source_id)
+    assert len(read) == len(fake.created) == 1
+    assert {query["data_source_url"] for query in fake.queries} == {
+        "collection://publications-fake"
+    }
+
+
 def test_status_change_is_read_back(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeNotion(monkeypatch, _row())
     store: RecordStore = notion.NotionRecords()

@@ -5,7 +5,7 @@ import os
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from typing import Any, cast
 
 import pytest
@@ -36,6 +36,7 @@ class Service:
         self.before: list[BaseException] = []
         self.after: list[BaseException] = []
         self.finding: list[BaseException] = []
+        self.checked: list[Callable[[], None]] = []  # 확인에 성공한 직후에 일어날 일
         self.sent = 0  # 만들어 달라고 한 횟수
         self.source = SOURCE  # 지금 설정된 데이터 소스
         self.pages = [PAGE]
@@ -67,6 +68,8 @@ class Service:
         for made in self.made:
             found = made | {"content": hashlib.sha256(made["content"]).hexdigest()}
             if found == values | {"content": sha256}:
+                if self.checked:
+                    self.checked.pop()()
                 return
         raise ManualRequiredError("없거나 다른 내용")
 
@@ -82,6 +85,8 @@ class Service:
         rows = [row for row in self.made if key.items() <= row.items()]
         if len(rows) > 1:
             raise ManualRequiredError("여러 개")
+        if self.checked:
+            self.checked.pop()()
         return rows[0] if rows else None
 
     def create(
@@ -310,6 +315,23 @@ def test_finished_work_with_other_content_is_unknown(
     assert service.sent == 1
 
 
+def test_work_found_wrong_by_another_run_is_not_success(service: Service) -> None:
+    file_id = service.run()
+
+    def another_run() -> None:
+        service.finding = [ManualRequiredError()]
+        with pytest.raises(ManualRequiredError):
+            service.run()
+
+    service.checked = [another_run]
+    with pytest.raises(RetryableError):  # 다시 부르면 아래처럼 사람에게 넘어간다
+        service.run()
+    assert service.saved() == ("UNKNOWN", file_id)
+    with pytest.raises(ManualRequiredError):
+        service.run()
+    assert service.sent == 1
+
+
 @only_notion
 def test_status_changed_by_a_person_is_not_other_content(service: Service) -> None:
     service.run()
@@ -343,6 +365,33 @@ def test_row_never_moves_to_another_data_source(
         service.run()
     service.check("DONE", 1)
     assert service.sent == 1
+
+
+@only_notion
+def test_lost_row_is_not_looked_up_in_another_data_source(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """실제 NotionRecords로, 행을 만드는 사이에 설정이 바뀐 경우를 본다."""
+    name = "NOTION_DOCUMENTS_DATA_SOURCE_ID"
+    asked: list[str] = []
+
+    async def call(client: Any, tool: str, arguments: dict[str, Any], **_: Any) -> dict[str, Any]:
+        if tool == "notion-create-pages":
+            asked.append(arguments["parent"]["data_source_id"])
+            monkeypatch.setenv(name, OTHER_SOURCE)
+            raise ManualRequiredError("응답을 잃음")
+        asked.append(arguments["data"]["data_source_url"].removeprefix("collection://"))
+        return {"results": [], "has_more": False}
+
+    monkeypatch.setenv(name, SOURCE)
+    monkeypatch.setattr(notion, "call", call)
+    monkeypatch.setattr(notion, "connect", nullcontext)
+    values: dict[str, Any] = {"Title": "제목", "Document ID": service.target, "Version": 1}
+    values |= {"Type": "RAW", "Drive File ID": "file-1", "Content Hash": "a"}
+    with pytest.raises(FatalError, match="바뀌었습니다"):
+        save_once.create_row(notion.NotionRecords(), "Documents", values)
+    assert asked == [SOURCE, SOURCE]  # 만들기 전 조회와 생성
+    assert service.saved()[0] == "SENT"
 
 
 @only_notion

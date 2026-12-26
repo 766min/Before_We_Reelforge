@@ -48,6 +48,7 @@ def save_document(
         except ManualRequiredError:
             resources.unknown(claim)
             raise
+        resources.done(claim, file_id)  # 확인하는 사이 다른 쪽이 UNKNOWN으로 바꿨으면 실패한다
         return file_id
     file_id = resources.reserve_id(claim, file_id)
     sent = resources.mark_sent(claim)
