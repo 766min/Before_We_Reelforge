@@ -1,4 +1,4 @@
-"""계정과 로그인 상태를 DB에 저장한다. 회원가입은 없고 명령으로 계정을 만든다.
+"""계정과 로그인 상태를 DB에 저장한다. 가입한 사람은 관리자가 역할을 정해 줘야 쓸 수 있다.
 
 비밀번호는 scrypt 해시로, 로그인 토큰은 sha256 해시로만 남긴다. 사용법은 docs/login.md에 있다.
 """
@@ -8,21 +8,22 @@ import re
 import secrets
 from getpass import getpass
 from hashlib import scrypt, sha256
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from common.exceptions import FatalError
 
 from .db import connect
 
 Role = Literal["USER", "ADMIN"]
-USER_ID = r"^[a-z0-9_-]{2,30}$"
+EMAIL = r"^[^@\s\x00]+@[^@\s\x00]+\.[^@\s\x00]+$"
 MIN_PASSWORD, MAX_PASSWORD = 10, 128
 SESSION_HOURS = 12
 
 
 class User(NamedTuple):
     user_id: str
-    role: Role
+    email: str
+    role: Role | None  # None은 승인 대기
 
 
 def _hash(password: str, salt: str) -> str:
@@ -31,43 +32,69 @@ def _hash(password: str, salt: str) -> str:
     return f"{salt}${digest.hex()}"
 
 
+def _new_hash(password: str) -> str:
+    if not MIN_PASSWORD <= len(password) <= MAX_PASSWORD:
+        raise FatalError(f"비밀번호는 {MIN_PASSWORD}~{MAX_PASSWORD}자여야 합니다.")
+    return _hash(password, secrets.token_hex(16))
+
+
+def _new_id() -> str:
+    # 승인 기록에 남는 값이라 이메일을 쓰지 않는다
+    return "user-" + secrets.token_hex(8)
+
+
 def _token_hash(token: str) -> str:
     return sha256(token.encode()).hexdigest()
 
 
-def save(user_id: str, password: str, role: Role) -> bool:
-    """계정을 만들면 True. 이미 있으면 비밀번호와 역할을 바꾸고 로그인을 모두 끊은 뒤 False."""
-    if not re.fullmatch(USER_ID, user_id):
-        raise FatalError("아이디는 영어 소문자, 숫자, -, _로 2~30자여야 합니다.")
-    if not MIN_PASSWORD <= len(password) <= MAX_PASSWORD:
-        raise FatalError(f"비밀번호는 {MIN_PASSWORD}~{MAX_PASSWORD}자여야 합니다.")
-    hashed = _hash(password, secrets.token_hex(16))
+def signup(email: str, password: str) -> bool:
+    """승인을 기다리는 계정을 만든다. 이미 가입한 이메일이면 False."""
+    if not re.fullmatch(EMAIL, email):
+        raise FatalError("이메일 형식이 아닙니다.")
+    hashed = _new_hash(password)
     with connect() as conn:
-        changed = conn.execute(
-            "update users set password_hash = %s, role = %s where user_id = %s",
-            (hashed, role, user_id),
-        ).rowcount
-        if changed:
-            conn.execute("delete from login_sessions where user_id = %s", (user_id,))
-        else:
-            conn.execute(
-                "insert into users (user_id, password_hash, role) values (%s, %s, %s)",
-                (user_id, hashed, role),
-            )
-    return not changed
+        added = conn.execute(
+            "insert into users (user_id, email, password_hash) values (%s, %s, %s)"
+            " on conflict (email) do nothing",
+            (_new_id(), email.lower(), hashed),
+        )
+        return added.rowcount == 1
 
 
-def login(user_id: str, password: str) -> str | None:
+def login(email: str, password: str) -> str | None:
     """맞으면 쿠키에 넣을 토큰을, 틀리면 None을 돌려준다."""
-    # shortcut: 틀린 횟수를 제한하지 않는다. 인터넷에 공개하기 전에 추가한다
+    # shortcut: 가입과 로그인 시도 횟수를 제한하지 않는다. 인터넷에 공개하기 전에 추가한다
     with connect() as conn:
         row = conn.execute(
-            "select password_hash from users where user_id = %s", (user_id,)
+            "select user_id, password_hash from users"
+            " where email = %s and password_hash is not null",
+            (email.lower(),),
         ).fetchone()
-    # 없는 아이디도 똑같이 계산해, 걸린 시간으로 아이디가 있는지 알 수 없게 한다
-    saved = row[0] if row else "00" * 16 + "$"
+    # 없는 이메일도 똑같이 계산해, 걸린 시간으로 가입했는지 알 수 없게 한다
+    user_id, saved = row or ("", "00" * 16 + "$")
     if not secrets.compare_digest(_hash(password, saved.split("$")[0]), saved):
         return None
+    return _open_session(user_id)
+
+
+def google_login(sub: str, email: str) -> str | None:
+    """구글 계정으로 로그인하고, 처음이면 승인을 기다리는 계정을 만든다.
+
+    같은 이메일로 비밀번호 가입이 있으면 None. 비밀번호로 가입할 때는 이메일 주인인지 확인하지
+    않아서, 두 계정을 합치면 남의 이메일로 먼저 가입한 사람이 함께 쓰게 된다.
+    """
+    with connect() as conn:
+        # 구글의 이메일은 바뀔 수 있어 sub로 찾는다
+        conn.execute(
+            "insert into users (user_id, email, google_sub) values (%s, %s, %s)"
+            " on conflict do nothing",
+            (_new_id(), email.lower(), sub),
+        )
+        row = conn.execute("select user_id from users where google_sub = %s", (sub,)).fetchone()
+    return _open_session(row[0]) if row else None
+
+
+def _open_session(user_id: str) -> str:
     token = secrets.token_urlsafe(32)
     with connect() as conn:
         conn.execute("delete from login_sessions where expires_at <= now()")
@@ -83,7 +110,7 @@ def find(token: str) -> User | None:
     """로그인한 사람. 역할은 매번 새로 읽어 바꾸면 바로 적용된다."""
     with connect() as conn:
         row = conn.execute(
-            "select user_id, role from login_sessions join users using (user_id)"
+            "select user_id, email, role from login_sessions join users using (user_id)"
             " where token_hash = %s and expires_at > now()",
             (_token_hash(token),),
         ).fetchone()
@@ -95,17 +122,61 @@ def logout(token: str) -> None:
         conn.execute("delete from login_sessions where token_hash = %s", (_token_hash(token),))
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="계정을 만들거나 비밀번호와 역할을 바꾼다.")
-    parser.add_argument("user_id", help="로그인 아이디")
-    parser.add_argument("role", choices=["USER", "ADMIN"], help="USER는 팀원, ADMIN은 팀장")
+def everyone() -> list[dict[str, Any]]:
+    """관리자 화면에 보여 줄 계정. 먼저 가입한 순서."""
+    with connect() as conn:
+        rows = conn.execute(
+            "select user_id, email, role, google_sub is not null from users"
+            " order by created_at, user_id"
+        ).fetchall()
+    return [dict(zip(("user_id", "email", "role", "google"), row, strict=True)) for row in rows]
+
+
+def set_role(user_id: str, role: Role | None) -> bool:
+    """역할을 정해 승인한다. None이면 승인을 취소한다. 없는 계정이면 False."""
+    with connect() as conn:
+        changed = conn.execute("update users set role = %s where user_id = %s", (role, user_id))
+        return changed.rowcount == 1
+
+
+def set_password(user_id: str, password: str) -> bool:
+    """비밀번호를 바꾸고 로그인을 모두 끊는다. 구글로 가입한 계정이면 False."""
+    hashed = _new_hash(password)
+    with connect() as conn:
+        changed = conn.execute(
+            "update users set password_hash = %s where user_id = %s and password_hash is not null",
+            (hashed, user_id),
+        )
+        conn.execute("delete from login_sessions where user_id = %s", (user_id,))
+        return changed.rowcount == 1
+
+
+def _main() -> None:
+    parser = argparse.ArgumentParser(description="가입한 계정의 역할이나 비밀번호를 바꾼다.")
+    parser.add_argument("email", help="가입한 이메일")
+    parser.add_argument("--role", choices=["USER", "ADMIN"], help="USER는 팀원, ADMIN은 팀장")
+    parser.add_argument("--password", action="store_true", help="비밀번호를 새로 입력받는다")
     args = parser.parse_args()
-    # 명령에 적으면 터미널 기록에 남아서 따로 입력받는다
-    password = getpass("비밀번호: ")
-    if password != getpass("한 번 더: "):
-        raise SystemExit("두 비밀번호가 다릅니다.")
-    try:
-        created = save(args.user_id, password, args.role)
-    except FatalError as error:
-        raise SystemExit(str(error)) from None
-    print(f"{args.user_id}({args.role}) 계정을 {'만들었습니다' if created else '바꿨습니다'}.")
+    if not (args.role or args.password):
+        parser.error("--role이나 --password가 필요합니다.")
+    found = [user["user_id"] for user in everyone() if user["email"] == args.email.lower()]
+    if not found:
+        raise SystemExit("가입하지 않은 이메일입니다. 먼저 가입하세요.")
+    if args.password:
+        # 명령에 적으면 터미널 기록에 남아서 따로 입력받는다
+        password = getpass("새 비밀번호: ")
+        if password != getpass("한 번 더: "):
+            raise SystemExit("두 비밀번호가 다릅니다.")
+        try:
+            changed = set_password(found[0], password)
+        except FatalError as error:
+            raise SystemExit(str(error)) from None
+        if not changed:
+            raise SystemExit("구글로 가입한 계정이라 비밀번호가 없습니다.")
+    if args.role:
+        set_role(found[0], args.role)
+    print("바꿨습니다.")
+
+
+if __name__ == "__main__":
+    _main()

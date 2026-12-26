@@ -1,16 +1,21 @@
-"""로그인과 권한을 실제 DB로 확인한다. 시험용 DB는 CI에만 있다."""
+"""가입, 로그인과 권한을 실제 DB로 확인한다. 시험용 DB는 CI에만 있고 구글은 가짜로 대신한다."""
 
 import os
-from collections.abc import Iterator
+import sys
+from collections.abc import Callable, Iterator
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from adapters import migrate, users
+from adapters import google_login, migrate, users
 from adapters.db import connect
+from adapters.google_login import GoogleUser
 from common.exception_handlers import register_exception_handlers
-from common.exceptions import FatalError
+from common.exceptions import FatalError, RetryableError
 from reelforge import auth
 from reelforge.schedule import schedule_router
 
@@ -20,127 +25,239 @@ SCHEDULE = "/admin/schedule"
 SIX = {"scan_cron": "0 6 * * *"}
 
 
+@pytest.fixture(autouse=True)
+def google_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GOOGLE_LOGIN_CLIENT_ID", "client-fake")
+    monkeypatch.setenv("GOOGLE_LOGIN_CLIENT_SECRET", "secret-fake")
+    monkeypatch.setenv("GOOGLE_LOGIN_REDIRECT_URI", "https://testserver/auth/google/callback")
+
+
 def _client() -> TestClient:
     app = FastAPI()
     register_exception_handlers(app)
     app.include_router(auth.router)
     app.include_router(schedule_router(lambda: None))
     # Secure 쿠키는 https에서만 돌려보낸다
-    return TestClient(app, base_url="https://testserver")
+    return TestClient(app, base_url="https://testserver", follow_redirects=False)
 
 
 @pytest.fixture
-def name() -> Iterator[str]:
+def email() -> Iterator[str]:
+    """시험마다 다른 이메일. 앞에 글자를 붙인 이메일도 함께 지운다."""
     migrate.run()
-    user_id = "bef71-" + os.urandom(4).hex()
-    yield user_id
+    domain = os.urandom(4).hex() + ".test"
+    yield "me@" + domain
     with connect() as conn:
-        conn.execute("delete from login_sessions where user_id = %s", (user_id,))
-        conn.execute("delete from users where user_id = %s", (user_id,))
-        conn.execute("delete from app_settings where updated_by = %s", (user_id,))
+        mine = "(select user_id from users where email like %s)"
+        for table, column in (("login_sessions", "user_id"), ("app_settings", "updated_by")):
+            conn.execute(f"delete from {table} where {column} in {mine}".encode(), ("%@" + domain,))
+        conn.execute("delete from users where email like %s", ("%@" + domain,))
 
 
-def _login(client: TestClient, user_id: str, password: str = PASSWORD) -> int:
-    body = {"user_id": user_id, "password": password}
+def _login(client: TestClient, email: str, password: str = PASSWORD) -> int:
+    body = {"email": email, "password": password}
     return client.post("/auth/login", json=body).status_code
 
 
+def _join(email: str, role: users.Role | None = None) -> str:
+    """가입하고 역할을 정한 계정의 ID."""
+    assert users.signup(email, PASSWORD)
+    user_id: str = next(u["user_id"] for u in users.everyone() if u["email"] == email)
+    users.set_role(user_id, role)
+    return user_id
+
+
 @needs_db
-def test_admin_can_change_the_schedule_and_is_recorded(name: str) -> None:
-    users.save(name, PASSWORD, "ADMIN")
+def test_new_account_waits_until_an_admin_approves(email: str) -> None:
+    admin_id = _join("boss-" + email, "ADMIN")
+    with _client() as admin, _client() as member:
+        body = {"email": email.upper(), "password": PASSWORD}
+        assert member.post("/auth/signup", json=body).status_code == 204
+        assert member.post("/auth/signup", json=body | {"email": email}).status_code == 409
+        assert _login(member, email) == 204
+        me = member.get("/auth/me").json()
+        assert (me["email"], me["role"]) == (email, None)
+        assert email not in me["user_id"]
+        # 헤더로 역할을 속여도 쓰지 않는다
+        assert member.get(SCHEDULE, headers={"X-Role": "ADMIN"}).status_code == 403
+
+        mine = f"/admin/users/{me['user_id']}"
+        assert member.put(mine, json={"role": "ADMIN"}).status_code == 403
+        assert _login(admin, "boss-" + email) == 204
+        assert me | {"google": False} in admin.get("/admin/users").json()
+        for role, allowed in (("USER", 403), ("ADMIN", 200), (None, 403)):
+            assert admin.put(mine, json={"role": role}).status_code == 204
+            assert member.get(SCHEDULE).status_code == allowed
+        assert admin.put(f"/admin/users/{admin_id}", json={"role": None}).status_code == 409
+        assert admin.put("/admin/users/none", json={"role": "USER"}).status_code == 404
+
+
+@needs_db
+def test_schedule_change_records_the_admin(email: str) -> None:
+    admin_id = _join(email, "ADMIN")
     with _client() as client:
-        assert _login(client, name) == 204
-        assert client.get("/auth/me").json() == {"user_id": name, "role": "ADMIN"}
+        _login(client, email)
         assert client.put(SCHEDULE, json=SIX).status_code == 200
     with connect() as conn:
         row = conn.execute("select updated_by from app_settings where key = 'scan_cron'").fetchone()
-    assert row == (name,)
+    assert row == (admin_id,)
 
 
 @needs_db
-def test_role_is_read_again_on_every_request(name: str) -> None:
-    users.save(name, PASSWORD, "USER")
-    with _client() as client:
-        _login(client, name)
-        assert client.put(SCHEDULE, json=SIX, headers={"X-Role": "ADMIN"}).status_code == 403
-        with connect() as conn:
-            conn.execute("update users set role = 'ADMIN' where user_id = %s", (name,))
-        assert client.get(SCHEDULE).status_code == 200
-
-
-@needs_db
-def test_wrong_password_and_unknown_id_look_the_same(name: str) -> None:
-    users.save(name, PASSWORD, "USER")
+def test_wrong_password_unknown_email_and_google_account_look_the_same(email: str) -> None:
+    _join(email)
+    users.google_login("sub-" + email, "google-" + email)
     with _client() as client:
         answers = [
-            client.post("/auth/login", json={"user_id": user_id, "password": "wrong-password"})
-            for user_id in (name, name + "x")
+            client.post("/auth/login", json={"email": name + email, "password": "wrong-password"})
+            for name in ("", "nobody-", "google-")
         ]
-        assert [answer.status_code for answer in answers] == [401, 401]
-        assert answers[0].content == answers[1].content
+        assert [answer.status_code for answer in answers] == [401] * 3
+        assert len({answer.content for answer in answers}) == 1
         assert not client.cookies
 
 
 @needs_db
-def test_session_ends_on_logout_expiry_and_password_change(name: str) -> None:
-    users.save(name, PASSWORD, "USER")
-    tokens = []
+def test_session_ends_on_logout_expiry_and_password_change(email: str) -> None:
+    user_id = _join(email)
     for end in ("logout", "expire", "password"):
         with _client() as client:
-            _login(client, name)
-            tokens.append(token := client.cookies[auth.COOKIE])
+            _login(client, email)
+            token = client.cookies[auth.COOKIE]
             if end == "logout":
                 assert client.post("/auth/logout").status_code == 204
                 assert not client.cookies
             elif end == "expire":
                 with connect() as conn:
                     conn.execute(
-                        "update login_sessions set expires_at = now() where user_id = %s", (name,)
+                        "update login_sessions set expires_at = now() where user_id = %s",
+                        (user_id,),
                     )
             else:
-                assert users.save(name, "another-password", "USER") is False
+                assert users.set_password(user_id, "another-password")
             # 지운 쿠키를 누가 따로 갖고 있다가 보내도 안 된다
             cookie = {"Cookie": f"{auth.COOKIE}={token}"}
             assert client.get("/auth/me", headers=cookie).status_code == 401
     with _client() as client:
-        assert _login(client, name) == 401
-        assert _login(client, name, "another-password") == 204
+        assert _login(client, email) == 401
+        assert _login(client, email, "another-password") == 204
 
 
 @needs_db
-def test_password_and_token_are_not_stored(name: str) -> None:
-    users.save(name, PASSWORD, "USER")
-    token = users.login(name, PASSWORD)
+def test_password_and_token_are_not_stored(email: str) -> None:
+    _join(email)
+    token = users.login(email, PASSWORD)
     assert token
     with connect() as conn:
         rows = conn.execute(
             "select u::text || s::text from users u join login_sessions s using (user_id)"
-            " where user_id = %s",
-            (name,),
+            " where email = %s",
+            (email,),
         ).fetchall()
     assert len(rows) == 1
     assert PASSWORD not in rows[0][0] and token not in rows[0][0]
 
 
+def _google(client: TestClient, monkeypatch: pytest.MonkeyPatch, user: GoogleUser) -> Any:
+    """구글 화면에서 동의하고 돌아온 것처럼 한다."""
+    monkeypatch.setattr(google_login, "identify", lambda code: user)
+    query = parse_qs(urlsplit(client.get("/auth/google").headers["location"]).query)
+    return client.get("/auth/google/callback", params={"code": "c", "state": query["state"][0]})
+
+
 @needs_db
-def test_cookie_is_hidden_from_scripts_and_other_sites(name: str) -> None:
-    users.save(name, PASSWORD, "USER")
+def test_google_account_is_found_by_sub(email: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    found = []
+    # 구글에서 이메일을 바꿔도 같은 계정이다
+    for name in (email, "new-" + email):
+        with _client() as client:
+            answer = _google(client, monkeypatch, GoogleUser("sub-" + email, name))
+            assert (answer.status_code, answer.headers["location"]) == (303, "/")
+            cookie = answer.headers["set-cookie"].lower()
+            assert all(part in cookie for part in ("httponly", "secure", "samesite=lax"))
+            found.append(client.get("/auth/me").json())
+    assert found[0] == found[1]
+    assert found[0]["role"] is None
+
+
+@needs_db
+def test_google_does_not_open_a_password_account(
+    email: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _join(email, "ADMIN")
     with _client() as client:
-        answer = client.post("/auth/login", json={"user_id": name, "password": PASSWORD})
-    cookie = answer.headers["set-cookie"].lower()
-    assert all(part in cookie for part in ("httponly", "secure", "samesite=lax"))
+        answer = _google(client, monkeypatch, GoogleUser("sub-" + email, email))
+        assert answer.status_code == 409
+        assert auth.COOKIE not in client.cookies
 
 
-def test_invalid_login_does_not_echo_the_password() -> None:
+def test_google_callback_needs_the_browser_that_started(monkeypatch: pytest.MonkeyPatch) -> None:
+    def never(code: str) -> None:
+        raise AssertionError("확인하기 전에 구글에 보냈다")
+
+    monkeypatch.setattr(google_login, "identify", never)
+    client = TestClient(_client().app, base_url="https://testserver", follow_redirects=False)
+    url = "/auth/google/callback"
+    assert client.get(url, params={"code": "c"}).status_code == 400
+    assert client.get(url, params={"code": "c", "state": "다른 값"}).status_code == 400
+    client.get("/auth/google")
+    assert client.get(url, params={"code": "c", "state": "다른 값"}).status_code == 400
+    state = client.cookies[auth.STATE_COOKIE]
+    assert client.get(url, params={"error": "access_denied", "state": state}).status_code == 401
+
+
+def _answer(token: httpx.Response, user: httpx.Response) -> Callable[[], httpx.Client]:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == google_login.TOKEN_URL:
+            assert parse_qs(request.content.decode())["client_secret"] == ["secret-fake"]
+            return token
+        assert str(request.url) == google_login.USER_URL
+        assert request.headers["authorization"] == "Bearer t"
+        return user
+
+    return lambda: httpx.Client(transport=httpx.MockTransport(handle))
+
+
+def test_google_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    good = httpx.Response(200, json={"access_token": "t"})
+    user = {"sub": "1", "email": "a@b.test", "email_verified": True}
+
+    def identify(token: httpx.Response, body: dict[str, object] = user) -> GoogleUser | None:
+        monkeypatch.setattr(google_login, "_client", _answer(token, httpx.Response(200, json=body)))
+        return google_login.identify("code")
+
+    assert identify(good) == GoogleUser("1", "a@b.test")
+    assert identify(good, user | {"email_verified": False}) is None
+    assert identify(httpx.Response(400, json={"error": "invalid_grant"})) is None
+    with pytest.raises(FatalError, match="GOOGLE_LOGIN"):
+        identify(httpx.Response(401, json={"error": "invalid_client"}))
+    with pytest.raises(RetryableError):
+        identify(httpx.Response(503))
+
+
+def test_invalid_request_does_not_echo_the_password() -> None:
     client = TestClient(_client().app)
-    answer = client.post("/auth/login", json={"user_id": "Bad ID", "password": PASSWORD})
-    assert answer.status_code == 422
-    assert PASSWORD not in answer.text
+    for body in ({"email": "bad", "password": PASSWORD}, {"email": "a@b.test", "password": "짧다"}):
+        answer = client.post("/auth/signup", json=body)
+        assert answer.status_code == 422
+        assert body["password"] not in answer.text
 
 
-@pytest.mark.parametrize(
-    ("user_id", "password"), [("Bad ID", PASSWORD), ("minji\n", PASSWORD), ("minji", "short")]
-)
-def test_rejects_bad_accounts_before_saving(user_id: str, password: str) -> None:
-    with pytest.raises(FatalError):
-        users.save(user_id, password, "USER")
+@needs_db
+def test_command_makes_the_first_admin(
+    email: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def run(*args: str, typed: tuple[str, ...] = ()) -> None:
+        answers = iter(typed)
+        monkeypatch.setattr(users, "getpass", lambda prompt: next(answers))
+        monkeypatch.setattr(sys, "argv", ["users", *args])
+        users._main()
+
+    with pytest.raises(SystemExit, match="먼저 가입"):
+        run(email, "--role", "ADMIN")
+    _join(email)
+    run(email, "--role", "ADMIN", "--password", typed=("another-password",) * 2)
+    token = users.login(email, "another-password")
+    assert token
+    assert (found := users.find(token)) and found.role == "ADMIN"
+    assert "another-password" not in capsys.readouterr().out

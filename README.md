@@ -14,7 +14,7 @@ TIL 원문과 정제본을 대조한 뒤 콘티를 평가합니다. 일반 후�
 
 개발 환경 검사와 브랜치·PR 규칙은 [기여 안내](CONTRIBUTING.md)를 참고하세요.
 DB를 켜고 표를 만들거나 바꾸는 방법은 [DB 표 만들기와 바꾸기](docs/database.md)에 있습니다.
-계정을 만들고 API에 권한을 붙이는 방법은 [로그인과 권한](docs/login.md)에 있습니다.
+회원가입, 구글 로그인을 설정하고 API에 권한을 붙이는 방법은 [회원가입, 로그인과 권한](docs/login.md)에 있습니다.
 Slack 알림을 켜고 보내는 방법은 [Slack 알림](docs/slack.md)에 있습니다.
 프롬프트를 고치고 Langfuse에 등록하는 방법은 [프롬프트 관리](docs/prompts.md)에 있습니다. AI 호출의 토큰과 시간을 Langfuse에 기록하는 방법은 [AI 호출 기록](docs/tracing.md)에 있습니다.
 
