@@ -16,4 +16,4 @@
 
 - [BEF-28 공통 스키마 제안](https://github.com/766min/Before_We_Reelforge/pull/50)과 실행 설정, 원문 참조, 후보 판본의 식별 방식을 맞춘다. 물리 스키마는 담당자와 협의한다.
 - BEF-29에서 V1 흐름 문서를 갱신할 때 [콘티 흐름과 State 초안](../storyboard/flow-nodes-state.md)의 수정 횟수, 마스터 재시도 상한과 관리자 선택 후 제작 조건을 함께 검토한다.
-- BEF-34에서 Notion·Drive의 저장 위치와 [TIL V2.2 계약](https://github.com/766min/Before_We_Reelforge/pull/55)의 문서 ID, 판본, 근거 참조를 대조한다.
+- Notion·Drive의 저장 위치와 [TIL V2.2 계약](https://github.com/766min/Before_We_Reelforge/pull/55)의 문서 ID, 판본, 근거 참조를 대조한 결과는 [저장 항목 대조표](../BEF-34-storage-mapping.md)에 있다.

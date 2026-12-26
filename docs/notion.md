@@ -106,10 +106,10 @@ uv run python -m adapters.notion
 | relation | `Previous Version` | → Publications |
 
 ### 아직 정하지 않은 것
-- Documents의 `Source Revision` 컬럼: 추가 여부를 BEF-34에서 정합니다. 지금은 없습니다.
-- Storyboards `Verdict`의 `REJECT`, `INVALID`: BEF-34에서 정합니다. 지금은 없습니다.
-- Publications에서 화면의 "재처리"를 나타낼 상태값: 정해지지 않았습니다.
+- Documents의 `Source Revision` 컬럼: [공통 스키마 5절](schema.md#5-v11-93절-검토-답변)에 제안으로 남아 있습니다. 지금은 없습니다.
 - `Category`, `Keywords`, `Channel`의 값 목록: 선택지 없이 만들었고, 연결 확인도 형식만 봅니다.
+
+Storyboards `Verdict`에 `REJECT`, `INVALID`는 넣지 않고([공통 스키마 4절](schema.md#4-v11에서-바꿀-내용)), 화면의 "재처리"는 새 상태값으로 만들지 않습니다([공통 스키마 3절](schema.md#실행)).
 
 ## 아직 확인하지 않은 것
 2026-12-25에 Documents에 시험 행 하나를 코드로 만들어, 같은 키로 다시 요청하면 그 행을 쓰고 해시가 다르면 막는 것을 확인했습니다. 이때는 만든 행을 `rows`로 확인했습니다. 쓴 뒤 `notion-fetch`로 확인하는 지금 방식의 쓰기와 상태 변경은 아직 실제로 해 보지 않았습니다. 확인한 응답 모양은 [코드에서 쓰기](#코드에서-쓰기) 끝에 있습니다.
