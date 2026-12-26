@@ -285,9 +285,26 @@ def test_failed_file_id_can_be_retried_at_once(service: Service, error: type[Exc
     service.naming = [error()]
     with pytest.raises(error):
         service.run()
-    assert service.saved() == (None, None)
+    assert service.saved() == ("PENDING", None)
     service.run()
     service.check("DONE", 1)
+
+
+@only_drive
+@pytest.mark.parametrize("status", ["DONE", "SENT"])
+def test_recorded_file_id_needs_no_new_one(service: Service, status: str) -> None:
+    if status == "SENT":
+        service.after = [RetryableError()]
+        with pytest.raises(RetryableError):
+            service.run()
+        service.expire()
+    else:
+        service.run()
+    assert service.saved()[0] == status
+    service.naming = [FatalError()]
+    assert service.run() == service.saved()[1]
+    service.check("DONE", 1)
+    assert service.naming  # 새 ID를 달라고 하지 않았다
 
 
 @only_drive

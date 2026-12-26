@@ -300,6 +300,7 @@ def _changed(case: Case, name: str) -> dict[str, Any]:
         "삭제": {"id": "gone"},
         "이동": {"parentId": "other"},
         "이름": {"title": "other.json"},
+        "바이트만 바뀜": {"content": json.dumps(case.board(), indent=1).encode()},
         "빈 파일": {"content": b""},
         "깨진 JSON": {"content": '{"title": "비밀 제목"'.encode()},
         "깨진 글자": {"content": b"\xff\xfe\xfa"},
@@ -313,7 +314,7 @@ def _changed(case: Case, name: str) -> dict[str, Any]:
 @pytest.mark.parametrize(
     "name",
     ["다른 버전", "다른 내용", "다른 후보", "내용만 바뀜", "휴지통", "삭제", "이동", "이름"]
-    + ["빈 파일", "깨진 JSON", "깨진 글자", "객체가 아님", "칸이 빠짐"],
+    + ["빈 파일", "깨진 JSON", "깨진 글자", "객체가 아님", "칸이 빠짐", "바이트만 바뀜"],
 )
 def test_changed_file_is_never_returned(case: Case, name: str, status: str) -> None:
     row, _, _ = case.saved()
@@ -326,6 +327,75 @@ def test_changed_file_is_never_returned(case: Case, name: str, status: str) -> N
     assert "비밀" not in str(error.value) and case.name in str(error.value)
     assert error.value.__context__ is None or error.value.__suppress_context__
     assert case.work() == before
+    ids = _ids(case)
+    with pytest.raises(ManualRequiredError):
+        case.bodies.settle_body(row)
+    assert case.status() == "UNKNOWN" and _ids(case) == ids  # 사람이 볼 ID와 해시는 남긴다
+
+
+def _ids(case: Case) -> list[tuple[Any, ...]]:
+    with connect() as conn:
+        return conn.execute(
+            "select external_id, content_hash, parent_id, sent_at from external_resources"
+            " where operation_key like %s",
+            (f"%:{case.run_id}%",),
+        ).fetchall()
+
+
+def test_changed_bytes_are_refused_when_saving_too(case: Case) -> None:
+    _, board, _ = case.saved()
+    case.files()[0].update(_changed(case, "바이트만 바뀜"))
+    with pytest.raises(ManualRequiredError):
+        case.bodies.save_body(board)
+    assert case.status() == "UNKNOWN"
+
+
+@pytest.mark.parametrize("status", ["DONE", "SENT"])
+def test_settling_with_another_file_id_is_unknown(case: Case, status: str) -> None:
+    row, _, _ = case.saved()
+    if status == "SENT":
+        case.change_work("status = 'SENT', claimed_by = 'a', claim_expires_at = now()")
+    ids = _ids(case)
+    with pytest.raises(ManualRequiredError, match="파일이 다릅니다"):
+        case.bodies.settle_body(replace(row, status="STORED", drive_file_id="other"))
+    assert case.status() == "UNKNOWN" and _ids(case) == ids
+
+
+def test_settling_leaves_unsent_and_running_work_alone(case: Case) -> None:
+    row = case.reserve(board := case.board())
+    assert case.bodies.settle_body(row) is None and case.work() == []
+    case.bodies.save_body(board)
+    unsent = "status = 'PENDING', sent_at = null, claimed_by = 'a', claim_expires_at = now()"
+    case.change_work(unsent)
+    before = case.work()
+    assert case.bodies.settle_body(row) is None and case.work() == before
+    case.change_work(
+        "status = 'SENT', sent_at = now(), claim_expires_at = now() + interval '1 minute'"
+    )
+    before = case.work()
+    with pytest.raises(RetryableError):
+        case.bodies.settle_body(row)
+    assert case.work() == before
+
+
+def test_work_changed_while_settling_is_tried_again(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """읽은 뒤 맡기 전에 늦은 거절이 적히면, 없는 파일을 보고 UNKNOWN으로 적지 않는다."""
+    row, _, _ = case.saved()
+    case.change_work("status = 'SENT', claimed_by = 'a', claim_expires_at = now()")
+    claim = resources.claim
+
+    def late(*args: Any, **values: Any) -> resources.Claim:
+        case.change_work("status = 'PENDING', sent_at = null")
+        return claim(*args, **values)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(resources, "claim", late)
+        with pytest.raises(RetryableError, match="방금"):
+            case.bodies.settle_body(row)
+    assert case.status() == "PENDING"
+    assert case.bodies.settle_body(row) is None  # 바로 내려놓아 기다리지 않는다
 
 
 @pytest.mark.parametrize(
@@ -364,11 +434,18 @@ def test_failed_read_says_nothing_about_the_file(
     row, board, file_id = case.saved()
     if status == "SENT":
         case.change_work("status = 'SENT', claimed_by = 'a', claim_expires_at = now()")
+    again = {name: list(found) for name, found in answers.items()}
     case.drive.answers = answers
     with pytest.raises(expected) as error:
         case.bodies.find_body(row)
     assert "token-fake" not in str(error.value) and "secret-text" not in str(error.value)
     assert case.bodies.find_body(row) == FoundBody(file_id, board)
+    case.drive.answers = again
+    with pytest.raises(expected):
+        case.bodies.settle_body(row)
+    assert case.status() == status  # 읽지 못한 것만으로 UNKNOWN이라고 적지 않는다
+    assert case.bodies.settle_body(row) == FoundBody(file_id, board)  # 바로 다시 할 수 있다
+    assert case.status() == "DONE"
 
 
 def test_old_storyboard_is_found_after_the_folder_setting_changes(case: Case) -> None:
@@ -389,7 +466,7 @@ def test_node_resumes_without_the_ai(
 ) -> None:
     """Drive에 저장한 뒤 DB에 파일 ID를 적기 전에 멈춰도 콘티와 파일은 하나씩이다."""
     world = World()
-    node = replace(world.node, save_body=case.bodies.save_body, find_body=case.bodies.find_body)
+    node = replace(world.node, save_body=case.bodies.save_body, find_body=case.bodies.settle_body)
 
     def stop(*args: Any) -> None:
         raise RetryableError("연결 실패")
@@ -407,3 +484,33 @@ def test_node_resumes_without_the_ai(
         assert done["expected"] == keys
         assert set(done["candidates"].values()) == {file["id"] for file in case.files()}
     assert (len(world.inputs), len(case.files())) == (3, 3)
+
+
+@pytest.mark.parametrize("lose_folder", [True, False])
+def test_node_finishes_both_records_after_dying_before_done(
+    case: Case, monkeypatch: pytest.MonkeyPatch, lose_folder: bool
+) -> None:
+    """파일은 저장했는데 완료를 적기 전에 죽고 서버 파일까지 잃어도 두 기록이 모두 끝난다."""
+    world = World()
+    node = replace(world.node, save_body=case.bodies.save_body, find_body=case.bodies.settle_body)
+
+    def dying(*args: Any, **values: Any) -> None:
+        raise Killed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(resources, "done", dying)
+        with pytest.raises(Killed):
+            node(state(run_id=case.run_id))
+    assert (len(world.inputs), len(case.files())) == (3, 3)
+    case.expire()
+    if lose_folder:
+        shutil.rmtree(world.folder)
+    done = node(state(run_id=case.run_id))
+    assert set(done["candidates"].values()) == {file["id"] for file in case.files()}
+    assert (len(world.inputs), len(case.files())) == (3, 3)
+    for speaker in SPEAKERS:
+        name = f"{case.run_id}-{speaker}"
+        row = storyboards.read(name, 1)
+        work = resources.read(resources.operation_key("drive", "storyboard_json", name, 1))
+        assert row and work and (row.status, work.status) == ("STORED", "DONE")
+        assert row.drive_file_id == work.external_id

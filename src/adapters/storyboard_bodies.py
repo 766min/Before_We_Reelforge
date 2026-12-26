@@ -1,10 +1,11 @@
 """콘티 JSON 원본을 Drive에 한 번만 저장하고 다시 찾는다. 뜻은 StoryboardNode가 정한다."""
 
+import hashlib
 import json
 from dataclasses import dataclass
 from typing import Any
 
-from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.files import FileStore
 from ports.storyboards import StoredStoryboard
 from reelforge.storyboard_node import FoundBody
@@ -17,7 +18,7 @@ from .save_once import save_document
 
 @dataclass(frozen=True)
 class StoryboardBodies:
-    """StoryboardNode의 save_body와 find_body.
+    """StoryboardNode의 save_body와, find_body 자리에 넣을 settle_body.
 
     folder_id: 콘티 JSON을 모아 두는, 사람이 미리 만든 Drive 폴더.
     """
@@ -55,31 +56,74 @@ class StoryboardBodies:
 
     def find_body(self, row: StoredStoryboard) -> FoundBody | None:
         """작업 기록에 적힌 파일만 읽는다. 기록을 맡거나 바꾸지 않는다."""
+        return self._find(row, settle=False)
+
+    def settle_body(self, row: StoredStoryboard) -> FoundBody | None:
+        """find_body처럼 찾고, 확인한 결과를 작업 기록에 적는다. StoryboardNode에는 이것을 넣는다.
+
+        맞는 파일이면 DONE, 없거나 다른 것을 확인했으면 UNKNOWN이다. 확인하지 못했으면 그대로 둔다.
+        """
+        return self._find(row, settle=True)
+
+    def _find(self, row: StoredStoryboard, *, settle: bool) -> FoundBody | None:
         key = f"{row.candidate_id}@{row.version}"
         work = resources.read(
             resources.operation_key("drive", "storyboard_json", row.candidate_id, row.version)
         )
-        # PENDING은 보낸 적이 없거나 분명히 거절된 것이라, 적어 둔 ID의 파일이 없다
-        file_id = work.external_id if work and work.status != "PENDING" else None
-        if row.drive_file_id not in (None, file_id):
-            raise ManualRequiredError(f"DB와 작업 기록의 Drive 파일이 다릅니다: {key}")
         if work and work.status == "UNKNOWN":
             raise ManualRequiredError(f"콘티가 저장됐는지 사람이 확인해야 합니다: {key}")
         if work and work.in_progress:
             raise RetryableError(f"다른 쪽에서 저장하고 있는 콘티입니다: {key}")
-        if work is None or file_id is None:
+        # PENDING은 보낸 적이 없거나 분명히 거절된 것이라, 적어 둔 ID의 파일이 없다
+        if work is None or work.status == "PENDING":
+            if row.drive_file_id:
+                raise ManualRequiredError(f"DB와 작업 기록의 Drive 파일이 다릅니다: {key}")
             return None
-        try:
-            content = self.files.read_document(
-                kind="application/json",
-                folder_id=work.parent_id or "",  # 저장한 뒤 설정이 바뀌어도 그때의 폴더에서 찾는다
-                name=_name(row.candidate_id, row.version),
-                file_id=file_id,
+        claim = None
+        if settle:
+            claim = resources.claim(
+                "drive",
+                "storyboard_json",
+                row.candidate_id,
+                row.version,
+                content_hash=work.content_hash or "",
+                parent_id=work.parent_id,
             )
-        except FatalError as error:
-            if work.status == "DONE":
-                raise
-            raise ManualRequiredError(f"콘티가 저장됐는지 알 수 없습니다: {key} {error}") from None
+            if claim.status != work.status:  # 읽고 맡는 사이에 다른 쪽이 바꿨다
+                resources.release(claim)
+                raise RetryableError(f"작업 기록이 방금 바뀌었습니다: {key}")
+        try:
+            found = self._read(row, work)
+        except ManualRequiredError:
+            if claim:
+                resources.unknown(claim)
+            raise
+        except ReelforgeError as error:  # 읽지 못했을 뿐이라 파일이 없거나 다르다고 적지 않는다
+            if claim:
+                resources.release(claim)
+            if isinstance(error, FatalError) and work.status == "SENT":
+                raise ManualRequiredError(
+                    f"콘티가 저장됐는지 알 수 없습니다: {key} {error}"
+                ) from None
+            raise
+        if claim:
+            resources.done(claim, found.file_id)
+        return found
+
+    def _read(self, row: StoredStoryboard, work: resources.Record) -> FoundBody:
+        """파일이 없거나 기록, 콘티와 다르면 ManualRequiredError. 다른 오류는 읽지 못한 것이다."""
+        key = f"{row.candidate_id}@{row.version}"
+        file_id = work.external_id or ""
+        if row.drive_file_id not in (None, file_id):
+            raise ManualRequiredError(f"DB와 작업 기록의 Drive 파일이 다릅니다: {key}")
+        content = self.files.read_document(
+            kind="application/json",
+            folder_id=work.parent_id or "",  # 저장한 뒤 설정이 바뀌어도 그때의 폴더에서 찾는다
+            name=_name(row.candidate_id, row.version),
+            file_id=file_id,
+        )
+        if hashlib.sha256(content).hexdigest() != work.content_hash:
+            raise ManualRequiredError(f"저장한 콘티의 파일이 바뀌었습니다: {key}")
         try:
             storyboard = json.loads(content)
             board = validate_saved(storyboard)

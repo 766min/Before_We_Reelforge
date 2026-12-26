@@ -61,22 +61,24 @@ uv run python -m adapters.drive
 - **자동으로 `trash_video`를 부르지 않습니다.** 폐기를 결정한 시점부터 7일이 지나면 그 결정을 한 관리자에게 알리고, 확인을 받은 뒤에만 부릅니다(성수·서인 결정, 12월 26일). 영구 삭제도 하지 않습니다. DB 작업권과 Drive 편집 제한을 실제로 강제할 수 있다고 확인하기 전에는 자동으로 바꾸지 않고, 보장할 수 없으면 사람이 직접 처리합니다([#108](https://github.com/766min/Before_We_Reelforge/issues/108)). 예약·게시 상태와 대상을 다시 대조하는 조건은 [영상 파일을 지우거나 버리기 전 조건](BEF-34-storage-mapping.md#영상-파일을-지우거나-버리기-전-조건)을 따릅니다. 지금은 `move_video`와 `trash_video`를 부르는 코드도, 7일 알림도 없습니다.
 
 ### 콘티 JSON 저장과 조회
-`adapters.storyboard_bodies.StoryboardBodies`가 콘티 노드의 `save_body`와 `find_body`를 채웁니다. 아직 그래프에 연결하지 않았습니다.
+`adapters.storyboard_bodies.StoryboardBodies`가 콘티 노드의 `save_body`와 `find_body`에 넣을 함수를 제공합니다. 아직 그래프에 연결하지 않았습니다.
 
 - 콘티 폴더의 ID를 받아 그 안에 `{candidate_id}-vNNN.json`으로 저장합니다. 폴더는 **사람이 미리 만들어 둡니다**. 폴더 ID를 넣을 설정 이름은 아직 정하지 않았습니다.
 - DB에 등록한 콘티와 후보, 버전, `content_sha256`이 같을 때만 저장합니다. 작업 기록의 `content_hash`는 파일 바이트의 해시라 `content_sha256`과 다릅니다.
-- `find_body`는 `external_resources`에 적힌 파일 ID로만 찾고, 기록을 맡거나 바꾸지 않습니다. 파일의 후보, 버전, 다시 계산한 해시가 요청과 같을 때만 돌려줍니다.
+- `find_body`는 `external_resources`에 적힌 파일 ID로만 찾고, 기록을 맡거나 바꾸지 않습니다. 받은 바이트의 해시가 작업 기록의 `content_hash`와 같고, 파일의 후보, 버전, 다시 계산한 `content_sha256`이 요청과 같을 때만 돌려줍니다.
+- `settle_body`는 `find_body`와 똑같이 찾고, 확인한 결과를 작업 기록에도 적습니다. 콘티 노드의 `find_body` 자리에는 **`settle_body`를 넣습니다**. 그래야 DB의 콘티가 `STORED`가 되기 전에 작업 기록도 `DONE`이 됩니다.
 
-| 작업 기록 | `find_body`의 판단 |
-|---|---|
-| 없음 | 보낸 적이 없습니다. `None` |
-| 맡은 시간이 남은 `PENDING`, `SENT` | 곧 저장될 수 있습니다. `RetryableError` |
-| 맡은 시간이 지난 `PENDING` | 보내지 않았거나 분명히 거절됐습니다. `None` |
-| 맡은 시간이 지난 `SENT` | 적어 둔 ID로 읽어 맞으면 돌려줍니다. 없거나 읽기를 거절당하면 `ManualRequiredError` |
-| `UNKNOWN` | 사람이 확인할 때까지 읽지 않습니다. `ManualRequiredError` |
-| `DONE` | 읽어서 맞으면 돌려줍니다. 없거나 다르면 `ManualRequiredError`, 읽기를 거절당하면 `FatalError` |
+| 작업 기록 | 두 함수의 판단 | `settle_body`가 적는 것 |
+|---|---|---|
+| 없음 | 보낸 적이 없습니다. `None` | 없음 |
+| 맡은 시간이 남은 `PENDING`, `SENT` | 곧 저장될 수 있습니다. `RetryableError` | 없음 |
+| 맡은 시간이 지난 `PENDING` | 보내지 않았거나 분명히 거절됐습니다. `None` | 없음 |
+| 맡은 시간이 지난 `SENT`, `DONE`: 파일이 맞음 | 돌려줍니다 | `DONE` |
+| 맡은 시간이 지난 `SENT`, `DONE`: 파일이 없거나 다름 | `ManualRequiredError` | `UNKNOWN`. ID와 해시는 그대로 둡니다 |
+| 맡은 시간이 지난 `SENT`, `DONE`: 읽지 못함 | 일시 오류는 `RetryableError`. 거절은 `DONE`이면 `FatalError`, `SENT`면 `ManualRequiredError` | 상태는 그대로. 바로 다시 할 수 있습니다 |
+| `UNKNOWN` | 사람이 확인할 때까지 읽지 않습니다. `ManualRequiredError` | 없음 |
 
-DB의 파일 ID를 작업 기록이 뒷받침하지 않으면 상태와 관계없이 `ManualRequiredError`입니다. 읽다가 난 일시 오류는 `RetryableError`입니다.
+DB의 파일 ID가 작업 기록과 다르면 파일이 다른 것과 같게 다룹니다. 작업 기록이 없거나 `PENDING`인데 DB에 파일 ID가 있으면 기록은 바꾸지 않고 `ManualRequiredError`를 냅니다.
 
 ### 실제 Drive 확인 결과 (2026-12-24, 12-25)
 
