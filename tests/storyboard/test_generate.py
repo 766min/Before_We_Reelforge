@@ -138,6 +138,11 @@ def test_regenerated_storyboard_is_the_next_version() -> None:
     revised = _draft(FakeAI(OUTPUT), _revision(saved)).storyboard
     assert (revised["candidate_id"], revised["version"]) == ("run-1-doldori", 4)
 
+    # 고치다가 4번을 등록만 하고 멈췄으면 5번으로 쓴다
+    again = _run(FakeAI(OUTPUT), _revision(saved), last_version=4)
+    assert isinstance(again, Draft)
+    assert again.storyboard["version"] == 5
+
 
 # ---- 고친 콘티 ----
 

@@ -29,6 +29,10 @@ class NeedsInput:
     missing: list[str]
 
 
+def make_candidate_id(run_id: str, speaker_id: str) -> str:
+    return f"{run_id}-{speaker_id}"
+
+
 def load_persona(speaker_id: str) -> tuple[Persona, str]:
     """화자 지침과 persona_version."""
     if speaker_id not in PERSONAS:
@@ -50,7 +54,8 @@ def generate_storyboard(
     """revision이 있으면 그 콘티의 다음 버전을, 없으면 새 콘티를 만든다.
 
     may_send: 이 글을 지금 외부 AI에 보내도 되는가. 부를 때마다 확인하고, 확인한 글만 보낸다.
-    last_version: 관리자가 "다시 생성"을 골라 새로 쓸 때, 이 화자가 이번 실행에서 쓴 마지막 버전.
+    last_version: 이 화자가 이번 실행에서 등록한 마지막 버전. 그다음 번호로 쓴다. 고치는 콘티보다
+        뒤에 등록만 하고 저장하지 못한 버전이 있을 수 있어, 고칠 때도 넘긴다.
     """
     if type(last_version) is not int or last_version < 0:
         raise FatalError("마지막 콘티 버전은 0 이상의 정수여야 합니다.")
@@ -68,7 +73,7 @@ def generate_storyboard(
     if data.channel != CHANNEL:
         raise FatalError("채널 기준이 공통 설정과 다릅니다.")
     old = data.revision
-    candidate_id = f"{run_id}-{persona.speaker_id}"
+    candidate_id = make_candidate_id(run_id, persona.speaker_id)
     if old and old.candidate_id != candidate_id:
         raise FatalError("다른 실행의 콘티는 고칠 수 없습니다.")
 
@@ -91,7 +96,7 @@ def generate_storyboard(
     storyboard = to_saved(
         output,
         candidate_id=candidate_id,
-        version=(old.previous_version if old else last_version) + 1,
+        version=max(old.previous_version if old else 0, last_version) + 1,
         speaker_id=persona.speaker_id,
         persona_version=persona_version,
     )
