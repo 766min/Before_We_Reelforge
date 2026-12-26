@@ -11,12 +11,14 @@ from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from fastapi import APIRouter, Depends, FastAPI, HTTPException
+from fastapi import APIRouter, Depends, FastAPI
 from pydantic import AfterValidator, BaseModel
 
 from adapters import settings
 from common.config import optional
 from common.exceptions import FatalError, RetryableError
+
+from .auth import current_admin
 
 logger = logging.getLogger(__name__)
 # 1분마다 도는 확인 작업이 INFO 로그를 채우지 않게 한다
@@ -152,11 +154,6 @@ class ScanSchedule:
         return False
 
 
-def deny() -> str:
-    """로그인 기능이 생기기 전에는 아무도 관리자로 보지 않는다."""
-    raise HTTPException(403, "관리자만 사용할 수 있습니다.")
-
-
 def _allowed(cron: str) -> str:
     if cron not in CHOICES:
         raise ValueError("선택지에 없는 시각")
@@ -168,7 +165,9 @@ class ScheduleChange(BaseModel, extra="forbid"):
     scan_cron: Annotated[str, AfterValidator(_allowed)]
 
 
-def schedule_router(run: Callable[[], object], admin: Callable[..., str] = deny) -> APIRouter:
+def schedule_router(
+    run: Callable[[], object], admin: Callable[..., str] = current_admin
+) -> APIRouter:
     """앱에 붙이면 앱과 함께 스케줄러가 켜지고 꺼진다.
 
     admin은 요청한 관리자의 ID를 돌려주고, 관리자가 아니면 HTTPException을 내야 한다.
