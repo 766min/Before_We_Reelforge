@@ -480,7 +480,12 @@ BODY = to_saved(
 )
 
 
-LOCAL: dict[str, Any] = {"til": REF.key, "technical_retry_count": 0, "storyboard": BODY}
+LOCAL: dict[str, Any] = {
+    "til": REF.key,
+    "basis": "NEW",
+    "technical_retry_count": 0,
+    "storyboard": BODY,
+}
 
 
 def keep(world: World, key: str, local: dict[str, Any]) -> Path:
@@ -685,11 +690,48 @@ def test_revision_stops_when_the_original_changed(
         )
     world = World(store)
     world.bodies = {FILE: BODY, "file-run-1-ieum@2": REVISED}
-    keep(world, "run-1-ieum@2", LOCAL | {"storyboard": REVISED})
+    keep(world, "run-1-ieum@2", LOCAL | {"basis": "EVALUATION ev", "storyboard": REVISED})
     with pytest.raises(ManualRequiredError, match=reason):
         world.node(revise_state())
     assert not world.inputs
     assert (world.folder / "run-1-ieum@2.json").exists()  # 사람이 볼 수 있게 남겨 둔다
+
+
+EDIT = {
+    "decision": "edit_conti",
+    "closed_selections": [{"selected_id": "key"}],
+    "feedback": "비밀 의견",
+}
+
+
+@pytest.mark.parametrize(
+    ("change", "used", "same"),
+    [
+        ({}, "EVALUATION ev", True),
+        ({}, "EVALUATION older", False),  # 사람이 새 평가로 바꿔 놓고 이어서 실행했다
+        (EDIT, "ADMIN 비밀 의견", True),
+        (EDIT, "ADMIN 예전 의견", False),
+        (EDIT, "EVALUATION ev", False),
+        ({"next_action": "HUMAN_SELECT"}, "NEW", True),
+        ({"next_action": "HUMAN_SELECT"}, "EVALUATION ev", False),
+    ],
+)
+def test_local_file_is_used_only_for_the_same_reason(
+    change: dict[str, Any], used: str, same: bool
+) -> None:
+    store: Any = Store()
+
+    def stop(*args: Any, **options: Any) -> None:
+        raise RetryableError("등록까지 왔다")
+
+    store.reserve = stop
+    world = World(store)
+    keep(world, "run-1-ieum@2", LOCAL | {"basis": used, "storyboard": REVISED})
+    with pytest.raises(RetryableError if same else ManualRequiredError) as error:
+        world.node(revise_state() | change)
+    assert ("등록까지" if same else "다른 평가나 의견") in str(error.value)
+    assert "비밀" not in str(error.value)
+    assert not world.inputs
 
 
 @posix
