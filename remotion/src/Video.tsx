@@ -38,17 +38,16 @@ const SceneView = ({ scene, speaker }: { scene: Scene; speaker: string }) => {
             ...box(false),
             position: "absolute",
             left: drawn ? 330 : 80,
-            width: drawn ? 670 : 920,
+            padding: "10px 30px",
             top: 1190,
-            height: 240,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
+            fontSize: 46,
+            lineHeight: 1.4,
+            textAlign: "center",
           }}
         >
-          <div style={{ padding: "0 30px", fontSize: 46, lineHeight: 1.4, textAlign: "center" }}>
+          <Fit key={caption.from} width={drawn ? 598 : 848} height={208}>
             {caption.text}
-          </div>
+          </Fit>
         </div>
       )}
     </AbsoluteFill>

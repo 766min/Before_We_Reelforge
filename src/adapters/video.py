@@ -19,7 +19,7 @@ from storyboard.pilot import validate_saved
 # 임시값. 영상 규격은 팀에서 아직 정하지 않았다 (BEF-5)
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
 PAUSE = 0.4  # 장면이 바뀌기 전에 쉬는 시간(초)
-CAPTION_LENGTH = 32  # 말풍선 하나에 넣는 최대 글자 수. 세 줄까지 들어간다
+CAPTION_LENGTH = 32  # 말풍선 하나에 넣는 최대 글자 수
 
 RENDER_SECONDS = 900
 FFMPEG_SECONDS = 300

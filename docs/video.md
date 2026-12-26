@@ -37,11 +37,11 @@ made.sha256
 
 | 콘티의 칸 | 화면 |
 |---|---|
-| `subtitle` | 맨 위 큰 글씨. `title_card`에서는 화면 가운데에 더 크게 |
+| `subtitle` | 맨 위 큰 글씨. `title_card`에서는 이 글씨만 더 크게 |
 | `visual`의 `flow` | 위에서 아래로 상자와 화살표가 차례로 나타남. `highlight_steps`는 빨간 상자 |
 | `visual`의 `comparison` | 상자 두 개를 나란히. `남은 파일: 남음`처럼 `: ` 뒤에 결과가 있으면 결과를 크게 |
 | `visual`의 `code` | 어두운 상자에 코드. `highlight_lines`는 빨간 줄. 실행하지 않음 |
-| `narration` | 말풍선 자막 |
+| `narration` | 말풍선 자막. 한 번에 32자까지 나눠 보여 줌 |
 
 `screen`은 쓰지 않습니다. 글이 길면 65%까지 줄이고, 그래도 안 들어가면 잘린 영상을 만들지 않고 멈춥니다.
 

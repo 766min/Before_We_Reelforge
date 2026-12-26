@@ -28,11 +28,13 @@ SCREENS: list[tuple[str, dict[str, Any]]] = [
         },
     ),
 ]
+# 글씨를 줄여야 돌돌이 말풍선에 들어가는 대사
+NARRATION = "컨테이너에서도 데이터베이스는 애플리케이션은 쿠버네티스에서"
 TOO_LONG = {"language": "text", "code": "긴 줄\n" * 100, "highlight_lines": [1]}
 
 
 def board(screens: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
-    text = {"narration": "시험이다.", "subtitle": "시험", "screen": "시험", "evidence_refs": []}
+    text = {"narration": NARRATION, "subtitle": "시험", "screen": "시험", "evidence_refs": []}
     scenes = [{**text, "visual_type": kind, "visual": visual} for kind, visual in screens]
     head = {"status": "OK", "hook_type": "question", "title": "시험", "caption": "시험"}
     return to_saved(
