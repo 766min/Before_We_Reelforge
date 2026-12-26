@@ -74,6 +74,7 @@ class PilotInput(_Model):
     persona: Persona
     sources: list[Source]
     channel: Channel = CHANNEL
+    comment: Text | None = None  # 관리자가 "다시 생성"을 고르며 남긴 의견
     revision: Revision | None = None
 
     @model_validator(mode="after")

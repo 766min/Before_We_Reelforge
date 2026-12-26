@@ -68,7 +68,7 @@ def test_only_current_render_and_context(suite: str) -> None:
     packet = IndependentInput(target, source, saved, author="writer")
     payload = packet.payload()
     assert payload["storyboard"] == saved
-    assert payload["context"] == source.model_dump(exclude={"answer", "revision"})
+    assert payload["context"] == source.model_dump(exclude={"answer", "comment", "revision"})
     source.sources.clear()
     payload["storyboard"]["scenes"].clear()
     assert packet.payload()["storyboard"] == saved
