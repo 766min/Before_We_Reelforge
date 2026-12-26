@@ -21,6 +21,7 @@ TIL, 콘티, 평가, 영상, 게시 데이터를 주고받을 때 쓰는 이름�
 | 영상 파일 | 승인 전 서버 볼륨, 승인 후 Drive의 MP4 | 승인 전 관리 화면, 승인 및 Drive 저장 후 Notion `Publications`에서 연결 | 보관 정책. 단계별 연결은 후속 작업 |
 | 영상 판본, 검수·승인·게시 이력 | PostgreSQL | 승인한 결과는 Notion에 표시 | [#103](https://github.com/766min/Before_We_Reelforge/issues/103)에서 저장 구현 예정 |
 | 실행 상태, 확정된 승인 | PostgreSQL | Notion에 반영 | V1.1, [저장 설계](architecture/data-storage-schema.md) |
+| 계정, 역할, 로그인 | PostgreSQL | 이용자·관리자 화면 | 제안. [#126](https://github.com/766min/Before_We_Reelforge/issues/126)에서 구현 |
 | 업로드 결과, 실행 시각 설정 | PostgreSQL | 이용자·관리자 화면 | 제안 |
 | 콘티 평가 요청·결과 | PostgreSQL | 평가 기록에서 조회 | Langfuse에는 3절에서 허용한 실행 정보만 보낸다 |
 
@@ -159,6 +160,46 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 | 영상만 다시 만들기, 콘티를 고쳐 영상 다시 만들기, 영상 폐기 | 불가 | 가능 |
 
 게시 시각은 영상 한 편을 게시할 시각이다. 앱 전체의 자동 실행 시각은 관리자만 바꾼다.
+
+### 계정과 로그인
+
+테이블은 [0006_users.sql](../src/adapters/migrations/0006_users.sql)에서 만들고 [계정 코드](../src/adapters/users.py)가 읽고 쓴다. 컬럼은 제안이며 팀에서 확정하기 전이다. 사용법은 [회원가입, 로그인과 권한](login.md)에 있다.
+
+**`users`** · 계정 하나에 행 하나다.
+
+| 컬럼 | 형식 | 필수 | 뜻 |
+|---|---|---|---|
+| `user_id` | 문자열 | 예. 중복 불가 | 자동으로 만들고 바꾸지 않는 ID. 승인·선택·설정 변경 기록에는 이 값을 쓴다 |
+| `email` | 소문자 문자열 | 예. 중복 불가 | 로그인에 쓰는 이메일 |
+| `password_hash` | 문자열 | 비밀번호로 가입했을 때 | scrypt 해시. 비밀번호 원문은 저장하지 않는다 |
+| `google_sub` | 문자열 | 구글로 가입했을 때. 중복 불가 | 구글이 주는 바뀌지 않는 계정 ID |
+| `verify_code` | 문자열 | 본인 확인 전 | 가입한 사람에게만 보이는 코드. 관리자가 본인에게 받아 넣으면 비운다. 비어 있지 않으면 역할을 줄 수 없다 |
+| `role` | `USER`, `ADMIN` | 승인했을 때 | 비어 있으면 승인 대기 |
+| `created_at` | 시각 | 예 | 가입한 시각 |
+
+`password_hash`와 `google_sub` 중 하나만 채운다.
+
+**`role_changes`** · 역할을 바꾼 기록이다. 코드는 행을 추가만 한다.
+
+| 컬럼 | 형식 | 필수 | 뜻 |
+|---|---|---|---|
+| `change_id` | 자동으로 늘어나는 정수 | 예. 중복 불가 | 기록의 ID |
+| `user_id` | 문자열 | 예 | 역할이 바뀐 사람. `users`에 있어야 한다 |
+| `old_role`, `new_role` | 문자열 | 역할이 있을 때 | 바꾸기 전과 후의 역할. 비어 있으면 승인 대기 |
+| `changed_by` | 문자열 | 예 | 바꾼 관리자의 `user_id`. 명령으로 바꿨으면 `command` |
+| `changed_at` | 시각 | 예 | 바꾼 시각 |
+
+**`login_sessions`** · 로그인 하나에 행 하나다.
+
+| 컬럼 | 형식 | 필수 | 뜻 |
+|---|---|---|---|
+| `token_hash` | 문자열 | 예. 중복 불가 | 쿠키에 든 토큰의 SHA-256 해시. 토큰 원문은 저장하지 않는다 |
+| `user_id` | 문자열 | 예 | 로그인한 사람. `users`에 있어야 한다 |
+| `expires_at` | 시각 | 예 | 로그인이 끝나는 시각 |
+
+- `reviewer_id`와 역할은 서버가 로그인 정보로 채운다. 화면이 보낸 값을 쓰지 않는다.
+- 계정을 삭제하는 기능은 없다. 쓰지 못하게 하려면 `role`을 비운다. 그래서 지난 승인 기록의 `user_id`가 누구인지 계속 찾을 수 있다.
+- 다른 테이블의 `reviewer_id`, `updated_by`에는 아직 `users`로 이어지는 외래 키가 없다. 추가할지는 그 테이블을 만들 때 정한다.
 
 ### 업로드한 파일
 
@@ -499,7 +540,7 @@ M03까지 준비한 게시안을 H02에서 확인한다. 아래는 승인 시점
 | `run_id`, `video_id`, `video_version` | 문자열, 문자열, 1 이상의 정수 | 예 | PostgreSQL | V1.1 |
 | `video_sha256` | 소문자 16진수 64자 | 예 | PostgreSQL | 승인 대상의 `sha256` |
 | `approval_digest` | 소문자 16진수 64자 | 승인했을 때 | PostgreSQL | V1.1 |
-| `reviewer_id` | 문자열 | 승인했을 때 | PostgreSQL | V1.1 |
+| `reviewer_id` | 문자열 | 승인했을 때 | PostgreSQL | V1.1. 승인한 사람의 `users.user_id` |
 | `reviewed_at` | 시각 | 승인했을 때 | PostgreSQL | V1.1 |
 
 관리자와 팀원 모두 영상을 승인하고 게시 시각을 정할 수 있다. 누구도 승인받지 않은 영상을 예약할 수 없다.
@@ -547,7 +588,7 @@ V1.1의 `workflow_runs`를 바탕으로 한다. 여기서는 다른 데이터가
 |---|---|---|---|---|
 | `key` | 문자열 | 예. 중복 불가 | PostgreSQL | BEF-37 |
 | `value` | 문자열 | 예 | PostgreSQL | BEF-37 |
-| `updated_by`, `updated_at` | 문자열, 시각 | 예 | PostgreSQL | 제안 |
+| `updated_by`, `updated_at` | 문자열, 시각 | 예 | PostgreSQL | 제안. 관리자가 바꾸면 `updated_by`는 `users.user_id` |
 
 - 실행 시각의 `key`는 `scan_cron`이고 `value`는 cron 문자열이다.
 - 기본값은 매일 24:00이다. cron에는 24시가 없으므로 다음 날 0시인 `0 0 * * *`로 저장한다. 성수 결정 (2026-12-24), 서인님 동의 (2026-12-25).
