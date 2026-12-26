@@ -216,8 +216,6 @@ class NotionRecords:
         source = query["data_source_url"].removeprefix("collection://")
         parent = {"type": "data_source_id", "data_source_id": source}
 
-        _check_source(database, query, source_id)
-
         async def work(client: Client[Any]) -> dict[str, Any]:
             if row := await _find(client, query, key):
                 return _same_content(database, row, values)
@@ -239,6 +237,7 @@ class NotionRecords:
                 raise ManualRequiredError(f"{database}에 만든 행을 확인하세요. {error}") from None
             raise ManualRequiredError(f"{database}에 만든 행이 보이지 않습니다. 확인하세요.")
 
+        _check_source(database, query, source_id)
         return run(connect, work)
 
     def set_status(self, database: Database, key: Key, column: str, value: str) -> None:
