@@ -10,7 +10,15 @@ from common.exceptions import FatalError, RetryableError
 from ports.llm import TextGenerator
 from ports.prompt import Prompt, PromptRef
 
-from .pilot import CHANNEL, Persona, PilotInput, SourceConflict, parse_output, to_saved
+from .pilot import (
+    CHANNEL,
+    TEMPLATE_VERSION,
+    Persona,
+    PilotInput,
+    SourceConflict,
+    parse_output,
+    to_saved,
+)
 
 # 지침 파일을 고치면 번호를 올린다. 저장한 콘티가 어떤 지침으로 쓰였는지 이 번호로 안다
 PERSONAS = {"doldori": 1, "ieum": 1, "master": 1}
@@ -75,6 +83,12 @@ def generate_storyboard(
     candidate_id = make_candidate_id(run_id, persona.speaker_id)
     if old and old.candidate_id != candidate_id:
         raise FatalError("다른 실행의 콘티는 고칠 수 없습니다.")
+    if old and (
+        old.previous_storyboard["template_version"],
+        old.previous_storyboard["persona_version"],
+    ) != (TEMPLATE_VERSION, persona_version):
+        # 기준이 달라지면 고치기 전과 후의 평가를 비교할 수 없다 (evaluation/revision.py)
+        raise FatalError("다른 템플릿이나 화자 지침으로 쓴 콘티는 고칠 수 없습니다.")
 
     text = f"{prompt.text}\n\n## 입력\n\n{data.model_dump_json()}"
     retries = 0
