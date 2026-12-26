@@ -1,11 +1,16 @@
 """P04. 채택한 TIL 하나로 세 화자의 콘티를 함께 쓰고 저장한다. 평가는 E01이 한다."""
 
+import json
+import os
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any, Literal, NamedTuple, Protocol
+from urllib.parse import quote
 
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from common.private_folder import make_private_folder
 from ports.llm import TextGenerator
 from ports.prompt import Prompt
 from ports.storyboards import StoredStoryboard, StoryboardStore
@@ -16,7 +21,14 @@ from storyboard.generate import (
     load_persona,
     make_candidate_id,
 )
-from storyboard.pilot import Feedback, PilotInput, Revision, Source, SourceConflict
+from storyboard.pilot import (
+    Feedback,
+    PilotInput,
+    Revision,
+    Source,
+    SourceConflict,
+    validate_saved,
+)
 
 from .contracts.documents import DocumentRef
 from .graph import Update
@@ -46,14 +58,28 @@ class MaySend(Protocol):
     ) -> bool: ...
 
 
+class FoundBody(NamedTuple):
+    file_id: str
+    storyboard: dict[str, Any]
+
+
 class _Saved(NamedTuple):
     key: str
     drive_file_id: str
 
 
+@dataclass(frozen=True)
+class _Local:
+    """서버 폴더에 남기는 파일. AI가 쓴 콘티와, 이어서 등록할 때 필요한 값이다."""
+
+    til: str
+    technical_retry_count: int
+    storyboard: dict[str, Any]
+
+
 class _Job(NamedTuple):
-    data: PilotInput
-    last_version: int
+    version: int
+    write: PilotInput | _Local  # 새로 쓸 입력, 또는 앞서 써 둔 콘티
     after_evaluation: bool
 
 
@@ -62,16 +88,21 @@ class StoryboardNode:
     """build_graph에 넣는 P04. 세 편을 동시에 쓰므로 넘기는 것은 여러 스레드에서 써도 되어야 한다.
 
     load_til: 채택, 공유 여부, 파일 해시를 다시 확인하고 정제본을 읽는다. P04가 돌 때마다 부른다.
+    folder: AI가 쓴 콘티를 DB와 Drive보다 먼저 남기는 폴더. 서버를 다시 켜도 남아 있어야 한다.
     save_body: 콘티 JSON을 Drive에 저장하고 파일 ID를 돌려준다. 다시 불러도 파일은 하나다.
-    load_body: 저장한 콘티 JSON을 Drive에서 그대로 읽는다.
+    find_body: save_body가 Drive에 저장한 콘티의 파일 ID와 원문을 찾는다. DB에 파일 ID를 적기 전에
+        멈췄어도 외부 작업 기록으로 찾는다. 저장하지 않은 것이 확실할 때만 None이고, 저장됐는지
+        모르면 ManualRequiredError다.
     may_send: 이 글을 지금 외부 AI에 보내도 되는가. 새로 쓰면 TIL, 고치면 이전 콘티가 대상이다.
+        고칠 때 보내는 글에는 TIL의 사실과 고칠 점도 들어 있다.
     """
 
     speakers: tuple[str, str, str]
     load_til: Callable[[State], AdoptedTil]
     store: StoryboardStore
+    folder: Path
     save_body: Callable[[dict[str, Any]], str]
-    load_body: Callable[[StoredStoryboard], dict[str, Any]]
+    find_body: Callable[[StoredStoryboard], FoundBody | None]
     prompt: Prompt
     llm: TextGenerator
     may_send: MaySend
@@ -102,7 +133,7 @@ class StoryboardNode:
                 for id_, plan in plans.items()
                 if isinstance(plan, _Job)
             }
-        # 하나가 실패해도 나머지는 저장까지 마쳤다. 이어서 실행하면 실패한 콘티만 다시 쓴다
+        # 하나가 실패해도 나머지는 저장까지 마쳤다. 이어서 실행하면 실패한 콘티만 이어서 한다
         if errors := [error for f in writing.values() if (error := f.exception())]:
             raise min(errors, key=_can_retry)
         saved = {
@@ -121,19 +152,28 @@ class StoryboardNode:
     def _plan(
         self, s: State, til: AdoptedTil, candidate_id: str, speaker: str, old_key: str | None
     ) -> _Job | _Saved:
-        """새로 쓸 때 AI에 넘길 입력. 앞서 저장을 마쳤으면 그 콘티."""
+        """새로 쓸 콘티의 입력이나 앞서 써 둔 콘티. 저장까지 마쳤으면 그 콘티의 키와 파일 ID."""
         before = s["results"][old_key]["revision"] if old_key else 0
+        version = before + 1
+        key = f"{candidate_id}@{version}"
         last = self.store.last_version(candidate_id)
-        if last < before:
-            raise ManualRequiredError(f"등록하지 않은 콘티입니다: {candidate_id}@{before}")
-        if last > before:
-            # 이 노드가 앞서 돌다가 멈췄다
-            row = self._stored(til, candidate_id, last)
-            if row.drive_file_id:
-                return _Saved(f"{candidate_id}@{last}", row.drive_file_id)
+        if last not in (before, version):
+            raise ManualRequiredError(f"등록한 콘티의 버전이 맞지 않습니다: {candidate_id}@{last}")
         # H01에서 "다시 생성"을 고르면 이전 콘티를 고치지 않고 새로 쓴다
         revising = bool(old_key and s["next_action"] != "HUMAN_SELECT")
         by_admin = bool(old_key and _asked_by_admin(s, old_key))
+        by_evaluation = revising and not by_admin
+
+        # 아래 두 경우는 이 노드가 앞서 돌다가 멈춘 것이다. 써 둔 콘티가 있으면 AI를 부르지 않는다
+        row = self._row(til, candidate_id, version) if last == version else None
+        local = self._read_local(til, candidate_id, version)
+        if local and (row is None or row.status == "RESERVED"):
+            return _Job(version, local, by_evaluation)
+        if row:
+            found = self._find(row)
+            self.store.mark_stored(candidate_id, version, found.file_id)
+            return _Saved(key, found.file_id)
+
         try:
             data = PilotInput(
                 topic=til.question,
@@ -147,43 +187,77 @@ class StoryboardNode:
             )
         except ValueError:  # 원래 오류에는 콘티 내용이 들어 있을 수 있다
             raise ManualRequiredError(f"콘티 입력을 만들 수 없습니다: {candidate_id}") from None
-        # 등록만 하고 멈춘 버전이 있으면 고친 횟수는 그때 이미 셌다
-        return _Job(data, last, revising and not by_admin and last == before)
+        if missing := data.missing():
+            raise ManualRequiredError(f"콘티를 만들 자료가 빠졌습니다: {candidate_id} {missing}")
+        return _Job(version, data, by_evaluation)
 
     def _revision(self, s: State, til: AdoptedTil, key: str, by_admin: bool) -> Revision:
         """고칠 콘티의 원문과 고칠 점."""
         candidate_id, version = s["results"][key]["candidate_id"], s["results"][key]["revision"]
-        row = self._stored(til, candidate_id, version)
-        if not row.drive_file_id or row.release == "BLOCK":
-            raise ManualRequiredError(f"저장을 마치지 않았거나 공유가 금지된 콘티입니다: {key}")
-        body = self.load_body(row)
-        if body.get("content_sha256") != row.content_sha256:
-            raise ManualRequiredError(f"저장한 콘티의 내용이 바뀌었습니다: {key}")
         return Revision(
             candidate_id=candidate_id,
             previous_version=version,
-            previous_storyboard=body,
+            previous_storyboard=self._find(self._row(til, candidate_id, version)).storyboard,
             feedback=[Feedback(location="전체", detail=s["feedback"], evidence_refs=[])]
             if by_admin
-            else self._findings(s, key),
+            else self._findings(s, til, key),
         )
 
-    def _stored(self, til: AdoptedTil, candidate_id: str, version: int) -> StoredStoryboard:
+    def _row(self, til: AdoptedTil, candidate_id: str, version: int) -> StoredStoryboard:
         row = self.store.read(candidate_id, version)
         if row is None or row.til_version != til.ref.key:
             raise ManualRequiredError(f"다른 정제본으로 쓴 콘티입니다: {candidate_id}@{version}")
+        if row.release == "BLOCK":
+            raise ManualRequiredError(f"공유가 금지된 콘티입니다: {candidate_id}@{version}")
         return row
 
-    def _findings(self, s: State, key: str) -> list[Feedback]:
-        """이 콘티를 떨어뜨린 바로 그 평가의 고칠 점."""
-        result = s["results"][key]
-        found = self.store.read_evaluation(result["evaluation_id"])
-        if (
-            found is None
-            or (found.candidate_id, found.version) != (result["candidate_id"], result["revision"])
-            or not found.findings
+    def _find(self, row: StoredStoryboard) -> FoundBody:
+        """Drive에 저장한 원문. DB에 적은 파일, 내용과 같을 때만 돌려준다."""
+        key = f"{row.candidate_id}@{row.version}"
+        found = self.find_body(row)
+        if found is None:
+            raise ManualRequiredError(f"등록한 콘티의 원문이 없습니다: {key}")
+        if _hash(found.storyboard) != row.content_sha256 or row.drive_file_id not in (
+            None,
+            found.file_id,
         ):
-            raise ManualRequiredError(f"고칠 점이 담긴 평가 기록이 없습니다: {key}")
+            raise ManualRequiredError(f"저장한 콘티의 파일이나 내용이 바뀌었습니다: {key}")
+        return found
+
+    def _path(self, key: str) -> Path:
+        return self.folder / f"{quote(key, safe='@')}.json"
+
+    def _read_local(self, til: AdoptedTil, candidate_id: str, version: int) -> _Local | None:
+        key = f"{candidate_id}@{version}"
+        try:
+            local = _Local(**json.loads(self._path(key).read_bytes()))
+        except FileNotFoundError:
+            return None
+        except (ValueError, TypeError):  # 원래 오류에는 콘티 내용이 들어 있을 수 있다
+            raise ManualRequiredError(f"서버에 남긴 콘티를 읽을 수 없습니다: {key}") from None
+        board = local.storyboard
+        if _hash(board) is None or (local.til, board["candidate_id"], board["version"]) != (
+            til.ref.key,
+            candidate_id,
+            version,
+        ):
+            raise ManualRequiredError(f"서버에 남긴 콘티의 내용이 바뀌었습니다: {key}")
+        return local
+
+    def _findings(self, s: State, til: AdoptedTil, key: str) -> list[Feedback]:
+        """이 콘티의 마지막 평가에서 나온 고칠 점."""
+        result = s["results"][key]
+        found = self.store.latest_evaluation(result["candidate_id"], result["revision"])
+        # 그사이 다시 평가를 맡겼거나 판정이 바뀌었으면 예전 의견으로 고치지 않는다
+        if found is None or (
+            found.evaluation_id,
+            found.run_id,
+            found.til_version,
+            found.decision,
+        ) != (result["evaluation_id"], s["run_id"], til.ref.key, "REVISE"):
+            raise ManualRequiredError(f"고치라고 한 평가가 마지막 평가가 아닙니다: {key}")
+        if not found.findings:
+            raise ManualRequiredError(f"평가에 고칠 점이 없습니다: {key}")
         return [
             Feedback(
                 location=_location(finding["location"]),
@@ -204,7 +278,26 @@ class StoryboardNode:
         ]
 
     def _write(self, run_id: str, til: AdoptedTil, job: _Job) -> _Saved:
-        old = job.data.revision
+        """서버 폴더 → DB 등록 → Drive → DB에 파일 ID 순서로 남긴다 (docs/schema.md 1절)."""
+        local = (
+            job.write
+            if isinstance(job.write, _Local)
+            else self._ask(run_id, til, job.version, job.write)
+        )
+        row = self.store.reserve(
+            local.storyboard,
+            run_id=run_id,
+            til=til.ref,
+            facts=[fact.ref for fact in til.facts],
+            technical_retry_count=local.technical_retry_count,
+            after_evaluation=job.after_evaluation,
+        )
+        file_id = self.save_body(local.storyboard)
+        self.store.mark_stored(row.candidate_id, row.version, file_id)
+        return _Saved(f"{row.candidate_id}@{row.version}", file_id)
+
+    def _ask(self, run_id: str, til: AdoptedTil, version: int, data: PilotInput) -> _Local:
+        old = data.revision
 
         def allowed(text: str) -> bool:
             return self.may_send(
@@ -214,33 +307,35 @@ class StoryboardNode:
                 version=old.previous_version if old else til.ref.version,
             )
 
+        make_private_folder(self.folder)  # 남길 수 없으면 AI를 부르기 전에 멈춘다
         draft = generate_storyboard(
-            job.data,
+            data,
             run_id=run_id,
             prompt=self.prompt,
             llm=self.llm,
             may_send=allowed,
-            last_version=job.last_version,
+            last_version=version - 1,
         )
         if isinstance(draft, SourceConflict):
             # AI가 쓴 설명은 오류에 남기지 않는다. 오류는 체크포인트에 저장된다
             refs = sorted({ref for item in draft.conflicts for ref in item.evidence_refs})
             raise ManualRequiredError(f"정제본의 사실끼리 결론이 다릅니다: {til.ref.key} {refs}")
-        if not isinstance(draft, Draft):
-            raise ManualRequiredError(f"정제본에 빠진 자료가 있습니다: {draft.missing}")
-        row = self.store.reserve(
-            draft.storyboard,
-            run_id=run_id,
-            til=til.ref,
-            facts=[fact.ref for fact in til.facts],
-            technical_retry_count=draft.technical_retry_count,
-            after_evaluation=job.after_evaluation,
-        )
-        # shortcut: 여기서 멈추면 본문이 남지 않아 이어서 실행할 때 AI를 다시 부른다. 비용이 문제가
-        # 되면 본문을 먼저 서버에 둔다
-        file_id = self.save_body(draft.storyboard)
-        self.store.mark_stored(row.candidate_id, row.version, file_id)
-        return _Saved(f"{row.candidate_id}@{row.version}", file_id)
+        assert isinstance(draft, Draft)  # 빠진 자료는 _plan에서 확인했다
+        local = _Local(til.ref.key, draft.technical_retry_count, draft.storyboard)
+        # 쓰다가 멈춰도 반쯤 쓴 파일이 남지 않게 이름을 나중에 바꾼다
+        path = self._path(f"{draft.storyboard['candidate_id']}@{version}")
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(asdict(local), ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, path)
+        return local
+
+
+def _hash(storyboard: dict[str, Any]) -> str | None:
+    """형식이 맞고 내용이 그대로일 때만 콘티의 해시를 돌려준다."""
+    try:
+        return validate_saved(storyboard).content_sha256
+    except ValueError:  # 원래 오류에는 콘티 내용이 들어 있을 수 있다
+        return None
 
 
 def _asked_by_admin(s: State, key: str) -> bool:
