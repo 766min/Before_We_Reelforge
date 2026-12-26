@@ -23,6 +23,7 @@ from storyboard.generate import (
     generate_storyboard,
     load_persona,
     make_candidate_id,
+    same_guides,
 )
 from storyboard.pilot import (
     Feedback,
@@ -78,7 +79,7 @@ class _Local:
     """서버 폴더에 남기는 파일. AI가 쓴 콘티와, 이어서 등록할 때 필요한 값이다."""
 
     til: str
-    basis: str  # 왜 썼는지. 평가 ID나 관리자 의견의 해시이고, 새로 썼으면 "NEW"다
+    basis: str  # 왜 썼는지. 평가 ID나 관리자 의견의 해시이고, 의견 없이 새로 썼으면 "NEW"다
     technical_retry_count: int
     storyboard: dict[str, Any]
 
@@ -105,7 +106,7 @@ class StoryboardNode:
         멈췄어도 외부 작업 기록으로 찾는다. 저장하지 않은 것이 확실할 때만 None이고, 저장됐는지
         모르면 ManualRequiredError다.
     may_send: 이 글을 지금 외부 AI에 보내도 되는가. 새로 쓰면 TIL, 고치면 이전 콘티가 대상이다.
-        고칠 때 보내는 글에는 TIL의 사실과 고칠 점도 들어 있다.
+        고칠 때 보내는 글에는 TIL의 사실과 고칠 점도, 다시 생성할 때는 관리자의 의견도 들어 있다.
     """
 
     speakers: tuple[str, ...]
@@ -177,14 +178,15 @@ class StoryboardNode:
         last = self.store.last_version(candidate_id)
         if last not in (before, version):
             raise ManualRequiredError(f"등록한 콘티의 버전이 맞지 않습니다: {candidate_id}@{last}")
-        # H01에서 "다시 생성"을 고르면 이전 콘티를 고치지 않고 새로 쓴다
+        # H01에서 "다시 생성"을 고르면 이전 콘티를 고치지 않고 새로 쓴다. 의견은 안 남겨도 된다
         revising = bool(old_key and s["next_action"] != "HUMAN_SELECT")
+        comment = (s.get("feedback") or "").strip() if old_key and not revising else ""
         by_admin = bool(old_key and _asked_by_admin(s, old_key))
         by_evaluation = revising and not by_admin
         # 고쳐 쓰고 멈춘 사이에 이전 콘티의 공유가 금지되거나 평가가 바뀌었을 수 있어 매번 본다
         if revising:
             self._row(til, candidate_id, before)
-        basis = "NEW"
+        basis = f"REGENERATE {sha256(comment.encode()).hexdigest()}" if comment else "NEW"
         if revising and by_admin:
             basis = f"ADMIN {sha256(s['feedback'].encode()).hexdigest()}"
         if old_key and by_evaluation:
@@ -210,6 +212,7 @@ class StoryboardNode:
                 visual_requirement=til.visual_requirement,
                 persona=load_persona(speaker)[0],
                 sources=list(til.facts),
+                comment=comment or None,
                 revision=self._revision(s, til, old_key, by_admin)
                 if old_key and revising
                 else None,
@@ -223,10 +226,15 @@ class StoryboardNode:
     def _revision(self, s: State, til: AdoptedTil, key: str, by_admin: bool) -> Revision:
         """고칠 콘티의 원문과 고칠 점."""
         candidate_id, version = s["results"][key]["candidate_id"], s["results"][key]["revision"]
+        previous = self._find(self._row(til, candidate_id, version)).storyboard
+        if not same_guides(previous, load_persona(previous["speaker_id"])[1]):
+            raise ManualRequiredError(
+                f"다른 템플릿이나 지침으로 쓴 콘티는 고칠 수 없습니다: {candidate_id}@{version}"
+            )
         return Revision(
             candidate_id=candidate_id,
             previous_version=version,
-            previous_storyboard=self._find(self._row(til, candidate_id, version)).storyboard,
+            previous_storyboard=previous,
             feedback=[Feedback(location="전체", detail=s["feedback"], evidence_refs=[])]
             if by_admin
             else self._findings(s, til, key),

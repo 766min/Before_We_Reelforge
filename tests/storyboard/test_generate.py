@@ -12,7 +12,8 @@ import pytest
 from common.exceptions import FatalError, RetryableError
 from ports.prompt import Prompt
 from reelforge.evaluation import StoryboardIdentity
-from reelforge.evaluation.persona import IndependentInput
+from reelforge.evaluation.persona import IndependentInput, PersonaEvent, Request
+from reelforge.evaluation.revision import RevisionReview
 from reelforge.prompts import BUNDLED
 from storyboard.generate import MAX_CALLS, PERSONAS, Draft, NeedsInput, load_persona
 from storyboard.generate import generate_storyboard as generate
@@ -74,6 +75,26 @@ def _draft(ai: FakeAI, data: PilotInput | None = None) -> Draft:
     return result
 
 
+def _identity(saved: dict[str, Any]) -> StoryboardIdentity:
+    return StoryboardIdentity(
+        run_id="run-1",
+        candidate_id=saved["candidate_id"],
+        version=saved["version"],
+        til_version=_input().sources[0].ref.split("#")[0],
+        persona_version=saved["persona_version"],
+        template_version=saved["template_version"],
+        rubric_version="v2",
+        selection_policy_version="p1",
+    )
+
+
+def _event(saved: dict[str, Any]) -> PersonaEvent:
+    """이 콘티를 채점한 평가. 버전마다 새로 요청한다."""
+    number = saved["version"]
+    request = Request(f"request-{number}", "a" * 64, saved["content_sha256"])
+    return PersonaEvent(_identity(saved), f"evaluation-{number}", "judge", request)
+
+
 def _revision(saved: dict[str, Any]) -> PilotInput:
     return _input(
         revision={
@@ -110,20 +131,11 @@ def test_ai_gets_the_prompt_and_the_whole_input() -> None:
 
 
 def test_evaluation_accepts_the_result() -> None:
-    data = _input()
+    data = _input(comment="비공개 의견")
     saved = _draft(FakeAI(OUTPUT), data).storyboard
-    target = StoryboardIdentity(
-        run_id="run-1",
-        candidate_id=saved["candidate_id"],
-        version=saved["version"],
-        til_version=data.sources[0].ref.split("#")[0],
-        persona_version=saved["persona_version"],
-        template_version=saved["template_version"],
-        rubric_version="v2",
-        selection_policy_version="p1",
-    )
-    packet = IndependentInput(target, data, saved, author="writer")
+    packet = IndependentInput(_identity(saved), data, saved, author="writer")
     assert packet.payload()["storyboard"] == saved
+    assert "비공개 의견" not in str(packet.payload())
 
 
 def test_regenerated_storyboard_is_the_next_version() -> None:
@@ -149,6 +161,12 @@ def test_revision_is_the_next_version_of_the_same_storyboard() -> None:
         saved = _draft(ai, _revision(saved)).storyboard
         assert (saved["candidate_id"], saved["version"]) == ("run-1-doldori", version)
         assert validate_saved(saved).title == f"제목 {version}"
+
+
+def test_revision_can_be_compared_with_the_previous_version() -> None:
+    old = _draft(FakeAI(OUTPUT)).storyboard
+    new = _draft(FakeAI(OUTPUT), _revision(old)).storyboard
+    RevisionReview(_event(old), _event(new), (), None, None)
 
 
 # ---- AI를 부르면 안 되는 때 ----
@@ -238,9 +256,19 @@ def _point_to_missing_place(data: PilotInput) -> None:
     data.revision.feedback[0].location = "scenes[99].narration"
 
 
+def _add_comment(data: PilotInput) -> None:
+    data.comment = "비공개 의견"
+
+
 @pytest.mark.parametrize(
     "change",
-    [_add_other_version, _repeat_source, _change_previous_title, _point_to_missing_place],
+    [
+        _add_other_version,
+        _repeat_source,
+        _change_previous_title,
+        _point_to_missing_place,
+        _add_comment,
+    ],
 )
 def test_input_changed_after_it_was_made_is_not_sent(change: Callable[[PilotInput], None]) -> None:
     data = _revision(_draft(FakeAI(OUTPUT)).storyboard)
@@ -250,6 +278,28 @@ def test_input_changed_after_it_was_made_is_not_sent(change: Callable[[PilotInpu
         _run(ai, data)
     assert str(caught.value) == "콘티 입력이 형식에 맞지 않습니다."
     assert caught.value.__suppress_context__
+    assert ai.prompts == []
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        ("storyboard.pilot.TEMPLATE_VERSION", "pilot@0.9.7"),
+        ("storyboard.generate.PERSONAS", PERSONAS | {"doldori": 2}),
+    ],
+)
+def test_storyboard_that_cannot_be_compared_is_not_revised(
+    changed: tuple[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with monkeypatch.context() as before:
+        before.setattr(*changed)
+        old = _draft(FakeAI(OUTPUT)).storyboard
+    new = _draft(FakeAI(OUTPUT)).storyboard | {"version": 2}
+    with pytest.raises(ValueError, match="same storyboard"):
+        RevisionReview(_event(old), _event(new), (), None, None)
+    ai = FakeAI(OUTPUT)
+    with pytest.raises(FatalError, match="다른 템플릿이나 화자 지침"):
+        _run(ai, _revision(old))
     assert ai.prompts == []
 
 
