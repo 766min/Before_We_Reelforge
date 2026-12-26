@@ -548,8 +548,13 @@ def test_result_must_match_the_saved_storyboard(run: str) -> None:
         event = replace(right.report.event, target=replace(packet.target, **change))
         return replace(right, report=EvaluationFindings(event, ()))
 
+    asked = replace(packet.request, content_sha256="0" * 64)
+    event = PersonaEvent(packet.target, f"{run}-e", "judge", asked)
+    other = replace(right, report=replace(right.report, event=event))
     for wrong in (
         replace(right, content_sha256="0" * 64),
+        other,
+        replace(other, content_sha256="0" * 64),
         aimed_at(run_id=f"{run}-other"),
         aimed_at(til_version=TIL_2.key),
         aimed_at(version=2),

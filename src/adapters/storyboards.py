@@ -13,7 +13,7 @@ from common.exceptions import FatalError
 from ports.storyboards import StoredEvaluation, StoredStoryboard
 from reelforge.contracts.documents import DocumentRef
 from reelforge.evaluation.domain import Finding, StoryboardIdentity
-from reelforge.evaluation.persona import IndependentInput, PersonaEvent, Result
+from reelforge.evaluation.persona import IndependentInput, PersonaEvent, Request, Result
 from storyboard.pilot import validate_saved
 
 from .db import connect
@@ -171,7 +171,7 @@ def request_evaluation(packet: IndependentInput) -> None:
 
 
 def save_evaluation(result: Result) -> StoredEvaluation:
-    new, input_sha256 = _evaluation(result)
+    new, asked = _evaluation(result)
     key = f"{new.candidate_id}@{new.version}"
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
@@ -184,7 +184,8 @@ def save_evaluation(result: Result) -> StoredEvaluation:
             " where r.request_id = %s and r.candidate_id = %s and r.version = %s for update of r",
             (new.request_id, new.candidate_id, new.version),
         ).fetchone()
-        if request != (input_sha256, result.content_sha256, new.til_version, new.run_id):
+        expected = (asked.input_sha256, asked.content_sha256, new.til_version, new.run_id)
+        if request != expected or result.content_sha256 != asked.content_sha256:
             raise FatalError(f"등록한 요청의 평가가 아닙니다: {key}")
         old = conn.execute(
             f"select {EVALUATION} from storyboard_evaluations"
@@ -246,8 +247,8 @@ def _last(conn: Connection[tuple[Any, ...]], candidate_id: str) -> int:
     return int(row[0])
 
 
-def _evaluation(result: Result) -> tuple[StoredEvaluation, str]:
-    """저장할 평가와 그 평가가 본 입력의 해시."""
+def _evaluation(result: Result) -> tuple[StoredEvaluation, Request]:
+    """저장할 평가와 그 평가가 답한 요청."""
     event = result.report.event
     if not isinstance(event, PersonaEvent) or not isinstance(event.target, StoryboardIdentity):
         raise FatalError("콘티 평가가 아닙니다.")
@@ -266,7 +267,7 @@ def _evaluation(result: Result) -> tuple[StoredEvaluation, str]:
         findings=[_finding(finding) for finding in result.report.findings],
         requests=[asdict(request) for request in result.report.requests],
     )
-    return stored, event.request.input_sha256
+    return stored, event.request
 
 
 def _finding(finding: Finding) -> dict[str, Any]:
