@@ -177,6 +177,9 @@ _REFUSALS: dict[str, type[ReelforgeError]] = {
     "object_not_found": FatalError,
     "rate_limited": RetryableError,
 }
+# 요금제에 따라 시간당 정해진 조회 횟수를 다 쓴 것. 조회에만 있다고 안내돼 쓰기에는 넣지 않는다
+# https://developers.notion.com/guides/mcp/tools-databases-reference
+_QUERY_REFUSALS = _REFUSALS | {"usage_limit_reached": RetryableError}
 _READ_BACK_WAITS = (0, 1, 3)  # 방금 쓴 값은 조회에 늦게 보일 수 있다
 # 한 번 적으면 실제로 일어난 일의 기록이라 다른 값으로 덮어쓰지 않는다
 _PUBLISH_RECORD = ("Buffer Post ID", "Instagram URL", "Published At")
@@ -252,6 +255,7 @@ class NotionRecords:
                     "command": "update_properties",
                     "properties": {column: value},
                 },
+                refusals=_REFUSALS,
             )
             row = await _find(client, query, key)
             if row is None or row.get(column) != value:
@@ -449,7 +453,9 @@ def _query(database: Database, key: Key) -> dict[str, Any]:
 
 
 async def _find(client: Client[Any], query: dict[str, Any], key: Key) -> dict[str, Any] | None:
-    data = await call(client, "notion-query-data-sources", {"data": query})
+    data = await call(
+        client, "notion-query-data-sources", {"data": query}, refusals=_QUERY_REFUSALS
+    )
     rows, has_more = data.get("results"), data.get("has_more")
     if not isinstance(rows, list) or not isinstance(has_more, bool):
         raise FatalError("Notion 조회 응답 형식이 예상과 다릅니다.")

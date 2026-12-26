@@ -16,6 +16,7 @@ import httpx
 import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.tools import ToolResult
 
 from adapters import buffer, drive, mcp_call, notion
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
@@ -857,11 +858,14 @@ class FakeNotion:
         self.lost = False  # 만든 뒤 응답을 잃는다
         self.hidden = 0  # 만든 행이 보이지 않는 조회 횟수
         self.more: dict[str, Any] = {"has_more": False}
+        self.query_error = ""  # 조회에 돌려줄 오류
         server = FastMCP("fake-notion")
 
         @server.tool(name="notion-query-data-sources")
         def query(data: dict[str, Any]) -> dict[str, Any]:
             self.queries.append(data)
+            if self.query_error:
+                raise ToolError(self.query_error)
             if self.updates and self.stale:
                 self.stale -= 1
                 return {"results": [self.before]} | self.more
@@ -1279,6 +1283,58 @@ def test_wrong_publish_info_never_reaches_notion(
     assert fake.queries == fake.updates == []
 
 
+def _limit(code: str, wait: Any) -> str:
+    return json.dumps(
+        {"error": {"code": code, "message": "secret-text", "retry_after_seconds": wait}}
+    )
+
+
+@pytest.mark.parametrize("code", ["usage_limit_reached", "rate_limited"])
+@pytest.mark.parametrize(
+    ("wait", "expected"),
+    [(3540, 3540), (1.2, 2), *((bad, 0) for bad in (None, "3540", -1, True, float("nan")))],
+)
+def test_query_limit_can_be_retried_after_the_given_wait(
+    monkeypatch: pytest.MonkeyPatch, code: str, wait: Any, expected: int
+) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    fake.query_error = _limit(code, wait)
+    with pytest.raises(RetryableError) as caught:
+        notion.NotionRecords().find("Publications", KEY)
+    assert caught.value.retry_after == expected
+    assert "secret-text" not in str(caught.value)
+
+
+def test_limit_before_creating_creates_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch)
+    fake.query_error = _limit("usage_limit_reached", 60)
+    with pytest.raises(RetryableError):
+        notion.NotionRecords().create("Publications", NEW)
+    assert fake.created == []
+
+
+def test_limit_after_creating_is_not_created_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch)
+    find = notion._find
+
+    async def limited_after_creating(*args: Any) -> dict[str, Any] | None:
+        fake.query_error = _limit("usage_limit_reached", 60) if fake.created else ""
+        return await find(*args)
+
+    monkeypatch.setattr(notion, "_find", limited_after_creating)
+    with pytest.raises(ManualRequiredError):
+        notion.NotionRecords().create("Publications", NEW)
+    assert fake.created == [NEW]
+
+
+def test_status_refused_by_a_limit_tells_how_long_to_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    fake.update_error, fake.ignore_update = _limit("rate_limited", 5), True
+    with pytest.raises(RetryableError) as caught:
+        notion.NotionRecords().set_status("Publications", KEY, "Review Decision", "APPROVED")
+    assert caught.value.retry_after == 5
+
+
 def test_missing_row_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
     FakeNotion(monkeypatch)
     assert notion.NotionRecords().find("Publications", KEY) is None
@@ -1403,6 +1459,10 @@ def test_duplicate_rows_stop_before_creating(monkeypatch: pytest.MonkeyPatch) ->
     [
         ('{"code":"validation_error","message":"secret-text"}', FatalError),
         ('{"status": 429, "code": "rate_limited"}', RetryableError),
+        ('{"error":{"code":"rate_limited","retry_after_seconds":7}}', RetryableError),
+        # 조회에만 있다고 안내된 한도라 쓰기에서 오면 결과를 모른다고 본다
+        ('{"error":{"code":"usage_limit_reached"}}', ManualRequiredError),
+        ('{"code":"internal_server_error","error":{"code":"rate_limited"}}', ManualRequiredError),
         ('{"code":"internal_server_error"}', ManualRequiredError),
         ("rate_limited 429", ManualRequiredError),
         # 안쪽 코드는 요청 전체의 결과가 아니다
@@ -1811,6 +1871,23 @@ def test_refusal_is_sorted_without_server_text(text: str, expected: type[Reelfor
     with pytest.raises(expected) as caught:
         mcp_call.run(lambda: Client(server), lambda client: mcp_call.call(client, "read", {}))
     assert text not in str(caught.value)
+
+
+def test_refusal_code_is_read_from_structured_content() -> None:
+    server = FastMCP("fake")
+
+    @server.tool()
+    def read() -> ToolResult:
+        body = {"error": {"code": "usage_limit_reached", "retry_after_seconds": 9}}
+        return ToolResult(content="한도를 다 썼습니다", structured_content=body, is_error=True)
+
+    refusals: dict[str, type[ReelforgeError]] = {"usage_limit_reached": RetryableError}
+    with pytest.raises(RetryableError) as caught:
+        mcp_call.run(
+            lambda: Client(server),
+            lambda client: mcp_call.call(client, "read", {}, refusals=refusals),
+        )
+    assert caught.value.retry_after == 9
 
 
 def test_connection_failure_is_retryable_but_later_surprise_is_not() -> None:
