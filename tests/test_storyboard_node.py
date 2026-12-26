@@ -16,13 +16,16 @@ from typing import Any
 
 import pytest
 from test_graph import TIL_SHA256, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+from test_runs import first, on_db  # type: ignore[import-not-found]
 
 from adapters import migrate, storyboards
+from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from common.private_folder import make_private_folder, others_allowed
 from ports.prompt import Prompt
 from ports.storyboards import StoredStoryboard
+from reelforge import runs
 from reelforge.contracts.documents import DocumentRef
 from reelforge.evaluation import (
     EvaluationFindings,
@@ -33,9 +36,9 @@ from reelforge.evaluation import (
 )
 from reelforge.evaluation.domain import ImprovementRequest
 from reelforge.evaluation.persona import IndependentInput, PersonaEvent, evaluate
-from reelforge.graph import Update
+from reelforge.graph import Update, run_status
 from reelforge.state import State
-from reelforge.storyboard_node import AdoptedTil, FoundBody, StoryboardNode, _location
+from reelforge.storyboard_node import MASTER, AdoptedTil, FoundBody, StoryboardNode, _location
 from storyboard.generate import MAX_CALLS, PERSONAS
 from storyboard.pilot import Persona, PilotInput, Storyboard, to_saved
 
@@ -85,6 +88,8 @@ def run_id() -> Iterator[str]:
     migrate.run()
     name = "run-" + os.urandom(4).hex()
     yield name
+    with open_run(name) as saver:
+        saver.delete_thread(name)
     with connect() as conn:
         for table in ("evaluations", "evaluation_requests", "versions", "candidates"):
             conn.execute(
@@ -93,7 +98,7 @@ def run_id() -> Iterator[str]:
 
 
 class World:
-    """P04가 부르는 바깥. 진짜 AI처럼 부를 때마다 다른 콘티를 쓴다."""
+    """P04와 P05가 부르는 바깥. 진짜 AI처럼 부를 때마다 다른 콘티를 쓴다."""
 
     folder = Path()  # 시험마다 새 폴더로 바꾼다
 
@@ -153,7 +158,7 @@ class World:
 
 
 def _evaluate(world: World, scores: dict[str, tuple[int, ...]], s: State) -> Update:
-    """E01 대신, P04가 남긴 콘티를 진짜 평가 코드와 DB에 넘긴다. 점수는 버전 1부터 차례로 쓴다."""
+    """E01 대신, 저장된 콘티를 진짜 평가 코드와 DB에 넘긴다. 점수는 버전 1부터 차례로 쓴다."""
     found = {}
     for key in s["expected"]:
         if key in s.get("results", {}):
@@ -219,28 +224,35 @@ def _evaluate(world: World, scores: dict[str, tuple[int, ...]], s: State) -> Upd
     return {"results": found}
 
 
+def make_run(world: World, *scores: tuple[int, ...], master: tuple[int, ...] = ()) -> Run:
+    by_speaker = dict(zip((*SPEAKERS, "master"), (*scores, master), strict=True))
+    return Run(
+        P04=world.node,
+        P05=replace(world.node, speakers=MASTER),
+        E01=lambda s: _evaluate(world, by_speaker, s),
+    )
+
+
 def start(
-    world: World, run_id: str, *scores: tuple[int, ...], error: type[Exception] | None = None
+    world: World,
+    run_id: str,
+    *scores: tuple[int, ...],
+    master: tuple[int, ...] = (),
+    error: type[Exception] | None = None,
 ) -> Run:
-    by_speaker = dict(zip(SPEAKERS, scores, strict=True))
-    run = Run(P04=world.node, E01=lambda s: _evaluate(world, by_speaker, s))
-    first = {
-        "run_id": run_id,
-        "dedup_key": run_id,
-        "config_rev": "1",
-        "topic_id": "topic",
-        "source_refs": ["source"],
-    }
+    run = make_run(world, *scores, master=master)
     if error is None:
-        run.app.invoke(first, run.config)
+        run.app.invoke(first(run_id), run.config)
     else:
         with pytest.raises(error):
-            run.app.invoke(first, run.config)
+            run.app.invoke(first(run_id), run.config)
     return run
 
 
 def again(run: Run) -> Run:
-    """runs.proceed처럼 멈춘 단계부터 다시 돌린다."""
+    """멈춘 단계부터 다시 돌린다. runs.proceed처럼 일시 오류로 멈췄을 때만 쓸 수 있다."""
+    errors = [str(task.error) for task in run.app.get_state(run.config).tasks]
+    assert errors and all(error.startswith("RetryableError(") for error in errors)
     run.app.invoke(None, run.config)
     return run
 
@@ -354,6 +366,171 @@ def test_admin_can_edit_the_storyboard_chosen_from_a_tie(run_id: str) -> None:
     ]
     assert run.state["selected_id"] == f"{name}@2"
     assert counts(run_id) == [0, 0, 0]
+
+
+# ---- 세 편이 모두 떨어져 마스터가 쓸 때 ----
+
+
+FAILED = ((59,), (58,), (57,))
+
+
+@needs_db
+def test_master_writes_from_the_til_only(run_id: str) -> None:
+    """앞의 세 콘티와 평가 의견은 넘기지 않고, 세 콘티는 저장된 채로 둔다."""
+    world = World()
+    run = start(world, run_id, *FAILED, master=(85,))
+    key = f"{run_id}-master@1"
+    assert (run.state["phase"], run.state["expected"]) == ("MASTER", [key])
+    assert run.state["selected_id"] == key
+    ordinary = [f"{run_id}-{speaker}@1" for speaker in SPEAKERS]
+    assert run.state["candidates"] == {k: f"file-{k}" for k in (*ordinary, key)}
+    first = world.asked("ieum")[0]
+    assert world.asked("master") == [first | {"persona": _persona("master")[0].model_dump()}]
+    assert world.checks[-1] == ("GENERATE_STORYBOARD", "TIL-DOC-001", 1)
+    assert world.loads == 2  # 마스터를 부를 때도 채택과 공유를 확인한다
+    row = storyboards.read(f"{run_id}-master", 1)
+    assert row and (row.status, row.til_version) == ("STORED", REF.key)
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("scores", "written", "waiting"),
+    [
+        ((70, 75, 80), 3, "H02"),
+        ((79, 79, 79), 3, "H01"),  # 세 번 모두 떨어지면 관리자가 본다
+        ((70, 59), 2, "H01"),
+        ((59,), 1, "H01"),  # 60점 미만은 고치지 않는다
+    ],
+)
+def test_master_revises_its_own_storyboard(
+    run_id: str, scores: tuple[int, ...], written: int, waiting: str
+) -> None:
+    world, name = World(), f"{run_id}-master"
+    run = start(world, run_id, *FAILED, master=scores)
+    assert run.waiting["stage"] == waiting
+    assert run.state["expected"] == [f"{name}@{written}"]
+    asked = world.asked("master")
+    assert [data["revision"] for data in asked] == [
+        None,
+        *(
+            {
+                "candidate_id": name,
+                "previous_version": n,
+                "previous_storyboard": world.bodies[f"file-{name}@{n}"],
+                "feedback": found_in(f"{name}@{n}"),
+            }
+            for n in range(1, written)
+        ),
+    ]
+    assert [len(world.asked(speaker)) for speaker in SPEAKERS] == [1, 1, 1]
+    # 마스터가 쓴 횟수는 DB가 아니라 State가 센다
+    assert run.state["master_revision_count"] == written
+    with connect() as conn:
+        query = "select revision_count from storyboard_candidates where candidate_id = %s"
+        assert conn.execute(query, (name,)).fetchone() == (0,)
+
+
+@needs_db
+def test_old_admin_comment_is_not_given_to_the_master(run_id: str) -> None:
+    """관리자가 고치게 한 일반 콘티가 떨어져 마스터로 넘어와도 그 의견은 State에 남아 있다."""
+    world, name = World(), f"{run_id}-master"
+    run = start(world, run_id, (90, 59), (50,), (50,), master=(70, 85))
+    run.resume(run.answer(decision="edit_conti", feedback="도입을 짧게"))
+    assert run.state["feedback"] == "도입을 짧게"
+    first, second = world.asked("master")
+    assert first["revision"] is None
+    assert second["revision"]["feedback"] == found_in(f"{name}@1")
+    assert run.state["selected_id"] == f"{name}@2"
+
+
+@needs_db
+def test_admin_can_edit_the_master_storyboard(run_id: str) -> None:
+    world, name = World(), f"{run_id}-master"
+    run = start(world, run_id, *FAILED, master=(85, 90))
+    run.resume(run.answer(decision="edit_conti", feedback="도입을 짧게"))
+    revision = world.asked("master")[1]["revision"]
+    assert (revision["candidate_id"], revision["previous_version"]) == (name, 1)
+    assert revision["feedback"] == [
+        {"location": "전체", "detail": "도입을 짧게", "evidence_refs": []}
+    ]
+    assert run.state["selected_id"] == f"{name}@2"
+    assert [len(world.asked(speaker)) for speaker in SPEAKERS] == [1, 1, 1]
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("reply", "error", "status"),
+    [
+        (FatalError("AI 사용 한도를 다 썼습니다."), FatalError, "FAILED"),
+        (CONFLICT, ManualRequiredError, "MANUAL_REQUIRED"),
+        (None, ManualRequiredError, "MANUAL_REQUIRED"),  # 마스터의 지침이 비었다
+    ],
+)
+def test_failed_master_is_not_continued(
+    run_id: str,
+    reply: str | Exception | None,
+    error: type[Exception],
+    status: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """원인을 고친 뒤 다시 여는 기능은 아직 없어, 운영에서 이어서 실행하면 거절한다."""
+    world, name = World(), f"{run_id}-master"
+    if reply:
+        world.replies["master"] = [reply]
+    else:
+        monkeypatch.setattr(
+            "reelforge.storyboard_node.load_persona",
+            lambda speaker: (
+                (Persona(speaker_id=speaker, guide=" "), "1")
+                if speaker == "master"
+                else _persona(speaker)
+            ),
+        )
+    build = on_db(make_run(world, *FAILED, master=(85,)))
+    with pytest.raises(error):
+        runs.start(first(run_id), build)
+    for _ in range(2):
+        with pytest.raises(error, match="실행입니다"):
+            runs.proceed(run_id, build)
+    with open_run(run_id) as saver:
+        stopped = build(saver).get_state({"configurable": {"thread_id": run_id}})
+    assert (stopped.next, run_status(stopped)) == (("P05",), status)
+    assert len(world.asked("master")) == (1 if reply else 0)
+    assert storyboards.last_version(name) == 0
+    assert f"file-{name}@1" not in world.bodies
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("version", "calls"),
+    [
+        (0, MAX_CALLS + 2),  # AI가 답하지 않아 남긴 것이 없으면 1판부터 다시 쓴다
+        (1, 2),  # 1판이나 2판을 Drive에 저장하지 못했으면 AI를 다시 부르지 않는다
+        (2, 2),
+    ],
+)
+def test_master_stopped_by_a_temporary_error_is_continued(
+    run_id: str, version: int, calls: int
+) -> None:
+    world, name, left = World(), f"{run_id}-master", [version]
+    if not version:
+        world.replies["master"] = [RetryableError("AI 호출 실패")] * MAX_CALLS
+
+    def save_body(storyboard: dict[str, Any]) -> str:
+        if storyboard["speaker_id"] == "master" and storyboard["version"] in left:
+            left.clear()
+            raise RetryableError("연결 실패")
+        return world.save_body(storyboard)
+
+    world.node = replace(world.node, save_body=save_body)
+    with pytest.raises(RetryableError):
+        runs.start(first(run_id), on_db(make_run(world, *FAILED, master=(70, 85))))
+    # 서버를 다시 켠 것처럼 그래프를 새로 만들어 DB에 남은 상태에서 이어 간다
+    done = runs.proceed(run_id, on_db(make_run(world, *FAILED, master=(70, 85))))
+    assert (run_status(done), done.values["selected_id"]) == ("PENDING_APPROVAL", f"{name}@2")
+    assert storyboards.last_version(name) == 2
+    assert [len(world.asked(speaker)) for speaker in SPEAKERS] == [1, 1, 1]
+    assert len(world.asked("master")) == calls
 
 
 # ---- 멈췄다가 이어서 실행할 때 ----
@@ -866,11 +1043,19 @@ def test_wrong_finding_is_not_shown_in_the_error() -> None:
     assert not world.inputs
 
 
-@pytest.mark.parametrize("candidate_id", ["run-2-ieum", "run-1-master"])
-def test_only_ordinary_storyboards_of_this_run_are_written(candidate_id: str) -> None:
-    world = World(Store())
-    with pytest.raises(ManualRequiredError, match="이 실행의 일반 콘티"):
-        world.node(revise_state(candidate_id))
+@pytest.mark.parametrize(
+    ("speakers", "candidate_id"),
+    [
+        (SPEAKERS, "run-2-ieum"),
+        (SPEAKERS, "run-1-master"),
+        (MASTER, "run-2-master"),
+        (MASTER, "run-1-ieum"),
+    ],
+)
+def test_only_its_own_storyboards_of_this_run_are_written(speakers: Any, candidate_id: str) -> None:
+    node = replace(World(Store()).node, speakers=speakers)
+    with pytest.raises(ManualRequiredError, match="이 노드가 쓰는 콘티가"):
+        node(revise_state(candidate_id))
 
 
 @pytest.mark.parametrize(
@@ -880,9 +1065,13 @@ def test_only_ordinary_storyboards_of_this_run_are_written(candidate_id: str) ->
         ("doldori", "ieum", "ieum"),
         ("doldori", "ieum", "master"),
         ("doldori", "ieum", "unknown"),
+        ("doldori", "ieum", "third", "ieum"),
+        ("ieum",),
+        ("master", "master"),
+        (),
     ],
 )
-def test_needs_three_registered_speakers(speakers: Any) -> None:
+def test_needs_three_registered_speakers_or_the_master(speakers: Any) -> None:
     with pytest.raises(FatalError, match="세 명"):
         replace(World().node, speakers=speakers)
 

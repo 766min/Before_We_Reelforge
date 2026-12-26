@@ -106,6 +106,8 @@ flowchart TD
 | 11 | `compensate` | 게시되지 않은 것을 확인했을 때만 이번 실행에서 만든 파일과 기록을 정리. **올라간 게시물은 지우지 않는다.** 내려야 하면 사람이 인스타그램에서 직접 지운다 | `post` | `status` | `notify` |
 | 12 | `notify` | 슬랙 알림 | `status`, `error`, `post` | - | 종료 |
 
+`generate`는 P04(세 화자)와 P05(마스터)로 나눠 [`storyboard_node.py`](../../src/reelforge/storyboard_node.py)에 만들었다. 아직 그래프에는 연결하지 않았다. 저장하고 이어서 하는 방법은 [콘티 템플릿](파일럿_콘티_템플릿.md#그래프에서-부를-때-p04-p05)에 있다.
+
 `refine`이 만든 `Til`은 `generate`에서 콘티 입력(`PilotInput`)으로 이렇게 옮긴다.
 
 | `Til` | `PilotInput` |
