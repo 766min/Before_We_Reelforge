@@ -8,6 +8,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
@@ -388,7 +389,7 @@ def test_saved_storyboards_are_not_written_again(run_id: str) -> None:
 def test_stopped_storyboard_continues_without_the_ai(
     run_id: str, step: str, done: bool, lose_folder: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """새로 쓰다가, 고치다가 한 번씩 멈춘다. 서버 폴더를 잃어도 Drive에 있으면 이어서 한다."""
+    """새로 쓰다가, 고치다가 한 번씩 멈춘다. 1판은 서버 폴더를 잃어도 Drive에 있으면 이어서 한다."""
     world, name = World(), f"{run_id}-ieum"
     left = {f"{name}@1", f"{name}@2"}
 
@@ -697,6 +698,25 @@ def test_revision_stops_when_the_original_changed(
     assert (world.folder / "run-1-ieum@2.json").exists()  # 사람이 볼 수 있게 남겨 둔다
 
 
+@pytest.mark.parametrize("status", ["RESERVED", "STORED"])
+@pytest.mark.parametrize("change", [{}, {"next_action": "HUMAN_SELECT"}])
+def test_rewritten_storyboard_needs_the_local_file(change: dict[str, Any], status: Any) -> None:
+    """2판이 Drive에 있어도 서버 파일이 없으면 지금 평가를 반영했는지 알 수 없다."""
+    store = Store()
+    store.revised = replace(
+        store.row,
+        version=2,
+        content_sha256=REVISED["content_sha256"],
+        status=status,
+        drive_file_id="file-run-1-ieum@2" if status == "STORED" else None,
+    )
+    world = World(store)
+    world.bodies = {FILE: BODY, "file-run-1-ieum@2": REVISED}
+    with pytest.raises(ManualRequiredError, match="알 수 없습니다"):
+        world.node(revise_state() | change)
+    assert not world.inputs
+
+
 EDIT = {
     "decision": "edit_conti",
     "closed_selections": [{"selected_id": "key"}],
@@ -709,8 +729,8 @@ EDIT = {
     [
         ({}, "EVALUATION ev", True),
         ({}, "EVALUATION older", False),  # 사람이 새 평가로 바꿔 놓고 이어서 실행했다
-        (EDIT, "ADMIN 비밀 의견", True),
-        (EDIT, "ADMIN 예전 의견", False),
+        (EDIT, f"ADMIN {sha256('비밀 의견'.encode()).hexdigest()}", True),
+        (EDIT, f"ADMIN {sha256('예전 의견'.encode()).hexdigest()}", False),
         (EDIT, "EVALUATION ev", False),
         ({"next_action": "HUMAN_SELECT"}, "NEW", True),
         ({"next_action": "HUMAN_SELECT"}, "EVALUATION ev", False),
