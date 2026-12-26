@@ -12,10 +12,10 @@
 처음에는 승인해 줄 사람이 없어서 명령으로 정합니다. DB를 켜고 표를 만드는 방법은 [DB 표 만들기와 바꾸기](database.md)에 있습니다.
 
 1. 관리자가 될 사람이 먼저 가입하고 로그인합니다. 비밀번호로 가입했으면 `GET /auth/me`에 나오는 `verify_code`를 확인합니다.
-2. 가입한 이메일과 코드로 실행합니다. 구글로 가입했으면 `--code`를 뺍니다.
+2. 가입한 이메일로 실행하고 코드를 입력합니다. 코드는 화면에 보이지 않습니다. 구글로 가입했으면 묻지 않습니다.
 
    ```bash
-   uv run python -m adapters.users 이메일 --role ADMIN --code 확인코드
+   uv run python -m adapters.users 이메일 --role ADMIN
    ```
 
 ## 가입 승인하기

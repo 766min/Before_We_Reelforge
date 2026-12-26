@@ -205,31 +205,29 @@ def set_password(user_id: str, password: str) -> bool:
 def _main() -> None:
     parser = argparse.ArgumentParser(description="가입한 계정의 역할이나 비밀번호를 바꾼다.")
     parser.add_argument("email", help="가입한 이메일")
-    parser.add_argument("--role", choices=["USER", "ADMIN"], help="USER는 팀원, ADMIN은 팀장")
-    parser.add_argument("--code", help="비밀번호로 가입한 사람에게 받은 확인 코드")
-    parser.add_argument("--password", action="store_true", help="비밀번호를 새로 입력받는다")
+    # 함께 받으면 하나만 바뀌고 실패할 수 있다
+    change = parser.add_mutually_exclusive_group(required=True)
+    change.add_argument("--role", choices=["USER", "ADMIN"], help="USER는 팀원, ADMIN은 팀장")
+    change.add_argument("--password", action="store_true", help="비밀번호를 새로 입력받는다")
     args = parser.parse_args()
-    if not (args.role or args.password):
-        parser.error("--role이나 --password가 필요합니다.")
-    found = [user["user_id"] for user in everyone() if user["email"] == args.email.lower()]
-    if not found:
+    user = next((user for user in everyone() if user["email"] == args.email.lower()), None)
+    if user is None:
         raise SystemExit("가입하지 않은 이메일입니다. 먼저 가입하세요.")
-    if args.password:
-        # 명령에 적으면 터미널 기록에 남아서 따로 입력받는다
-        password = getpass("새 비밀번호: ")
-        if password != getpass("한 번 더: "):
-            raise SystemExit("두 비밀번호가 다릅니다.")
-        try:
-            changed = set_password(found[0], password)
-        except FatalError as error:
-            raise SystemExit(str(error)) from None
-        if not changed:
-            raise SystemExit("구글로 가입한 계정이라 비밀번호가 없습니다.")
-    if args.role:
-        try:
-            set_role(found[0], args.role, code=args.code)
-        except NotVerified:
-            raise SystemExit("본인에게 받은 확인 코드를 --code로 넣으세요.") from None
+    # 비밀번호와 확인 코드는 명령에 적으면 터미널 기록에 남아서 따로 입력받는다
+    try:
+        if args.role:
+            code = None if user["verified"] else getpass("본인에게 받은 확인 코드: ")
+            set_role(user["user_id"], args.role, code=code)
+        else:
+            password = getpass("새 비밀번호: ")
+            if password != getpass("한 번 더: "):
+                raise SystemExit("두 비밀번호가 다릅니다.")
+            if not set_password(user["user_id"], password):
+                raise SystemExit("구글로 가입한 계정이라 비밀번호가 없습니다.")
+    except NotVerified:
+        raise SystemExit("확인 코드가 틀렸습니다.") from None
+    except FatalError as error:
+        raise SystemExit(str(error)) from None
     print("바꿨습니다.")
 
 

@@ -351,20 +351,20 @@ def test_command_makes_the_first_admin(
     with pytest.raises(SystemExit, match="먼저 가입"):
         run(email, "--role", "ADMIN")
     _join(email)
-    with pytest.raises(SystemExit, match="확인 코드"):
-        run(email, "--role", "ADMIN")
     token = users.login(email, PASSWORD)
     assert token and (user := users.find(token)) and user.verify_code
-    run(
-        email,
-        "--role",
-        "ADMIN",
-        "--code",
-        user.verify_code,
-        "--password",
-        typed=("another-password",) * 2,
-    )
-    token = users.login(email, "another-password")
-    assert token
+    with pytest.raises(SystemExit, match="코드가 틀렸습니다"):
+        run(email, "--role", "ADMIN", typed=("wrong",))
+    # 하나만 바뀌고 실패하지 않게 함께 쓰는 것은 거절한다
+    with pytest.raises(SystemExit):
+        run(email, "--role", "ADMIN", "--password", typed=("another-password",) * 2)
+    assert users.find(token) == user
+    run(email, "--role", "ADMIN", typed=(user.verify_code,))
     assert (found := users.find(token)) and found.role == "ADMIN"
-    assert "another-password" not in capsys.readouterr().out
+    run(email, "--password", typed=("another-password",) * 2)
+    assert users.find(token) is None
+    assert users.login(email, "another-password")
+    output = capsys.readouterr()
+    assert not any(
+        value in output.out + output.err for value in ("another-password", user.verify_code)
+    )
