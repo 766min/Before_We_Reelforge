@@ -198,8 +198,17 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 | `expires_at` | 시각 | 예 | 로그인이 끝나는 시각 |
 
 - `reviewer_id`와 역할은 서버가 로그인 정보로 채운다. 화면이 보낸 값을 쓰지 않는다.
-- 계정을 삭제하는 기능은 없다. 쓰지 못하게 하려면 `role`을 비운다. 그래서 지난 승인 기록의 `user_id`가 누구인지 계속 찾을 수 있다.
-- 다른 테이블의 `reviewer_id`, `updated_by`에는 아직 `users`로 이어지는 외래 키가 없다. 추가할지는 그 테이블을 만들 때 정한다.
+- 계정을 삭제하는 기능은 없다. 그래서 지난 승인 기록의 `user_id`가 누구인지 계속 찾을 수 있다.
+- `role`을 비우는 것은 일시 정지다. 팀 기능은 바로 막히지만 계정과 로그인은 남는다. 로그인이 끝나기 전에 역할을 다시 주면 새로 로그인하지 않아도 쓸 수 있다.
+- 로그인까지 끊는 이용 중단 기능은 아직 없다. 필요하면 그 사람의 `login_sessions` 행을 함께 지우도록 따로 정한다.
+
+기록에 남기는 ID는 사람만 남기는 것과 시스템도 남기는 것을 구분한다.
+
+| 항목 | 들어가는 값 | `users` 외래 키 |
+|---|---|---|
+| `reviewer_id` | 사람의 `user_id`만 | 검수 기록 테이블을 만들 때 건다. 이미 저장된 행이 있으면 `users`에 있는 값인지 먼저 확인한다 |
+| `app_settings.updated_by` | 관리자의 `user_id`. 자동 실행이 남기는 `scan_last_run`은 `scheduler` | 걸지 않는다. 걸면 자동 실행 기록이 실패한다 |
+| `role_changes.changed_by` | 관리자의 `user_id`. 명령으로 바꾸면 `command` | 걸지 않는다 |
 
 ### 업로드한 파일
 
@@ -588,7 +597,7 @@ V1.1의 `workflow_runs`를 바탕으로 한다. 여기서는 다른 데이터가
 |---|---|---|---|---|
 | `key` | 문자열 | 예. 중복 불가 | PostgreSQL | BEF-37 |
 | `value` | 문자열 | 예 | PostgreSQL | BEF-37 |
-| `updated_by`, `updated_at` | 문자열, 시각 | 예 | PostgreSQL | 제안. 관리자가 바꾸면 `updated_by`는 `users.user_id` |
+| `updated_by`, `updated_at` | 문자열, 시각 | 예 | PostgreSQL | 제안. `updated_by`는 관리자가 바꾸면 `users.user_id`, 자동 실행이면 `scheduler` |
 
 - 실행 시각의 `key`는 `scan_cron`이고 `value`는 cron 문자열이다.
 - 기본값은 매일 24:00이다. cron에는 24시가 없으므로 다음 날 0시인 `0 0 * * *`로 저장한다. 성수 결정 (2026-12-24), 서인님 동의 (2026-12-25).
