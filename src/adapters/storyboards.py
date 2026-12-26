@@ -1,6 +1,7 @@
 """콘티의 버전과 평가 기록을 DB에 저장한다. 함수의 약속은 ports/storyboards.py에 있다."""
 
 import re
+from collections.abc import Collection
 from dataclasses import asdict, fields
 from typing import Any
 
@@ -27,6 +28,7 @@ def reserve(
     *,
     run_id: str,
     til: DocumentRef,
+    facts: Collection[str],
     technical_retry_count: int,
     after_evaluation: bool,
 ) -> StoredStoryboard:
@@ -43,8 +45,10 @@ def reserve(
     ):
         raise FatalError("콘티의 실행 ID, 콘티 ID, 재시도 횟수를 확인하세요.")
     # 이 TIL로 공유 여부를 확인하므로 실제로 쓴 근거와 달라서는 안 된다
-    if any(ref.split("#")[0] != til.key for scene in board.scenes for ref in scene.evidence_refs):
-        raise FatalError(f"콘티의 근거가 {til.key}의 사실이 아닙니다: {key}")
+    if not all(re.fullmatch(rf"{re.escape(til.key)}#[1-9][0-9]*", ref) for ref in facts):
+        raise FatalError(f"{til.key}의 사실 목록이 아닙니다: {key}")
+    if not {ref for scene in board.scenes for ref in scene.evidence_refs} <= set(facts):
+        raise FatalError(f"콘티에 {til.key}의 사실 목록에 없는 근거가 있습니다: {key}")
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
         conn.execute(

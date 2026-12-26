@@ -37,12 +37,14 @@ from storyboard.pilot import PilotInput, Storyboard, to_saved
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 STORE: StoryboardStore = storyboards  # 어댑터가 포트의 약속과 어긋나면 mypy가 알린다
 TIL = DocumentRef(document_id="TIL-DOC-001", version=1)
+TIL_2 = DocumentRef(document_id="TIL-DOC-001", version=2)
 _DOC = Path(__file__).parents[2] / "docs/storyboard/파일럿_콘티_입출력예시.md"
 _INPUT, _OUTPUT = (
     text.replace("til-docker-volume@1", TIL.key)
     for text in re.findall(r"```json\n(.*?)\n```", _DOC.read_text(encoding="utf-8"), re.S)[:2]
 )
 SOURCE = PilotInput.model_validate_json(_INPUT)
+FACTS = [source.ref for source in SOURCE.sources]
 GATES = dict.fromkeys("Q1 Q2 Q3 Q4 Q5 speaker evidence template screen_match".split(), "YES")
 AREAS = {"facts": 35, "flow": 25, "visual": 20, "persona": 10, "common": 10}
 
@@ -58,6 +60,14 @@ def run() -> Iterator[str]:
             conn.execute(f"delete from {table} where candidate_id like %s", (f"{name}%",))
 
 
+@pytest.fixture
+def no_db(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse() -> None:
+        pytest.fail("DB에 연결했다")
+
+    monkeypatch.setattr(storyboards, "connect", refuse)
+
+
 def board(run: str, version: int = 1, title: str = "제목", speaker: str = "doldori") -> Any:
     raw = json.loads(_OUTPUT) | {"title": title}
     return to_saved(
@@ -70,7 +80,12 @@ def board(run: str, version: int = 1, title: str = "제목", speaker: str = "dol
 
 
 def reserve(saved: dict[str, Any], run: str, **change: Any) -> StoredStoryboard:
-    options: dict[str, Any] = {"til": TIL, "technical_retry_count": 0, "after_evaluation": False}
+    options: dict[str, Any] = {
+        "til": TIL,
+        "facts": FACTS,
+        "technical_retry_count": 0,
+        "after_evaluation": False,
+    }
     return STORE.reserve(saved, run_id=run, **(options | change))
 
 
@@ -156,15 +171,34 @@ def test_broken_storyboard_is_refused_without_showing_it(change: dict[str, Any])
 @pytest.mark.parametrize(
     "change",
     [
-        {"til": DocumentRef(document_id="TIL-DOC-001", version=2)},
+        {"til": TIL_2},
         {"til": DocumentRef(document_id="TIL-DOC-002", version=1)},
+        {"facts": FACTS[1:]},  # 콘티가 쓴 1번이 실제 목록에 없다
+        {"facts": [*FACTS, f"{TIL.key}#0"]},
+        {"facts": [*FACTS, TIL.key]},
         {"technical_retry_count": -1},
         {"technical_retry_count": True},
     ],
 )
-def test_wrong_request_is_refused(change: dict[str, Any]) -> None:
-    with pytest.raises(FatalError, match="근거가|재시도 횟수"):
+def test_wrong_request_is_refused_before_the_database(change: dict[str, Any], no_db: None) -> None:
+    with pytest.raises(FatalError, match="사실 목록|재시도 횟수"):
         reserve(board("run"), "run", **change)
+
+
+@pytest.mark.parametrize("ref", [f"{TIL.key}#99", f"{TIL.key}#abc", TIL.key, f"{TIL_2.key}#1"])
+def test_unknown_fact_is_refused_before_the_database(ref: str, no_db: None) -> None:
+    """해시까지 올바르게 계산한 콘티라도 TIL에 없는 사실을 가리키면 등록하지 않는다."""
+    raw = json.loads(_OUTPUT)
+    raw["scenes"][0]["evidence_refs"] = [ref]
+    saved = to_saved(
+        Storyboard.model_validate(raw),
+        candidate_id="run-doldori",
+        version=1,
+        speaker_id="doldori",
+        persona_version="doldori@1",
+    )
+    with pytest.raises(FatalError, match="목록에 없는 근거"):
+        reserve(saved, "run")
 
 
 @pytest.mark.parametrize("run_id", ["", "run 1"])
@@ -233,7 +267,7 @@ def test_same_content_from_another_til_is_refused(run: str) -> None:
     )
     reserve(saved, run)
     with pytest.raises(FatalError, match="다른 콘티가 등록"):
-        reserve(saved, run, til=DocumentRef(document_id="TIL-DOC-001", version=2))
+        reserve(saved, run, til=TIL_2, facts=[TIL_2.fact(1)])
 
 
 @needs_db

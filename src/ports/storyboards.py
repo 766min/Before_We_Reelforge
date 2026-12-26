@@ -1,5 +1,6 @@
 """콘티 저장소에 바라는 것: 버전마다 한 번만 등록하고, 평가 기록과 함께 다시 찾는다."""
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -50,6 +51,7 @@ class StoryboardStore(Protocol):
         *,
         run_id: str,
         til: DocumentRef,
+        facts: Collection[str],
         technical_retry_count: int,
         after_evaluation: bool,
     ) -> StoredStoryboard:
@@ -57,6 +59,7 @@ class StoryboardStore(Protocol):
 
         같은 콘티로 다시 불러도 행은 하나이고 횟수도 다시 세지 않는다. 같은 버전에 다른 내용이
         있거나 버전을 건너뛰면 FatalError다.
+        facts: 콘티를 만들 때 넘긴 sources의 ref 전부. 여기에 없는 근거를 쓴 콘티는 거절한다.
         after_evaluation: 평가에서 걸려 고친 콘티인가. 사람이 요청해 고쳤거나 다시 생성했으면 False.
         """
         ...
