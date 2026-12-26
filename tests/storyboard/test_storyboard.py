@@ -18,6 +18,7 @@ from storyboard.pilot import (
     Storyboard,
     parse_output,
     to_saved,
+    validate_saved,
     warnings,
 )
 
@@ -45,11 +46,13 @@ def _assert_rejected(raw: Any, reason: str) -> None:
         parse_output(json.dumps(raw), SOURCES)
 
 
-def _save(storyboard: Storyboard, candidate_id: str = "pilot-doldori-01") -> dict[str, Any]:
+def _save(
+    storyboard: Storyboard, candidate_id: str = "pilot-doldori-01", version: int = 1
+) -> dict[str, Any]:
     return to_saved(
         storyboard,
         candidate_id=candidate_id,
-        version=1,
+        version=version,
         speaker_id="doldori",
         persona_version="doldori@1",
     )
@@ -94,6 +97,8 @@ def test_missing_input(change: dict[str, Any], missing: list[str]) -> None:
         ({"sources": [{"ref": "번호없음", "text": "사실"}]}, "ref"),
         ({"sources": [{"ref": "til@0#1", "text": "사실"}]}, "ref"),
         ({"sources": [{"ref": "til@1#3", "text": t} for t in ("가", "나")]}, "겹친다"),
+        ({"sources": [{"ref": r, "text": "사실"} for r in ("til@2#1", "til@3#2")]}, "섞였다"),
+        ({"sources": [{"ref": r, "text": "사실"} for r in ("a@1#1", "b@1#2")]}, "섞였다"),
     ],
 )
 def test_bad_input(change: dict[str, Any], field: str) -> None:
@@ -397,6 +402,15 @@ def test_empty_evidence_is_warned() -> None:
 def test_example_saved() -> None:
     saved = _save(_parse(json.loads(_OUTPUT)))
     assert saved | {"scenes": saved["scenes"][:1]} == json.loads(_SAVED)
+
+
+@pytest.mark.parametrize("version", [0, -1])
+def test_saved_version_starts_at_one(version: int) -> None:
+    """내용과 해시가 맞아도 버전이 1보다 작으면 읽지 않는다."""
+    saved = _save(_parse(json.loads(_OUTPUT)))
+    assert validate_saved(saved).version == 1
+    with pytest.raises(ValidationError, match="greater_than_equal"):
+        validate_saved(_save(_parse(json.loads(_OUTPUT)), version=version))
 
 
 def test_state_doc_matches_saved() -> None:

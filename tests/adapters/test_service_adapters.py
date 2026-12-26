@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -850,6 +850,8 @@ class FakeNotion:
         self.queries: list[dict[str, Any]] = []
         self.updates: list[dict[str, Any]] = []
         self.ignore_update = False
+        self.update_error = ""  # 바꾸고 나서(ignore_update면 바꾸지 않고) 돌려줄 오류
+        self.stale = 0  # 바꾼 값이 보이지 않는 조회 횟수
         self.created: list[dict[str, Any]] = []
         self.refusal = ""  # 만들지 않고 돌려줄 오류
         self.lost = False  # 만든 뒤 응답을 잃는다
@@ -860,6 +862,9 @@ class FakeNotion:
         @server.tool(name="notion-query-data-sources")
         def query(data: dict[str, Any]) -> dict[str, Any]:
             self.queries.append(data)
+            if self.updates and self.stale:
+                self.stale -= 1
+                return {"results": [self.before]} | self.more
             if self.created and self.hidden:
                 self.hidden -= 1
                 return {"results": [], "has_more": False}
@@ -882,9 +887,13 @@ class FakeNotion:
 
         @server.tool(name="notion-update-page")
         def update(page_id: str, command: str, properties: dict[str, Any]) -> dict[str, Any]:
+            assert (page_id, command) == (self.rows[0]["url"], "update_properties")
+            self.before = dict(self.rows[0])
             self.updates.append(properties)
             if not self.ignore_update:
                 self.rows[0] |= properties
+            if self.update_error:
+                raise ToolError(self.update_error)
             return {"page_id": page_id}
 
         for name in notion.DATA_SOURCES:
@@ -893,7 +902,8 @@ class FakeNotion:
 
 
 def _row(**changed: Any) -> dict[str, Any]:
-    return {"url": "https://example.com/p", "Review Decision": "PENDING"} | KEY | changed
+    row = {"url": "https://example.com/p", "Review Decision": "PENDING"}
+    return row | {"Publish Status": "NOT_STARTED"} | KEY | changed
 
 
 def test_status_change_is_read_back(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -974,6 +984,298 @@ def test_undefined_status_or_key_never_reaches_notion(
     fake = FakeNotion(monkeypatch, _row())
     with pytest.raises(FatalError):
         notion.NotionRecords().set_status("Publications", key, column, value)
+    assert fake.queries == fake.updates == []
+
+
+DUE = datetime(2099, 1, 1, 9, 0, tzinfo=timezone(timedelta(hours=9)))
+SENT = datetime(2099, 1, 1, 0, 7, 42, tzinfo=UTC)
+REEL = "https://www.instagram.com/reel/fake/"
+DUE_SAVED = {"date:Scheduled At:start": "2099-01-01T00:00:00+00:00"}
+DUE_SENT = DUE_SAVED | {"date:Scheduled At:is_datetime": 1}
+SENT_SAVED = {
+    "date:Published At:start": "2099-01-01T00:07:42+00:00",
+    "date:Published At:is_datetime": 1,
+}
+
+
+def _publish_info(**values: Any) -> None:
+    names = {"due": "Scheduled At", "sent": "Published At", "url": "Instagram URL"}
+    names["post"] = "Buffer Post ID"
+    notion.NotionRecords().set_publish_info(KEY, {names[k]: v for k, v in values.items()})
+
+
+def test_publish_info_is_added_to_the_row_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    store: RecordStore = notion.NotionRecords()
+    for _ in range(2):
+        store.set_publish_info(KEY, {"Scheduled At": DUE, "Buffer Post ID": "post-1"})
+    for _ in range(2):
+        store.set_publish_info(KEY, {"Published At": SENT, "Instagram URL": REEL})
+    assert fake.updates == [
+        DUE_SENT | {"Buffer Post ID": "post-1"},
+        SENT_SAVED | {"Instagram URL": REEL},
+    ]
+    assert fake.rows == [_row() | fake.updates[0] | fake.updates[1]]
+
+
+def test_unknown_publish_time_stays_empty_until_it_is_known(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeNotion(monkeypatch, _row(**DUE_SAVED, **{"Publish Status": "PUBLISHED"}))
+    _publish_info(url=REEL, sent=None)
+    assert fake.updates == [{"Instagram URL": REEL}]
+    _publish_info(url=REEL, sent=SENT)  # 늦게 온 시각은 빈 칸에만 더한다
+    assert fake.updates[1:] == [SENT_SAVED]
+    _publish_info(url=None, sent=None)  # 모른다고 이미 적은 값을 지우지 않는다
+    assert len(fake.updates) == 2
+
+
+def test_scheduled_time_changes_when_approved_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch, _row(**DUE_SENT))
+    _publish_info(due=DUE + timedelta(days=1))
+    assert fake.rows[0]["date:Scheduled At:start"] == "2099-01-02T00:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    ("saved", "values"),
+    [
+        ({"Buffer Post ID": "post-1"}, {"post": "post-2"}),
+        ({"Instagram URL": REEL}, {"url": REEL + "other", "sent": SENT}),
+        (SENT_SAVED, {"sent": SENT + timedelta(minutes=1)}),
+        # 읽을 수 없는 시각도 이미 적힌 값이다
+        ({"date:Published At:start": "2099-01-01"}, {"sent": SENT}),
+        ({"Published At": {"start": "2099-01-01"}}, {"sent": SENT}),
+    ],
+)
+def test_recorded_publish_info_is_never_replaced(
+    monkeypatch: pytest.MonkeyPatch, saved: dict[str, Any], values: dict[str, Any]
+) -> None:
+    fake = FakeNotion(monkeypatch, _row(**saved))
+    with pytest.raises(ManualRequiredError, match="이미"):
+        _publish_info(**values)
+    assert fake.updates == []
+
+
+@pytest.mark.parametrize("before", [{}, {"date:Scheduled At:start": "2098-01-01T00:00:00Z"}])
+@pytest.mark.parametrize(
+    ("shown", "allowed"),
+    [
+        ({"Publish Status": "NOT_STARTED"}, True),
+        ({"Publish Status": "READY_TO_SCHEDULE"}, True),
+        # 게시물 ID를 적지 못했어도 예약이 있을 수 있는 상태다
+        ({"Publish Status": "SCHEDULED"}, False),
+        ({"Publish Status": "PUBLISHED"}, False),
+        ({"Publish Status": "CANCELLED"}, False),
+        ({"Publish Status": "FAILED"}, False),
+        ({"Publish Status": "UNKNOWN"}, False),
+        ({"Publish Status": None}, False),
+        ({"Publish Status": ""}, False),
+        ({"Publish Status": "모르는 상태"}, False),
+        ({"Publish Status": ["NOT_STARTED"]}, False),
+        # 상태를 아직 바꾸지 못했어도 게시 기록이 있으면 예약된 것이다
+        ({"Buffer Post ID": "post-1"}, False),
+        ({"Instagram URL": REEL}, False),
+        (SENT_SAVED, False),
+    ],
+)
+def test_scheduled_time_changes_only_when_there_is_surely_no_booking(
+    monkeypatch: pytest.MonkeyPatch, before: dict[str, Any], shown: dict[str, Any], allowed: bool
+) -> None:
+    fake = FakeNotion(monkeypatch, _row(**before, **shown))
+    if allowed:
+        _publish_info(due=DUE)
+        assert fake.updates == [DUE_SENT]
+    else:
+        with pytest.raises(ManualRequiredError, match="예약"):
+            _publish_info(due=DUE)
+        assert fake.updates == []
+        fake.rows[0] |= DUE_SENT
+        _publish_info(due=DUE)  # 이미 같은 시각이면 상태와 관계없이 성공이다
+        assert fake.updates == []
+
+
+def test_row_without_a_status_keeps_its_scheduled_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    del fake.rows[0]["Publish Status"]
+    with pytest.raises(ManualRequiredError, match="예약"):
+        _publish_info(due=DUE)
+    assert fake.updates == []
+
+
+PAGE_URL = "https://www.notion.so/26ab1f9f4c5f80b18d3bd10a6b1d2f4e"
+
+
+@pytest.mark.parametrize(
+    ("changed", "same"),
+    [
+        # 게시물 ID만 적는 사이에 다른 실행이 예약 시각을 바꿨다
+        ({"date:Scheduled At:start": "2099-01-02T00:00:00Z"}, False),
+        ({"url": "https://www.notion.so/36ab1f9f4c5f80b18d3bd10a6b1d2f4e"}, False),
+        # 같은 페이지도 주소 모양이 다를 수 있다
+        ({"url": "https://app.notion.com/p/26ab1f9f-4c5f-80b1-8d3b-d10a6b1d2f4e?pvs=204"}, True),
+    ],
+)
+def test_change_by_another_run_while_writing_is_not_success(
+    monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any], same: bool
+) -> None:
+    fake = FakeNotion(monkeypatch, _row(url=PAGE_URL, **DUE_SENT))
+    find = notion._find
+
+    async def changed_after_writing(*args: Any) -> dict[str, Any] | None:
+        if fake.updates:
+            fake.rows[0] |= changed
+        return await find(*args)
+
+    monkeypatch.setattr(notion, "_find", changed_after_writing)
+    monkeypatch.setattr(notion, "_READ_BACK_WAITS", (0,))
+    if same:
+        _publish_info(due=DUE, post="post-1")
+    else:
+        with pytest.raises(ManualRequiredError, match="적은 정보"):
+            _publish_info(due=DUE, post="post-1")
+    assert fake.updates == [{"Buffer Post ID": "post-1"}]
+
+
+@pytest.mark.parametrize(
+    ("shown", "same"),
+    [
+        ({"date:Scheduled At:start": "2099-01-01T00:00:00.000Z"}, True),
+        ({"date:Scheduled At:start": "2099-01-01T09:00:00+09:00"}, True),
+        ({"Scheduled At": "2099-01-01T00:00:00Z"}, True),
+        ({"date:Scheduled At:start": "2099-01-01T09:00:00"}, False),  # 시간대를 모른다
+        ({"date:Scheduled At:start": "2099-01-01"}, False),
+        ({"date:Scheduled At:start": "2099-01-01T00:01:00Z"}, False),
+        (DUE_SAVED | {"date:Scheduled At:end": "2099-01-02"}, False),
+    ],
+)
+def test_same_moment_is_recognized_only_when_it_is_certain(
+    monkeypatch: pytest.MonkeyPatch, shown: dict[str, Any], same: bool
+) -> None:
+    fake = FakeNotion(monkeypatch, _row(**shown))
+    fake.ignore_update = True
+    monkeypatch.setattr(notion, "_READ_BACK_WAITS", (0,))
+    if same:
+        _publish_info(due=DUE)
+    else:
+        with pytest.raises(ManualRequiredError, match="확인"):
+            _publish_info(due=DUE)
+    assert fake.updates == ([] if same else [DUE_SENT])
+
+
+def test_seconds_dropped_by_notion_are_still_the_same_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch, _row(**{"date:Published At:start": "2099-01-01T00:07:00Z"}))
+    _publish_info(sent=SENT)
+    assert fake.updates == []
+
+
+@pytest.mark.parametrize(
+    ("error", "written", "expected"),
+    [
+        ("token-fake 502", True, None),  # 답을 잃었지만 다시 읽어 보니 바뀌었다
+        ("token-fake 502", False, ManualRequiredError),
+        ("token-fake", False, ManualRequiredError),
+        ("", False, ManualRequiredError),
+        ('{"code":"validation_error","message":"token-fake"}', False, FatalError),
+        ('{"code":"rate_limited","message":"token-fake"}', False, RetryableError),
+    ],
+)
+def test_failed_publish_info_is_sorted_by_whether_it_was_written(
+    monkeypatch: pytest.MonkeyPatch,
+    error: str,
+    written: bool,
+    expected: type[ReelforgeError] | None,
+) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    fake.update_error, fake.ignore_update = error, not written
+    monkeypatch.setattr(notion, "_READ_BACK_WAITS", (0, 0))
+    if expected is None:
+        _publish_info(url=REEL)
+    else:
+        with pytest.raises(expected) as caught:
+            _publish_info(url=REEL)
+        assert type(caught.value) is expected and "token-fake" not in str(caught.value)
+    assert len(fake.updates) == 1
+
+
+@pytest.mark.parametrize(("stale", "seen"), [(2, True), (3, False)])
+def test_publish_info_that_appears_late_is_looked_up_again(
+    monkeypatch: pytest.MonkeyPatch, stale: int, seen: bool
+) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    fake.stale = stale
+    monkeypatch.setattr(notion, "_READ_BACK_WAITS", (0, 0, 0))
+    if seen:
+        _publish_info(due=DUE)
+    else:
+        with pytest.raises(ManualRequiredError):
+            _publish_info(due=DUE)
+    assert fake.updates == [DUE_SENT]
+
+
+@pytest.mark.parametrize("broken", [FatalError("형식"), RetryableError("연결"), None])
+def test_publish_info_that_cannot_be_read_back_is_not_a_refusal(
+    monkeypatch: pytest.MonkeyPatch, broken: ReelforgeError | None
+) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    find = notion._find
+
+    async def broken_after_writing(*args: Any) -> dict[str, Any] | None:
+        if fake.updates:
+            if broken is None:
+                return None
+            raise broken
+        return await find(*args)
+
+    monkeypatch.setattr(notion, "_find", broken_after_writing)
+    monkeypatch.setattr(notion, "_READ_BACK_WAITS", (0,))
+    with pytest.raises(ManualRequiredError, match="적은 정보"):
+        _publish_info(url=REEL)
+    assert len(fake.updates) == 1
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        ([], FatalError),
+        ([_row(), _row()], ManualRequiredError),
+        ([_row(**{"Video Version": 1})], FatalError),
+    ],
+)
+def test_publish_info_is_not_written_to_a_wrong_row(
+    monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, Any]], expected: type[ReelforgeError]
+) -> None:
+    fake = FakeNotion(monkeypatch, *rows)
+    with pytest.raises(expected):
+        _publish_info(url=REEL)
+    assert fake.updates == []
+
+
+@pytest.mark.parametrize(
+    ("key", "values"),
+    [
+        (KEY, {}),
+        (KEY, {"없는 컬럼": "값"}),
+        (KEY, {"없는 컬럼": None}),
+        (KEY, {"Caption": "문구"}),
+        (KEY, {"Synced At": DUE}),
+        (KEY, {"Publish Status": "PUBLISHED"}),
+        (KEY, {"Scheduled At": datetime(2099, 1, 1)}),
+        (KEY, {"Scheduled At": DUE.date()}),
+        (KEY, {"Published At": "2099-01-01T00:00:00Z"}),
+        (KEY, {"Instagram URL": "http://www.instagram.com/reel/fake/"}),
+        (KEY, {"Instagram URL": DUE}),
+        (KEY, {"Buffer Post ID": " "}),
+        (KEY, {"Buffer Post ID": 1}),
+        ({"Video ID": "video-1"}, {"Scheduled At": DUE}),
+        (KEY | {"Title": "제목"}, {"Scheduled At": DUE}),
+    ],
+)
+def test_wrong_publish_info_never_reaches_notion(
+    monkeypatch: pytest.MonkeyPatch, key: dict[str, str | int], values: dict[str, Any]
+) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    with pytest.raises(FatalError):
+        notion.NotionRecords().set_publish_info(key, values)
     assert fake.queries == fake.updates == []
 
 
