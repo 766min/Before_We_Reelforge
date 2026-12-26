@@ -84,6 +84,20 @@ def review(a: persona.Result, b: persona.Result) -> RevisionReview:
     return RevisionReview(a.report.event, b.report.event, (RequestCheck("r", True),), True, False)
 
 
+def test_only_current_hold_blocks_a_complete_comparison() -> None:
+    previous = board(1, gate="UNKNOWN")
+    current = board(2)
+    check = review(previous, current)
+    assert previous.score.decision == "HOLD"
+    assert current.score.decision == "PASS"
+    assert check.decide(previous, current) == "ACCEPT"
+    assert replace(check, preserved=None).decide(previous, current) == "HOLD"
+
+    previous = board(1)
+    current = board(2, gate="UNKNOWN")
+    assert review(previous, current).decide(previous, current) == "HOLD"
+
+
 def test_local_requests_and_unknown_observations() -> None:
     a, b = board(1), board(2)
     original = a.report.requests[0]

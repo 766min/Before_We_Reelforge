@@ -289,7 +289,10 @@ decision stays visible even if the comparison rejects the edit.
   repeated evaluation IDs and unknown or duplicate request IDs raise
   `ValueError`. Each check refers to the previous event's local request ID.
 - Use `None` for unknown observations. Missing or unknown required checks,
-  unknown preservation or error status, or an independent hold return `HOLD`.
+  unknown preservation or error status, or a `HOLD` on the **current** version
+  return `HOLD`. A previous `HOLD` alone does not block a later version. For
+  example, a revised storyboard with `PASS` and all comparison requirements
+  met can receive `ACCEPT` even if the previous version was on hold.
   Optional advice is recorded separately and does not block acceptance.
 - Otherwise `ACCEPT` requires `READY` or `PASS`, every required change, preserved
   facts and conditions, and no new errors. Other outcomes return `REJECT`.
