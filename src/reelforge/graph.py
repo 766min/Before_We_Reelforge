@@ -16,6 +16,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from common.exceptions import ManualRequiredError
 
+from . import adoption_ids
 from .contracts.base import Sha256
 from .evaluation.scoring import Decision
 from .state import AdoptionCheck, AdoptionTarget, HumanAnswer, Result, Selection, State
@@ -269,8 +270,14 @@ def adopt(
 def check_til(s: State) -> Command[str]:
     """H00. 승인해도 바로 P04로 가지 않고 ADOPT에서 다시 확인한다. role은 H01처럼 서버가 채운다."""
     round_ = s.get("review_round", 0)
-    target = (s["normalized_ref"], s["til_evaluation_id"], s["til_sha256"], s["til_basis_sha256"])
-    request_id = ":".join((s["run_id"], "H00", *target, str(round_)))
+    request_id = adoption_ids.request_id(
+        run_id=s["run_id"],
+        normalized_ref=s["normalized_ref"],
+        evaluation_id=s["til_evaluation_id"],
+        sha256=s["til_sha256"],
+        basis_sha256=s["til_basis_sha256"],
+        review_round=round_,
+    )
     answer = interrupt(
         {
             "stage": "H00",
