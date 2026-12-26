@@ -166,7 +166,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | 그래프(서인, BEF-35) | 노드 순서, 승인 해시 재비교, 재제작 횟수, 결과를 모를 때 멈추는 경로 |
 | 어댑터(서인, BEF-36·BEF-49) | 파일·행·예약 하나를 정확히 쓰고 읽기, 해시 확인, 결과를 모르는 쓰기를 구분하기 |
 | 노드 담당(미정, [BEF-41](https://github.com/766min/Before_We_Reelforge/issues/47)) | State 값을 어댑터 인자로 바꾸고, 외부 쓰기 전후 기록을 남기고, 위 표의 값만 돌려주기 |
-| 공통 스키마(성수, BEF-28) | `external_resources`, `review_records` 등의 컬럼과 제약. `external_resources`는 [작업 기록 코드](../src/adapters/resources.py)에서 만들고, 나머지 테이블을 만들 이슈는 따로 정한다 |
+| 공통 스키마(성수, BEF-28) | `external_resources`, `review_records` 등의 컬럼과 제약. `external_resources`는 [SQL 파일](../src/adapters/migrations/0003_external_resources.sql)로 만들고, 나머지 테이블을 만들 이슈는 따로 정한다 |
 | 화면(미정, BEF-39·BEF-40) | 로그인한 사람의 ID와 역할을 서버가 채우기, 영상 재생, CONFIRM 답 받기 |
 
 ### 구현 전에 풀어야 할 어긋남

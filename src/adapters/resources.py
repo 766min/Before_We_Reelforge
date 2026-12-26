@@ -52,37 +52,6 @@ class Sent:
     first: bool  # 결과를 모르는 이전 요청이 없었는가
 
 
-def setup() -> None:
-    """표를 만든다. 배포할 때 한 번만 실행한다."""
-    with connect() as conn:
-        # shortcut: run_id에 외래키가 없다. workflow_runs를 만드는 이슈에서 추가한다
-        conn.execute(
-            "create table if not exists external_resources ("
-            " resource_id text primary key,"
-            " run_id text,"
-            " provider text not null,"
-            " resource_type text not null,"
-            " operation_key text not null unique,"
-            " status text not null check (status in ('PENDING', 'SENT', 'DONE', 'UNKNOWN')),"
-            " claimed_by text,"
-            " claim_expires_at timestamptz,"
-            " sent_at timestamptz,"
-            " external_id text,"
-            " parent_id text,"
-            " url text,"
-            " content_hash text,"
-            " version integer check (version >= 1),"
-            " created_at timestamptz not null default now(),"
-            " updated_at timestamptz not null default now(),"
-            " check (status not in ('PENDING', 'SENT')"
-            "  or (claimed_by is not null and claim_expires_at is not null)),"
-            " check (status <> 'PENDING' or sent_at is null),"
-            " check (status <> 'SENT' or sent_at is not null),"
-            " check (status <> 'DONE' or external_id is not null),"
-            " check (provider <> 'drive' or sent_at is null or external_id is not null))"
-        )
-
-
 def operation_key(provider: Provider, resource_type: str, target_id: str, version: int) -> str:
     """같은 대상과 버전이면 다시 실행해도 같은 키가 나온다."""
     if (
@@ -294,8 +263,3 @@ def _check_id(external_id: str) -> None:
 
 def _lost(claim: Claim) -> RetryableError:
     return RetryableError(f"맡은 시간이 지났습니다. claim부터 다시 하세요: {claim.operation_key}")
-
-
-if __name__ == "__main__":
-    setup()
-    print("외부 작업 표 준비 완료")

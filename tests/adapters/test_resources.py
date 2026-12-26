@@ -10,7 +10,7 @@ from typing import Any
 import psycopg
 import pytest
 
-from adapters import resources
+from adapters import migrate, resources
 from adapters.db import connect
 from adapters.resources import Claim, Provider
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
@@ -21,8 +21,7 @@ HASH = "a" * 64
 
 @pytest.fixture
 def target() -> Iterator[str]:
-    resources.setup()
-    resources.setup()  # 다시 배포해도 된다
+    migrate.run()
     name = "bef53_" + os.urandom(4).hex()
     yield name
     with connect() as conn:
