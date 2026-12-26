@@ -7,6 +7,7 @@ import tempfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, Protocol
 from urllib.parse import quote
@@ -75,7 +76,7 @@ class _Local:
     """서버 폴더에 남기는 파일. AI가 쓴 콘티와, 이어서 등록할 때 필요한 값이다."""
 
     til: str
-    basis: str  # 왜 썼는지. 평가 ID나 관리자의 의견이고, 새로 썼으면 "NEW"다
+    basis: str  # 왜 썼는지. 평가 ID나 관리자 의견의 해시이고, 새로 썼으면 "NEW"다
     technical_retry_count: int
     storyboard: dict[str, Any]
 
@@ -175,7 +176,9 @@ class StoryboardNode:
         # 고쳐 쓰고 멈춘 사이에 이전 콘티의 공유가 금지되거나 평가가 바뀌었을 수 있어 매번 본다
         if revising:
             self._row(til, candidate_id, before)
-        basis = f"ADMIN {s['feedback']}" if revising and by_admin else "NEW"
+        basis = "NEW"
+        if revising and by_admin:
+            basis = f"ADMIN {sha256(s['feedback'].encode()).hexdigest()}"
         if old_key and by_evaluation:
             basis = f"EVALUATION {self._evaluation(s, til, old_key).evaluation_id}"
 
@@ -185,6 +188,9 @@ class StoryboardNode:
         if local and (row is None or row.status == "RESERVED"):
             return _Job(version, basis, local, by_evaluation)
         if row:
+            if local is None and before:
+                # 왜 썼는지는 서버 파일에만 있다. 1판은 언제나 새로 쓴 것이라 확인하지 않아도 된다
+                raise ManualRequiredError(f"어떤 평가나 의견으로 쓴 콘티인지 알 수 없습니다: {key}")
             found = self._find(row)
             self.store.mark_stored(candidate_id, version, found.file_id)
             return _Saved(key, found.file_id)
