@@ -15,43 +15,9 @@ from common.exceptions import FatalError
 from reelforge.contracts.adoption import TilAdoption
 from reelforge.contracts.documents import DocumentRef
 
-from .db import connect
 from .settings import LOCK_TIMEOUT
 
 COLUMNS = tuple(TilAdoption.model_fields)
-
-
-def setup() -> None:
-    """표를 만든다. 배포할 때 한 번만 실행한다."""
-    with connect() as conn:
-        # shortcut: run_id에 외래키가 없다. workflow_runs를 만드는 이슈에서 추가한다
-        conn.execute(
-            "create table if not exists til_adoptions ("
-            " adoption_id text primary key,"
-            " run_id text not null,"
-            " document_id text not null,"
-            " version integer not null check (version >= 1),"
-            " sha256 text not null,"
-            " evaluation_id text not null,"
-            " sources jsonb not null,"
-            " decision text not null check (decision in ('APPROVED', 'REJECTED')),"
-            " reason text,"
-            " actor text not null check (actor in ('SYSTEM', 'ADMIN')),"
-            " comparison_id text,"
-            " rule_version text,"
-            " comparison_passed boolean,"
-            " decided_by text,"
-            " decided_at timestamptz not null,"
-            " check ((decision = 'REJECTED') = (reason is not null)),"
-            " check ((actor = 'ADMIN') = (decided_by is not null)),"
-            " check ((comparison_id is null) = (rule_version is null)),"
-            " check (comparison_id is not null or comparison_passed is null),"
-            " check (actor = 'ADMIN' or (decision = 'APPROVED' and comparison_passed is true)))"
-        )
-        conn.execute(
-            "create unique index if not exists til_adoptions_system_key on til_adoptions"
-            " (run_id, document_id, version, evaluation_id) where actor = 'SYSTEM'"
-        )
 
 
 def save(conn: Connection[tuple[Any, ...]], record: TilAdoption) -> TilAdoption:
@@ -146,8 +112,3 @@ def _checked(data: dict[str, Any]) -> TilAdoption:
         return TilAdoption.model_validate(data)
     except ValidationError:
         raise FatalError("TIL 채택 기록의 형식이 맞지 않습니다.") from None
-
-
-if __name__ == "__main__":
-    setup()
-    print("TIL 채택 표 준비 완료")

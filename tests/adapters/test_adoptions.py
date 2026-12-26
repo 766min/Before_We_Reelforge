@@ -10,7 +10,7 @@ from typing import Any
 import psycopg
 import pytest
 
-from adapters import adoptions
+from adapters import adoptions, migrate
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from reelforge.contracts.adoption import TilAdoption
@@ -67,8 +67,7 @@ class Til:
 
 @pytest.fixture
 def til() -> Iterator[Til]:
-    adoptions.setup()
-    adoptions.setup()  # 다시 배포해도 된다
+    migrate.run()
     til = Til()
     yield til
     with connect() as conn:
@@ -280,6 +279,14 @@ def test_failed_check_in_the_same_transaction_saves_nothing(til: Til) -> None:
         ("two", {"evaluation_id": "ev-2", "rule_version": None}),
         ("two", {"evaluation_id": "ev-2", "reason": "이유"}),
         ("two", {"actor": "ADMIN", "decided_by": "a", "comparison_id": None, "rule_version": None}),
+        ("two", {"version": 0}),
+        ("two", {"actor": "OTHER"}),
+        ("two", {"actor": "ADMIN", "decided_by": "a", "decision": "OTHER"}),
+    ]
+    + [
+        ("two", {"evaluation_id": "ev-2"} | {name: None})
+        for name in ("run_id", "document_id", "version", "sha256", "evaluation_id", "sources")
+        + ("decision", "actor", "decided_at")
     ],
 )
 def test_database_refuses_bad_rows_written_without_save(
@@ -287,7 +294,7 @@ def test_database_refuses_bad_rows_written_without_save(
 ) -> None:
     save(til.record(SYSTEM, "one"))
     row = til.record(SYSTEM, id_).model_dump() | {"sources": "[]"} | changes
-    with pytest.raises(FatalError, match=r"UniqueViolation|CheckViolation"), connect() as conn:
+    with pytest.raises(FatalError, match=r"(Unique|Check|NotNull)Violation"), connect() as conn:
         conn.execute(
             f"insert into til_adoptions ({', '.join(row)}) values ({', '.join(['%s'] * len(row))})",
             list(row.values()),
