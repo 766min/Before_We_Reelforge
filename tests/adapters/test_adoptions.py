@@ -1,9 +1,12 @@
 """TIL 채택 결정을 DB에 쌓는다. 시험용 DB는 CI에만 있다."""
 
+import json
 import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import UTC, datetime
+from hashlib import sha256
 from time import monotonic, sleep
 from typing import Any
 
@@ -14,6 +17,8 @@ from adapters import adoptions, migrate
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from reelforge.contracts.adoption import TilAdoption
+from reelforge.contracts.documents import DocumentRef
+from reelforge.graph import check_til
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 SOURCES = tuple({"upload_id": f"upload-{n}", "file_number": n, "sha256": "b" * 64} for n in (1, 2))
@@ -49,20 +54,40 @@ class Til:
 
     def __init__(self) -> None:
         self.name = os.urandom(4).hex().upper()
+        self.names: dict[str, str] = {}
+        self.rounds: dict[str, int] = {}
 
-    def record(self, base: dict[str, Any], id_: str, **changes: Any) -> TilAdoption:
-        own = {"document_id": f"TIL-{self.name}-001", "adoption_id": f"{self.name}-{id_}"}
-        return TilAdoption.model_validate(base | own | changes)
+    def record(
+        self, base: dict[str, Any], id_: str, basis_sha256: str = "d" * 64, **changes: Any
+    ) -> TilAdoption:
+        """id_는 시험에서 부르는 이름이다. 관리자 결정은 이름마다 회차가 다르다."""
+        data: dict[str, Any] = base | {"document_id": f"TIL-{self.name}-001"} | changes
+        if data["actor"] == "SYSTEM":
+            keys = ("run_id", "document_id", "version", "evaluation_id", "sha256")
+            parts = {key: data[key] for key in keys}
+            own = adoptions.system_id(**parts, basis_sha256=basis_sha256)
+        else:
+            round_ = self.rounds.setdefault(id_, len(self.rounds))
+            key = f"{data['document_id']}@{data['version']}"
+            target = (key, data["evaluation_id"], data["sha256"], basis_sha256)
+            own = ":".join((data["run_id"], "H00", *target, str(round_)))
+        record = TilAdoption.model_validate({"adoption_id": own} | data)
+        self.names.setdefault(record.adoption_id, id_)
+        return record
+
+    @property
+    def document(self) -> DocumentRef:
+        return DocumentRef(document_id=f"TIL-{self.name}-001", version=1)
 
     def ids(self) -> list[str]:
         with connect() as conn:
-            found = adoptions.history(conn, self.record(SYSTEM, "any"))
-        return [record.adoption_id.removeprefix(f"{self.name}-") for record in found]
+            found = adoptions.history(conn, self.document)
+        return [self.names[record.adoption_id] for record in found]
 
     def latest(self) -> str | None:
         with connect() as conn:
-            found = adoptions.latest(conn, self.record(SYSTEM, "any"))
-        return found.adoption_id.removeprefix(f"{self.name}-") if found else None
+            found = adoptions.latest(conn, self.document)
+        return self.names[found.adoption_id] if found else None
 
 
 @pytest.fixture
@@ -71,7 +96,35 @@ def til() -> Iterator[Til]:
     til = Til()
     yield til
     with connect() as conn:
-        conn.execute("delete from til_adoptions where adoption_id like %s", (f"{til.name}-%",))
+        conn.execute(
+            "delete from til_adoptions where document_id = %s", (til.document.document_id,)
+        )
+
+
+def basis(
+    *,
+    shared_at: str = "2026-12-25T09:00:00+09:00",
+    previous: str | None = "ev-0",
+    reverse: bool = False,
+) -> str:
+    """graph-design.md의 "basis_sha256에 넣는 값"대로 계산한다. 제품 코드에는 아직 없다."""
+
+    def ordered(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        read = reversed(sources) if reverse else sources
+        return sorted(read, key=lambda source: (source["upload_id"], source["file_number"]))
+
+    first = {"document_id": "TIL-DOC-001", "version": 1, "sha256": "a" * 64}
+    comparison = {"comparison_id": "cmp-1", "rule_version": "v1", "comparison_passed": True}
+    decided = datetime.fromisoformat(shared_at).astimezone(UTC).isoformat()
+    shared = [source | {"sharing": "ALLOWED", "sharing_decided_at": decided} for source in SOURCES]
+    value = {
+        "comparison": comparison | first | {"sources": ordered(list(SOURCES))},
+        "first": first,
+        "sources": ordered(shared),
+        "previous_evaluation_id": previous,
+    }
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return sha256(text.encode()).hexdigest()
 
 
 def save(record: TilAdoption) -> TilAdoption:
@@ -94,11 +147,66 @@ def test_decision_is_read_back(til: Til, base: dict[str, Any]) -> None:
 @needs_db
 def test_system_retry_keeps_the_first_record(til: Til) -> None:
     save(til.record(SYSTEM, "first"))
-    retry = til.record(
-        SYSTEM, "retry", decided_at="2026-12-26T05:00:00Z", sources=tuple(reversed(SOURCES))
-    )
-    assert save(retry).adoption_id == f"{til.name}-first"
+    retry = til.record(SYSTEM, "retry", decided_at="2026-12-26T05:00:00Z")
+    assert save(retry).decided_at == "2026-12-26T00:00:00.123456+00:00"
     assert til.ids() == ["first"]
+
+
+@needs_db
+@pytest.mark.parametrize("base", [SYSTEM, APPROVE, REJECT])
+def test_retry_with_the_basis_in_another_order_is_the_same_record(
+    til: Til, base: dict[str, Any]
+) -> None:
+    save(til.record(base, "first", basis()))
+    # 같은 근거를 다른 순서와 다른 시간대 표기로 읽었다
+    again = basis(reverse=True, shared_at="2026-12-25T00:00:00Z")
+    save(til.record(base, "first", again, sources=tuple(reversed(SOURCES))))
+    assert til.ids() == ["first"]
+
+
+@needs_db
+@pytest.mark.parametrize(
+    "change", [{"shared_at": "2026-12-25T09:00:01+09:00"}, {"previous": "ev-9"}]
+)
+def test_system_retry_with_another_basis_is_refused(til: Til, change: dict[str, Any]) -> None:
+    save(til.record(SYSTEM, "first", basis()))
+    with connect() as conn:
+        before = adoptions.history(conn, til.document)
+    with pytest.raises(FatalError, match="다른 내용"):
+        save(til.record(SYSTEM, "retry", basis(**change)))
+    with connect() as conn:
+        assert adoptions.history(conn, til.document) == before
+    assert til.ids() == ["first"]
+
+
+@needs_db
+@pytest.mark.parametrize("base", [APPROVE, REJECT])
+def test_admin_decision_on_another_basis_is_a_new_record(til: Til, base: dict[str, Any]) -> None:
+    first = save(til.record(base, "first", basis()))
+    with connect() as conn:
+        before = adoptions.history(conn, first)
+    changed = basis(shared_at="2026-12-25T09:00:01+09:00")
+    save(til.record(base, "asked-again", changed, decided_at="2026-12-26T03:00:00Z"))
+    assert til.ids() == ["first", "asked-again"]
+    with connect() as conn:
+        assert adoptions.history(conn, first)[:1] == before
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("base", "between"), [(SYSTEM, "{document_id}:1"), (APPROVE, "H00:{document_id}@1")]
+)
+def test_colons_in_ids_cannot_mix_up_two_decisions(
+    til: Til, base: dict[str, Any], between: str
+) -> None:
+    middle = between.format(document_id=til.document.document_id)
+    first = til.record(base, "one", run_id="run", evaluation_id=f"a:{middle}:b")
+    other = til.record(base, "one", run_id=f"run:{middle}:a", evaluation_id="b")
+    assert first.adoption_id == other.adoption_id
+    save(first)
+    with pytest.raises(FatalError, match="다른 내용"):
+        save(other)
+    assert til.ids() == ["one"]
 
 
 @needs_db
@@ -122,8 +230,7 @@ def test_admin_retry_is_one_record_and_new_requests_are_kept(til: Til) -> None:
 @pytest.mark.parametrize(
     ("base", "id_", "changes"),
     [
-        (SYSTEM, id_, change)
-        for id_ in ("one", "other")
+        (SYSTEM, "one", change)
         for change in (
             {"sha256": "c" * 64},
             {"sources": SOURCES[:1]},
@@ -131,7 +238,6 @@ def test_admin_retry_is_one_record_and_new_requests_are_kept(til: Til) -> None:
             {"rule_version": "v2"},
         )
     ]
-    + [(SYSTEM, "one", {"evaluation_id": "ev-2"}), (SYSTEM, "one", {"version": 2})]
     + [
         (REJECT, "one", change)
         for change in (
@@ -215,7 +321,9 @@ def test_latest_decision(til: Til) -> None:
 @pytest.mark.parametrize("base", [SYSTEM, REJECT])
 def test_concurrent_saves_leave_one_record(til: Til, base: dict[str, Any]) -> None:
     def attempt(n: int) -> str:
-        return save(til.record(base, f"try-{n}" if base is SYSTEM else "one")).adoption_id
+        # 자동 채택은 다시 할 때마다 시각이 다르다
+        when = {"decided_at": f"2026-12-26T05:00:0{n}Z"} if base is SYSTEM else {}
+        return save(til.record(base, "one", **when)).adoption_id
 
     with ThreadPoolExecutor(8) as pool:
         saved = set(pool.map(attempt, range(8)))
@@ -293,7 +401,9 @@ def test_database_refuses_bad_rows_written_without_save(
     til: Til, id_: str, changes: dict[str, Any]
 ) -> None:
     save(til.record(SYSTEM, "one"))
-    row = til.record(SYSTEM, id_).model_dump() | {"sources": "[]"} | changes
+    row = til.record(SYSTEM, "one").model_dump() | {"sources": "[]"} | changes
+    if id_ != "one":
+        row["adoption_id"] = f"{til.name}-{id_}"
     with pytest.raises(FatalError, match=r"(Unique|Check|NotNull)Violation"), connect() as conn:
         conn.execute(
             f"insert into til_adoptions ({', '.join(row)}) values ({', '.join(['%s'] * len(row))})",
@@ -357,3 +467,96 @@ def test_unchecked_record_is_refused_before_any_query(
     assert fake.queries == []
     assert "secret" not in f"{caught.value}{[str(w.message) for w in recwarn]}"
     assert caught.value.__suppress_context__
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"run_id": "run-2"},
+        {"document_id": "TIL-DOC-002"},
+        {"version": 2},
+        {"evaluation_id": "ev-2"},
+        {"sha256": "c" * 64},
+        {"adoption_id": "secret"},
+        {"adoption_id": "d" * 64},
+    ],
+)
+@pytest.mark.parametrize("base", [SYSTEM, APPROVE, REJECT])
+def test_id_must_match_the_record(base: dict[str, Any], changes: dict[str, Any]) -> None:
+    fake: Any = FakeConnection()
+    record = Til().record(base, "one").model_copy(update=changes)
+    with pytest.raises(FatalError) as caught:
+        adoptions.save(fake, record)
+    assert fake.queries == []
+    assert "secret" not in str(caught.value)
+
+
+@pytest.mark.parametrize("basis_sha256", ["", "D" * 64, "d" * 63, "d" * 64 + "\n", "secret"])
+def test_system_id_needs_a_real_basis_hash(basis_sha256: str) -> None:
+    with pytest.raises(FatalError) as caught:
+        Til().record(SYSTEM, "one", basis_sha256)
+    assert "secret" not in str(caught.value)
+    # system_id()를 거치지 않고 직접 만든 ID도 막는다
+    record = Til().record(SYSTEM, "one")
+    fake: Any = FakeConnection()
+    own = record.adoption_id.removesuffix("d" * 64) + basis_sha256
+    with pytest.raises(FatalError):
+        adoptions.save(fake, record.model_copy(update={"adoption_id": own}))
+    assert fake.queries == []
+
+
+@pytest.mark.parametrize("base", [APPROVE, REJECT])
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (":" + "d" * 64, ""),
+        ("d" * 64, ""),
+        ("d" * 64, "D" * 64),
+        ("d" * 64, "d" * 63),
+        (":0", ""),
+        (":0", ":"),
+        (":0", ":00"),
+        (":0", ":secret"),
+        (":H00:", ":H02:"),
+    ],
+)
+def test_admin_id_must_be_the_request_with_a_basis(
+    base: dict[str, Any], old: str, new: str
+) -> None:
+    record = Til().record(base, "one")
+    head, found, tail = record.adoption_id.rpartition(old)
+    assert found
+    fake: Any = FakeConnection()
+    with pytest.raises(FatalError) as caught:
+        adoptions.save(fake, record.model_copy(update={"adoption_id": head + new + tail}))
+    assert fake.queries == []
+    assert "secret" not in str(caught.value)
+
+
+@pytest.mark.parametrize("base", [APPROVE, REJECT])
+def test_request_id_made_by_the_graph_is_accepted(
+    monkeypatch: pytest.MonkeyPatch, base: dict[str, Any]
+) -> None:
+    """graph.py가 request_id의 모양을 바꾸면 여기서 알 수 있다."""
+
+    def reply(request: dict[str, Any]) -> dict[str, Any]:
+        decision = "approve" if base is APPROVE else "reject"
+        admin = {"reviewer_id": "admin-1", "role": "ADMIN", "feedback": "이유"}
+        return admin | {"request_id": request["request_id"], "decision": decision}
+
+    monkeypatch.setattr("reelforge.graph.interrupt", reply)
+    record = Til().record(base, "one")
+    state: Any = {
+        "run_id": record.run_id,
+        "normalized_ref": record.key,
+        "til_evaluation_id": record.evaluation_id,
+        "til_sha256": record.sha256,
+        "til_basis_sha256": basis(),
+        "til_reason": "",
+        "review_round": 12,
+    }
+    update: Any = check_til(state).update
+    (answer,) = update["answers"]
+    fake: Any = FakeConnection()
+    adoptions.save(fake, record.model_copy(update={"adoption_id": answer["target"]}))
+    assert any(query.startswith("insert") for query in fake.queries)
