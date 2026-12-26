@@ -325,6 +325,31 @@ def test_regenerated_storyboards_are_written_anew(run_id: str) -> None:
 
 
 @needs_db
+def test_regeneration_uses_only_the_newest_comment(run_id: str) -> None:
+    """의견은 새로 쓸 때만 넘긴다. 그 콘티가 평가에서 걸려 고칠 때는 넘기지 않는다."""
+    world = World()
+    run = start(world, run_id, (90, 90, 70, 95), (90, 90, 50), (50, 50, 50))
+    run.resume(run.answer(decision="regenerate", feedback="도입이 지루함"))
+    run.resume(run.answer(decision="regenerate", feedback=" 예시를 더 쉽게 "))
+    for speaker in SPEAKERS:
+        asked = world.asked(speaker)[:3]
+        assert [data["comment"] for data in asked] == [None, "도입이 지루함", "예시를 더 쉽게"]
+        assert [data["revision"] for data in asked] == [None] * 3
+    revised = world.asked("doldori")[3]
+    assert (revised["comment"], revised["revision"]["previous_version"]) == (None, 3)
+
+
+@needs_db
+@pytest.mark.parametrize("comment", ["", "  ", None])
+def test_regeneration_does_not_need_a_comment(run_id: str, comment: str | None) -> None:
+    world = World()
+    run = start(world, run_id, (90, 95), (90, 50), (50, 50))
+    run.resume(run.answer(decision="regenerate", feedback=comment))
+    assert [data["comment"] for data in world.inputs] == [None] * 6
+    assert run.state["selected_id"] == f"{run_id}-doldori@2"
+
+
+@needs_db
 def test_admin_edit_uses_the_comment_and_is_not_counted(run_id: str) -> None:
     """관리자가 고치게 한 콘티가 평가에서 걸리면 그때는 평가의 고칠 점을 쓴다."""
     world = World()
@@ -722,6 +747,7 @@ EDIT = {
     "closed_selections": [{"selected_id": "key"}],
     "feedback": "비밀 의견",
 }
+AGAIN = {"next_action": "HUMAN_SELECT", "feedback": "비밀 의견"}
 
 
 @pytest.mark.parametrize(
@@ -733,6 +759,10 @@ EDIT = {
         (EDIT, f"ADMIN {sha256('예전 의견'.encode()).hexdigest()}", False),
         (EDIT, "EVALUATION ev", False),
         ({"next_action": "HUMAN_SELECT"}, "NEW", True),
+        (AGAIN, f"REGENERATE {sha256('비밀 의견'.encode()).hexdigest()}", True),
+        (AGAIN, f"REGENERATE {sha256('예전 의견'.encode()).hexdigest()}", False),
+        (AGAIN, f"ADMIN {sha256('비밀 의견'.encode()).hexdigest()}", False),
+        (AGAIN, "NEW", False),
         ({"next_action": "HUMAN_SELECT"}, "EVALUATION ev", False),
     ],
 )

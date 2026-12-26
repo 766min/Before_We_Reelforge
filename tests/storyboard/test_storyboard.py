@@ -199,7 +199,7 @@ def test_missing_input_comes_before_revision() -> None:
 
 
 @pytest.mark.parametrize(
-    "word", [*HOOK_TYPES, "title_card", "code", "flow", "comparison", "SOURCE_CONFLICT"]
+    "word", [*HOOK_TYPES, "title_card", "code", "flow", "comparison", "SOURCE_CONFLICT", "comment"]
 )
 def test_prompt_explains_every_choice(word: str) -> None:
     assert f"`{word}`" in PROMPT or f'"{word}"' in PROMPT
