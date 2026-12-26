@@ -12,5 +12,14 @@ def test_wheel_includes_evaluation(tmp_path: Path) -> None:
     )
     (wheel,) = tmp_path.glob("*.whl")
     with ZipFile(wheel) as archive:
-        for module in ("__init__", "application", "domain", "persona", "scoring", "til", "wire"):
+        for module in (
+            "__init__",
+            "application",
+            "domain",
+            "persona",
+            "revision",
+            "scoring",
+            "til",
+            "wire",
+        ):
             assert f"reelforge/evaluation/{module}.py" in archive.namelist()
