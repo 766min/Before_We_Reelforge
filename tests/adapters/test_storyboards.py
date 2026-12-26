@@ -56,8 +56,10 @@ def run() -> Iterator[str]:
     name = "run-" + os.urandom(4).hex()
     yield name
     with connect() as conn:
-        for table in ("storyboard_evaluations", "storyboard_versions", "storyboard_candidates"):
-            conn.execute(f"delete from {table} where candidate_id like %s", (f"{name}%",))
+        for table in ("evaluations", "evaluation_requests", "versions", "candidates"):
+            conn.execute(
+                f"delete from storyboard_{table} where candidate_id like %s", (f"{name}%",)
+            )
 
 
 @pytest.fixture
@@ -99,9 +101,16 @@ def counts(candidate_id: str) -> tuple[Any, ...] | None:
         ).fetchone()
 
 
-def judge(saved: dict[str, Any], run: str, evaluation_id: str, **change: Any) -> Result:
-    """실제 평가 코드로 만든 결과. 근거로 TIL의 사실 하나와 콘티의 제목을 쓴다."""
-    til_version = change.pop("til_version", TIL.key)
+def store(saved: dict[str, Any], run: str) -> str:
+    """Drive 저장까지 끝난 콘티로 만들고 콘티 ID를 돌려준다."""
+    row = reserve(saved, run)
+    STORE.mark_stored(row.candidate_id, row.version, f"{run}-{row.version}")
+    return row.candidate_id
+
+
+def packet_for(
+    saved: dict[str, Any], run: str, request_id: str, *, til_version: str = TIL.key
+) -> IndependentInput:
     source = SOURCE.model_copy(
         update={
             "sources": [
@@ -120,13 +129,18 @@ def judge(saved: dict[str, Any], run: str, evaluation_id: str, **change: Any) ->
         "v2",
         "p1",
     )
-    packet = IndependentInput(target, source, saved, author="writer", request_id="request")
-    fact = source.sources[0]
+    return IndependentInput(target, source, saved, author="writer", request_id=request_id)
+
+
+def judge(packet: IndependentInput, evaluation_id: str, **change: Any) -> Result:
+    """실제 평가 코드로 만든 결과. 근거로 TIL의 사실 하나와 콘티의 제목을 쓴다."""
+    target, data = packet.target, packet.payload()
+    fact = data["context"]["sources"][0]
     report = EvaluationFindings(
         PersonaEvent(target, evaluation_id, "judge", packet.request),
         (
-            Evidence(target, fact.ref, fact.text),
-            Observation(target, "board:title", saved["title"]),
+            Evidence(target, fact["ref"], fact["text"]),
+            Observation(target, "board:title", data["storyboard"]["title"]),
         ),
         (
             Finding(
@@ -136,7 +150,7 @@ def judge(saved: dict[str, Any], run: str, evaluation_id: str, **change: Any) ->
                 "high",
                 "제목이 근거와 다르다",
                 "근거대로 쓴다",
-                (fact.ref, "board:title"),
+                (fact["ref"], "board:title"),
             ),
         ),
         (ImprovementRequest("R1", "F1", "제목을 고친다", True),),
@@ -409,11 +423,13 @@ def test_every_decision_keeps_score_and_reasons(
     run: str, change: dict[str, Any], decision: str
 ) -> None:
     saved = board(run)
-    candidate_id = reserve(saved, run).candidate_id
-    assert STORE.latest_evaluation(candidate_id, 1) is None
-    result = judge(saved, run, f"{run}-e1", **change)
+    candidate_id = store(saved, run)
+    packet = packet_for(saved, run, f"{run}-r")
+    STORE.request_evaluation(packet)
+    result = judge(packet, f"{run}-e", **change)
     stored = STORE.save_evaluation(result)
     assert STORE.latest_evaluation(candidate_id, 1) == stored
+    assert (stored.evaluation_id, stored.request_id) == (f"{run}-e", f"{run}-r")
     assert (stored.decision, stored.total) == (decision, result.score.total)
     assert stored.areas == dict(result.areas)
     assert stored.gates == dict(result.gates)
@@ -432,32 +448,94 @@ def test_every_decision_keeps_score_and_reasons(
 
 
 @needs_db
-def test_latest_evaluation_wins_and_old_ones_stay(run: str) -> None:
+def test_older_evaluation_is_still_found_by_id(run: str) -> None:
+    """A를 보고 고른 뒤 B로 다시 평가해도 고를 때 본 점수와 판정을 확인한다."""
     saved = board(run)
-    candidate_id = reserve(saved, run).candidate_id
-    hold = judge(saved, run, f"{run}-z", gates=GATES | {"Q1": "UNKNOWN"})
-    passed = judge(saved, run, f"{run}-a")
-    for result in (hold, passed, hold):  # 예전 평가를 다시 저장해도 최신이 되지 않는다
-        STORE.save_evaluation(result)
-    latest = STORE.latest_evaluation(candidate_id, 1)
-    assert latest and (latest.evaluation_id, latest.decision) == (f"{run}-a", "PASS")
-    with connect() as conn:
-        query = "select count(*) from storyboard_evaluations where candidate_id = %s"
-        assert conn.execute(query, (candidate_id,)).fetchone() == (2,)
+    candidate_id = store(saved, run)
+    old, new = (packet_for(saved, run, f"{run}-{name}") for name in ("ra", "rb"))
+    STORE.request_evaluation(old)
+    first = STORE.save_evaluation(judge(old, f"{run}-a"))
+    STORE.request_evaluation(new)
+    second = STORE.save_evaluation(judge(new, f"{run}-b", fact_reversal=True))
+    assert (first.decision, second.decision) == ("PASS", "EXCLUDE")
+    assert STORE.latest_evaluation(candidate_id, 1) == second
+    assert STORE.read_evaluation(f"{run}-a") == first
+    assert STORE.read_evaluation(f"{run}-b") == second
+    assert STORE.read_evaluation(f"{run}-c") is None
 
 
 @needs_db
-def test_evaluation_id_is_not_reused_for_another_result(run: str) -> None:
+@pytest.mark.parametrize(
+    ("change", "decision"),
+    [({"gates": GATES | {"Q1": "UNKNOWN"}}, "HOLD"), ({"fact_reversal": True}, "EXCLUDE")],
+)
+def test_late_pass_never_becomes_the_latest(
+    run: str, change: dict[str, Any], decision: str
+) -> None:
     saved = board(run)
-    candidate_id = reserve(saved, run).candidate_id
-    first = STORE.save_evaluation(judge(saved, run, f"{run}-e"))
-    with pytest.raises(FatalError, match="같은 평가 ID"):
-        STORE.save_evaluation(judge(saved, run, f"{run}-e", fact_reversal=True))
+    candidate_id = store(saved, run)
+    old, new = (packet_for(saved, run, f"{run}-{name}") for name in ("ra", "rb"))
+    for packet in (old, new, old):  # 예전 요청을 다시 등록해도 순서는 그대로다
+        STORE.request_evaluation(packet)
+    latest = STORE.save_evaluation(judge(new, f"{run}-b", **change))
+    late = STORE.save_evaluation(judge(old, f"{run}-a"))
+    assert (late.decision, latest.decision) == ("PASS", decision)
+    assert STORE.latest_evaluation(candidate_id, 1) == latest
+    assert STORE.read_evaluation(f"{run}-a") == late
+
+
+@needs_db
+def test_waiting_for_a_new_result_hides_the_old_one(run: str) -> None:
+    saved = board(run)
+    candidate_id = store(saved, run)
+    assert STORE.latest_evaluation(candidate_id, 1) is None
+    old, new = (packet_for(saved, run, f"{run}-{name}") for name in ("ra", "rb"))
+    STORE.request_evaluation(old)
+    STORE.request_evaluation(new)
+    first = STORE.save_evaluation(judge(old, f"{run}-a"))
+    assert STORE.latest_evaluation(candidate_id, 1) is None
+    assert STORE.read_evaluation(f"{run}-a") == first
+
+
+@needs_db
+def test_one_request_has_one_result(run: str) -> None:
+    saved = board(run)
+    candidate_id = store(saved, run)
+    packet, other = (packet_for(saved, run, f"{run}-{name}") for name in ("r1", "r2"))
+    STORE.request_evaluation(packet)
+    first = STORE.save_evaluation(judge(packet, f"{run}-e"))
+    assert STORE.save_evaluation(judge(packet, f"{run}-e")) == first
+    for result in (
+        judge(packet, f"{run}-e", fact_reversal=True),
+        judge(packet, f"{run}-new"),
+    ):
+        with pytest.raises(FatalError, match="다른 결과"):
+            STORE.save_evaluation(result)
     assert STORE.latest_evaluation(candidate_id, 1) == first
+    STORE.request_evaluation(other)
+    with pytest.raises(FatalError, match="다른 결과"):
+        STORE.save_evaluation(judge(other, f"{run}-e"))
 
 
 @needs_db
-def test_evaluation_must_match_the_saved_storyboard(run: str) -> None:
+def test_result_must_answer_a_registered_request(run: str) -> None:
+    saved = board(run)
+    candidate_id = store(saved, run)
+    packet = packet_for(saved, run, f"{run}-r")
+    with pytest.raises(FatalError, match="등록한 요청"):
+        STORE.save_evaluation(judge(packet, f"{run}-e"))
+    STORE.request_evaluation(packet)
+    changed = replace(packet.target, rubric_version="v3")
+    other = IndependentInput(changed, SOURCE, saved, author="writer", request_id=f"{run}-r")
+    with pytest.raises(FatalError, match="등록한 요청"):
+        STORE.save_evaluation(judge(other, f"{run}-e"))
+    with pytest.raises(FatalError, match="같은 요청 ID"):
+        STORE.request_evaluation(other)
+    assert STORE.latest_evaluation(candidate_id, 1) is None
+
+
+@needs_db
+def test_only_the_stored_storyboard_is_evaluated(run: str) -> None:
     raw = json.loads(_OUTPUT)
     for scene in raw["scenes"]:
         scene["evidence_refs"] = []  # 콘티 해시는 같고 TIL만 다른 평가를 만들 수 있다
@@ -471,17 +549,20 @@ def test_evaluation_must_match_the_saved_storyboard(run: str) -> None:
             persona_version="doldori@1",
         )
 
+    def refused(packet: IndependentInput) -> None:
+        with pytest.raises(FatalError, match="평가할 콘티가 다릅니다"):
+            STORE.request_evaluation(packet)
+
+    right = packet_for(make(), run, f"{run}-r")
+    refused(right)  # 등록하지 않았다
     reserve(make(), run)
-    for result in (
-        judge(make("다른 제목"), run, f"{run}-e"),
-        judge(make(), f"{run}-other", f"{run}-e"),
-        judge(make(), run, f"{run}-e", til_version="TIL-DOC-001@2"),
-        judge(make(version=2), run, f"{run}-e"),  # 등록하지 않은 버전
-    ):
-        with pytest.raises(FatalError, match="평가한 콘티가 다릅니다"):
-            STORE.save_evaluation(result)
-    assert STORE.latest_evaluation(f"{run}-doldori", 1) is None
-    STORE.save_evaluation(judge(make(), run, f"{run}-e"))
+    refused(right)  # Drive에 저장하지 않았다
+    STORE.mark_stored(f"{run}-doldori", 1, f"{run}-1")
+    refused(packet_for(make("다른 제목"), run, f"{run}-r"))
+    refused(packet_for(make(), f"{run}-other", f"{run}-r"))
+    refused(packet_for(make(), run, f"{run}-r", til_version=TIL_2.key))
+    refused(packet_for(make(version=2), run, f"{run}-r"))
+    STORE.request_evaluation(right)
 
 
 @needs_db

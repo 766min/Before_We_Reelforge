@@ -20,9 +20,20 @@ create table storyboard_versions (
     check (status <> 'STORED' or drive_file_id is not null)
 );
 
+-- 평가를 맡긴 순서를 남긴다. 늦게 도착한 예전 평가를 최신으로 쓰지 않기 위해서다
+create table storyboard_evaluation_requests (
+    request_id text primary key,
+    issued_order bigint generated always as identity unique,
+    candidate_id text not null,
+    version integer not null,
+    input_sha256 text not null check (input_sha256 ~ '^[0-9a-f]{64}$'),
+    foreign key (candidate_id, version) references storyboard_versions
+);
+
 -- 평가 한 번에 한 행이다. 저장한 행은 고치지 않는다
 create table storyboard_evaluations (
     evaluation_id text primary key,
+    request_id text not null unique references storyboard_evaluation_requests,
     run_id text not null,
     candidate_id text not null,
     version integer not null,

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from reelforge.contracts.documents import DocumentRef
-from reelforge.evaluation.persona import Result
+from reelforge.evaluation.persona import IndependentInput, Result
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,7 @@ class StoredStoryboard:
 @dataclass(frozen=True)
 class StoredEvaluation:
     evaluation_id: str
+    request_id: str
     run_id: str
     candidate_id: str
     version: int
@@ -81,11 +82,24 @@ class StoryboardStore(Protocol):
         """등록한 마지막 버전. 없으면 0이다. "다시 생성"할 때 generate_storyboard에 넘긴다."""
         ...
 
-    def save_evaluation(self, result: Result) -> StoredEvaluation:
-        """통과, 탈락, 보류를 모두 남긴다. 같은 평가를 다시 저장하면 기존 기록을 돌려준다.
+    def request_evaluation(self, packet: IndependentInput) -> None:
+        """평가를 맡기기 직전에 요청을 등록한다. 같은 요청으로 다시 불러도 순서는 처음 그대로다.
 
-        등록한 콘티의 내용, TIL, 실행과 다르면 FatalError다.
+        Drive 저장까지 끝난 콘티만 받는다. 내용, TIL, 실행이 등록한 콘티와 다르면 FatalError다.
         """
         ...
 
-    def latest_evaluation(self, candidate_id: str, version: int) -> StoredEvaluation | None: ...
+    def save_evaluation(self, result: Result) -> StoredEvaluation:
+        """통과, 탈락, 보류를 모두 남긴다. 같은 평가를 다시 저장하면 기존 기록을 돌려준다.
+
+        등록한 요청의 결과만 받고, 요청 하나에 결과는 하나다. 늦게 온 예전 평가도 이력으로 남긴다.
+        """
+        ...
+
+    def latest_evaluation(self, candidate_id: str, version: int) -> StoredEvaluation | None:
+        """마지막으로 맡긴 평가의 결과. 결과를 기다리는 중이면 예전 평가가 있어도 None이다."""
+        ...
+
+    def read_evaluation(self, evaluation_id: str) -> StoredEvaluation | None:
+        """평가 ID로 찾는다. 콘티를 고를 때 본 평가는 다시 평가한 뒤에도 이것으로 확인한다."""
+        ...

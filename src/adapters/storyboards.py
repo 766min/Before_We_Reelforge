@@ -13,7 +13,7 @@ from common.exceptions import FatalError
 from ports.storyboards import StoredEvaluation, StoredStoryboard
 from reelforge.contracts.documents import DocumentRef
 from reelforge.evaluation.domain import Finding, StoryboardIdentity
-from reelforge.evaluation.persona import Result
+from reelforge.evaluation.persona import IndependentInput, PersonaEvent, Result
 from storyboard.pilot import validate_saved
 
 from .db import connect
@@ -136,47 +136,86 @@ def last_version(candidate_id: str) -> int:
         return _last(conn, candidate_id)
 
 
+def request_evaluation(packet: IndependentInput) -> None:
+    target, request = packet.target, packet.request
+    key = f"{target.candidate_id}@{target.version}"
+    with connect() as conn:
+        conn.execute(LOCK_TIMEOUT)
+        # 잠가서 같은 콘티의 요청 순서를 한 번에 하나씩 정한다
+        board = conn.execute(
+            "select v.content_sha256, v.til_version, c.run_id, v.status from storyboard_versions v"
+            " join storyboard_candidates c using (candidate_id)"
+            " where v.candidate_id = %s and v.version = %s for update of v",
+            (target.candidate_id, target.version),
+        ).fetchone()
+        if board != (request.content_sha256, target.til_version, target.run_id, "STORED"):
+            raise FatalError(f"저장을 마친 콘티와 평가할 콘티가 다릅니다: {key}")
+        new = (target.candidate_id, target.version, request.input_sha256)
+        old = conn.execute(
+            "select candidate_id, version, input_sha256 from storyboard_evaluation_requests"
+            " where request_id = %s",
+            (request.request_id,),
+        ).fetchone()
+        if old and old != new:
+            raise FatalError(f"같은 요청 ID에 다른 평가가 있습니다: {key}")
+        if not old:
+            conn.execute(
+                "insert into storyboard_evaluation_requests"
+                " (candidate_id, version, input_sha256, request_id) values (%s, %s, %s, %s)",
+                (*new, request.request_id),
+            )
+
+
 def save_evaluation(result: Result) -> StoredEvaluation:
-    new = _evaluation(result)
+    new, input_sha256 = _evaluation(result)
     key = f"{new.candidate_id}@{new.version}"
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
-        # 잠가서 저장한 순서와 created_at의 순서를 맞춘다
-        target = conn.execute(
-            "select v.content_sha256, v.til_version, c.run_id from storyboard_versions v"
-            " join storyboard_candidates c using (candidate_id)"
-            " where v.candidate_id = %s and v.version = %s for update of v",
-            (new.candidate_id, new.version),
+        # 콘티의 내용, TIL, 실행은 요청을 등록할 때 확인했고 입력 해시에 들어 있다
+        request = conn.execute(
+            "select candidate_id, version, input_sha256 from storyboard_evaluation_requests"
+            " where request_id = %s for update",
+            (new.request_id,),
         ).fetchone()
-        if target != (result.content_sha256, new.til_version, new.run_id):
-            raise FatalError(f"등록한 콘티와 평가한 콘티가 다릅니다: {key}")
+        if request != (new.candidate_id, new.version, input_sha256):
+            raise FatalError(f"등록한 요청의 평가가 아닙니다: {key}")
         old = conn.execute(
-            f"select {EVALUATION} from storyboard_evaluations where evaluation_id = %s",
-            (new.evaluation_id,),
-        ).fetchone()
-        if old:
-            if StoredEvaluation(*old) != new:
-                raise FatalError(f"같은 평가 ID에 다른 평가가 있습니다: {new.evaluation_id}")
-            return new
-        values = [
-            Jsonb(value) if isinstance(value, dict | list) else value
-            for value in asdict(new).values()
-        ]
-        conn.execute(
-            f"insert into storyboard_evaluations ({EVALUATION})"
-            f" values ({', '.join(['%s'] * len(values))})",
-            values,
-        )
+            f"select {EVALUATION} from storyboard_evaluations"
+            " where evaluation_id = %s or request_id = %s",
+            (new.evaluation_id, new.request_id),
+        ).fetchall()
+        if any(StoredEvaluation(*row) != new for row in old):
+            raise FatalError(f"같은 평가 ID나 요청에 다른 결과가 있습니다: {key}")
+        if not old:
+            values = [
+                Jsonb(value) if isinstance(value, dict | list) else value
+                for value in asdict(new).values()
+            ]
+            conn.execute(
+                f"insert into storyboard_evaluations ({EVALUATION})"
+                f" values ({', '.join(['%s'] * len(values))})",
+                values,
+            )
     return new
 
 
 def latest_evaluation(candidate_id: str, version: int) -> StoredEvaluation | None:
+    return _find_evaluation(
+        "request_id = (select request_id from storyboard_evaluation_requests"
+        " where candidate_id = %s and version = %s order by issued_order desc limit 1)",
+        candidate_id,
+        version,
+    )
+
+
+def read_evaluation(evaluation_id: str) -> StoredEvaluation | None:
+    return _find_evaluation("evaluation_id = %s", evaluation_id)
+
+
+def _find_evaluation(where: str, *values: object) -> StoredEvaluation | None:
     with connect() as conn:
         row = conn.execute(
-            f"select {EVALUATION} from storyboard_evaluations"
-            " where candidate_id = %s and version = %s"
-            " order by created_at desc, evaluation_id limit 1",
-            (candidate_id, version),
+            f"select {EVALUATION} from storyboard_evaluations where {where}", values
         ).fetchone()
     return StoredEvaluation(*row) if row else None
 
@@ -200,12 +239,14 @@ def _last(conn: Connection[tuple[Any, ...]], candidate_id: str) -> int:
     return int(row[0])
 
 
-def _evaluation(result: Result) -> StoredEvaluation:
+def _evaluation(result: Result) -> tuple[StoredEvaluation, str]:
+    """저장할 평가와 그 평가가 본 입력의 해시."""
     event = result.report.event
-    if not isinstance(event.target, StoryboardIdentity):
+    if not isinstance(event, PersonaEvent) or not isinstance(event.target, StoryboardIdentity):
         raise FatalError("콘티 평가가 아닙니다.")
-    return StoredEvaluation(
+    stored = StoredEvaluation(
         **asdict(event.target),
+        request_id=event.request.request_id,
         evaluation_id=event.evaluation_id,
         evaluator=event.evaluator,
         total=result.score.total,
@@ -218,6 +259,7 @@ def _evaluation(result: Result) -> StoredEvaluation:
         findings=[_finding(finding) for finding in result.report.findings],
         requests=[asdict(request) for request in result.report.requests],
     )
+    return stored, event.request.input_sha256
 
 
 def _finding(finding: Finding) -> dict[str, Any]:
