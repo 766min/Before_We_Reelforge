@@ -4,6 +4,8 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -17,6 +19,7 @@ from test_graph import TIL_SHA256, Run  # type: ignore[import-not-found]  # test
 from adapters import migrate, storyboards
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from common.private_folder import make_private_folder, others_allowed
 from ports.prompt import Prompt
 from ports.storyboards import StoredStoryboard
 from reelforge.contracts.documents import DocumentRef
@@ -36,6 +39,8 @@ from storyboard.generate import MAX_CALLS, PERSONAS
 from storyboard.pilot import Persona, PilotInput, Storyboard, to_saved
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+windows = pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL 전용")
+posix = pytest.mark.skipif(sys.platform == "win32", reason="macOS와 Linux 권한 전용")
 SPEAKERS = ("doldori", "ieum", "third")
 REF = DocumentRef(document_id="TIL-DOC-001", version=1)
 _DOC = Path(__file__).parents[1] / "docs/storyboard/파일럿_콘티_입출력예시.md"
@@ -475,6 +480,18 @@ BODY = to_saved(
 )
 
 
+LOCAL: dict[str, Any] = {"til": REF.key, "technical_retry_count": 0, "storyboard": BODY}
+
+
+def keep(world: World, key: str, local: dict[str, Any]) -> Path:
+    """앞서 돌다가 멈춰 서버 폴더에 남은 콘티 파일."""
+    make_private_folder(world.folder)
+    path = world.folder / f"{key}.json"
+    path.touch(mode=0o600)
+    path.write_text(json.dumps(local), encoding="utf-8")
+    return path
+
+
 EVALUATION: dict[str, Any] = {
     "evaluation_id": "ev",
     "run_id": "run-1",
@@ -493,13 +510,16 @@ class Store:
             "run-1-ieum", 1, BODY["content_sha256"], "STORED", FILE, REF.key, "UNKNOWN"
         )
         self.row = replace(row, **change)
+        self.revised: StoredStoryboard | None = None  # 1판을 고친 2판
         self.evaluation: Any = SimpleNamespace(**EVALUATION)
 
     def last_version(self, candidate_id: str) -> int:
-        return self.row.version if candidate_id == self.row.candidate_id else 0
+        row = self.revised or self.row
+        return row.version if candidate_id == row.candidate_id else 0
 
     def read(self, candidate_id: str, version: int) -> StoredStoryboard | None:
-        return self.row if (candidate_id, version) == (self.row.candidate_id, 1) else None
+        assert candidate_id == self.row.candidate_id
+        return {1: self.row, 2: self.revised}[version]
 
     def latest_evaluation(self, candidate_id: str, version: int) -> Any:
         assert (candidate_id, version) == ("run-1-ieum", 1)
@@ -610,10 +630,9 @@ def test_only_a_registered_storyboard_is_revised() -> None:
 )
 def test_wrong_local_file_is_not_used(change: dict[str, Any] | None, reason: str) -> None:
     world = World(SimpleNamespace(last_version=lambda _: 0))
-    world.folder.mkdir()
-    local = {"til": REF.key, "technical_retry_count": 0, "storyboard": BODY}
-    text = "비밀 제목" if change is None else json.dumps(local | change)
-    (world.folder / "run-1-ieum@1.json").write_text(text, encoding="utf-8")
+    keep(world, "run-1-ieum@1", {} if change is None else LOCAL | change)
+    if change is None:
+        (world.folder / "run-1-ieum@1.json").write_text("비밀 제목", encoding="utf-8")
     with pytest.raises(ManualRequiredError, match=reason) as error:
         world.node(state())
     assert "비밀" not in str(error.value)
@@ -622,19 +641,110 @@ def test_wrong_local_file_is_not_used(change: dict[str, Any] | None, reason: str
 
 def test_local_file_does_not_replace_a_missing_original() -> None:
     world = World(Store())
-    world.folder.mkdir()
-    local = {"til": REF.key, "technical_retry_count": 0, "storyboard": BODY}
-    (world.folder / "run-1-ieum@1.json").write_text(json.dumps(local), encoding="utf-8")
+    keep(world, "run-1-ieum@1", LOCAL)
     with pytest.raises(ManualRequiredError, match="원문이 없습니다"):
         world.node(state())
     assert not world.inputs
 
 
+REVISED = to_saved(
+    Storyboard.model_validate_json(OUTPUT),
+    candidate_id="run-1-ieum",
+    version=2,
+    speaker_id="ieum",
+    persona_version="ieum@1",
+)
+
+
+@pytest.mark.parametrize("status", [None, "RESERVED", "STORED"])  # 2판을 어디까지 남기고 멈췄나
+@pytest.mark.parametrize(
+    ("change", "evaluation", "reason"),
+    [
+        ({"release": "BLOCK"}, {}, "공유가 금지"),
+        ({}, None, "마지막 평가가 아닙니다"),  # 1판의 평가를 다시 맡겼다
+        ({}, {"evaluation_id": "newer"}, "마지막 평가가 아닙니다"),
+        ({}, {"evaluation_id": "newer", "decision": "HOLD"}, "마지막 평가가 아닙니다"),
+        ({}, {"decision": "EXCLUDE"}, "마지막 평가가 아닙니다"),
+    ],
+)
+def test_revision_stops_when_the_original_changed(
+    change: dict[str, Any], evaluation: dict[str, Any] | None, reason: str, status: Any
+) -> None:
+    """1판을 고쳐 2판을 쓰고 멈춘 사이에 1판의 공유나 평가가 바뀌었다."""
+    store = Store(**change)
+    if evaluation != {}:
+        store.evaluation = evaluation and SimpleNamespace(**(EVALUATION | evaluation))
+    if status:
+        store.revised = replace(
+            store.row,
+            version=2,
+            content_sha256=REVISED["content_sha256"],
+            status=status,
+            drive_file_id="file-run-1-ieum@2" if status == "STORED" else None,
+            release="UNKNOWN",
+        )
+    world = World(store)
+    world.bodies = {FILE: BODY, "file-run-1-ieum@2": REVISED}
+    keep(world, "run-1-ieum@2", LOCAL | {"storyboard": REVISED})
+    with pytest.raises(ManualRequiredError, match=reason):
+        world.node(revise_state())
+    assert not world.inputs
+    assert (world.folder / "run-1-ieum@2.json").exists()  # 사람이 볼 수 있게 남겨 둔다
+
+
+@posix
+@pytest.mark.parametrize("mode", [0o755, 0o750, 0o711])
+def test_open_folder_is_refused(mode: int) -> None:
+    world = World(SimpleNamespace(last_version=lambda _: 0))
+    keep(world, "run-1-ieum@1", LOCAL)
+    world.folder.chmod(mode)
+    with pytest.raises(FatalError, match="본인만"):
+        world.node(state())
+    assert not world.inputs
+
+
+@pytest.mark.parametrize(
+    "share",
+    [
+        pytest.param(lambda file: file.chmod(0o644), marks=posix),
+        pytest.param(lambda file: file.chmod(0o640), marks=posix),
+        pytest.param(
+            # S-1-1-0은 Everyone이다
+            lambda file: subprocess.run(["icacls", str(file), "/grant", "*S-1-1-0:R"], check=True),
+            marks=windows,
+        ),
+    ],
+)
+def test_open_local_file_is_not_used(share: Callable[[Path], object]) -> None:
+    world = World(SimpleNamespace(last_version=lambda _: 0))
+    share(keep(world, "run-1-ieum@1", LOCAL))
+    with pytest.raises(ManualRequiredError, match="다른 사용자"):
+        world.node(state())
+    assert not world.inputs
+
+
+def test_new_local_file_is_private_and_used_again() -> None:
+    """등록하다가 멈춰 파일만 남는다. 폴더 권한을 물려받는 Windows에서도 본인만 열 수 있다."""
+
+    def refuse(*args: Any, **options: Any) -> None:
+        raise RetryableError("연결 실패")
+
+    world = World(SimpleNamespace(last_version=lambda _: 0, reserve=refuse))
+    for _ in range(2):  # 두 번째에는 AI를 부르지 않고 이 파일을 쓴다
+        with pytest.raises(RetryableError):
+            world.node(state())
+    assert len(world.inputs) == 3
+    files = sorted(world.folder.iterdir())
+    assert [file.name for file in files] == [f"run-1-{name}@1.json" for name in SPEAKERS]
+    assert not any(others_allowed(path) for path in [world.folder, *files])
+    if sys.platform != "win32":
+        assert world.folder.stat().st_mode & 0o777 == 0o700
+        assert {file.stat().st_mode & 0o777 for file in files} == {0o600}
+
+
 def test_local_file_of_another_storyboard_is_not_used() -> None:
     world = World(SimpleNamespace(last_version=lambda _: 0))
-    world.folder.mkdir()
-    local = {"til": REF.key, "technical_retry_count": 0, "storyboard": BODY}
-    (world.folder / "run-1-doldori@1.json").write_text(json.dumps(local), encoding="utf-8")
+    keep(world, "run-1-doldori@1", LOCAL)
     with pytest.raises(ManualRequiredError, match="바뀌었습니다"):
         world.node(state())
     assert not world.inputs
