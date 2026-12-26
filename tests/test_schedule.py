@@ -76,19 +76,14 @@ def test_change_applies_now_and_survives_restart(db: dict[str, str]) -> None:
         assert client.get(URL).json()["applied"] == "0 6 * * *"
 
 
-def test_only_admin(db: dict[str, str]) -> None:
-    with _client(schedule.deny) as client:
-        headers = {"X-Role": "admin"}
-        assert client.get(URL, headers=headers).status_code == 403
-        assert client.put(URL, json=SIX, headers=headers).status_code == 403
-    assert db == {}
-
-
-def test_admin_is_denied_by_default() -> None:
+def test_login_is_required_by_default(db: dict[str, str]) -> None:
     app = FastAPI()
     app.include_router(schedule_router(lambda: None))
     with TestClient(app) as client:
-        assert client.get(URL).status_code == 403
+        headers = {"X-Role": "admin"}
+        assert client.get(URL, headers=headers).status_code == 401
+        assert client.put(URL, json=SIX, headers=headers).status_code == 401
+    assert db == {}
 
 
 @pytest.mark.parametrize("cron", ["5 0 * * *", "0 24 * * *", "아무 값", "", None])
