@@ -77,9 +77,11 @@ class PilotInput(_Model):
     revision: Revision | None = None
 
     @model_validator(mode="after")
-    def _refs_are_unique(self) -> Self:
+    def _refs_fit(self) -> Self:
         if len({source.ref for source in self.sources}) != len(self.sources):
             raise ValueError("sources의 근거 번호가 겹친다")
+        if len({source.ref.split("#")[0] for source in self.sources}) > 1:
+            raise ValueError("sources에 다른 TIL이나 다른 버전의 사실이 섞였다")
         return self
 
     @model_validator(mode="after")
@@ -234,7 +236,7 @@ _SavedScene = Annotated[
 
 class SavedStoryboard(_Model):
     candidate_id: Text
-    version: int
+    version: int = Field(ge=1)
     speaker_id: Text
     persona_version: Text
     template_version: Text
