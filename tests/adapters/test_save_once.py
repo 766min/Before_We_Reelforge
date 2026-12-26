@@ -39,6 +39,7 @@ class Service:
         self.before: list[BaseException] = []
         self.after: list[BaseException] = []
         self.finding: list[BaseException] = []
+        self.naming: list[BaseException] = []  # 파일 ID를 받다가 낼 오류
         self.checked: list[Callable[[], None]] = []  # 확인에 성공한 직후에 일어날 일
         self.sent = 0  # 만들어 달라고 한 횟수
         self.source = SOURCE  # 지금 설정된 데이터 소스
@@ -58,6 +59,8 @@ class Service:
         return found
 
     def new_file_id(self) -> str:
+        if self.naming:
+            raise self.naming.pop()
         return "file-" + os.urandom(4).hex()
 
     def save_document(self, content: bytes, sha256: str, **values: Any) -> None:
@@ -272,6 +275,17 @@ def test_clear_refusal_can_be_retried_at_once(service: Service, error: type[Exce
     with pytest.raises(error):
         service.run()
     service.check("PENDING", 0)
+    service.run()
+    service.check("DONE", 1)
+
+
+@only_drive
+@pytest.mark.parametrize("error", [FatalError, RetryableError])
+def test_failed_file_id_can_be_retried_at_once(service: Service, error: type[Exception]) -> None:
+    service.naming = [error()]
+    with pytest.raises(error):
+        service.run()
+    assert service.saved() == (None, None)
     service.run()
     service.check("DONE", 1)
 

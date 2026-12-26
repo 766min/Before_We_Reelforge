@@ -86,7 +86,7 @@ Before-We-Reelforge/
 │       ├── reviewed/v{version:03}.md          # P02 수정·검수본 (미채택 포함)
 │       └── adopted/v{version:03}.md           # 최종 채택된 실제 파일 (이동 가능)
 ├── 04_storyboards/
-│   └── {run_id}/{candidate_id}/v{version:03}.md
+│   └── {candidate_id}-v{version:03}.json      # 폴더 하나에 모은다. Markdown 사본의 위치는 아직 정하지 않았다
 └── 05_media/
     ├── pending/{run_id}/video-v001.mp4
     ├── approved/{run_id}/video-v001.mp4

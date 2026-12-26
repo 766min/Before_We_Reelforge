@@ -32,6 +32,8 @@ def save_document(
     if resource_type not in get_args(DocumentType):
         raise FatalError("문서의 종류를 확인하세요.")
     sha256 = hashlib.sha256(content).hexdigest()
+    # 맡은 뒤에 받다가 실패하면 보낸 것이 없는데도 맡은 시간이 지나야 다시 할 수 있다
+    new_id = files.new_file_id()
     claim = resources.claim(
         "drive",
         resource_type,
@@ -41,7 +43,7 @@ def save_document(
         run_id=run_id,
         parent_id=folder_id,
     )
-    file_id = claim.external_id or files.new_file_id()
+    file_id = claim.external_id or new_id
     if claim.status == "DONE":
         try:
             files.check_document(sha256, kind=kind, folder_id=folder_id, name=name, file_id=file_id)
