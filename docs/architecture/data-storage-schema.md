@@ -6,7 +6,7 @@
 
 **확정** — Markdown 파일럿 입력, UI의 상태 변경을 Notion에 반영, 관리자와 이용자 구분, APScheduler 설정 저장, 콘티 선정과 최종 영상 검토, Slack 알림.
 
-**설계 제안** — 아래 저장 위치, 관계, 필드명, 제약, 처리 순서는 구현 검토안이다. PostgreSQL은 앱 설정, 문서 ID·버전 발급, `external_resources`, 콘티와 콘티 평가 테이블을 [SQL 파일](../../src/adapters/migrations/)로 만들고, 체크포인트는 LangGraph 공식 체크포인터가 관리한다. 나머지 테이블의 물리 스키마는 미결정이다. 영상은 승인한 뒤 2절의 `pending`에 저장하고, 예약하면 `approved`, 승인 후 폐기하면 `rejected`로 옮긴다(12/25 서인·민지 합의). 저장, 이동, 휴지통 기능은 있지만 부르는 노드는 아직 없다. 자세한 규칙은 [영상 파일의 생명주기](../BEF-34-storage-mapping.md#영상-파일의-생명주기)에 있다.
+**설계 제안** — 아래 저장 위치, 관계, 필드명, 제약, 처리 순서는 구현 검토안이다. PostgreSQL은 앱 설정, 문서 ID·버전 발급, `external_resources`, 콘티와 콘티 평가, TIL 채택 결정 테이블을 [SQL 파일](../../src/adapters/migrations/)로 만들고, 체크포인트는 LangGraph 공식 체크포인터가 관리한다. 나머지 테이블의 물리 스키마는 미결정이다. 영상은 승인한 뒤 2절의 `pending`에 저장하고, 예약하면 `approved`, 승인 후 폐기하면 `rejected`로 옮긴다(12/25 서인·민지 합의). 저장, 이동, 휴지통 기능은 있지만 부르는 노드는 아직 없다. 자세한 규칙은 [영상 파일의 생명주기](../BEF-34-storage-mapping.md#영상-파일의-생명주기)에 있다.
 
 ## 1. 저장소별 책임
 
@@ -109,7 +109,7 @@ Before-We-Reelforge/
 
 예: `TIL-DOC-001`의 P01 초안 v1 → P02 보완본 v2 → **v2 최종 채택**. 이 예시는 단계와 문서 버전을 구분하기 위한 **제안**이며 P02의 실제 반복 횟수/재개 조건을 확정하지 않는다. 동일 저장 요청 재시도는 기존 버전을 재사용하고 내용 변경 없는 평가·채택 이벤트만으로 버전을 올리지 않는다. `normalized_ref`는 **시스템이 최종 READY로 확인한 채택본의 실제 File ID+버전**을 해석 가능하게 기록하며, 사실 판정만 READY인 미채택본에 연결하지 않는다.
 
-폴더 경로는 논리적 예시이며 실제 Drive 폴더 ID를 설정에 등록한다. 영상 이동 시 동일 파일의 부모 폴더를 변경한다. 원본 TIL은 변경하지 않으며 새 버전은 신규 파일로 저장한다. 승인 후 폐기한 영상은 `rejected`로 옮긴다. 폐기를 결정한 시점부터 7일이 지나면 그 결정을 한 관리자에게 알리고, 확인을 받은 뒤에만 휴지통으로 옮긴다(성수·서인 결정, 12월 26일). 자동으로 휴지통에 보내지 않고 영구 삭제도 하지 않는다. 알림과 호출 코드는 아직 없다.
+폴더 경로는 논리적 예시이며 실제 Drive 폴더 ID를 설정에 등록한다. 영상 이동 시 동일 파일의 부모 폴더를 변경한다. 원본 TIL은 변경하지 않으며 새 버전은 신규 파일로 저장한다. 승인 후 폐기한 영상은 `rejected`로 옮긴다. 폐기를 결정한 시점부터 7일이 지나면 그 결정을 한 관리자에게 알리고, 확인을 받은 뒤에만 휴지통으로 옮긴다(성수·서인 결정, 12월 26일). 자동으로 휴지통에 보내지 않고 영구 삭제도 하지 않는다. 승인 전에 반려·폐기한 영상은 Drive에 올리지 않는다. 지우거나 버리기 전에 확인할 조건은 [대조표](../BEF-34-storage-mapping.md#영상-파일을-지우거나-버리기-전-조건)를 따른다. 알림과 호출 코드는 아직 없다.
 
 ## 3. Notion DB 관계
 
@@ -278,7 +278,7 @@ Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 
 | `status` | **현행 V1 State/checkpoint** | `workflow_runs.status`와 체크포인트; 단계 이벤트는 `execution_events.status`. `READY/REJECT/HOLD/SKIP`는 P02 판정 맥락에서만 사용 | `Documents.Review Status`는 P02 상태 요약; `Version Status`와 별개 |
 | v2 사실 단독 판정 | Langfuse 상세 평가/trace | `review_records`의 P02 평가 이벤트 + `execution_events`에서 이전 결과를 덮지 않고 기록 | `Review Status`에 자동 복사하지 않음. 요약은 `Review Reason` |
 | 수정 요청 이행 / 기존 사실 보존 / 신규 오류 | PostgreSQL의 [TIL 평가 기록](../schema.md#til-평가-기록)이 원본. 배포용 MD 표는 이 기록으로 만든 표시용 사본 | **기존** `review_records`(review round·의견·결정) 및 `execution_events`(사유/참조)로 버전쌍과 trace ID를 기록. 상세 결과는 JSONB 로그 또는 trace로 조회 | `Review Reason` 요약; 누락·미실시이면 승인 보류 |
-| 최종 정제본 채택 / 공유 제한 | P02 최종 감사 이벤트와 Drive 버전 | `review_records` 최종 결정 및 `execution_events`의 공유 허용/차단 판단. 허용 시에만 `normalized_ref`를 채택본에 확정. TIL 평가 `READY` 단독으로 채택하지 않음 | `Version Status=ACTIVE` / 미채택 DRAFT; 실물은 Drive |
+| 최종 정제본 채택 / 공유 제한 | P02 최종 감사 이벤트와 Drive 버전 | [TIL 채택 결정](../schema.md#til-채택-결정) 기록(`til_adoptions`) 및 `execution_events`의 공유 허용/차단 판단. 허용 시에만 `normalized_ref`를 채택본에 확정. TIL 평가 `READY` 단독으로 채택하지 않음 | `Version Status=ACTIVE` / 미채택 DRAFT; 실물은 Drive |
 
 **주의:** `review_records.stage=P02`와 JSONB의 세부 이벤트 모양은 **기존 논리 테이블을 재활용하는 설계 제안**이며 실제 `review_records` 물리 구현이나 State 필드 추가를 주장하지 않는다. `Langfuse Trace ID` 등 상세 평가 참조는 이미 제안된 `execution_events.external_ref`, `run_manifests` JSONB, `external_resources` 등을 활용할 수 있는지 스키마 담당자가 검증한다. 새 `fact_verdict`, `fixed`, `preserved`, `new_error`, `accept`, `release` State/Notion 필드를 무단 추가하지 않는다.
 
