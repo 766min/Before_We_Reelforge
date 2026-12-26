@@ -53,6 +53,7 @@ def email() -> Iterator[str]:
         mine = "(select user_id from users where email like %s)"
         for table, column in (("login_sessions", "user_id"), ("app_settings", "updated_by")):
             conn.execute(f"delete from {table} where {column} in {mine}".encode(), ("%@" + domain,))
+        conn.execute(f"delete from role_changes where user_id in {mine}".encode(), ("%@" + domain,))
         conn.execute("delete from users where email like %s", ("%@" + domain,))
 
 
@@ -65,7 +66,12 @@ def _join(email: str, role: users.Role | None = None) -> str:
     """가입하고 역할을 정한 계정의 ID."""
     assert users.signup(email, PASSWORD)
     user_id: str = next(u["user_id"] for u in users.everyone() if u["email"] == email)
-    users.set_role(user_id, role)
+    if role:
+        with connect() as conn:
+            code = conn.execute(
+                "select verify_code from users where user_id = %s", (user_id,)
+            ).fetchone()
+        assert code and users.set_role(user_id, role, code=code[0])
     return user_id
 
 
@@ -86,10 +92,28 @@ def test_new_account_waits_until_an_admin_approves(email: str) -> None:
         mine = f"/admin/users/{me['user_id']}"
         assert member.put(mine, json={"role": "ADMIN"}).status_code == 403
         assert _login(admin, "boss-" + email) == 204
-        assert me | {"google": False} in admin.get("/admin/users").json()
-        for role, allowed in (("USER", 403), ("ADMIN", 200), (None, 403)):
+        # 이메일 주인인지 모르므로 본인에게 받은 코드가 있어야 하고, 목록에는 코드가 없다
+        code = me.pop("verify_code")
+        assert code and me | {"verified": False} in admin.get("/admin/users").json()
+        for wrong in ({}, {"code": "wrong"}):
+            assert admin.put(mine, json={"role": "ADMIN"} | wrong).status_code == 409
+        assert member.get("/auth/me").json()["role"] is None
+        assert admin.put(mine, json={"role": "USER", "code": code}).status_code == 204
+        assert member.get(SCHEDULE).status_code == 403
+        for role, allowed in (("ADMIN", 200), (None, 403)):
             assert admin.put(mine, json={"role": role}).status_code == 204
             assert member.get(SCHEDULE).status_code == allowed
+        with connect() as conn:
+            changes = conn.execute(
+                "select old_role, new_role, changed_by from role_changes"
+                " where user_id = %s order by change_id",
+                (me["user_id"],),
+            ).fetchall()
+        assert changes == [
+            (None, "USER", admin_id),
+            ("USER", "ADMIN", admin_id),
+            ("ADMIN", None, admin_id),
+        ]
         assert admin.put(f"/admin/users/{admin_id}", json={"role": None}).status_code == 409
         assert admin.put("/admin/users/none", json={"role": "USER"}).status_code == 404
 
@@ -186,6 +210,32 @@ def test_password_change_ends_a_login_in_progress(email: str) -> None:
         token = old.result(timeout=10)
         assert change.result(timeout=10)
     assert token and users.find(token) is None
+
+
+@needs_db
+def test_admins_cannot_remove_each_other_at_once(email: str) -> None:
+    first, second = _join(email, "ADMIN"), _join("b-" + email, "ADMIN")
+    with ThreadPoolExecutor(2) as pool:
+        with connect() as conn:
+            conn.execute("select 1 from users where user_id = %s for update", (min(first, second),))
+            jobs = [
+                pool.submit(users.set_role, target, None, admin_id=admin)
+                for target, admin in ((first, second), (second, first))
+            ]
+            _wait_for_locks(2)
+        errors = [type(job.exception(timeout=10)) for job in jobs]
+    # 먼저 한 쪽만 되고, 권한을 잃은 쪽의 요청은 거절된다
+    assert sorted(error.__name__ for error in errors) == ["NoneType", "NotAdmin"]
+    left = [u["role"] for u in users.everyone() if u["user_id"] in (first, second)]
+    assert sorted(left, key=str) == ["ADMIN", None]
+
+
+@needs_db
+def test_password_reset_leaves_a_google_login_alone(email: str) -> None:
+    token = users.google_login("sub-" + email, email)
+    assert token and (user := users.find(token))
+    assert users.set_password(user.user_id, "another-password") is False
+    assert users.find(token) == user
 
 
 @needs_db
@@ -301,7 +351,19 @@ def test_command_makes_the_first_admin(
     with pytest.raises(SystemExit, match="먼저 가입"):
         run(email, "--role", "ADMIN")
     _join(email)
-    run(email, "--role", "ADMIN", "--password", typed=("another-password",) * 2)
+    with pytest.raises(SystemExit, match="확인 코드"):
+        run(email, "--role", "ADMIN")
+    token = users.login(email, PASSWORD)
+    assert token and (user := users.find(token)) and user.verify_code
+    run(
+        email,
+        "--role",
+        "ADMIN",
+        "--code",
+        user.verify_code,
+        "--password",
+        typed=("another-password",) * 2,
+    )
     token = users.login(email, "another-password")
     assert token
     assert (found := users.find(token)) and found.role == "ADMIN"

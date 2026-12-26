@@ -58,6 +58,7 @@ class Login(BaseModel, extra="forbid"):
 
 class RoleChange(BaseModel, extra="forbid"):
     role: Role | None
+    code: Annotated[str | None, Field(max_length=20)] = None  # 가입한 사람에게 받은 확인 코드
 
 
 router = APIRouter()
@@ -136,5 +137,11 @@ def change_role(
     if user_id == admin_id:
         # 마지막 관리자가 실수로 권한을 잃으면 화면에서 되돌릴 사람이 없다
         raise HTTPException(409, "자기 역할은 바꿀 수 없습니다.")
-    if not users.set_role(user_id, body.role):
+    try:
+        found = users.set_role(user_id, body.role, admin_id=admin_id, code=body.code)
+    except users.NotAdmin:
+        raise HTTPException(403, "관리자만 사용할 수 있습니다.") from None
+    except users.NotVerified:
+        raise HTTPException(409, "가입한 사람에게 받은 확인 코드가 필요합니다.") from None
+    if not found:
         raise HTTPException(404, "없는 계정입니다.")

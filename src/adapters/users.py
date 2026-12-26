@@ -24,6 +24,7 @@ class User(NamedTuple):
     user_id: str
     email: str
     role: Role | None  # None은 승인 대기
+    verify_code: str | None  # 본인에게만 보여 준다. None은 확인을 마친 계정
 
 
 def _hash(password: str, salt: str) -> str:
@@ -54,9 +55,9 @@ def signup(email: str, password: str) -> bool:
     hashed = _new_hash(password)
     with connect() as conn:
         added = conn.execute(
-            "insert into users (user_id, email, password_hash) values (%s, %s, %s)"
-            " on conflict (email) do nothing",
-            (_new_id(), email.lower(), hashed),
+            "insert into users (user_id, email, password_hash, verify_code)"
+            " values (%s, %s, %s, %s) on conflict (email) do nothing",
+            (_new_id(), email.lower(), hashed, secrets.token_hex(4)),
         )
         return added.rowcount == 1
 
@@ -119,7 +120,8 @@ def find(token: str) -> User | None:
     """로그인한 사람. 역할은 매번 새로 읽어 바꾸면 바로 적용된다."""
     with connect() as conn:
         row = conn.execute(
-            "select user_id, email, role from login_sessions join users using (user_id)"
+            "select user_id, email, role, verify_code"
+            " from login_sessions join users using (user_id)"
             " where token_hash = %s and expires_at > now()",
             (_token_hash(token),),
         ).fetchone()
@@ -135,17 +137,55 @@ def everyone() -> list[dict[str, Any]]:
     """관리자 화면에 보여 줄 계정. 먼저 가입한 순서."""
     with connect() as conn:
         rows = conn.execute(
-            "select user_id, email, role, google_sub is not null from users"
+            "select user_id, email, role, verify_code is null from users"
             " order by created_at, user_id"
         ).fetchall()
-    return [dict(zip(("user_id", "email", "role", "google"), row, strict=True)) for row in rows]
+    return [dict(zip(("user_id", "email", "role", "verified"), row, strict=True)) for row in rows]
 
 
-def set_role(user_id: str, role: Role | None) -> bool:
-    """역할을 정해 승인한다. None이면 승인을 취소한다. 없는 계정이면 False."""
+class NotAdmin(Exception):
+    """요청한 사람이 이제 관리자가 아니다."""
+
+
+class NotVerified(Exception):
+    """본인인지 확인하지 않았거나 확인 코드가 틀렸다."""
+
+
+def set_role(
+    user_id: str, role: Role | None, *, admin_id: str | None = None, code: str | None = None
+) -> bool:
+    """역할을 정해 승인한다. None이면 승인을 취소한다. 없는 계정이면 False.
+
+    admin_id는 요청한 관리자다. 명령으로 바꿀 때만 비운다.
+    """
     with connect() as conn:
-        changed = conn.execute("update users set role = %s where user_id = %s", (role, user_id))
-        return changed.rowcount == 1
+        # 관리자를 모두 잠가, 두 관리자가 동시에 서로의 권한을 없애면 한쪽만 되게 한다
+        rows = conn.execute(
+            "select user_id, role, verify_code from users"
+            " where role = 'ADMIN' or user_id in (%s, %s) order by user_id for update",
+            (user_id, admin_id),
+        ).fetchall()
+        found = {row[0]: row[1:] for row in rows}
+        if admin_id is not None and found.get(admin_id, (None,))[0] != "ADMIN":
+            raise NotAdmin
+        if user_id not in found:
+            return False
+        old, expected = found[user_id]
+        if role is not None and expected is not None:
+            if not secrets.compare_digest((code or "").encode(), expected.encode()):
+                raise NotVerified
+            expected = None
+        conn.execute(
+            "update users set role = %s, verify_code = %s where user_id = %s",
+            (role, expected, user_id),
+        )
+        if role != old:
+            conn.execute(
+                "insert into role_changes (user_id, old_role, new_role, changed_by)"
+                " values (%s, %s, %s, %s)",
+                (user_id, old, role, admin_id or "command"),
+            )
+        return True
 
 
 def set_password(user_id: str, password: str) -> bool:
@@ -156,8 +196,9 @@ def set_password(user_id: str, password: str) -> bool:
             "update users set password_hash = %s where user_id = %s and password_hash is not null",
             (hashed, user_id),
         )
-        # 위에서 계정을 잠근 뒤에 지운다. 순서를 바꾸면 그사이 한 로그인이 남는다
-        conn.execute("delete from login_sessions where user_id = %s", (user_id,))
+        # 계정을 잠근 뒤에 지운다. 순서를 바꾸면 그사이 한 로그인이 남는다
+        if changed.rowcount:
+            conn.execute("delete from login_sessions where user_id = %s", (user_id,))
         return changed.rowcount == 1
 
 
@@ -165,6 +206,7 @@ def _main() -> None:
     parser = argparse.ArgumentParser(description="가입한 계정의 역할이나 비밀번호를 바꾼다.")
     parser.add_argument("email", help="가입한 이메일")
     parser.add_argument("--role", choices=["USER", "ADMIN"], help="USER는 팀원, ADMIN은 팀장")
+    parser.add_argument("--code", help="비밀번호로 가입한 사람에게 받은 확인 코드")
     parser.add_argument("--password", action="store_true", help="비밀번호를 새로 입력받는다")
     args = parser.parse_args()
     if not (args.role or args.password):
@@ -184,7 +226,10 @@ def _main() -> None:
         if not changed:
             raise SystemExit("구글로 가입한 계정이라 비밀번호가 없습니다.")
     if args.role:
-        set_role(found[0], args.role)
+        try:
+            set_role(found[0], args.role, code=args.code)
+        except NotVerified:
+            raise SystemExit("본인에게 받은 확인 코드를 --code로 넣으세요.") from None
     print("바꿨습니다.")
 
 
