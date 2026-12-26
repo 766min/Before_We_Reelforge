@@ -21,7 +21,7 @@ from test_storyboard_node import (  # type: ignore[import-not-found]  # tests는
     three_speakers,  # noqa: F401  # 화자 세 명과 콘티 폴더를 준비하는 autouse fixture
 )
 
-from adapters import migrate, resources, storyboards
+from adapters import migrate, resources, run_records, storyboards
 from adapters.db import connect
 from adapters.drive import DriveFiles
 from adapters.storyboard_bodies import StoryboardBodies
@@ -97,7 +97,9 @@ class Case:
 @pytest.fixture
 def case(monkeypatch: pytest.MonkeyPatch) -> Iterator[Case]:
     migrate.run()
-    yield (made := Case(monkeypatch))
+    made = Case(monkeypatch)
+    run_records.set_status(made.run_id, "DRAFT")
+    yield made
     with connect() as conn:
         conn.execute(
             "delete from external_resources where operation_key like %s", (f"%:{made.run_id}%",)
