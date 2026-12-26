@@ -62,8 +62,8 @@ notify(
 
 | `Alert` | 언제 | 넣을 값 |
 |---|---|---|
-| `CHECK_TIL` | [관리자가 원문과 비교할 차례](schema.md#til-채택-결정)이거나, TIL끼리 결론이 다르거나 자료가 부족함 | 제목, 이유, TIL |
-| `SELECT_STORYBOARD` | 통과한 콘티가 2개 이상 | 후보 1, 후보 2 |
+| `CHECK_TIL` | 정제하면서 빠진 내용이 의심되거나 판단하기 어려워 관리자가 확인해야 하거나, TIL끼리 결론이 다르거나 자료가 부족함 | 제목, 이유, TIL |
+| `SELECT_STORYBOARD` | 최고점이 같은 콘티가 여러 개이거나, 관리자가 고치게 한 콘티가 떨어졌는데 통과한 다른 콘티가 있음. 그 콘티가 보류됐거나 평가 횟수를 넘은 재평가가 들어와도 보냄 | 후보 1, 후보 2, …. 보류나 횟수 초과면 이유도 |
 | `CHECK_STORYBOARD` | 마스터 콘티도 통과하지 못함 | 제목, 이유 |
 | `STORYBOARD_SELECTED` | 제작할 콘티가 자동으로 또는 사람의 선택으로 정해짐 | 제목, 콘티 |
 | `CHECK_VIDEO` | 영상이 완성돼 사람의 승인이 필요함 | 제목, 영상 |
@@ -80,7 +80,7 @@ notify(
 
 | 멈춘 상태 | `Alert` |
 |---|---|
-| `PENDING_SELECT` | `SELECT_STORYBOARD`. 관리자만 고를 수 있으면(`admin_only`) `CHECK_STORYBOARD` |
+| `PENDING_SELECT` | `SELECT_STORYBOARD`. 마스터 콘티도 통과하지 못했으면(`override`가 참) `CHECK_STORYBOARD`. `reason`이 `EDIT_ON_HOLD`(고친 콘티 보류)나 `OVER_LIMIT`(평가 횟수 초과)이면 고를 콘티가 없을 수 있으니 `이유`를 꼭 넣습니다 |
 | `PENDING_APPROVAL` | `CHECK_VIDEO` |
 | `SCHEDULED` | `SCHEDULED`. 예약 상태를 다시 조회할 때마다 이 상태로 멈추니 처음 한 번만 보냅니다 |
 | `PUBLISHED`이고 `permalink`가 있음 | `PUBLISHED` |

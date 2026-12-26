@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, tzinfo
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -12,7 +12,7 @@ from langgraph.types import Command
 from common.exceptions import ManualRequiredError, RetryableError
 from reelforge.evaluation.scoring import Decision
 from reelforge.graph import NODES, Node, Update, aggregate, build_graph, run_status
-from reelforge.state import Result, State, merge_results
+from reelforge.state import AdoptionCheck, AdoptionTarget, Result, State, merge_results
 
 VIDEO: Update = {
     "video_id": "video",
@@ -24,6 +24,9 @@ VIDEO: Update = {
     "channel_id": "channel",
     "publish_at": "2099-12-25T09:00:00+09:00",
 }
+
+TIL_SHA256 = "a" * 64
+BASIS = "0" * 64
 
 type Score = int | str | None
 type Scores = Score | tuple[Score, ...]
@@ -43,6 +46,23 @@ def new_version(row: Result) -> str:
     return f"{row['candidate_id']}@{row['revision'] + 1}"
 
 
+def checked(
+    verdict: Literal["ADOPTED", "ASK", "BLOCK"],
+    reason: str = "",
+    *,
+    evaluation_id: str = "til-ev-1",
+    sha256: str = TIL_SHA256,
+    basis_sha256: str = BASIS,
+) -> AdoptionCheck:
+    return {
+        "result": verdict,
+        "evaluation_id": evaluation_id,
+        "sha256": sha256,
+        "basis_sha256": basis_sha256,
+        "reason": reason,
+    }
+
+
 class Run:
     """가짜 노드로 만든 실행 하나. calls에 노드가 돈 순서가 남는다.
 
@@ -60,6 +80,9 @@ class Run:
         can_override: Callable[[State, str], bool] = lambda s, key: True,
         can_produce: Callable[[State], bool] = lambda s: True,
         reevaluated: Callable[[State], dict[str, Result]] = lambda s: {},
+        check_adoption: Callable[[State], AdoptionCheck] = lambda s: checked("ADOPTED"),
+        save_adoption: Callable[[AdoptionTarget], None] = lambda target: None,
+        saver: InMemorySaver | None = None,
         **nodes: Node,
     ) -> None:
         self.calls: list[str] = []
@@ -105,7 +128,11 @@ class Run:
         fixed: dict[str, Update] = {
             "A01": {"intake": "NEW"},
             "P01": {"draft_ref": "draft"},
-            "P02": {"til_status": "READY", "normalized_ref": "TIL-DOC-001@1"},
+            "P02": {
+                "til_status": "READY",
+                "normalized_ref": "TIL-DOC-001@1",
+                "til_sha256": TIL_SHA256,
+            },
             "M01": {"audio_refs": ["audio"]},
             "M02": {"visual_refs": ["visual"]},
             "S01": {"drive_file_id": "drive"},
@@ -137,13 +164,16 @@ class Run:
 
             return run
 
+        self.saver = saver or InMemorySaver()
         self.app = build_graph(
             {name: fake(name) for name in NODES},
             judge=judge,
             can_override=can_override,
             can_produce=can_produce,
             reevaluated=reevaluated,
-            checkpointer=InMemorySaver(),
+            check_adoption=check_adoption,
+            save_adoption=save_adoption,
+            checkpointer=self.saver,
         )
         self.config: Any = {"configurable": {"thread_id": "run-1"}}
 
@@ -1427,14 +1457,352 @@ def test_resumes_from_the_failed_step() -> None:
     [
         ("A01", {"intake": "SKIP"}, "DISCARDED"),
         ("P02", {"til_status": "HOLD"}, "HELD"),
+        ("P02", {"til_status": "HOLD", "normalized_ref": "TIL-DOC-001@1"}, "HELD"),
+        ("P02", {"til_status": "REJECT", "normalized_ref": "TIL-DOC-001@1"}, "DISCARDED"),
+        ("P02", {"til_status": "SKIP"}, "DISCARDED"),
         ("P02", {"til_status": "READY"}, "DISCARDED"),  # 채택본 참조가 없다
     ],
 )
 def test_ends_without_usable_input(name: str, update: Update, status: str) -> None:
     nodes: Any = {name: lambda s: update}
-    run = Run(**nodes).start()
+    run = Run(check_adoption=lambda s: pytest.fail("채택을 확인하면 안 된다"), **nodes).start()
     assert run.calls[-1] == name
     assert run.status == status
+
+
+class Adoptions:
+    """가짜 채택 저장소. 실제 저장소처럼 저장 직전에 latest와 다시 대조한다."""
+
+    def __init__(self, latest: AdoptionCheck | None = None) -> None:
+        self.latest = latest or checked("ASK", "비교 결과 없음")
+        self.save_calls: list[AdoptionTarget] = []
+        self.records: dict[str, AdoptionTarget] = {}
+        # 확인한 뒤 저장하기 전에 바뀔 내용
+        self.changed_before_save: AdoptionCheck | None = None
+        self.fail_after_recording = False
+
+    def check(self, s: State) -> AdoptionCheck:
+        if self.latest["result"] == "ASK" and s.get("answers"):
+            return {**self.latest, "result": "ADOPTED"}
+        return self.latest
+
+    def save(self, target: AdoptionTarget) -> None:
+        self.save_calls.append(target)
+        if self.changed_before_save:
+            self.latest, self.changed_before_save = self.changed_before_save, None
+        now, approval = self.latest, target["approval"]
+        same = (
+            now["evaluation_id"] == target["evaluation_id"]
+            and now["sha256"] == target["sha256"]
+            and now["basis_sha256"] == target["basis_sha256"]
+        )
+        if now["result"] == "BLOCK" or not same or (now["result"] == "ASK" and not approval):
+            raise RetryableError("확인한 뒤 내용이 바뀜")
+        key = approval["target"] if approval else target["evaluation_id"]
+        # 같은 승인을 다시 기록하면 번호와 시각이 모두 같아야 한다
+        assert self.records.setdefault(key, target) == target
+        if self.fail_after_recording:
+            self.fail_after_recording = False
+            raise RetryableError("기록한 직후 끊김")
+
+
+def test_normal_til_is_adopted_without_waiting() -> None:
+    store = Adoptions(checked("ADOPTED"))
+    run = Run(check_adoption=store.check, save_adoption=store.save).start()
+    assert run.calls[:4] == ["A01", "P01", "P02", "P04"]
+    assert store.save_calls == [
+        {
+            "run_id": "run-1",
+            "normalized_ref": "TIL-DOC-001@1",
+            "evaluation_id": "til-ev-1",
+            "sha256": TIL_SHA256,
+            "basis_sha256": BASIS,
+            "approval": None,
+        }
+    ]
+    assert (run.state["til_status"], run.state["til_adoption"]) == ("READY", "ADOPTED")
+    assert run.state["til_evaluation_id"] == "til-ev-1"
+    assert run.waiting["stage"] == "H02" and run.state["answers"] == []
+
+
+@pytest.mark.parametrize("reason", ["누락 의심", "비교 불확실", "비교 결과 없음"])
+def test_til_that_needs_a_person_waits_before_p04(reason: str) -> None:
+    run = Run(check_adoption=lambda s: checked("ASK", reason)).start()
+    assert (run.status, run.calls[-1]) == ("HELD", "P02")
+    assert (run.state["til_status"], run.state["til_adoption"]) == ("READY", "ASK")
+    waiting = run.waiting
+    assert (waiting["stage"], waiting["reason"]) == ("H00", reason)
+    for part in ("run-1", "TIL-DOC-001@1", "til-ev-1", TIL_SHA256, BASIS):
+        assert part in waiting["request_id"]
+    run.app.invoke(None, run.config)  # 일반 재개
+    assert (run.status, run.calls[-1]) == ("HELD", "P02")
+
+
+def test_approved_til_is_checked_again_and_used_once() -> None:
+    store = Adoptions()
+    run = Run(check_adoption=store.check, save_adoption=store.save).start()
+    answer, waiting = run.answer(decision="approve"), run.waiting
+    run.resume(answer)
+    assert run.calls.count("P02") == run.calls.count("P04") == 1
+    assert run.state["til_adoption"] == "ADOPTED"
+    (record,) = run.state["answers"]
+    assert list(store.records) == [answer["request_id"]] == [record["target"]]
+    (target,) = store.save_calls
+    assert (target["evaluation_id"], target["approval"]) == ("til-ev-1", record)
+    assert target["basis_sha256"] == waiting["basis_sha256"] == BASIS
+    assert (record["answered_by"], record["role"]) == ("u1", "ADMIN")
+    # TIL 승인이 콘티나 영상에 대한 답으로 남지 않는다
+    assert "decision" not in run.state and "feedback" not in run.state
+    run.resume(answer)  # 같은 답을 두 번 보냄
+    assert run.waiting["stage"] == "H02" and run.waiting["error"]
+    assert run.calls.count("P04") == len(store.records) == len(run.state["answers"]) == 1
+
+
+def test_rejected_til_keeps_the_reason_and_ends() -> None:
+    store = Adoptions()
+    run = Run(check_adoption=store.check, save_adoption=store.save).start()
+    answer = run.answer(decision="reject", feedback="조건이 빠짐")
+    run.resume(answer)
+    assert (run.status, run.state["til_adoption"]) == ("DISCARDED", "REJECTED")
+    (record,) = run.state["answers"]
+    assert (record["stage"], record["decision"], record["feedback"]) == (
+        *("H00", "reject"),
+        "조건이 빠짐",
+    )
+    run.resume({**answer, "decision": "approve"})  # 끝난 뒤 온 답
+    assert run.calls == ["A01", "P01", "P02"] and store.save_calls == []
+    assert run.status == "DISCARDED"
+
+
+def test_wrong_til_answer_is_asked_again() -> None:
+    store = Adoptions()
+    run = Run(check_adoption=store.check, save_adoption=store.save).start()
+    good = run.answer(decision="approve")
+    for bad, message in (
+        ("approve", "요청에 대한 답"),
+        ({**good, "request_id": "other"}, "요청에 대한 답"),
+        ({**good, "reviewer_id": " "}, "누가"),
+        ({**good, "decision": "discard"}, "가능한 답"),
+        ({**good, "role": "USER"}, "권한"),
+        ({**good, "role": None}, "권한"),
+        ({**good, "decision": "reject", "role": "USER", "feedback": "이유"}, "권한"),
+        ({**good, "decision": "reject"}, "이유"),
+        ({**good, "decision": "reject", "feedback": " "}, "이유"),
+    ):
+        run.resume(bad)
+        assert run.waiting["stage"] == "H00" and message in run.waiting["error"]
+        assert (run.status, run.calls[-1]) == ("HELD", "P02")
+    assert store.save_calls == [] and run.state["answers"] == []
+    run.resume(good)
+    assert run.calls.count("P04") == 1 and run.state["answer_error"] == ""
+
+
+BLOCKED = [
+    checked("BLOCK", "공유 금지"),
+    checked("ADOPTED", sha256="b" * 64),
+    checked("ASK", sha256="b" * 64),
+    checked("ADOPTED", sha256=""),
+    checked("ADOPTED", evaluation_id=""),
+    checked("ADOPTED", basis_sha256=""),
+    checked("ADOPTED", basis_sha256="A" * 64),
+    checked("ASK", basis_sha256="근거"),
+]
+
+
+@pytest.mark.parametrize("found", BLOCKED)
+@pytest.mark.parametrize("approved", [False, True])
+def test_blocked_til_never_reaches_p04(found: AdoptionCheck, approved: bool) -> None:
+    store = Adoptions()
+    if not approved:
+        store.latest = found
+    run = Run(check_adoption=store.check, save_adoption=store.save).start()
+    if approved:
+        store.latest = found
+        run.resume(run.answer(decision="approve"))
+    assert (run.status, run.state["til_adoption"]) == ("HELD", "BLOCK")
+    assert run.calls == ["A01", "P01", "P02"] and run.state["til_reason"]
+    assert not run.app.get_state(run.config).next
+    assert store.save_calls == [] and store.records == {}
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [{}, *({"til_sha256": v} for v in (None, "", "a" * 63, "A" * 64, "g" * 64, "a" * 64 + "\n"))],
+)
+def test_wrong_hash_from_p02_is_blocked_before_any_check(saved: Update) -> None:
+    run = Run(
+        P02=lambda s: {"til_status": "READY", "normalized_ref": "TIL-DOC-001@1", **saved},
+        check_adoption=lambda s: pytest.fail("확인하면 안 된다"),
+        save_adoption=lambda target: pytest.fail("저장하면 안 된다"),
+    ).start()
+    assert (run.status, run.state["til_adoption"], run.calls[-1]) == ("HELD", "BLOCK", "P02")
+    assert run.state["til_reason"]
+
+
+@pytest.mark.parametrize("verdict", ["ADOPTED", "ASK"])
+def test_reevaluated_til_is_asked_again(verdict: Literal["ADOPTED", "ASK"]) -> None:
+    found = iter(
+        [
+            checked("ASK", "비교 결과 없음"),
+            checked(verdict, evaluation_id="til-ev-2"),
+            checked("ADOPTED", evaluation_id="til-ev-2"),
+        ]
+    )
+    saved: list[AdoptionTarget] = []
+    run = Run(check_adoption=lambda s: next(found), save_adoption=saved.append).start()
+    old = run.answer(decision="approve")
+    run.resume(old)
+    assert (run.status, run.waiting["stage"], run.calls[-1]) == ("HELD", "H00", "P02")
+    assert run.waiting["evaluation_id"] == "til-ev-2"
+    assert run.waiting["request_id"] != old["request_id"]
+    assert saved == []  # 이전 평가의 승인으로 새 평가를 채택했다고 남기지 않는다
+    run.resume(old)  # 이전 평가를 보고 한 답
+    assert run.waiting["error"] and "P04" not in run.calls and saved == []
+    new = run.answer(decision="approve")
+    run.resume(new)
+    assert run.calls.count("P04") == 1
+    (target,) = saved
+    assert target["approval"] and target["approval"]["target"] == new["request_id"]
+    assert target["evaluation_id"] == "til-ev-2"
+
+
+def test_reevaluation_just_before_saving_is_asked_again() -> None:
+    store = Adoptions()
+    run = Run(check_adoption=store.check, save_adoption=store.save).start()
+    store.changed_before_save = checked("ASK", evaluation_id="til-ev-2")
+    old = run.answer(decision="approve")
+    with pytest.raises(RetryableError):
+        run.resume(old)
+    assert (run.status, run.calls[-1], store.records) == ("FAILED", "P02", {})
+    run.app.invoke(None, run.config)  # 이어서 실행하면 확인부터 다시 한다
+    assert (run.status, run.waiting["evaluation_id"]) == ("HELD", "til-ev-2")
+    assert store.records == {} and len(store.save_calls) == 1
+    run.resume(old)
+    assert run.waiting["error"] and store.records == {}
+    run.resume(run.answer(decision="approve"))
+    assert [row["evaluation_id"] for row in store.records.values()] == ["til-ev-2"]
+    assert run.calls.count("P04") == 1
+
+
+@pytest.mark.parametrize(
+    "changed", [checked("BLOCK", "공유 금지"), checked("ASK", sha256="b" * 64)]
+)
+@pytest.mark.parametrize("first", ["ADOPTED", "ASK"])
+def test_block_just_before_saving_leaves_no_record(
+    first: Literal["ADOPTED", "ASK"], changed: AdoptionCheck
+) -> None:
+    store = Adoptions(checked(first))
+    store.changed_before_save = changed
+    run = Run(check_adoption=store.check, save_adoption=store.save)
+    with pytest.raises(RetryableError):
+        run.start()
+        run.resume(run.answer(decision="approve"))
+    assert (run.status, store.records) == ("FAILED", {})
+    run.app.invoke(None, run.config)
+    assert (run.status, run.state["til_adoption"]) == ("HELD", "BLOCK")
+    assert run.calls == ["A01", "P01", "P02"] and store.records == {}
+
+
+# 평가 ID와 정제본 해시는 그대로이고 확인한 근거만 바뀐 경우. 앞이 관리자가 본 것이다
+BASIS_CHANGES = [
+    pytest.param(
+        checked("ASK", "비교 결과 없음", basis_sha256="0" * 64),
+        checked("ASK", "누락 의심", basis_sha256="1" * 64),
+        id="비교가 없다가 생김",
+    ),
+    pytest.param(
+        checked("ASK", "누락 의심", basis_sha256="1" * 64),
+        checked("ASK", "누락 의심", basis_sha256="2" * 64),
+        id="다른 비교 기록으로 바뀜",
+    ),
+    pytest.param(
+        checked("ASK", "누락 의심", basis_sha256="2" * 64),
+        checked("ASK", "누락 의심", basis_sha256="3" * 64),
+        id="공유를 다시 확인함",
+    ),
+    pytest.param(
+        checked("ASK", "비교 결과 없음", basis_sha256="0" * 64),
+        checked("ADOPTED", basis_sha256="4" * 64),
+        id="비교를 통과함",
+    ),
+]
+
+
+@pytest.mark.parametrize(("seen", "changed"), BASIS_CHANGES)
+@pytest.mark.parametrize("before_save", [False, True])
+def test_changed_basis_is_asked_again(
+    seen: AdoptionCheck, changed: AdoptionCheck, before_save: bool
+) -> None:
+    store = Adoptions(seen)
+    run = Run(check_adoption=store.check, save_adoption=store.save).start()
+    old = run.answer(decision="approve")
+    if before_save:
+        store.changed_before_save = changed
+        with pytest.raises(RetryableError):
+            run.resume(old)
+        assert (run.status, store.records) == ("FAILED", {})
+        run.app.invoke(None, run.config)
+    else:
+        store.latest = changed
+        run.resume(old)
+    assert len(store.save_calls) == before_save and store.records == {}
+    assert (run.status, run.waiting["stage"], run.calls[-1]) == ("HELD", "H00", "P02")
+    assert run.waiting["basis_sha256"] == changed["basis_sha256"]
+    assert run.waiting["request_id"] != old["request_id"]
+    run.resume(old)  # 이전 근거를 보고 한 답
+    assert run.waiting["error"] and "P04" not in run.calls and store.records == {}
+    new = run.answer(decision="approve")
+    run.resume(new)  # 근거가 그대로면 승인한 대로 한 번만 채택한다
+    ((key, target),) = store.records.items()
+    assert (key, target["basis_sha256"]) == (new["request_id"], changed["basis_sha256"])
+    assert run.calls.count("P04") == 1
+
+
+def test_automatic_adoption_is_checked_again_when_the_basis_changes_before_saving() -> None:
+    store = Adoptions(checked("ADOPTED"))
+    store.changed_before_save = checked("ADOPTED", basis_sha256="1" * 64)
+    run = Run(check_adoption=store.check, save_adoption=store.save)
+    with pytest.raises(RetryableError):
+        run.start()
+    assert (run.status, run.calls[-1], store.records) == ("FAILED", "P02", {})
+    run.app.invoke(None, run.config)
+    ((_, target),) = store.records.items()
+    assert target["basis_sha256"] == "1" * 64 and run.calls.count("P04") == 1
+
+
+def test_missing_basis_is_blocked() -> None:
+    found: Any = checked("ADOPTED")
+    del found["basis_sha256"]
+    store = Adoptions(found)
+    run = Run(check_adoption=store.check, save_adoption=store.save).start()
+    assert (run.status, run.state["til_adoption"], store.save_calls) == ("HELD", "BLOCK", [])
+
+
+def test_repeated_approval_does_not_answer_the_next_question() -> None:
+    reasons = iter(["비교 결과 없음", "누락 의심"])
+    run = Run(check_adoption=lambda s: checked("ASK", next(reasons))).start()
+    answer = run.answer(decision="approve")
+    run.resume(answer)
+    assert run.waiting["reason"] == "누락 의심"
+    run.resume(answer)
+    assert run.waiting["error"] and len(run.state["answers"]) == 1
+
+
+def test_rebuilt_graph_continues_after_an_error_right_after_recording() -> None:
+    store, saver = Adoptions(), InMemorySaver()
+    first = Run(check_adoption=store.check, save_adoption=store.save, saver=saver).start()
+    store.fail_after_recording = True
+    second = Run(
+        check_adoption=store.check, save_adoption=store.save, saver=saver
+    )  # 프로그램을 다시 켬
+    with pytest.raises(RetryableError):
+        second.resume(second.answer(decision="approve"))
+    assert (second.status, second.calls, len(store.records)) == ("FAILED", [], 1)
+    third = Run(check_adoption=store.check, save_adoption=store.save, saver=saver)
+    third.app.invoke(None, third.config)
+    assert third.waiting["stage"] == "H02"
+    assert third.calls.count("P04") == len(store.records) == len(third.state["answers"]) == 1
+    assert first.calls == ["A01", "P01", "P02"] and "P02" not in third.calls
 
 
 def test_same_result_twice_is_fine_but_a_different_one_stops() -> None:
@@ -1452,5 +1820,7 @@ def test_missing_node_is_reported() -> None:
             can_override=lambda s, key: True,
             can_produce=lambda s: True,
             reevaluated=lambda s: {},
+            check_adoption=lambda s: checked("ADOPTED"),
+            save_adoption=lambda target: None,
             checkpointer=InMemorySaver(),
         )

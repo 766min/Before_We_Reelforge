@@ -17,7 +17,8 @@
 | 단위 | 보존할 값 | 변경 규칙 |
 |---|---|---|
 | 실행 | run_id, dedup_key, topic_id, config_rev, status | 실행 시점 설정을 고정한다. 시각 설정 변경과 게시 예약 변경을 구분한다. |
-| 자료 | source_refs, draft_ref, evidence_refs, normalized_ref | 원문과 초안을 유지하고 채택본만 생성 단계에 전달한다. |
+| 자료 | source_refs, draft_ref, evidence_refs, normalized_ref, til_sha256, til_evaluation_id, til_basis_sha256 | 원문과 초안을 유지하고 채택본만 생성 단계에 전달한다. |
+| TIL 채택 | til_status, til_adoption, til_reason | 자료 판정(til_status)과 채택 결정(til_adoption)을 따로 남긴다. |
 | 후보 | candidate_id, revision, persona_ref, evaluation_id, score, verdict | 후보와 버전별로 병렬 결과를 합친다. 재시도 횟수와 내용 수정 횟수를 분리한다. |
 | 결정 | eligible_ids, override_ids, selected_id, basis, selected_by, role, selected_at, override_reason, production | 단독 통과·최고점 자동 선정, 관리자 선택, 관리자 예외를 구분하고 선택한 버전을 기록한다. |
 | 영상 | video_id, video_version, preview_ref, preview_sha256, qc, approval_digest, reviewer_id, reviewed_at | 승인 전후 파일과 승인 대상을 대조한다. |
@@ -31,7 +32,9 @@
 |---|---|---|
 | A01 실행 등록 | 회차, 주제, 입력 참조, 설정 | run_id, dedup_key. 중복 실행은 사유를 기록하고 종료 |
 | P01 수집·통합 | source_refs, topic_id | draft_ref, evidence_refs, overlap. 부분 중복은 근거를 유지해 통합 |
-| P02 원문 대조 | 초안, 근거, 중복 정보 | review_log, 판정, 채택 시 normalized_ref. 부족한 입력도 한 번 개선 |
+| P02 원문 대조 | 초안, 근거, 중복 정보 | review_log, 판정. READY면 normalized_ref와 평가한 파일의 til_sha256. 부족한 입력도 한 번 개선 |
+| ADOPT 채택 확인 | normalized_ref, til_sha256, 관리자의 답. 평가·공유·비교 기록은 `check_adoption`이 읽음 | til_adoption, til_evaluation_id, til_basis_sha256, til_reason. 대조를 마친 대상만 `save_adoption`으로 저장한 뒤 P04로 보냄 |
+| H00 TIL 확인 | normalized_ref, til_evaluation_id, til_sha256, til_basis_sha256, til_reason | answers. 반려하면 til_adoption도 바꿈. 관리자만 허용 |
 | P04 일반 콘티 | 채택본, 세 화자, 수정 시 평가 의견 | 화자별 후보 버전. 수정은 해당 후보만 갱신 |
 | E01 독립 평가 | 후보 버전, 근거, 평가 기준 | 대상 버전별 점수·판정·사유. 호출 실패는 0점으로 처리하지 않음 |
 | E02 집계 | 최신 평가, 예상 후보 목록, 마스터 실행 여부 | eligible_ids, next_action. 단독 통과나 최고점으로 자동 선정하면 selected_id |
@@ -83,10 +86,10 @@ E01은 생성 기록에서 확인한 작성자 ID를 `author`로 받아 입력 �
 
 > **원문** · `v1-workflow.md` 2절 H01·H02와 5절 시연 검증 · `flow-nodes-state.md` (팀 초안 v16, 커밋 `53a081b`) 「지킬 것」. 늦은 응답과 알림 중복 처리 방식은 이 문서의 제안이다.
 
-- P02의 READY·HOLD·REJECT·SKIP은 자료 판정이다. READY와 채택본 참조가 모두 있어야 P04로 간다. 유효 입력이 없는 경우와 한 건이 부족한 경우를 구분한다.
+- P02의 READY·HOLD·REJECT·SKIP은 자료 판정이다. READY와 정제본 참조가 모두 있어야 ADOPT로 가고, til_adoption이 ADOPTED여야 P04로 간다. ASK면 H00에서 관리자의 답을 기다린다. 자세한 규칙은 `graph-design.md`의 「TIL 채택과 관리자 확인」을 따른다. 유효 입력이 없는 경우와 한 건이 부족한 경우를 구분한다.
 - 관리자가 고치게 한 콘티가 보류되거나 상한을 넘은 재평가가 오면 H01에서 답을 기다린다(12/25 팀 합의). 자세한 규칙은 `graph-design.md`의 「답을 기다리는 경우」를 따른다.
 - E02는 진행 중인 평가가 끝날 때까지 기다린다. 이전 버전의 늦은 응답은 이력으로만 남긴다. 마스터 평가 결과는 일반 후보 수에 다시 합산하지 않는다.
-- H01·H02는 실행 ID, 결정 단계, 대상 버전을 저장하고 대기한다. 다른 버전의 승인이나 중복 응답으로 다음 단계를 두 번 실행하지 않는다.
+- H00·H01·H02는 실행 ID, 결정 단계, 대상 버전을 저장하고 대기한다. 다른 버전의 승인이나 중복 응답으로 다음 단계를 두 번 실행하지 않는다.
 - Slack에는 실행·이벤트·대상 버전별 전송 결과를 남긴다. 알림 실패를 콘텐츠 제작 실패와 구분한다.
 
 **미결정** — HOLD 분기와 재평가 상한의 변경 여부(합의 전까지 `evals/v2` 유지), 재개 권한. 저장 구조 `data-storage-schema.md`와 함께 확정한다.
@@ -99,12 +102,15 @@ E01은 생성 기록에서 확인한 작성자 ID를 `author`로 받아 입력 �
 
 | 값 | 쓰임 |
 |---|---|
+| til_sha256, til_evaluation_id | P02가 평가한 파일의 해시(소문자 16진수 64자), ADOPT가 확인한 가장 최근 평가. normalized_ref(문서 ID@버전)와 함께 채택 대상을 가리킨다 |
+| til_basis_sha256 | ADOPT가 판단할 때 읽은 비교, 원문, 공유 기록의 해시. 관리자에게 물은 뒤 근거가 바뀌었는지 가린다. 넣는 값은 `graph-design.md`에 있다 |
+| til_adoption, til_reason | 채택 결정(ADOPTED, ASK, BLOCK, REJECTED)과, 관리자에게 묻거나 막은 짧은 이유. 원문은 넣지 않는다. 반려 이유는 answers에 있다 |
 | to_revise, revision_counts, master_revision_count | 새 버전으로 고칠 키, 평가에서 걸려 고친 횟수, 마스터가 쓴 횟수 |
 | decision, feedback, answer_error | 사람이 고른 것과 의견, 응답을 받아들이지 않은 이유 |
-| reselect_count, video_retry, review_round | H01에서 다시 생성한 횟수, H02에서 반려해 다시 만든 횟수, H02와 CONFIRM에서 답을 받은 횟수 |
+| reselect_count, video_retry, review_round | H01에서 다시 생성한 횟수, H02에서 반려해 다시 만든 횟수, H00·H02·CONFIRM에서 답을 받은 횟수 |
 | override_ids | 관리자가 예외로 고를 수 있는 마스터 콘티 |
 | basis, selected_by, role, selected_at, override_reason | 콘티 선정 기록. 이름과 값은 `schema.md` 3절을 따른다 |
-| answers | H01·H02·CONFIRM에서 사람이 답한 이력. reviewer_id와 reviewed_at은 H02 승인에만 쓴다 |
+| answers | H00·H01·H02·CONFIRM에서 사람이 답한 이력. reviewer_id와 reviewed_at은 H02 승인에만 쓴다 |
 | closed_selections | 콘티 수정이나 재평가로 끝난 이전 선정 |
 | unconfirmed, unconfirmed_error | 결과를 모르는 저장·기록·정리 노드와 그 이유 |
 | publication_error | 예약이나 게시 결과를 모르는 이유 |
@@ -117,4 +123,4 @@ E01은 생성 기록에서 확인한 작성자 ID를 `author`로 받아 입력 �
 - P04와 P05가 후보 버전과 평가 회차별 고유 키를 발급한다. 같은 버전을 다시 평가할 때는 H01이 이전 키에 `:H01`을 붙여 발급하고(이미 쓴 키면 겹치지 않을 때까지 더 붙인다) candidates의 대본 참조를 이어 준다. candidates는 키에서 대본 참조로, expected는 이번 집계에 포함할 키 목록으로 연결한다. P05 진입 시 phase와 expected를 교체한다.
 - E01 작업자는 자신의 results 조각만 반환한다. 최초 병합의 기본값은 빈 사전이다. 같은 응답의 재전달은 허용하고 상충하는 값은 수동 확인한다. 새 회차에는 새 키를 쓴다.
 - Result는 라우팅용 요약이다. 공통 평가 모델의 원본 판정과 평가 ID를 보존하고, 유효한 최종 점수만 SCORED로 변환한다. TypedDict는 런타임 검증을 하지 않으므로 어댑터에서 키와 평가 대상·버전·점수 범위를 확인한다.
-- thread_id로 실행을 구분한다. H01·H02 직전에는 대상 버전과 검토 요청을, 외부 호출 이후에는 확인된 ID를 체크포인트에 남긴다. 대용량 파일과 인증 정보는 포함하지 않는다.
+- thread_id로 실행을 구분한다. H00·H01·H02 직전에는 대상 버전과 검토 요청을, 외부 호출 이후에는 확인된 ID를 체크포인트에 남긴다. 대용량 파일과 인증 정보는 포함하지 않는다.

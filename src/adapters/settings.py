@@ -6,18 +6,6 @@ from .db import connect
 LOCK_TIMEOUT = "set local lock_timeout = '5s'"
 
 
-def setup() -> None:
-    """표를 만든다. 배포할 때 한 번만 실행한다."""
-    with connect() as conn:
-        conn.execute(
-            "create table if not exists app_settings ("
-            " key text primary key,"
-            " value text not null,"
-            " updated_by text not null,"
-            " updated_at timestamptz not null default now())"
-        )
-
-
 def read(key: str) -> str | None:
     with connect() as conn:
         row = conn.execute("select value from app_settings where key = %s", (key,)).fetchone()
@@ -54,8 +42,3 @@ def advance(key: str, value: str, updated_by: str, *, given: tuple[str, str, str
             (key, value, updated_by, other, default, expected),
         )
         return changed.rowcount == 1
-
-
-if __name__ == "__main__":
-    setup()
-    print("앱 설정 표 준비 완료")

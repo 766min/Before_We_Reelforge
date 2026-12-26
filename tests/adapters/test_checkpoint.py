@@ -8,7 +8,8 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from psycopg.conninfo import make_conninfo
 
-from adapters.checkpoint import open_run, setup
+from adapters import migrate
+from adapters.checkpoint import open_run
 from common.exceptions import FatalError, RetryableError
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
@@ -30,8 +31,7 @@ graph.add_edge("ask", END)
 
 @needs_db
 def test_resumes_from_a_new_connection() -> None:
-    setup()
-    setup()  # 다시 배포해도 된다
+    migrate.run()
     run_id = "bef35_" + os.urandom(4).hex()
     with open_run(run_id) as saver:
         graph.compile(checkpointer=saver).invoke({}, {"configurable": {"thread_id": run_id}})
