@@ -102,7 +102,8 @@ jobs:
           migrate() { docker compose -p reelforge run --rm -T --no-deps app python -m adapters.migrate; }
           query() { docker compose -p reelforge exec -T db psql -U postgres -d reelforge -Atc "$1"; }
           docker compose -p reelforge up -d --wait db
-          migrate | grep -q "0001_app_settings.sql, 0002_documents.sql"
+          files=$(ls src/adapters/migrations | paste -sd, | sed "s/,/, /g")
+          migrate | grep -qF "새로 적용한 파일: $files"  # 이미지에서 빠진 파일이 없어야 한다
           query "insert into app_settings values ('ci', 'kept', 'ci')"
           docker compose -p reelforge down  # 볼륨은 남는다
           docker compose -p reelforge up -d --wait db
@@ -116,6 +117,11 @@ jobs:
           echo "$out"
           echo "$out" | head -1 | grep -qx 1000
           echo "$out" | grep -q "log ok"
+      - name: 컨테이너를 새로 만들어도 영상이 남는지 확인
+        run: |
+          docker compose -p reelforge run --rm -T --no-deps app sh -c \
+            'mkdir videos/run-1 && echo video > videos/run-1/video-v001.mp4'
+          docker compose -p reelforge run --rm -T --no-deps app cat videos/run-1/video-v001.mp4 | grep -qx video
       - name: 검사한 이미지를 파일로 저장
         if: github.event_name == 'push'
         run: docker save reelforge:test --output "$RUNNER_TEMP/image.tar"
