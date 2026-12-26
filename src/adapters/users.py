@@ -1,0 +1,235 @@
+"""계정과 로그인 상태를 DB에 저장한다. 가입한 사람은 관리자가 역할을 정해 줘야 쓸 수 있다.
+
+비밀번호는 scrypt 해시로, 로그인 토큰은 sha256 해시로만 남긴다. 사용법은 docs/login.md에 있다.
+"""
+
+import argparse
+import re
+import secrets
+from getpass import getpass
+from hashlib import scrypt, sha256
+from typing import Any, Literal, NamedTuple
+
+from common.exceptions import FatalError
+
+from .db import connect
+
+Role = Literal["USER", "ADMIN"]
+EMAIL = r"^[^@\s\x00]+@[^@\s\x00]+\.[^@\s\x00]+$"
+MIN_PASSWORD, MAX_PASSWORD = 10, 128
+SESSION_HOURS = 12
+
+
+class User(NamedTuple):
+    user_id: str
+    email: str
+    role: Role | None  # None은 승인 대기
+    verify_code: str | None  # 본인에게만 보여 준다. None은 확인을 마친 계정
+
+
+def _hash(password: str, salt: str) -> str:
+    # OWASP가 권하는 값 가운데 메모리를 16MB만 쓰는 조합
+    digest = scrypt(password.encode(), salt=bytes.fromhex(salt), n=2**14, r=8, p=5)
+    return f"{salt}${digest.hex()}"
+
+
+def _new_hash(password: str) -> str:
+    if not MIN_PASSWORD <= len(password) <= MAX_PASSWORD:
+        raise FatalError(f"비밀번호는 {MIN_PASSWORD}~{MAX_PASSWORD}자여야 합니다.")
+    return _hash(password, secrets.token_hex(16))
+
+
+def _new_id() -> str:
+    # 승인 기록에 남는 값이라 이메일을 쓰지 않는다
+    return "user-" + secrets.token_hex(8)
+
+
+def _token_hash(token: str) -> str:
+    return sha256(token.encode()).hexdigest()
+
+
+def signup(email: str, password: str) -> bool:
+    """승인을 기다리는 계정을 만든다. 이미 가입한 이메일이면 False."""
+    if not re.fullmatch(EMAIL, email):
+        raise FatalError("이메일 형식이 아닙니다.")
+    hashed = _new_hash(password)
+    with connect() as conn:
+        added = conn.execute(
+            "insert into users (user_id, email, password_hash, verify_code)"
+            " values (%s, %s, %s, %s) on conflict (email) do nothing",
+            (_new_id(), email.lower(), hashed, secrets.token_hex(4)),
+        )
+        return added.rowcount == 1
+
+
+def login(email: str, password: str) -> str | None:
+    """맞으면 쿠키에 넣을 토큰을, 틀리면 None을 돌려준다."""
+    # shortcut: 가입과 로그인 시도 횟수를 제한하지 않는다. 인터넷에 공개하기 전에 추가한다
+    with connect() as conn:
+        row = conn.execute(
+            "select user_id, password_hash from users"
+            " where email = %s and password_hash is not null",
+            (email.lower(),),
+        ).fetchone()
+    # 없는 이메일도 똑같이 계산해, 걸린 시간으로 가입했는지 알 수 없게 한다
+    user_id, saved = row or ("", "00" * 16 + "$")
+    if not secrets.compare_digest(_hash(password, saved.split("$")[0]), saved):
+        return None
+    return _open_session(user_id, saved)
+
+
+def google_login(sub: str, email: str) -> str | None:
+    """구글 계정으로 로그인하고, 처음이면 승인을 기다리는 계정을 만든다.
+
+    같은 이메일로 비밀번호 가입이 있으면 None. 비밀번호로 가입할 때는 이메일 주인인지 확인하지
+    않아서, 두 계정을 합치면 남의 이메일로 먼저 가입한 사람이 함께 쓰게 된다.
+    """
+    with connect() as conn:
+        # 구글의 이메일은 바뀔 수 있어 sub로 찾는다
+        conn.execute(
+            "insert into users (user_id, email, google_sub) values (%s, %s, %s)"
+            " on conflict do nothing",
+            (_new_id(), email.lower(), sub),
+        )
+        row = conn.execute("select user_id from users where google_sub = %s", (sub,)).fetchone()
+    return _open_session(row[0], None) if row else None
+
+
+def _open_session(user_id: str, password_hash: str | None) -> str | None:
+    """확인한 비밀번호가 그사이 바뀌었으면 None."""
+    token = secrets.token_urlsafe(32)
+    with connect() as conn:
+        # 계정을 잠가, 비밀번호를 바꾸면서 로그인을 끊는 일과 겹쳐도 옛 로그인이 남지 않게 한다
+        current = conn.execute(
+            "select 1 from users where user_id = %s"
+            " and password_hash is not distinct from %s for share",
+            (user_id, password_hash),
+        ).fetchone()
+        if current is None:
+            return None
+        conn.execute("delete from login_sessions where expires_at <= now()")
+        conn.execute(
+            "insert into login_sessions (token_hash, user_id, expires_at)"
+            " values (%s, %s, now() + make_interval(hours => %s))",
+            (_token_hash(token), user_id, SESSION_HOURS),
+        )
+    return token
+
+
+def find(token: str) -> User | None:
+    """로그인한 사람. 역할은 매번 새로 읽어 바꾸면 바로 적용된다."""
+    with connect() as conn:
+        row = conn.execute(
+            "select user_id, email, role, verify_code"
+            " from login_sessions join users using (user_id)"
+            " where token_hash = %s and expires_at > now()",
+            (_token_hash(token),),
+        ).fetchone()
+    return User(*row) if row else None
+
+
+def logout(token: str) -> None:
+    with connect() as conn:
+        conn.execute("delete from login_sessions where token_hash = %s", (_token_hash(token),))
+
+
+def everyone() -> list[dict[str, Any]]:
+    """관리자 화면에 보여 줄 계정. 먼저 가입한 순서."""
+    with connect() as conn:
+        rows = conn.execute(
+            "select user_id, email, role, verify_code is null from users"
+            " order by created_at, user_id"
+        ).fetchall()
+    return [dict(zip(("user_id", "email", "role", "verified"), row, strict=True)) for row in rows]
+
+
+class NotAdmin(Exception):
+    """요청한 사람이 이제 관리자가 아니다."""
+
+
+class NotVerified(Exception):
+    """본인인지 확인하지 않았거나 확인 코드가 틀렸다."""
+
+
+def set_role(
+    user_id: str, role: Role | None, *, admin_id: str | None = None, code: str | None = None
+) -> bool:
+    """역할을 정해 승인한다. None이면 승인을 취소한다. 없는 계정이면 False.
+
+    admin_id는 요청한 관리자다. 명령으로 바꿀 때만 비운다.
+    """
+    with connect() as conn:
+        # 관리자를 모두 잠가, 두 관리자가 동시에 서로의 권한을 없애면 한쪽만 되게 한다
+        rows = conn.execute(
+            "select user_id, role, verify_code from users"
+            " where role = 'ADMIN' or user_id in (%s, %s) order by user_id for update",
+            (user_id, admin_id),
+        ).fetchall()
+        found = {row[0]: row[1:] for row in rows}
+        if admin_id is not None and found.get(admin_id, (None,))[0] != "ADMIN":
+            raise NotAdmin
+        if user_id not in found:
+            return False
+        old, expected = found[user_id]
+        if role is not None and expected is not None:
+            if not secrets.compare_digest((code or "").encode(), expected.encode()):
+                raise NotVerified
+            expected = None
+        conn.execute(
+            "update users set role = %s, verify_code = %s where user_id = %s",
+            (role, expected, user_id),
+        )
+        if role != old:
+            conn.execute(
+                "insert into role_changes (user_id, old_role, new_role, changed_by)"
+                " values (%s, %s, %s, %s)",
+                (user_id, old, role, admin_id or "command"),
+            )
+        return True
+
+
+def set_password(user_id: str, password: str) -> bool:
+    """비밀번호를 바꾸고 로그인을 모두 끊는다. 구글로 가입한 계정이면 False."""
+    hashed = _new_hash(password)
+    with connect() as conn:
+        changed = conn.execute(
+            "update users set password_hash = %s where user_id = %s and password_hash is not null",
+            (hashed, user_id),
+        )
+        # 계정을 잠근 뒤에 지운다. 순서를 바꾸면 그사이 한 로그인이 남는다
+        if changed.rowcount:
+            conn.execute("delete from login_sessions where user_id = %s", (user_id,))
+        return changed.rowcount == 1
+
+
+def _main() -> None:
+    parser = argparse.ArgumentParser(description="가입한 계정의 역할이나 비밀번호를 바꾼다.")
+    parser.add_argument("email", help="가입한 이메일")
+    # 함께 받으면 하나만 바뀌고 실패할 수 있다
+    change = parser.add_mutually_exclusive_group(required=True)
+    change.add_argument("--role", choices=["USER", "ADMIN"], help="USER는 팀원, ADMIN은 팀장")
+    change.add_argument("--password", action="store_true", help="비밀번호를 새로 입력받는다")
+    args = parser.parse_args()
+    user = next((user for user in everyone() if user["email"] == args.email.lower()), None)
+    if user is None:
+        raise SystemExit("가입하지 않은 이메일입니다. 먼저 가입하세요.")
+    # 비밀번호와 확인 코드는 명령에 적으면 터미널 기록에 남아서 따로 입력받는다
+    try:
+        if args.role:
+            code = None if user["verified"] else getpass("본인에게 받은 확인 코드: ")
+            set_role(user["user_id"], args.role, code=code)
+        else:
+            password = getpass("새 비밀번호: ")
+            if password != getpass("한 번 더: "):
+                raise SystemExit("두 비밀번호가 다릅니다.")
+            if not set_password(user["user_id"], password):
+                raise SystemExit("구글로 가입한 계정이라 비밀번호가 없습니다.")
+    except NotVerified:
+        raise SystemExit("확인 코드가 틀렸습니다.") from None
+    except FatalError as error:
+        raise SystemExit(str(error)) from None
+    print("바꿨습니다.")
+
+
+if __name__ == "__main__":
+    _main()
