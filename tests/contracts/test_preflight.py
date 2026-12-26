@@ -130,12 +130,26 @@ def test_refinement_requires_every_input_exactly_once() -> None:
 def test_trace_fields_match_recorder_without_permitting_payloads() -> None:
     fields = ("step", "model", "tokens", "duration", "error_type", "tier", "environment")
     trace = CHECK | {"purpose": "LANGFUSE", "allowed_fields": fields}
-    assert TransmissionCheck.model_validate(trace).allowed
+    record = TransmissionCheck.model_validate(trace)
+    assert not record.allowed
+    assert record.reason == "TRACE_VALUES_UNVERIFIED"
+    assert record.allows_trace(
+        set(fields), tier="SOL", environment="dev", approved_environments=frozenset({"dev"})
+    )
+    assert not record.allows_trace({"tier"}, tier="UNKNOWN")
+    assert not record.allows_trace({"environment"}, environment="dev")
+    assert not record.allows_trace(
+        {"environment"}, environment="other", approved_environments=frozenset({"dev"})
+    )
+    assert not record.allows_trace({"step", "input"})
+    assert not TransmissionCheck.model_validate(CHECK).allows_trace({"step"})
     for extra in ("APP_ENV", "input", "output", "prompt", "error_message", "metadata"):
         denied = TransmissionCheck.model_validate(trace | {"allowed_fields": (*fields, extra)})
         assert denied.reason == "TRACE_FIELD_DENIED"
     for flag in ("sharing_ok", "fields_ok", "redaction_ok"):
-        assert not TransmissionCheck.model_validate(trace | {flag: None}).allowed
+        unchecked = TransmissionCheck.model_validate(trace | {flag: None})
+        assert not unchecked.allowed
+        assert not unchecked.allows_trace({"tier"}, tier="SOL")
 
 
 @pytest.mark.parametrize("tier", ["LUNA", "SOL", "TERA"])

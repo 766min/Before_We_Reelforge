@@ -81,7 +81,7 @@ class TransmissionCheck(Contract):
         return self
 
     @property
-    def reason(self) -> str | None:
+    def _common_reason(self) -> str | None:
         if self.sharing_ok is not True:
             return "SHARING_UNVERIFIED"
         if not self.allowed_fields or self.fields_ok is not True:
@@ -91,6 +91,35 @@ class TransmissionCheck(Contract):
         if self.redaction_ok is not True:
             return "REDACTION_UNVERIFIED"
         return None
+
+    @property
+    def reason(self) -> str | None:
+        if reason := self._common_reason:
+            return reason
+        if self.purpose == "LANGFUSE" and {"tier", "environment"}.intersection(self.allowed_fields):
+            return "TRACE_VALUES_UNVERIFIED"
+        return None
+
+    def allows_trace(
+        self,
+        actual: set[str],
+        *,
+        tier: str | None = None,
+        environment: str | None = None,
+        approved_environments: frozenset[str] = frozenset(),
+    ) -> bool:
+        """저장된 검사 결과와 이번 전송의 실제 항목 및 설정값을 함께 확인한다."""
+        return (
+            self.purpose == "LANGFUSE"
+            and self._common_reason is None
+            and check_trace_fields(
+                self.allowed_fields,
+                actual,
+                tier=tier,
+                environment=environment,
+                approved_environments=approved_environments,
+            )
+        )
 
     @property
     def allowed(self) -> bool:
