@@ -33,9 +33,11 @@
 from adapters.users import User
 from reelforge.auth import current_admin, current_user
 
+
 @router.post("/videos/approve")
-def approve(user: Annotated[User, Depends(current_user)]) -> ...:   # 팀원과 관리자
+def approve(user: Annotated[User, Depends(current_user)]) -> ...:  # 팀원과 관리자
     ...  # reviewer_id=user.user_id, role=user.role
+
 
 @router.post("/storyboards/select")
 def select(admin_id: Annotated[str, Depends(current_admin)]) -> ...:  # 관리자만
