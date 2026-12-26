@@ -29,6 +29,10 @@ class NeedsInput:
     missing: list[str]
 
 
+def make_candidate_id(run_id: str, speaker_id: str) -> str:
+    return f"{run_id}-{speaker_id}"
+
+
 def load_persona(speaker_id: str) -> tuple[Persona, str]:
     """화자 지침과 persona_version."""
     if speaker_id not in PERSONAS:
@@ -68,7 +72,7 @@ def generate_storyboard(
     if data.channel != CHANNEL:
         raise FatalError("채널 기준이 공통 설정과 다릅니다.")
     old = data.revision
-    candidate_id = f"{run_id}-{persona.speaker_id}"
+    candidate_id = make_candidate_id(run_id, persona.speaker_id)
     if old and old.candidate_id != candidate_id:
         raise FatalError("다른 실행의 콘티는 고칠 수 없습니다.")
 
