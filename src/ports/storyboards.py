@@ -1,0 +1,81 @@
+"""콘티 저장소에 바라는 것: 버전마다 한 번만 등록하고, 평가 기록과 함께 다시 찾는다."""
+
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
+
+from reelforge.contracts.documents import DocumentRef
+from reelforge.evaluation.persona import Result
+
+
+@dataclass(frozen=True)
+class StoredStoryboard:
+    """콘티 한 버전을 찾는 값. 본문은 drive_file_id로 Drive에서 받는다."""
+
+    candidate_id: str
+    version: int
+    content_sha256: str
+    status: Literal["RESERVED", "STORED"]
+    drive_file_id: str | None
+    til_version: str
+    release: Literal["CLEAR", "BLOCK", "UNKNOWN"]
+
+
+@dataclass(frozen=True)
+class StoredEvaluation:
+    evaluation_id: str
+    run_id: str
+    candidate_id: str
+    version: int
+    til_version: str
+    persona_version: str
+    template_version: str
+    rubric_version: str
+    selection_policy_version: str
+    evaluator: str
+    total: int  # decision이 HOLD면 임시 점수다
+    decision: Literal["PASS", "HOLD", "REVISE", "EXCLUDE"]
+    areas: dict[str, int]
+    evidence_points: int
+    gates: dict[str, str]
+    fabricated_experience: bool
+    fact_reversal: bool
+    findings: list[dict[str, Any]]  # evidence_refs는 TIL의 사실, board_refs는 콘티 안의 위치
+    requests: list[dict[str, Any]]
+
+
+class StoryboardStore(Protocol):
+    def reserve(
+        self,
+        storyboard: dict[str, Any],
+        *,
+        run_id: str,
+        til: DocumentRef,
+        technical_retry_count: int,
+        after_evaluation: bool,
+    ) -> StoredStoryboard:
+        """Drive에 저장하기 전에 to_saved가 만든 콘티의 버전을 등록한다.
+
+        같은 콘티로 다시 불러도 행은 하나이고 횟수도 다시 세지 않는다. 같은 버전에 다른 내용이
+        있거나 버전을 건너뛰면 FatalError다.
+        after_evaluation: 평가에서 걸려 고친 콘티인가. 사람이 요청해 고쳤거나 다시 생성했으면 False.
+        """
+        ...
+
+    def mark_stored(self, candidate_id: str, version: int, drive_file_id: str) -> None:
+        """Drive에 저장한 것을 확인한 뒤 JSON 원본의 파일 ID를 적는다. 다시 불러도 된다."""
+        ...
+
+    def read(self, candidate_id: str, version: int) -> StoredStoryboard | None: ...
+
+    def last_version(self, candidate_id: str) -> int:
+        """등록한 마지막 버전. 없으면 0이다. "다시 생성"할 때 generate_storyboard에 넘긴다."""
+        ...
+
+    def save_evaluation(self, result: Result) -> StoredEvaluation:
+        """통과, 탈락, 보류를 모두 남긴다. 같은 평가를 다시 저장하면 기존 기록을 돌려준다.
+
+        등록한 콘티의 내용, TIL, 실행과 다르면 FatalError다.
+        """
+        ...
+
+    def latest_evaluation(self, candidate_id: str, version: int) -> StoredEvaluation | None: ...
