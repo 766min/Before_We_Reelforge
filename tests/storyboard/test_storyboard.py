@@ -152,6 +152,11 @@ def test_bad_revision(change: dict[str, Any], reason: str) -> None:
         _revise(**change)
 
 
+def test_comment_and_revision_are_not_given_together() -> None:
+    with pytest.raises(ValidationError, match="함께 넣었다"):
+        PilotInput.model_validate(_revise().model_dump() | {"comment": "도입이 지루함"})
+
+
 @pytest.mark.parametrize("location", ["전체", "title", "s5", "s4.visual.right"])
 def test_feedback_location(location: str) -> None:
     _revise(**_feedback(location))

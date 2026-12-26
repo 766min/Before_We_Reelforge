@@ -10,7 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 
 from common.exceptions import RetryableError
 
-TEMPLATE_VERSION = "pilot@0.9.7"
+# 입력 칸, 출력 형식, 공통 프롬프트를 바꾸면 올린다. 저장한 콘티가 무엇으로 쓰였는지 이 번호로 안다
+TEMPLATE_VERSION = "pilot@0.9.8"
 _HERE = Path(__file__).parent
 PROMPT = (_HERE / "pilot_prompt.md").read_text(encoding="utf-8")
 
@@ -87,6 +88,8 @@ class PilotInput(_Model):
 
     @model_validator(mode="after")
     def _revision_fits(self) -> Self:
+        if self.revision and self.comment:
+            raise ValueError("새로 쓰라는 comment와 고치라는 revision을 함께 넣었다")
         if self.revision is None or self.missing():
             return self
         raw = self.revision.previous_storyboard

@@ -110,7 +110,7 @@ def test_ai_gets_the_prompt_and_the_whole_input() -> None:
 
 
 def test_evaluation_accepts_the_result() -> None:
-    data = _input()
+    data = _input(comment="비공개 의견")
     saved = _draft(FakeAI(OUTPUT), data).storyboard
     target = StoryboardIdentity(
         run_id="run-1",
@@ -124,6 +124,7 @@ def test_evaluation_accepts_the_result() -> None:
     )
     packet = IndependentInput(target, data, saved, author="writer")
     assert packet.payload()["storyboard"] == saved
+    assert "비공개 의견" not in str(packet.payload())
 
 
 def test_regenerated_storyboard_is_the_next_version() -> None:

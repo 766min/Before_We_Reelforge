@@ -350,6 +350,18 @@ def test_regeneration_does_not_need_a_comment(run_id: str, comment: str | None) 
 
 
 @needs_db
+def test_blocked_comment_is_not_sent(run_id: str) -> None:
+    """의견도 전송 검사를 거친다. 거절되면 AI를 부르지 않고, 오류에 의견을 남기지 않는다."""
+    world = World()
+    world.node = replace(world.node, may_send=lambda text, **_: "비공개 의견" not in text)
+    run = start(world, run_id, (90,), (90,), (50,))
+    with pytest.raises(FatalError, match="보낼 수 없습니다") as error:
+        run.resume(run.answer(decision="regenerate", feedback="비공개 의견"))
+    assert "비공개 의견" not in str(error.value)
+    assert len(world.inputs) == 3  # 처음 쓴 세 편뿐이다
+
+
+@needs_db
 def test_admin_edit_uses_the_comment_and_is_not_counted(run_id: str) -> None:
     """관리자가 고치게 한 콘티가 평가에서 걸리면 그때는 평가의 고칠 점을 쓴다."""
     world = World()
