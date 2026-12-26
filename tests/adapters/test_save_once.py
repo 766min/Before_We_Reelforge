@@ -1,0 +1,446 @@
+"""재시작, 동시 실행, 응답 유실에도 파일과 행은 하나다. 시험용 DB는 CI에만 있다."""
+
+import hashlib
+import os
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext, suppress
+from typing import Any, cast
+
+import pytest
+
+from adapters import migrate, notion, resources, save_once
+from adapters.db import connect
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
+
+pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+PAGE = "26ab1f9f4c5f80b18d3bd10a6b1d2f4e"
+OTHER_PAGE = "36ab1f9f4c5f80b18d3bd10a6b1d2f4e"
+SOURCE = "46ab1f9f-4c5f-80b1-8d3b-d10a6b1d2f4e"
+OTHER_SOURCE = "56ab1f9f-4c5f-80b1-8d3b-d10a6b1d2f4e"
+URL = "https://www.notion.so/" + PAGE
+
+
+class Killed(BaseException):
+    """그 줄에서 프로그램이 죽은 것."""
+
+
+class Service:
+    """가짜 Drive와 Notion. before는 저장하기 전에, after는 저장한 뒤에 낼 오류다."""
+
+    def __init__(self, provider: str) -> None:
+        self.provider = provider
+        self.target = "bef50_" + os.urandom(4).hex()
+        self.made: list[dict[str, Any]] = []
+        self.before: list[BaseException] = []
+        self.after: list[BaseException] = []
+        self.finding: list[BaseException] = []
+        self.checked: list[Callable[[], None]] = []  # 확인에 성공한 직후에 일어날 일
+        self.sent = 0  # 만들어 달라고 한 횟수
+        self.source = SOURCE  # 지금 설정된 데이터 소스
+        self.pages = [PAGE]
+        self.address: dict[str, Any] = {"url": URL}  # 새로 만든 행의 주소
+
+    def _make(self, item: dict[str, Any], same: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
+        self.sent += 1
+        if self.before:
+            raise self.before.pop()
+        found = next(filter(same, self.made), None)
+        if not found:
+            time.sleep(0.05)  # 동시에 부르면 둘 다 없다고 보게 한다
+            self.made.append(found := item)
+        if self.after:
+            raise self.after.pop()
+        return found
+
+    def new_file_id(self) -> str:
+        return "file-" + os.urandom(4).hex()
+
+    def save_document(self, content: bytes, sha256: str, **values: Any) -> None:
+        item = values | {"content": content}
+        if self._make(item, lambda made: made["file_id"] == item["file_id"]) != item:
+            raise ManualRequiredError("다른 내용")
+
+    def check_document(self, sha256: str, **values: Any) -> None:
+        if self.finding:
+            raise self.finding.pop()
+        for made in self.made:
+            found = made | {"content": hashlib.sha256(made["content"]).hexdigest()}
+            if found == values | {"content": sha256}:
+                if self.checked:
+                    self.checked.pop()()
+                return
+        raise ManualRequiredError("없거나 다른 내용")
+
+    def source_id(self, database: str) -> str:
+        return notion._same_id(self.source)
+
+    def find(
+        self, database: str, key: dict[str, Any], *, source_id: str | None = None
+    ) -> dict[str, Any] | None:
+        assert source_id == self.source_id(database)
+        if self.finding:
+            raise self.finding.pop()
+        rows = [row for row in self.made if key.items() <= row.items()]
+        if len(rows) > 1:
+            raise ManualRequiredError("여러 개")
+        if self.checked:
+            self.checked.pop()()
+        return rows[0] if rows else None
+
+    def create(
+        self, database: str, values: dict[str, Any], *, source_id: str | None = None
+    ) -> dict[str, Any]:
+        assert source_id == self.source_id(database)
+        # Notion이 중복을 막아 준다는 근거가 없어, 부를 때마다 새 행이 생긴다고 본다
+        return self._make(values | self.address, lambda row: False)
+
+    def run(self, content: str = "a") -> str:
+        """저장하고 외부 ID를 돌려준다."""
+        if self.provider == "drive":
+            return save_once.save_document(
+                cast(Any, self),
+                content.encode(),
+                kind="text/markdown",
+                folder_id="folder-1",
+                name="v001.md",
+                resource_type="til_normalized",
+                target_id=self.target,
+                version=1,
+            )
+        values: dict[str, Any] = {"Title": "제목", "Document ID": self.target, "Version": 1}
+        values |= {"Type": "NORMALIZED", "Drive File ID": "file-1", "Content Hash": content}
+        values |= {"Source Documents": self.pages}
+        assert save_once.create_row(cast(Any, self), "Documents", values)["url"] == URL
+        return PAGE
+
+    def saved(self) -> tuple[Any, ...]:
+        with connect() as conn:
+            rows = conn.execute(
+                "select status, external_id from external_resources where operation_key like %s",
+                (f"%:{self.target}:v1",),
+            ).fetchall()
+        return rows[0] if rows else (None, None)
+
+    def expire(self) -> None:
+        with connect() as conn:
+            conn.execute(
+                "update external_resources set claim_expires_at = now() - interval '1 second'"
+                " where operation_key like %s and claim_expires_at is not null",
+                (f"%:{self.target}:v1",),
+            )
+
+    def check(self, status: str, made: int) -> None:
+        assert (self.saved()[0], len(self.made)) == (status, made)
+
+
+@pytest.fixture(params=["drive", "notion"])
+def service(request: pytest.FixtureRequest) -> Iterator[Service]:
+    migrate.run()
+    yield (made := Service(request.param))
+    with connect() as conn:
+        conn.execute(
+            "delete from external_resources where operation_key like %s", (f"%:{made.target}:v1",)
+        )
+
+
+only_drive = pytest.mark.parametrize("service", ["drive"], indirect=True)
+only_notion = pytest.mark.parametrize("service", ["notion"], indirect=True)
+
+
+def test_saved_once_and_other_content_is_refused(service: Service) -> None:
+    first = service.run()
+    assert service.run() == first
+    assert service.saved() == ("DONE", first)
+    with pytest.raises(FatalError, match="다른 내용"):
+        service.run("b")
+    service.check("DONE", 1)
+
+
+def test_only_one_of_many_saves(service: Service) -> None:
+    def attempt(_: int) -> str | None:
+        try:
+            return service.run()
+        except RetryableError:
+            return None
+
+    with ThreadPoolExecutor(8) as pool:
+        ids = set(pool.map(attempt, range(8))) - {None}
+    assert ids == {service.run()}
+    service.check("DONE", 1)
+    assert service.sent == 1
+
+
+@only_notion
+def test_many_runs_after_a_lost_answer_only_look_up(service: Service) -> None:
+    def attempt(_: int) -> None:
+        with suppress(RetryableError):
+            service.run()
+
+    service.after = [ManualRequiredError()]
+    service.finding = [RetryableError()]
+    attempt(0)
+    assert service.saved()[0] == "SENT"
+    service.expire()
+    for _ in range(2):  # SENT에서 한 번, DONE에서 한 번
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(attempt, range(8)))
+        service.check("DONE", 1)
+    assert service.sent == 1
+
+
+@pytest.mark.parametrize("moment", ["before", "after"])
+@pytest.mark.parametrize("step", ["claim", "reserve_id", "mark_sent", "save", "done"])
+def test_resumes_after_dying_at_any_step(
+    service: Service, monkeypatch: pytest.MonkeyPatch, step: str, moment: str
+) -> None:
+    if step == "reserve_id" and service.provider == "notion":
+        pytest.skip("Notion은 ID를 미리 받지 않는다")
+    if step == "save":
+        getattr(service, moment).append(Killed())
+    else:
+        real = getattr(resources, step)
+
+        def dying(*args: Any, **values: Any) -> None:
+            if moment == "after":
+                real(*args, **values)
+            raise Killed
+
+        monkeypatch.setattr(resources, step, dying)
+    with pytest.raises(Killed):
+        service.run()
+    monkeypatch.undo()
+    if service.saved()[0] in ("PENDING", "SENT"):
+        with pytest.raises(RetryableError):  # 살아 있을 수 있어 맡은 시간까지는 기다린다
+            service.run()
+        service.expire()
+    if service.provider == "notion" and (step, moment) in [
+        ("mark_sent", "after"),
+        ("save", "before"),
+    ]:
+        for _ in range(2):  # 보냈는지 알 수 없으면 다시 만들지 않는다
+            with pytest.raises(ManualRequiredError):
+                service.run()
+        service.check("UNKNOWN", 0)
+    else:
+        assert service.saved()[1] in (None, service.run())
+        service.check("DONE", 1)
+
+
+@only_drive
+def test_lost_drive_answer_is_sent_again_with_the_same_id(service: Service) -> None:
+    service.after = [RetryableError()]
+    with pytest.raises(RetryableError):
+        service.run()
+    service.check("SENT", 1)
+    service.expire()
+    service.before = [FatalError()]
+    with pytest.raises(FatalError):  # 이번에 거절됐어도 앞선 요청은 저장됐을 수 있다
+        service.run()
+    service.check("SENT", 1)
+    assert service.run() == service.made[0]["file_id"]
+    service.check("DONE", 1)
+
+
+@only_notion
+@pytest.mark.parametrize(("moment", "status"), [("after", "DONE"), ("before", "UNKNOWN")])
+def test_lost_notion_answer_is_looked_up(service: Service, moment: str, status: str) -> None:
+    getattr(service, moment).append(ManualRequiredError())
+    service.finding = [RetryableError()]
+    with pytest.raises(RetryableError):  # 찾다가 난 일시 오류는 결과가 아니다
+        service.run()
+    assert service.saved()[0] == "SENT"
+    service.expire()
+    if status == "DONE":
+        service.run()
+    else:
+        with pytest.raises(ManualRequiredError):
+            service.run()
+    service.check(status, int(moment == "after"))
+    assert service.sent == 1
+
+
+@pytest.mark.parametrize("error", [FatalError, RetryableError])
+def test_clear_refusal_can_be_retried_at_once(service: Service, error: type[Exception]) -> None:
+    if service.provider == "drive" and error is RetryableError:
+        pytest.skip("Drive의 RetryableError는 저장됐을 수도 있다")
+    service.before = [error()]
+    with pytest.raises(error):
+        service.run()
+    service.check("PENDING", 0)
+    service.run()
+    service.check("DONE", 1)
+
+
+@only_drive
+def test_unclear_drive_result_is_left_to_a_person(service: Service) -> None:
+    service.after = [ManualRequiredError()]
+    for _ in range(2):
+        with pytest.raises(ManualRequiredError):
+            service.run()
+    service.check("UNKNOWN", 1)
+    assert service.sent == 1
+
+
+@pytest.mark.parametrize("error", [FatalError, RetryableError])
+def test_failed_check_does_not_undo_finished_work(service: Service, error: type[Exception]) -> None:
+    service.run()
+    service.finding = [error()]
+    with pytest.raises(error):
+        service.run()
+    service.check("DONE", 1)
+    service.run()
+    assert service.sent == 1
+
+
+@pytest.mark.parametrize(
+    ("service", "changed"),
+    [("drive", {"content": b"b"}), ("drive", {"folder_id": "folder-2"})]
+    + [("drive", {"file_id": "gone"}), ("notion", {"Content Hash": "b"})]
+    + [("notion", {"Source Documents": [OTHER_PAGE]}), ("notion", {"Document ID": "gone"})]
+    + [("notion", {"url": "https://www.notion.so/" + OTHER_PAGE})],
+    indirect=["service"],
+)
+def test_finished_work_with_other_content_is_unknown(
+    service: Service, changed: dict[str, Any]
+) -> None:
+    file_id = service.run()
+    service.made[0] |= changed
+    for _ in range(2):
+        with pytest.raises(ManualRequiredError):
+            service.run()
+    assert service.saved() == ("UNKNOWN", file_id)
+    service.check("UNKNOWN", 1)
+    assert service.sent == 1
+
+
+def test_work_found_wrong_by_another_run_is_not_success(service: Service) -> None:
+    file_id = service.run()
+
+    def another_run() -> None:
+        service.finding = [ManualRequiredError()]
+        with pytest.raises(ManualRequiredError):
+            service.run()
+
+    service.checked = [another_run]
+    with pytest.raises(RetryableError):  # 다시 부르면 아래처럼 사람에게 넘어간다
+        service.run()
+    assert service.saved() == ("UNKNOWN", file_id)
+    with pytest.raises(ManualRequiredError):
+        service.run()
+    assert service.sent == 1
+
+
+@only_notion
+def test_status_changed_by_a_person_is_not_other_content(service: Service) -> None:
+    service.run()
+    service.made[0] |= {"Title": "새 제목", "Review Status": "READY"}
+    service.run()
+    service.check("DONE", 1)
+
+
+@only_notion
+def test_row_never_moves_to_another_data_source(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def dying(*args: Any) -> None:
+        raise Killed
+
+    monkeypatch.setattr(resources, "mark_sent", dying)
+    with pytest.raises(Killed):
+        service.run()
+    monkeypatch.undo()
+    service.expire()
+    service.source = OTHER_SOURCE
+    with pytest.raises(FatalError, match="위치"):
+        service.run()
+    service.check("PENDING", 0)
+    assert service.sent == 0
+    service.source = "collection://" + SOURCE.replace("-", "").upper()  # 같은 곳이다
+    service.run()
+    service.check("DONE", 1)
+    service.source = OTHER_SOURCE
+    with pytest.raises(FatalError, match="위치"):
+        service.run()
+    service.check("DONE", 1)
+    assert service.sent == 1
+
+
+@only_notion
+def test_lost_row_is_not_looked_up_in_another_data_source(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """실제 NotionRecords로, 행을 만드는 사이에 설정이 바뀐 경우를 본다."""
+    name = "NOTION_DOCUMENTS_DATA_SOURCE_ID"
+    asked: list[str] = []
+
+    async def call(client: Any, tool: str, arguments: dict[str, Any], **_: Any) -> dict[str, Any]:
+        if tool == "notion-create-pages":
+            asked.append(arguments["parent"]["data_source_id"])
+            monkeypatch.setenv(name, OTHER_SOURCE)
+            raise ManualRequiredError("응답을 잃음")
+        asked.append(arguments["data"]["data_source_url"].removeprefix("collection://"))
+        return {"results": [], "has_more": False}
+
+    monkeypatch.setenv(name, SOURCE)
+    monkeypatch.setattr(notion, "call", call)
+    monkeypatch.setattr(notion, "connect", nullcontext)
+    values: dict[str, Any] = {"Title": "제목", "Document ID": service.target, "Version": 1}
+    values |= {"Type": "RAW", "Drive File ID": "file-1", "Content Hash": "a"}
+    with pytest.raises(FatalError, match="바뀌었습니다"):
+        save_once.create_row(notion.NotionRecords(), "Documents", values)
+    assert asked == [SOURCE, SOURCE]  # 만들기 전 조회와 생성
+    assert service.saved()[0] == "SENT"
+
+
+@only_notion
+def test_same_pages_in_other_order_or_address_are_the_same_work(service: Service) -> None:
+    service.pages = [PAGE, OTHER_PAGE]
+    service.run()
+    dashed = "36AB1F9F-4c5f-80b1-8d3b-d10a6b1d2f4e"
+    service.pages = [f"https://app.notion.com/p/{dashed}?pvs=204", URL]
+    service.run()
+    service.check("DONE", 1)
+    service.pages = [PAGE]
+    with pytest.raises(FatalError, match="다른 내용"):
+        service.run()
+    service.check("DONE", 1)
+    assert service.sent == 1
+
+
+@only_drive
+def test_undefined_document_type_is_refused(service: Service) -> None:
+    with pytest.raises(FatalError, match="종류"):
+        save_once.save_document(
+            cast(Any, service),
+            b"a",
+            kind="text/markdown",
+            folder_id="folder-1",
+            name="v001.md",
+            resource_type=cast(Any, "til"),
+            target_id=service.target,
+            version=1,
+        )
+    assert service.saved() == (None, None) and service.sent == 0
+
+
+@only_notion
+@pytest.mark.parametrize("found_later", [False, True])
+@pytest.mark.parametrize(
+    "address",
+    [{}, {"url": None}, {"url": ""}, {"url": 1}, {"url": [URL]}, {"url": "[]"}]
+    + [{"url": "https://www.notion.so/new"}, {"url": URL[:-1]}, {"url": URL[:-1] + "g"}]
+    + [{"url": f'["{URL}", "{OTHER_PAGE}"]'}],
+)
+def test_row_without_one_page_id_is_unknown(
+    service: Service, address: dict[str, Any], found_later: bool
+) -> None:
+    service.address = address
+    if found_later:
+        service.after = [ManualRequiredError()]
+    for _ in range(2):
+        with pytest.raises(ManualRequiredError):
+            service.run()
+    assert service.saved() == ("UNKNOWN", None)
+    assert service.sent == 1
