@@ -23,6 +23,7 @@ REQUIRED = {
     "0004_storyboards.sql",
     "0005_til_adoptions.sql",
     "0006_users.sql",
+    "0007_workflow_runs.sql",
 }
 
 # 지금 스키마에 있는 표의 컬럼과 제약. 저장된 데이터는 읽지 않는다

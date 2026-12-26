@@ -1,0 +1,104 @@
+"""그래프가 멈춘 뒤 어떤 알림을 보낼지 정한다. 규칙은 docs/slack.md의 "그래프가 멈췄을 때"에 있다.
+
+공유해도 되는 자료인지 여기서는 알 수 없어 제목과 본문, 오류 문구는 넣지 않는다.
+"""
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from langgraph.types import StateSnapshot
+
+from common.notifications import Alert
+
+from .graph import run_status
+
+REASONS = {
+    "EDIT_ON_HOLD": "고친 콘티를 평가할 자료가 부족해요",
+    "OVER_LIMIT": "평가 횟수를 넘은 재평가가 들어왔어요",
+}
+CHECKS = {
+    "S01": "Drive에 영상이 저장됐는지",
+    "S02": "노션에 발행 카드가 만들어졌는지",
+    "C01": "이번에 만든 파일이 지워졌는지",
+}
+ERRORS = {
+    "RetryableError": "잠시 안 된 거라 이어서 실행하면 돼요",
+    "ManualRequiredError": "결과를 사람이 확인해야 해요",
+}
+
+
+@dataclass(frozen=True)
+class Notice:
+    alert: Alert
+    # 같은 실행에서 key가 같은 알림은 한 번만 보낸다
+    key: str
+    details: dict[str, str] = field(default_factory=dict)
+
+
+def notice_for(snapshot: StateSnapshot) -> Notice | None:
+    """멈춘 상태에 맞는 알림. 알릴 것이 없으면 None."""
+    s = snapshot.values
+    status = run_status(snapshot)
+    waiting = snapshot.interrupts[0].value if snapshot.interrupts else {}
+    # 잘못된 답으로 다시 물으면 답 수가 그대로라 key가 같다. 받아들인 답 뒤에 다시 물으면 달라진다.
+    # 같은 단계에서 또 실패해도 체크포인트는 그대로라 key가 같다
+    where = (
+        f"{waiting['request_id']}:{len(s.get('answers', []))}"
+        if "request_id" in waiting
+        else snapshot.config["configurable"]["checkpoint_id"]
+    )
+    publication = s.get("publication")
+
+    def notice(alert: Alert, **details: str) -> Notice:
+        return Notice(alert, f"{alert.name}:{where}", details)
+
+    if status == "PENDING_SELECT":
+        if waiting["override"]:
+            return notice(Alert.CHECK_STORYBOARD)
+        reason = REASONS.get(waiting["reason"])
+        return notice(Alert.SELECT_STORYBOARD, **({"이유": reason} if reason else {}))
+    if status == "PENDING_APPROVAL":
+        return notice(Alert.CHECK_VIDEO)
+    if status == "SCHEDULED":
+        # 게시를 다시 조회할 때마다 체크포인트가 바뀌어 처음 한 번만 보내려면 key가 고정이어야 한다
+        return Notice(Alert.SCHEDULED, "SCHEDULED", {"예약": _korean_time(s["publish_at"])})
+    if status == "PUBLISHED":
+        link = s.get("permalink")
+        return notice(Alert.PUBLISHED, 릴스=link) if link else None
+    if status == "HELD":
+        if s.get("production") == "BLOCK":
+            return notice(Alert.FAILED, 이유="제작 전 확인을 통과하지 못했어요")
+        return notice(Alert.CHECK_TIL)
+    if status in ("MANUAL_REQUIRED", "COMPENSATED"):
+        if waiting:
+            if waiting["node"] == "F01":
+                link = s.get("permalink")
+                return notice(Alert.CHECK_RECORD, **({"릴스": link} if link else {}))
+            return notice(Alert.CHECK_RESULT, **{"확인할 것": CHECKS[waiting["node"]]})
+        if publication == "UNKNOWN" or (s.get("approval_digest") and not publication):
+            return notice(Alert.CHECK_POST)
+        if publication == "FAILED":
+            return notice(Alert.PUBLISH_FAILED)
+    if status in ("MANUAL_REQUIRED", "FAILED"):
+        return _failed(snapshot, where)
+    return None
+
+
+def _failed(snapshot: StateSnapshot, where: str) -> Notice:
+    task = next((task for task in snapshot.tasks if task.error), None)
+    if not task:
+        return Notice(Alert.FAILED, f"FAILED:{where}")
+    # DB에서 읽은 오류는 "종류('문구')" 모양의 문자열이다. 문구에는 무엇이 있을지 몰라 종류만 쓴다
+    kind = str(task.error).partition("(")[0]
+    if not kind.isidentifier():  # pydantic 오류처럼 종류 대신 넣은 값이 섞인 글로 시작한다
+        kind = "Error"
+    reason = ERRORS.get(kind, "원인을 고쳐야 이어서 할 수 있어요")
+    # 같은 단계라도 다른 이유로 멈췄으면 다시 알린다
+    return Notice(Alert.FAILED, f"FAILED:{where}:{kind}", {"멈춘 단계": task.name, "이유": reason})
+
+
+def _korean_time(value: str) -> str:
+    time = datetime.fromisoformat(value).astimezone(ZoneInfo("Asia/Seoul"))
+    day = "월화수목금토일"[time.weekday()]
+    return f"{time.month}월 {time.day}일 ({day}) {time:%H:%M}"

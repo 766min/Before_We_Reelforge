@@ -16,9 +16,9 @@ from typing import Any
 
 import pytest
 from test_graph import TIL_SHA256, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
-from test_runs import first, on_db  # type: ignore[import-not-found]
+from test_runs import QUIET, first, on_db  # type: ignore[import-not-found]
 
-from adapters import migrate, storyboards
+from adapters import migrate, run_records, storyboards
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
@@ -87,6 +87,7 @@ def three_speakers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 def run_id() -> Iterator[str]:
     migrate.run()
     name = "run-" + os.urandom(4).hex()
+    run_records.set_status(name, "DRAFT")
     yield name
     with open_run(name) as saver:
         saver.delete_thread(name)
@@ -535,10 +536,10 @@ def test_failed_master_is_not_continued(
         )
     build = on_db(make_run(world, *FAILED, master=(85,)))
     with pytest.raises(error):
-        runs.start(first(run_id), build)
+        runs.start(first(run_id), build, QUIET)
     for _ in range(2):
         with pytest.raises(error, match="실행입니다"):
-            runs.proceed(run_id, build)
+            runs.proceed(run_id, build, QUIET)
     with open_run(run_id) as saver:
         stopped = build(saver).get_state({"configurable": {"thread_id": run_id}})
     assert (stopped.next, run_status(stopped)) == (("P05",), status)
@@ -571,9 +572,9 @@ def test_master_stopped_by_a_temporary_error_is_continued(
 
     world.node = replace(world.node, save_body=save_body)
     with pytest.raises(RetryableError):
-        runs.start(first(run_id), on_db(make_run(world, *FAILED, master=(70, 85))))
+        runs.start(first(run_id), on_db(make_run(world, *FAILED, master=(70, 85))), QUIET)
     # 서버를 다시 켠 것처럼 그래프를 새로 만들어 DB에 남은 상태에서 이어 간다
-    done = runs.proceed(run_id, on_db(make_run(world, *FAILED, master=(70, 85))))
+    done = runs.proceed(run_id, on_db(make_run(world, *FAILED, master=(70, 85))), QUIET)
     assert (run_status(done), done.values["selected_id"]) == ("PENDING_APPROVAL", f"{name}@2")
     assert storyboards.last_version(name) == 2
     assert [len(world.asked(speaker)) for speaker in SPEAKERS] == [1, 1, 1]

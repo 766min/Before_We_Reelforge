@@ -13,7 +13,7 @@ from typing import Any
 import psycopg
 import pytest
 
-from adapters import adoptions, migrate
+from adapters import adoptions, migrate, run_records
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from reelforge.adoption_ids import basis_of, request_id, system_id
@@ -93,6 +93,7 @@ class Til:
 @pytest.fixture
 def til() -> Iterator[Til]:
     migrate.run()
+    run_records.set_status("run-1", "DRAFT")
     til = Til()
     yield til
     with connect() as conn:
@@ -136,6 +137,7 @@ def insert(conn: psycopg.Connection[Any], row: dict[str, Any]) -> None:
 
 
 def save(record: TilAdoption) -> TilAdoption:
+    run_records.set_status(record.run_id, "DRAFT")
     with connect() as conn:
         return adoptions.save(conn, record)
 

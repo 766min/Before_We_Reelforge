@@ -10,7 +10,7 @@ from typing import Any
 import psycopg
 import pytest
 
-from adapters import migrate, resources
+from adapters import migrate, resources, run_records
 from adapters.db import connect
 from adapters.resources import Claim, Provider
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
@@ -23,6 +23,8 @@ HASH = "a" * 64
 def target() -> Iterator[str]:
     migrate.run()
     name = "bef53_" + os.urandom(4).hex()
+    for run_id in ("run-1", "run-2"):
+        run_records.set_status(run_id, "DRAFT")
     yield name
     with connect() as conn:
         conn.execute("delete from external_resources where operation_key like %s", (f"%{name}%",))
