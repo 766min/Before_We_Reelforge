@@ -16,6 +16,7 @@ from common.exceptions import FatalError, RetryableError
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 FILES = ["0001_app_settings.sql", "0002_documents.sql"]
+REQUIRED = sorted(migrate.REQUIRED)
 
 
 @pytest.fixture
@@ -210,13 +211,13 @@ def test_line_endings_do_not_change_the_hash(folder: Path) -> None:
 
 def test_real_files_follow_the_rules() -> None:
     files = migrate._files()
-    assert [name for name, _, _ in files[:2]] == FILES
+    assert [name for name, _, _ in files] == REQUIRED  # 추가한 파일을 목록에도 넣었는지
     for name, _, text in files:
         # 모양이 다른 표가 이미 있어도 조용히 지나간다
         assert name in FILES or "if not exists" not in text.lower(), name
 
 
-@pytest.mark.parametrize("left", [[], FILES[:1], FILES[1:]])
+@pytest.mark.parametrize("left", [[], *([n for n in REQUIRED if n != m] for m in REQUIRED)])
 def test_missing_files_stop_before_connecting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: list[str]
 ) -> None:
@@ -229,4 +230,4 @@ def test_missing_files_stop_before_connecting(
     monkeypatch.setattr(migrate, "FOLDER", tmp_path)
     with pytest.raises(FatalError, match="SQL 파일이 없습니다") as caught:
         migrate.run()
-    assert all((name in str(caught.value)) == (name not in left) for name in FILES)
+    assert all((name in str(caught.value)) == (name not in left) for name in REQUIRED)
