@@ -47,6 +47,7 @@ uv run python -m adapters.drive
 - `save_video`: 승인된 해시와 같은 영상만 `05_media/pending/{run_id}/video-vNNN.mp4`에 저장합니다. `05_media`와 `pending`은 **사람이 미리 만들어 둡니다**. 없으면 만들지 않고 실패합니다. 같은 영상이 있으면 그 파일 ID를 돌려주고, 내용이 다르면 덮어쓰지 않습니다.
 - `new_file_id`, `save_document`: Markdown과 JSON 문서를 저장합니다. 먼저 `new_file_id`로 받은 ID를 기록하고, 그 ID와 저장할 폴더의 ID를 `save_document`에 넘깁니다. `RetryableError`면 **같은 ID로** 다시 부릅니다. `ManualRequiredError`는 저장됐을 수 있지만 확인하지 못했거나 저장된 정보가 요청과 다르다는 뜻이라, 사람이 확인한 뒤 같은 ID로 다시 부릅니다. `FatalError`는 이번 호출의 내용이 저장되지 않았다는 뜻입니다. 다만 앞서 `RetryableError`가 났다면 그때 저장됐을 수 있습니다. 같은 ID에 다른 내용이 있으면 덮어쓰지 않습니다. 폴더는 만들지 않습니다.
 - `check_document`: 저장이 끝난 문서가 그대로 있는지 읽기만 해서 확인합니다. 없거나, 휴지통에 있거나, 위치·이름·형식·내용이 다르면 `ManualRequiredError`를 냅니다. `RetryableError`와 `FatalError`는 확인하지 못했다는 뜻입니다. Drive는 볼 권한이 없을 때도 404로 답하므로, 404면 저장한 폴더를 한 번 더 조회해 폴더가 보일 때만 파일이 없다고 봅니다. 폴더도 보이지 않으면 `FatalError`입니다.
+- `read_document`: 저장이 끝난 문서를 파일 ID로 읽습니다. 위치·이름·형식과 휴지통을 `check_document`처럼 확인하고 오류의 뜻도 같습니다. 내용이 맞는지는 부르는 쪽이 확인합니다.
 - 저장하기 전에 파일 ID를 받아 두고, 응답을 잃으면 같은 ID로 한 번 더 보냅니다. 이미 저장됐으면 Drive가 409로 거절하므로 파일이 두 개 생기지 않습니다. 이때는 그 ID의 이름, 위치, 형식이 요청과 같은지 확인합니다. `save_video`의 ID를 DB에 남기는 일은 아직 연결하지 않았습니다. `external_resources` 테이블과 기록 코드는 있습니다.
 - `save_video`의 `ManualRequiredError`는 저장됐을 수도 있다는 뜻입니다. Drive를 확인한 뒤 다시 부릅니다. 실행 폴더를 새로 만든 뒤 일시 오류가 나도 이 오류를 냅니다. 새 폴더가 아직 검색되지 않을 때 자동으로 다시 부르면 폴더가 두 개 생길 수 있기 때문입니다. 같은 실행의 저장을 동시에 두 번 부르지 않습니다.
 - `move_video`: 저장한 영상을 예약에 성공하면 `approved`로, 승인한 뒤 폐기하면 `rejected`로 옮깁니다. `05_media/{폴더}/{run_id}/`로 가고 파일 ID는 그대로입니다. `approved`로는 `pending`에서만, `rejected`로는 `pending`과 `approved`에서 옮깁니다. `approved`와 `rejected` 폴더도 **사람이 미리 만들어 둡니다**.
@@ -58,6 +59,24 @@ uv run python -m adapters.drive
   - `FatalError`: 이번 호출은 영상을 바꾸지 않았습니다. 앞서 다른 오류가 났다면 그때 바뀌었을 수 있고, `move_video`는 빈 실행 폴더를 만들었을 수 있습니다.
 - **확인과 변경은 한 번에 되지 않습니다.** Drive API v3 문서에는 "해시와 폴더가 그대로일 때만 변경"하는 조건부 요청이 없습니다. 확인한 직후 다른 사람이 파일을 바꾸면 바뀐 파일을 옮기거나 버릴 수 있습니다. 바꾼 뒤 다시 읽어 다르면 `ManualRequiredError`를 내지만, 자동으로 되돌리지는 않습니다. 그래서 부르는 쪽은 같은 실행의 이동과 휴지통 작업을 한 번에 하나만 부르고, `05_media` 안의 영상은 사람이 직접 고치거나 옮기지 않아야 합니다. 이 두 조건은 코드가 확인하지 않습니다.
 - **자동으로 `trash_video`를 부르지 않습니다.** 폐기를 결정한 시점부터 7일이 지나면 그 결정을 한 관리자에게 알리고, 확인을 받은 뒤에만 부릅니다(성수·서인 결정, 12월 26일). 영구 삭제도 하지 않습니다. DB 작업권과 Drive 편집 제한을 실제로 강제할 수 있다고 확인하기 전에는 자동으로 바꾸지 않고, 보장할 수 없으면 사람이 직접 처리합니다([#108](https://github.com/766min/Before_We_Reelforge/issues/108)). 예약·게시 상태와 대상을 다시 대조하는 조건은 [영상 파일을 지우거나 버리기 전 조건](BEF-34-storage-mapping.md#영상-파일을-지우거나-버리기-전-조건)을 따릅니다. 지금은 `move_video`와 `trash_video`를 부르는 코드도, 7일 알림도 없습니다.
+
+### 콘티 JSON 저장과 조회
+`adapters.storyboard_bodies.StoryboardBodies`가 콘티 노드의 `save_body`와 `find_body`를 채웁니다. 아직 그래프에 연결하지 않았습니다.
+
+- 콘티 폴더의 ID를 받아 그 안에 `{candidate_id}-vNNN.json`으로 저장합니다. 폴더는 **사람이 미리 만들어 둡니다**. 폴더 ID를 넣을 설정 이름은 아직 정하지 않았습니다.
+- DB에 등록한 콘티와 후보, 버전, `content_sha256`이 같을 때만 저장합니다. 작업 기록의 `content_hash`는 파일 바이트의 해시라 `content_sha256`과 다릅니다.
+- `find_body`는 `external_resources`에 적힌 파일 ID로만 찾고, 기록을 맡거나 바꾸지 않습니다. 파일의 후보, 버전, 다시 계산한 해시가 요청과 같을 때만 돌려줍니다.
+
+| 작업 기록 | `find_body`의 판단 |
+|---|---|
+| 없음 | 보낸 적이 없습니다. `None` |
+| 맡은 시간이 남은 `PENDING`, `SENT` | 곧 저장될 수 있습니다. `RetryableError` |
+| 맡은 시간이 지난 `PENDING` | 보내지 않았거나 분명히 거절됐습니다. `None` |
+| 맡은 시간이 지난 `SENT` | 적어 둔 ID로 읽어 맞으면 돌려줍니다. 없거나 읽기를 거절당하면 `ManualRequiredError` |
+| `UNKNOWN` | 사람이 확인할 때까지 읽지 않습니다. `ManualRequiredError` |
+| `DONE` | 읽어서 맞으면 돌려줍니다. 없거나 다르면 `ManualRequiredError`, 읽기를 거절당하면 `FatalError` |
+
+DB의 파일 ID를 작업 기록이 뒷받침하지 않으면 상태와 관계없이 `ManualRequiredError`입니다. 읽다가 난 일시 오류는 `RetryableError`입니다.
 
 ### 실제 Drive 확인 결과 (2026-12-24, 12-25)
 

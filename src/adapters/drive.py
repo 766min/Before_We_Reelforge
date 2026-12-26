@@ -141,21 +141,26 @@ class DriveFiles:
     def check_document(
         self, sha256: str, *, kind: DocumentKind, folder_id: str, name: str, file_id: str
     ) -> None:
+        stored = self.read_document(kind=kind, folder_id=folder_id, name=name, file_id=file_id)
+        if hashlib.sha256(stored).hexdigest() != sha256:
+            raise ManualRequiredError(f"Drive에 저장한 문서의 내용이 다릅니다: {name}")
+
+    def read_document(
+        self, *, kind: DocumentKind, folder_id: str, name: str, file_id: str
+    ) -> bytes:
         metadata = _document(kind, folder_id, name, file_id)
 
-        async def work(drive: httpx.AsyncClient) -> None:
+        async def work(drive: httpx.AsyncClient) -> bytes:
             try:
                 await _check_stored(drive, metadata, unknown=None)
-                stored = await _download_large(drive, file_id, unknown=None)
+                return await _download_large(drive, file_id, unknown=None)
             except _NotFound:
                 # 계정이나 권한이 바뀌어도 404가 온다. 폴더가 보일 때만 파일이 없다고 본다
                 path, query = f"drive/v3/files/{folder_id}", {"fields": "id"} | _SHARED
                 await _read(drive, path, query, "폴더 확인")
                 raise ManualRequiredError(f"Drive에 저장한 문서가 없습니다: {name}") from None
-            if hashlib.sha256(stored).hexdigest() != sha256:
-                raise ManualRequiredError(f"Drive에 저장한 문서의 내용이 다릅니다: {name}")
 
-        run(api, work)
+        return run(api, work)
 
     def save_video(self, video: Path, sha256: str, run_id: str, version: int) -> str:
         content = read_approved(video, sha256)

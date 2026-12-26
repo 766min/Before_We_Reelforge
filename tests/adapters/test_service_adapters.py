@@ -911,6 +911,16 @@ def test_failed_look_at_a_finished_document_says_nothing_about_it(
     assert set(saved_document.calls) <= {"metadata", "download"}
 
 
+def test_finished_document_is_read_by_id(saved_document: FakeDrive) -> None:
+    saved_document.calls.clear()
+    store: FileStore = drive.DriveFiles()
+    read = partial(store.read_document, kind="text/markdown", folder_id="id-0", file_id="doc-1")
+    assert read(name="v001.md") == VIDEO
+    assert saved_document.calls == ["metadata", "download"]
+    with pytest.raises(ManualRequiredError, match="다릅니다"):
+        read(name="v002.md")
+
+
 def test_wrong_check_never_reaches_drive(saved_document: FakeDrive) -> None:
     with pytest.raises(FatalError):
         _check_document(saved_document, name=" ")
