@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -30,9 +31,9 @@ from reelforge.evaluation.domain import ImprovementRequest
 from reelforge.evaluation.persona import IndependentInput, PersonaEvent, evaluate
 from reelforge.graph import Update
 from reelforge.state import State
-from reelforge.storyboard_node import AdoptedTil, StoryboardNode, _location
+from reelforge.storyboard_node import AdoptedTil, FoundBody, StoryboardNode, _location
 from storyboard.generate import MAX_CALLS, PERSONAS
-from storyboard.pilot import Persona, PilotInput
+from storyboard.pilot import Persona, PilotInput, Storyboard, to_saved
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 SPEAKERS = ("doldori", "ieum", "third")
@@ -64,12 +65,13 @@ def _persona(speaker_id: str) -> tuple[Persona, str]:
 
 
 @pytest.fixture(autouse=True)
-def three_speakers(monkeypatch: pytest.MonkeyPatch) -> None:
+def three_speakers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """세 번째 일반 화자의 지침을 아직 받지 못해 가짜로 채운다. 재시도할 때 기다리지도 않는다."""
     monkeypatch.setitem(PERSONAS, "third", 1)
     monkeypatch.setattr("storyboard.generate.load_persona", _persona)
     monkeypatch.setattr("reelforge.storyboard_node.load_persona", _persona)
     monkeypatch.setattr("storyboard.generate.time.sleep", lambda _: None)
+    monkeypatch.setattr(World, "folder", tmp_path / "storyboards")
 
 
 @pytest.fixture
@@ -87,12 +89,13 @@ def run_id() -> Iterator[str]:
 class World:
     """P04가 부르는 바깥. 진짜 AI처럼 부를 때마다 다른 콘티를 쓴다."""
 
+    folder = Path()  # 시험마다 새 폴더로 바꾼다
+
     def __init__(self, store: Any = storyboards) -> None:
         self.inputs: list[dict[str, Any]] = []
         self.checks: list[tuple[str, str, int]] = []
         self.replies: dict[str, list[str | Exception]] = {}  # 화자마다 먼저 낼 답
         self.bodies: dict[str, dict[str, Any]] = {}
-        self.save_errors: dict[str, Exception] = {}  # 콘티@버전마다 한 번 낼 오류
         self.til = TIL
         self.loads = 0
         self.meet: Callable[[], object] = lambda: None
@@ -100,8 +103,9 @@ class World:
             speakers=SPEAKERS,
             load_til=self.load_til,
             store=store,
+            folder=self.folder,
             save_body=self.save_body,
-            load_body=lambda row: self.bodies[row.drive_file_id or ""],
+            find_body=self.find_body,
             prompt=Prompt("storyboard-pilot", "local-test", "지침", "bundled"),
             llm=self,
             may_send=self.may_send,
@@ -130,10 +134,12 @@ class World:
 
     def save_body(self, storyboard: dict[str, Any]) -> str:
         key = f"{storyboard['candidate_id']}@{storyboard['version']}"
-        if error := self.save_errors.pop(key, None):
-            raise error
-        self.bodies[f"file-{key}"] = storyboard
+        assert self.bodies.setdefault(f"file-{key}", storyboard) == storyboard
         return f"file-{key}"
+
+    def find_body(self, row: StoredStoryboard) -> FoundBody | None:
+        file_id = f"file-{row.candidate_id}@{row.version}"
+        return FoundBody(file_id, self.bodies[file_id]) if file_id in self.bodies else None
 
     def asked(self, speaker: str) -> list[dict[str, Any]]:
         """이 화자의 콘티를 쓰려고 AI에 넘긴 입력."""
@@ -361,22 +367,76 @@ def test_saved_storyboards_are_not_written_again(run_id: str) -> None:
 
 
 @needs_db
-def test_storyboard_lost_before_saving_gets_the_next_version(run_id: str) -> None:
-    """등록만 하고 저장하지 못한 버전에는 다른 내용을 쓸 수 없다. 고친 횟수도 다시 세지 않는다."""
-    world = World()
-    world.save_errors = {
-        f"{run_id}-ieum@1": RetryableError("저장 실패"),
-        f"{run_id}-ieum@3": RetryableError("저장 실패"),
-    }
-    run = start(world, run_id, (82,), (0, 70, 0, 85), (55,), error=RetryableError)
-    with pytest.raises(RetryableError):  # 두 번째 버전으로 다시 써서 평가받고, 고치다가 또 멈춘다
+@pytest.mark.parametrize(
+    ("step", "done", "lose_folder"),
+    [
+        ("reserve", False, False),  # 등록 직전
+        ("reserve", True, False),  # 등록 직후
+        ("save_body", True, False),  # Drive에 저장한 직후
+        ("save_body", True, True),
+        ("mark_stored", False, False),  # DB에 파일 ID를 적기 직전
+        ("mark_stored", False, True),
+        ("mark_stored", True, False),  # 모두 적은 직후
+        ("mark_stored", True, True),
+    ],
+)
+def test_stopped_storyboard_continues_without_the_ai(
+    run_id: str, step: str, done: bool, lose_folder: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """새로 쓰다가, 고치다가 한 번씩 멈춘다. 서버 폴더를 잃어도 Drive에 있으면 이어서 한다."""
+    world, name = World(), f"{run_id}-ieum"
+    left = {f"{name}@1", f"{name}@2"}
+
+    def stop_once(real: Callable[..., Any]) -> Callable[..., Any]:
+        def call(first: Any, *args: Any, **options: Any) -> Any:
+            key = (
+                f"{first}@{args[0]}"
+                if step == "mark_stored"
+                else f"{first['candidate_id']}@{first['version']}"
+            )
+            stop = key in left
+            left.discard(key)
+            if stop and not done:
+                raise RetryableError("연결 실패")
+            result = real(first, *args, **options)
+            if stop:
+                raise RetryableError("연결 실패")
+            return result
+
+        return call
+
+    if step == "save_body":
+        world.node = replace(world.node, save_body=stop_once(world.save_body))
+    else:
+        monkeypatch.setattr(storyboards, step, stop_once(getattr(storyboards, step)))
+    run = start(world, run_id, (82,), (70, 85), (55,), error=RetryableError)
+    if lose_folder:
+        shutil.rmtree(world.folder)
+    with pytest.raises(RetryableError):
         again(run)
-    assert again(run).state["selected_id"] == f"{run_id}-ieum@4"
-    assert [len(world.asked(speaker)) for speaker in SPEAKERS] == [1, 4, 1]
-    # 마지막으로 저장한 콘티를 고친다
-    assert world.asked("ieum")[3]["revision"] == world.asked("ieum")[2]["revision"]
-    assert world.asked("ieum")[3]["revision"]["previous_version"] == 2
+    assert again(run).state["selected_id"] == f"{name}@2"
+    assert [len(world.asked(speaker)) for speaker in SPEAKERS] == [1, 2, 1]
+    assert world.bodies.keys() == set(run.state["candidates"].values())
+    row = storyboards.read(name, 2)
+    assert row and (row.status, row.drive_file_id) == ("STORED", f"file-{name}@2")
+    assert row.content_sha256 == world.bodies[f"file-{name}@2"]["content_sha256"]
     assert counts(run_id) == [0, 1, 0]
+
+
+@needs_db
+def test_retry_count_survives_a_stop(run_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    world, real = World(), storyboards.reserve
+    world.replies["ieum"] = [RetryableError("AI 호출 실패")]
+
+    def refuse(*args: Any, **options: Any) -> Any:
+        raise RetryableError("연결 실패")
+
+    monkeypatch.setattr(storyboards, "reserve", refuse)
+    run = start(world, run_id, (95,), (84,), (59,), error=RetryableError)
+    monkeypatch.setattr(storyboards, "reserve", real)
+    again(run)
+    assert counts(run_id, "technical_retry_count") == [0, 1, 0]
+    assert [len(world.asked(speaker)) for speaker in SPEAKERS] == [1, 2, 1]
 
 
 @needs_db
@@ -405,15 +465,35 @@ def test_retryable_error_does_not_hide_a_worse_one(
 # ---- DB 없이 노드만 ----
 
 
+FILE = "file-run-1-ieum@1"
+BODY = to_saved(
+    Storyboard.model_validate_json(OUTPUT),
+    candidate_id="run-1-ieum",
+    version=1,
+    speaker_id="ieum",
+    persona_version="ieum@1",
+)
+
+
+EVALUATION: dict[str, Any] = {
+    "evaluation_id": "ev",
+    "run_id": "run-1",
+    "til_version": REF.key,
+    "decision": "REVISE",
+    "findings": [{}],
+    "requests": [],
+}
+
+
 class Store:
     """저장된 콘티 한 편과 그 평가. 여기에 없는 것을 부르면 실패한다."""
 
     def __init__(self, **change: Any) -> None:
-        row = StoredStoryboard("run-1-ieum", 1, "f" * 64, "STORED", "file", REF.key, "UNKNOWN")
-        self.row = replace(row, **change)
-        self.evaluation: Any = SimpleNamespace(
-            candidate_id="run-1-ieum", version=1, findings=[{}], requests=[]
+        row = StoredStoryboard(
+            "run-1-ieum", 1, BODY["content_sha256"], "STORED", FILE, REF.key, "UNKNOWN"
         )
+        self.row = replace(row, **change)
+        self.evaluation: Any = SimpleNamespace(**EVALUATION)
 
     def last_version(self, candidate_id: str) -> int:
         return self.row.version if candidate_id == self.row.candidate_id else 0
@@ -421,7 +501,8 @@ class Store:
     def read(self, candidate_id: str, version: int) -> StoredStoryboard | None:
         return self.row if (candidate_id, version) == (self.row.candidate_id, 1) else None
 
-    def read_evaluation(self, evaluation_id: str) -> Any:
+    def latest_evaluation(self, candidate_id: str, version: int) -> Any:
+        assert (candidate_id, version) == ("run-1-ieum", 1)
         return self.evaluation
 
 
@@ -449,14 +530,27 @@ def revise_state(candidate_id: str = "run-1-ieum", revision: int = 1) -> Any:
         (replace(TIL, facts=TIL.facts[1:]), "사실 번호"),
         (replace(TIL, facts=TIL.facts[::-1]), "사실 번호"),
         (replace(TIL, facts=(*TIL.facts, TIL.facts[0])), "사실 번호"),
-        (replace(TIL, facts=()), "빠진 자료.*sources"),
-        (replace(TIL, answer=" "), "빠진 자료.*answer"),
+        (replace(TIL, facts=()), "자료가 빠졌.*sources"),
+        (replace(TIL, answer=" "), "자료가 빠졌.*answer"),
     ],
 )
 def test_wrong_til_is_not_sent(til: AdoptedTil, reason: str) -> None:
     world = World(SimpleNamespace(last_version=lambda _: 0))
     world.til = til
     with pytest.raises(ManualRequiredError, match=reason):
+        world.node(state())
+    assert not world.inputs
+
+
+def test_one_empty_persona_stops_all_three(monkeypatch: pytest.MonkeyPatch) -> None:
+    def load(speaker_id: str) -> tuple[Persona, str]:
+        persona, version = _persona(speaker_id)
+        guide = " " if speaker_id == "third" else persona.guide
+        return persona.model_copy(update={"guide": guide}), version
+
+    monkeypatch.setattr("reelforge.storyboard_node.load_persona", load)
+    world = World(SimpleNamespace(last_version=lambda _: 0))
+    with pytest.raises(ManualRequiredError, match="run-1-third.*persona"):
         world.node(state())
     assert not world.inputs
 
@@ -470,52 +564,133 @@ def test_conflict_keeps_only_the_references() -> None:
     assert "비밀" not in str(error.value)
 
 
+@pytest.mark.parametrize("revising", [True, False])  # 고칠 때, 저장해 둔 콘티를 다시 쓸 때
+@pytest.mark.parametrize(
+    ("change", "body", "reason"),
+    [
+        ({"release": "BLOCK"}, BODY, "공유가 금지"),
+        ({"release": "BLOCK", "status": "RESERVED", "drive_file_id": None}, None, "공유가 금지"),
+        ({"til_version": "TIL-DOC-001@2"}, BODY, "다른 정제본"),
+        ({"drive_file_id": "other"}, BODY, "바뀌었습니다"),
+        ({"content_sha256": "0" * 64}, BODY, "바뀌었습니다"),
+        ({}, BODY | {"title": "비밀 제목"}, "바뀌었습니다"),  # 해시 칸은 그대로 두고 내용만 바꿨다
+        ({}, None, "원문이 없습니다"),
+        ({"status": "RESERVED", "drive_file_id": None}, None, "원문이 없습니다"),
+        ({"version": 3}, BODY, "버전이 맞지 않습니다"),
+    ],
+)
+def test_unusable_storyboard_stops_everything(
+    change: dict[str, Any], body: dict[str, Any] | None, reason: str, revising: bool
+) -> None:
+    world = World(Store(**change))
+    if body:
+        world.bodies[FILE] = body
+    with pytest.raises(ManualRequiredError, match=reason) as error:
+        world.node(revise_state() if revising else state())
+    assert "비밀" not in str(error.value)
+    assert not world.inputs
+
+
+def test_only_a_registered_storyboard_is_revised() -> None:
+    world = World(Store(version=0))
+    with pytest.raises(ManualRequiredError, match="버전이 맞지 않습니다"):
+        world.node(revise_state())
+    assert not world.inputs
+
+
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
-        ({"status": "RESERVED", "drive_file_id": None}, "저장을 마치지"),
-        ({"release": "BLOCK"}, "공유가 금지"),
-        ({"til_version": "TIL-DOC-001@2"}, "다른 정제본"),
-        ({"content_sha256": "0" * 64}, "내용이 바뀌었"),
-        ({"version": 0}, "등록하지 않은"),
+        ({"storyboard": BODY | {"title": "비밀 제목"}}, "바뀌었습니다"),
+        ({"storyboard": BODY, "til": "TIL-DOC-001@2"}, "바뀌었습니다"),
+        ({"storyboard": "비밀 제목"}, "바뀌었습니다"),
+        ({"other": "비밀 제목"}, "읽을 수 없습니다"),
+        (None, "읽을 수 없습니다"),
     ],
 )
-def test_wrong_previous_storyboard_is_not_sent(change: dict[str, Any], reason: str) -> None:
-    world = World(Store(**change))
-    world.bodies["file"] = {"content_sha256": "f" * 64}
-    with pytest.raises(ManualRequiredError, match=reason):
-        world.node(revise_state())
+def test_wrong_local_file_is_not_used(change: dict[str, Any] | None, reason: str) -> None:
+    world = World(SimpleNamespace(last_version=lambda _: 0))
+    world.folder.mkdir()
+    local = {"til": REF.key, "technical_retry_count": 0, "storyboard": BODY}
+    text = "비밀 제목" if change is None else json.dumps(local | change)
+    (world.folder / "run-1-ieum@1.json").write_text(text, encoding="utf-8")
+    with pytest.raises(ManualRequiredError, match=reason) as error:
+        world.node(state())
+    assert "비밀" not in str(error.value)
+    assert not world.inputs
+
+
+def test_local_file_does_not_replace_a_missing_original() -> None:
+    world = World(Store())
+    world.folder.mkdir()
+    local = {"til": REF.key, "technical_retry_count": 0, "storyboard": BODY}
+    (world.folder / "run-1-ieum@1.json").write_text(json.dumps(local), encoding="utf-8")
+    with pytest.raises(ManualRequiredError, match="원문이 없습니다"):
+        world.node(state())
+    assert not world.inputs
+
+
+def test_local_file_of_another_storyboard_is_not_used() -> None:
+    world = World(SimpleNamespace(last_version=lambda _: 0))
+    world.folder.mkdir()
+    local = {"til": REF.key, "technical_retry_count": 0, "storyboard": BODY}
+    (world.folder / "run-1-doldori@1.json").write_text(json.dumps(local), encoding="utf-8")
+    with pytest.raises(ManualRequiredError, match="바뀌었습니다"):
+        world.node(state())
+    assert not world.inputs
+
+
+def test_unknown_save_waits_for_a_person() -> None:
+    def unknown(row: StoredStoryboard) -> None:
+        raise ManualRequiredError("저장됐는지 확인하세요.")
+
+    world = World(Store(status="RESERVED", drive_file_id=None))
+    with pytest.raises(ManualRequiredError, match="저장됐는지"):
+        replace(world.node, find_body=unknown)(state())
     assert not world.inputs
 
 
 @pytest.mark.parametrize(
     "evaluation",
     [
-        None,
-        SimpleNamespace(candidate_id="run-1-doldori", version=1, findings=[{}]),
-        SimpleNamespace(candidate_id="run-1-ieum", version=2, findings=[{}]),
-        SimpleNamespace(candidate_id="run-1-ieum", version=1, findings=[]),
+        None,  # 다시 맡긴 평가의 결과를 기다리는 중이다
+        {"evaluation_id": "newer"},
+        {"run_id": "run-2"},
+        {"til_version": "TIL-DOC-001@2"},
+        {"decision": "HOLD"},
+        {"decision": "EXCLUDE"},
+        {"findings": []},
     ],
 )
-def test_revision_needs_the_findings_of_that_storyboard(evaluation: Any) -> None:
+def test_revision_needs_the_findings_of_the_latest_evaluation(
+    evaluation: dict[str, Any] | None,
+) -> None:
     store = Store()
-    store.evaluation = evaluation
+    store.evaluation = evaluation and SimpleNamespace(**(EVALUATION | evaluation))
     world = World(store)
-    world.bodies["file"] = {"content_sha256": "f" * 64}
-    with pytest.raises(ManualRequiredError, match="평가 기록이 없습니다"):
+    world.bodies[FILE] = BODY
+    with pytest.raises(ManualRequiredError, match="마지막 평가가 아닙니다|고칠 점이 없습니다"):
         world.node(revise_state())
     assert not world.inputs
 
 
-def test_error_does_not_show_the_storyboard_or_the_comment() -> None:
-    world = World(Store())
-    world.bodies["file"] = {"content_sha256": "f" * 64, "title": "비밀 제목"}
-    edit: dict[str, Any] = {"decision": "edit_conti", "closed_selections": [{"selected_id": "key"}]}
-    for feedback in ("비밀 의견", " "):
-        with pytest.raises(ManualRequiredError, match="입력을 만들 수 없습니다") as error:
-            world.node(revise_state() | edit | {"feedback": feedback})
-        assert "비밀" not in str(error.value)
-        assert error.value.__suppress_context__
+def test_wrong_finding_is_not_shown_in_the_error() -> None:
+    store = Store()
+    store.evaluation.findings = [
+        {
+            "finding_id": "F1",
+            "location": {"scene_id": "s99", "field": "narration"},  # 콘티에 없는 장면
+            "description": "비밀 설명",
+            "suggestion": "고친다",
+            "evidence_refs": [],
+        }
+    ]
+    world = World(store)
+    world.bodies[FILE] = BODY
+    with pytest.raises(ManualRequiredError, match="입력을 만들 수 없습니다") as error:
+        world.node(revise_state())
+    assert "비밀" not in str(error.value)
+    assert error.value.__suppress_context__
     assert not world.inputs
 
 
