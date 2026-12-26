@@ -254,8 +254,52 @@ storyboard marker `$` to `전체`. Verify each path against the saved input and
 resolve any local evidence IDs against its sources before sending feedback.
 Keep the original `(evaluation_id, request_id)` alongside each feedback item
 outside the three-field payload, even when two requests share a finding.
-This mapping describes the integration boundary. The evaluation module does
-not send feedback or decide whether a revision succeeded.
+This mapping describes the integration boundary. The caller sends feedback and keeps the
+request IDs for the comparison below.
+
+### Reviewing a revision after independent evaluation
+
+Use `RevisionReview` after evaluating each version separately. The previous and
+current events come from the saved comparison request. Retrieve the two results
+independently by their evaluation IDs. For storyboards, use the latest completed
+result of the latest issued request for each version. Wait if that result is missing.
+Never pass earlier feedback or answer keys to the current evaluator.
+
+```python
+from reelforge.evaluation.revision import RequestCheck, RevisionReview
+
+# Two persona.evaluate results and the events pinned before comparison.
+review = RevisionReview(
+    previous=previous_event,
+    current=current_event,
+    checks=(RequestCheck("R1", fixed=True),),
+    preserved=False,
+    new_error=False,
+)
+outcome = review.decide(previous_result, current_result)
+```
+
+Here the requested change was made but an existing condition was lost.
+Even a passing current score cannot yield `ACCEPT`. For TILs use two
+`til.Assessment` results with their corresponding events. A factual `READY`
+decision stays visible even if the comparison rejects the edit.
+
+- Compare the same target and rubric in increasing version order. For a
+  storyboard only the version changes within its identity. Mismatched events,
+  repeated evaluation IDs and unknown or duplicate request IDs raise
+  `ValueError`. Each check refers to the previous event's local request ID.
+- Use `None` for unknown observations. Missing or unknown required checks,
+  unknown preservation or error status, or a `HOLD` on the **current** version
+  return `HOLD`. A previous `HOLD` alone does not block a later version. For
+  example, a revised storyboard with `PASS` and all comparison requirements
+  met can receive `ACCEPT` even if the previous version was on hold.
+  Optional advice is recorded separately and does not block acceptance.
+- Otherwise `ACCEPT` requires `READY` or `PASS`, every required change, preserved
+  facts and conditions, and no new errors. Other outcomes return `REJECT`.
+  This comparison grants no sharing, selection or production permission.
+- Run `uv run --locked pytest tests/evaluation`. The tests exercise T-X3,
+  REV01–REV05 and all nine calibration revision cases with local observations.
+  They check the contract without calling a model.
 
 ### Assessing a TIL before and after editing
 

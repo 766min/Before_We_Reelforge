@@ -5,8 +5,16 @@ from typing import Any
 import pytest
 import yaml  # type: ignore[import-untyped]
 
-from reelforge.evaluation import EvaluationEvent, EvaluationFindings, StoryboardIdentity
+from reelforge.evaluation import (
+    EvaluationEvent,
+    EvaluationFindings,
+    Finding,
+    FindingLocation,
+    ImprovementRequest,
+    StoryboardIdentity,
+)
 from reelforge.evaluation.persona import IndependentInput, Observation, PersonaEvent, evaluate
+from reelforge.evaluation.revision import RequestCheck, RevisionReview
 from storyboard import pilot
 
 V2 = Path(__file__).resolve().parents[2] / "evals/v2"
@@ -15,11 +23,12 @@ GATES = dict.fromkeys("Q1 Q2 Q3 Q4 Q5 speaker evidence template screen_match".sp
 
 
 def example(
-    suite: str = "pilot", line: int = 1
+    suite: str = "pilot", line: int = 1, *, previous: bool = False
 ) -> tuple[StoryboardIdentity, pilot.PilotInput, dict[str, Any]]:
     rows = (V2 / f"storyboard/{suite}-input.jsonl").read_text(encoding="utf-8").splitlines()
     row = json.loads(rows[line - 1])
-    c, b = row["context"], row["candidate"]
+    c = row["context"]
+    b = row["revision"]["previous_storyboard"] if previous else row["candidate"]
     source = pilot.PilotInput.model_validate(
         dict(
             topic=c["question"],
@@ -510,3 +519,69 @@ def test_author_is_bound_but_private_and_independent_of_speaker() -> None:
     wrong = Observation(target, "board:s2.visual.steps.1", "wrong")
     with pytest.raises(ValueError, match="text"):
         _assess(packet, EvaluationFindings(event, (wrong,)))
+
+
+def test_storyboard_current_then_revision() -> None:
+    observations = [
+        (10, False, True, True, False),
+        (5, False, False, True, False),
+        (0, True, True, False, True),
+        (0, True, True, False, True),
+        (5, False, True, False, True),
+    ]
+
+    def keys(suite: str) -> list[dict[str, Any]]:
+        return list(
+            yaml.safe_load((V2 / f"storyboard/{suite}-key.yaml").read_text(encoding="utf-8"))
+        )
+
+    rows = (V2 / "storyboard/revision-input.jsonl").read_text(encoding="utf-8").splitlines()
+    for line, (raw, key, delta, obs) in enumerate(
+        zip(rows, keys("current"), keys("revision"), observations, strict=True), 1
+    ):
+        points, reversal, fixed, preserved, error = obs
+        packet = IndependentInput(*example("current", line), author="writer")
+        assert packet.payload()["storyboard"] == example("revision", line)[2]
+        assert "revision" not in packet.payload()["context"]
+        current = EvaluationFindings(
+            PersonaEvent(packet.target, "now", "judge", packet.request), ()
+        )
+        b = evaluate(
+            packet,
+            current,
+            (("facts", 25 + points), *FULL[1:]),
+            GATES | {"evidence": "NO" if points == 5 else "YES"},
+            expected=packet.request,
+            evidence_points=points,
+            fabricated_experience=False,
+            fact_reversal=reversal,
+        )
+        prev = IndependentInput(*example("revision", line, previous=True), author="writer")
+        edit = json.loads(raw)["revision"]["feedback"][0]["detail"]
+        finding = Finding(
+            "f", FindingLocation("narration", "s4"), "gap", "major", "missing", edit, (), False
+        )
+        report = EvaluationFindings(
+            PersonaEvent(prev.target, "old", "judge", prev.request),
+            (),
+            (finding,),
+            (ImprovementRequest("r", "f", edit, True),),
+        )
+        a = evaluate(
+            prev,
+            report,
+            FULL,
+            GATES | {"evidence": "NO"},
+            expected=prev.request,
+            evidence_points=10,
+            fabricated_experience=False,
+            fact_reversal=False,
+        )
+        check = RevisionReview(
+            a.report.event, b.report.event, (RequestCheck("r", fixed),), preserved, error
+        )
+        assert key["id"] == delta["id"] and key["line"] == delta["line"] == line
+        assert (check.decide(a, b) == "ACCEPT") == delta["can_accept_if_passed"]
+        assert b.score.decision == key["expected"]["result"]
+        assert b.evidence_points == key["expected"]["evidence_points"]
+        assert (fixed, preserved, error) == (delta["fixed"], delta["preserved"], delta["new_error"])
