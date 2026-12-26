@@ -65,7 +65,7 @@ uv run python -m adapters.users 이메일 --password
 - 이메일 하나에는 가입 방법이 하나입니다. 비밀번호로 가입한 이메일로 구글 로그인을 하면 409가 나옵니다. 합치면 남의 이메일로 먼저 가입한 사람이 그 계정을 함께 쓰게 됩니다.
 
 ## 다른 API에 붙이기
-앱을 만들 때 `app.include_router(auth.router)`를 한 번 부릅니다. 그다음 API마다 필요한 권한을 적습니다.
+앱을 만들 때 `register_exception_handlers(app)`와 `app.include_router(auth.router)`를 한 번씩 부릅니다. 앞의 것을 빼면 설정이 빠졌을 때 우리 오류 형식 대신 일반 500이 나옵니다. 그다음 API마다 필요한 권한을 적습니다.
 
 ```python
 from adapters.users import User

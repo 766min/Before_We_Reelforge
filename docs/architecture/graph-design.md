@@ -247,7 +247,7 @@ P02의 READY는 자료 판정이고 채택이 아니다. P04로 가기 직전에
 - P02의 READY, normalized_ref, til_sha256은 ADOPT의 진입 전제다. P04·P05 호출 전 state-design.md의 승인 판본과 입력 대조를 완료한다.
 
 - nodes는 노드 ID를 키로 받고 State에서 변경 필드만 반환하는 함수 사전이다. 노드별 입력과 출력은 state-design.md를 따른다. checkpointer는 [`src/adapters/checkpoint.py`](../../src/adapters/checkpoint.py)의 `open_run(run_id)`으로 연다. 표는 공식 PostgreSQL 체크포인터가 관리하며 배포할 때 `python -m adapters.migrate`를 한 번 실행해 만든다.
-- 응답에는 요청에 담긴 request_id를 그대로 돌려보낸다. reviewer_id와 role은 화면이 보낸 값을 믿지 말고 서버가 로그인 정보로 채운다.
+- 응답에는 요청에 담긴 request_id를 그대로 돌려보낸다. reviewer_id와 role은 화면이 보낸 값을 믿지 말고 서버가 로그인 정보로 채운다. 채우는 방법은 [로그인 문서](../login.md#다른-api에-붙이기)에 있다.
 - 관리자가 고치게 한 콘티의 영상이면 H02 요청의 score_change에 수정 전후 점수를 before와 after로 담는다. 그 밖에는 None이다.
 - H01은 선택 가능한 버전과 역할을 다시 확인한다. 선택, 다시 생성, 다시 평가, 폐기 모두 관리자만 받는다. H02는 현재 영상·캡션·채널·예약안과 검토자를 대조한다. 승인은 팀원과 관리자에게, 영상 다시 만들기·콘티 수정·폐기는 관리자에게만 받는다. 승인할 때 publish_at을 함께 보내면 그 시각으로 승인한다. 시간대가 있는 미래 시각만 받고 UTC 초 단위로 저장한다. S01·S02를 저장하는 동안 그 시각이 지나면 예약하지 않고 H02로 돌아가 새 시각을 받는다. 이때 publish_at_passed가 참이다. 반려 시 approval_digest를 빈 문자열로 초기화하고 반려 사유를 기록한다. B01도 예약 직전 승인 대상이 같은지 검증한다.
 - 같은 thread_id로 아래처럼 재개한다. interrupt 이전 코드는 재실행될 수 있으므로 외부 쓰기를 두지 않는다. 중복 응답은 request_id로 차단한다. 실행은 [`src/reelforge/runs.py`](../../src/reelforge/runs.py)로만 시작하고 재개한다. 같은 실행을 동시에 열면 RetryableError, 없는 실행이나 지금 기다리는 요청이 아닌 답은 FatalError로 막는다. 노드가 끝날 때마다 DB에 저장한 뒤 다음 노드를 시작한다.

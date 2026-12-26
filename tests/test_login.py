@@ -177,7 +177,9 @@ def _wait_for_locks(count: int) -> None:
         sleep(0.02)
         with connect() as conn:
             row = conn.execute(
-                "select count(distinct pid) from pg_locks where not granted"
+                # pg_locks는 같은 서버의 다른 DB까지 센다
+                "select count(*) from pg_stat_activity"
+                " where datname = current_database() and wait_event_type = 'Lock'"
             ).fetchone()
         waiting = row[0] if row else 0
     assert waiting == count
