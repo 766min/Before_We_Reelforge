@@ -5,10 +5,12 @@ RetryableError면 같은 인자로 다시 부른다. 결과를 모르는 채 끝
 
 import hashlib
 import json
-from typing import Any
+import re
+from typing import Any, get_args
 
 from adapters import resources
-from adapters.notion import _FIXED, _identity, _page_ids, _same_content
+from adapters.notion import _fixed, _identity, _page_ids, _same_content
+from adapters.resources import DocumentType
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.files import DocumentKind, FileStore
 from ports.records import Database, RecordStore, Values
@@ -21,12 +23,14 @@ def save_document(
     kind: DocumentKind,
     folder_id: str,
     name: str,
-    resource_type: str,
+    resource_type: DocumentType,
     target_id: str,
     version: int,
     run_id: str | None = None,
 ) -> str:
-    """문서를 한 번만 저장하고 파일 ID를 돌려준다. 이미 저장했으면 내용이 맞는지 확인한다."""
+    """문서를 한 번만 저장하고 파일 ID를 돌려준다. 이미 저장했으면 읽어서 확인만 한다."""
+    if resource_type not in get_args(DocumentType):
+        raise FatalError("문서의 종류를 확인하세요.")
     sha256 = hashlib.sha256(content).hexdigest()
     claim = resources.claim(
         "drive",
@@ -38,10 +42,15 @@ def save_document(
         parent_id=folder_id,
     )
     file_id = claim.external_id or files.new_file_id()
-    sent = None
-    if claim.status != "DONE":
-        file_id = resources.reserve_id(claim, file_id)
-        sent = resources.mark_sent(claim)
+    if claim.status == "DONE":
+        try:
+            files.check_document(sha256, kind=kind, folder_id=folder_id, name=name, file_id=file_id)
+        except ManualRequiredError:
+            resources.unknown(claim)
+            raise
+        return file_id
+    file_id = resources.reserve_id(claim, file_id)
+    sent = resources.mark_sent(claim)
     try:
         # 이미 있으면 Drive가 409로 거절하고, 저장된 이름과 위치, 내용을 대조한다
         files.save_document(
@@ -51,9 +60,7 @@ def save_document(
         resources.unknown(claim)
         raise
     except FatalError:
-        # 끝난 작업을 확인하다 거절된 것은 내용이 다르다는 근거가 아니라 DONE으로 둔다
-        if sent:
-            resources.rejected(sent)
+        resources.rejected(sent)
         raise
     resources.done(claim, file_id)
     return file_id
@@ -66,7 +73,8 @@ def create_row(
     key = _identity(database, values)
     target_id, version = key.values()
     # create처럼 만든 뒤에 바뀌는 상태나 메모는 비교하지 않는다
-    fixed = json.dumps([values.get(column) for column in _FIXED[database]])
+    fixed = json.dumps(_fixed(database, values))
+    source_id = records.source_id(database)
     claim = resources.claim(
         "notion",
         database.lower(),
@@ -74,12 +82,13 @@ def create_row(
         int(version),
         content_hash=hashlib.sha256(fixed.encode()).hexdigest(),
         run_id=run_id,
+        parent_id=source_id,  # 설정이 바뀐 뒤 다른 데이터 소스에 만들지 않게 처음 대상을 고정한다
     )
     row = None
     if claim.status == "PENDING":
         sent = resources.mark_sent(claim)
         try:
-            row = records.create(database, values)
+            row = records.create(database, values, source_id=source_id)
         except (RetryableError, FatalError):  # create에서는 둘 다 만들지 않았다는 뜻이다
             resources.rejected(sent)
             raise
@@ -87,15 +96,21 @@ def create_row(
             pass  # 만들어졌을 수 있어 아래에서 찾아본다
     try:
         # create로 확인하면 조회에 잠깐 안 보일 때 하나 더 만들 수 있어 find만 쓴다
-        row = row or records.find(database, key)
+        row = row or records.find(database, key, source_id=source_id)
         if row is None:
             raise ManualRequiredError(f"{database}에 보낸 행이 보이지 않습니다. 확인하세요.")
         _same_content(database, row, values)
-        (page_id,) = _page_ids(row["url"])
+        url = row.get("url")
+        page_id, *others = _page_ids(url) or {""}
+        # _page_ids는 ID를 찾지 못하면 받은 글자를 그대로 돌려준다
+        if not isinstance(url, str) or others or not re.fullmatch(r"[0-9a-f]{32}", page_id):
+            raise ManualRequiredError(
+                f"{database}의 행에서 페이지 ID를 알 수 없습니다. 확인하세요."
+            )
         if claim.external_id not in (None, page_id):
             raise ManualRequiredError(f"{database}의 행이 기록한 행과 다릅니다. 확인하세요.")
     except ManualRequiredError:
         resources.unknown(claim)
         raise
-    resources.done(claim, page_id, row["url"])
+    resources.done(claim, page_id, url)
     return row

@@ -1,20 +1,24 @@
 """재시작, 동시 실행, 응답 유실에도 파일과 행은 하나다. 시험용 DB는 CI에만 있다."""
 
+import hashlib
 import os
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from typing import Any, cast
 
 import pytest
 
-from adapters import migrate, resources, save_once
+from adapters import migrate, notion, resources, save_once
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 
 pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 PAGE = "26ab1f9f4c5f80b18d3bd10a6b1d2f4e"
 OTHER_PAGE = "36ab1f9f4c5f80b18d3bd10a6b1d2f4e"
+SOURCE = "46ab1f9f-4c5f-80b1-8d3b-d10a6b1d2f4e"
+OTHER_SOURCE = "56ab1f9f-4c5f-80b1-8d3b-d10a6b1d2f4e"
 URL = "https://www.notion.so/" + PAGE
 
 
@@ -32,7 +36,10 @@ class Service:
         self.before: list[BaseException] = []
         self.after: list[BaseException] = []
         self.finding: list[BaseException] = []
-        self.sent = 0
+        self.sent = 0  # 만들어 달라고 한 횟수
+        self.source = SOURCE  # 지금 설정된 데이터 소스
+        self.pages = [PAGE]
+        self.address: dict[str, Any] = {"url": URL}  # 새로 만든 행의 주소
 
     def _make(self, item: dict[str, Any], same: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
         self.sent += 1
@@ -54,14 +61,35 @@ class Service:
         if self._make(item, lambda made: made["file_id"] == item["file_id"]) != item:
             raise ManualRequiredError("다른 내용")
 
-    def find(self, database: str, key: dict[str, Any]) -> dict[str, Any] | None:
+    def check_document(self, sha256: str, **values: Any) -> None:
         if self.finding:
             raise self.finding.pop()
-        return next((row for row in self.made if key.items() <= row.items()), None)
+        for made in self.made:
+            found = made | {"content": hashlib.sha256(made["content"]).hexdigest()}
+            if found == values | {"content": sha256}:
+                return
+        raise ManualRequiredError("없거나 다른 내용")
 
-    def create(self, database: str, values: dict[str, Any]) -> dict[str, Any]:
-        key = {name: values[name] for name in ("Document ID", "Version")}
-        return self._make(values | {"url": URL}, lambda row: key.items() <= row.items())
+    def source_id(self, database: str) -> str:
+        return notion._same_id(self.source)
+
+    def find(
+        self, database: str, key: dict[str, Any], *, source_id: str | None = None
+    ) -> dict[str, Any] | None:
+        assert source_id == self.source_id(database)
+        if self.finding:
+            raise self.finding.pop()
+        rows = [row for row in self.made if key.items() <= row.items()]
+        if len(rows) > 1:
+            raise ManualRequiredError("여러 개")
+        return rows[0] if rows else None
+
+    def create(
+        self, database: str, values: dict[str, Any], *, source_id: str | None = None
+    ) -> dict[str, Any]:
+        assert source_id == self.source_id(database)
+        # Notion이 중복을 막아 준다는 근거가 없어, 부를 때마다 새 행이 생긴다고 본다
+        return self._make(values | self.address, lambda row: False)
 
     def run(self, content: str = "a") -> str:
         """저장하고 외부 ID를 돌려준다."""
@@ -72,13 +100,13 @@ class Service:
                 kind="text/markdown",
                 folder_id="folder-1",
                 name="v001.md",
-                resource_type="document",
+                resource_type="til_normalized",
                 target_id=self.target,
                 version=1,
             )
         values: dict[str, Any] = {"Title": "제목", "Document ID": self.target, "Version": 1}
         values |= {"Type": "NORMALIZED", "Drive File ID": "file-1", "Content Hash": content}
-        values |= {"Source Documents": [PAGE]}
+        values |= {"Source Documents": self.pages}
         assert save_once.create_row(cast(Any, self), "Documents", values)["url"] == URL
         return PAGE
 
@@ -136,6 +164,25 @@ def test_only_one_of_many_saves(service: Service) -> None:
         ids = set(pool.map(attempt, range(8))) - {None}
     assert ids == {service.run()}
     service.check("DONE", 1)
+    assert service.sent == 1
+
+
+@only_notion
+def test_many_runs_after_a_lost_answer_only_look_up(service: Service) -> None:
+    def attempt(_: int) -> None:
+        with suppress(RetryableError):
+            service.run()
+
+    service.after = [ManualRequiredError()]
+    service.finding = [RetryableError()]
+    attempt(0)
+    assert service.saved()[0] == "SENT"
+    service.expire()
+    for _ in range(2):  # SENT에서 한 번, DONE에서 한 번
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(attempt, range(8)))
+        service.check("DONE", 1)
+    assert service.sent == 1
 
 
 @pytest.mark.parametrize("moment", ["before", "after"])
@@ -234,15 +281,18 @@ def test_unclear_drive_result_is_left_to_a_person(service: Service) -> None:
 @pytest.mark.parametrize("error", [FatalError, RetryableError])
 def test_failed_check_does_not_undo_finished_work(service: Service, error: type[Exception]) -> None:
     service.run()
-    (service.before if service.provider == "drive" else service.finding).append(error())
+    service.finding = [error()]
     with pytest.raises(error):
         service.run()
     service.check("DONE", 1)
+    service.run()
+    assert service.sent == 1
 
 
 @pytest.mark.parametrize(
     ("service", "changed"),
-    [("drive", {"content": b"b"}), ("notion", {"Content Hash": "b"})]
+    [("drive", {"content": b"b"}), ("drive", {"folder_id": "folder-2"})]
+    + [("drive", {"file_id": "gone"}), ("notion", {"Content Hash": "b"})]
     + [("notion", {"Source Documents": [OTHER_PAGE]}), ("notion", {"Document ID": "gone"})]
     + [("notion", {"url": "https://www.notion.so/" + OTHER_PAGE})],
     indirect=["service"],
@@ -257,6 +307,7 @@ def test_finished_work_with_other_content_is_unknown(
             service.run()
     assert service.saved() == ("UNKNOWN", file_id)
     service.check("UNKNOWN", 1)
+    assert service.sent == 1
 
 
 @only_notion
@@ -265,3 +316,82 @@ def test_status_changed_by_a_person_is_not_other_content(service: Service) -> No
     service.made[0] |= {"Title": "새 제목", "Review Status": "READY"}
     service.run()
     service.check("DONE", 1)
+
+
+@only_notion
+def test_row_never_moves_to_another_data_source(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def dying(*args: Any) -> None:
+        raise Killed
+
+    monkeypatch.setattr(resources, "mark_sent", dying)
+    with pytest.raises(Killed):
+        service.run()
+    monkeypatch.undo()
+    service.expire()
+    service.source = OTHER_SOURCE
+    with pytest.raises(FatalError, match="위치"):
+        service.run()
+    service.check("PENDING", 0)
+    assert service.sent == 0
+    service.source = "collection://" + SOURCE.replace("-", "").upper()  # 같은 곳이다
+    service.run()
+    service.check("DONE", 1)
+    service.source = OTHER_SOURCE
+    with pytest.raises(FatalError, match="위치"):
+        service.run()
+    service.check("DONE", 1)
+    assert service.sent == 1
+
+
+@only_notion
+def test_same_pages_in_other_order_or_address_are_the_same_work(service: Service) -> None:
+    service.pages = [PAGE, OTHER_PAGE]
+    service.run()
+    dashed = "36AB1F9F-4c5f-80b1-8d3b-d10a6b1d2f4e"
+    service.pages = [f"https://app.notion.com/p/{dashed}?pvs=204", URL]
+    service.run()
+    service.check("DONE", 1)
+    service.pages = [PAGE]
+    with pytest.raises(FatalError, match="다른 내용"):
+        service.run()
+    service.check("DONE", 1)
+    assert service.sent == 1
+
+
+@only_drive
+def test_undefined_document_type_is_refused(service: Service) -> None:
+    with pytest.raises(FatalError, match="종류"):
+        save_once.save_document(
+            cast(Any, service),
+            b"a",
+            kind="text/markdown",
+            folder_id="folder-1",
+            name="v001.md",
+            resource_type=cast(Any, "til"),
+            target_id=service.target,
+            version=1,
+        )
+    assert service.saved() == (None, None) and service.sent == 0
+
+
+@only_notion
+@pytest.mark.parametrize("found_later", [False, True])
+@pytest.mark.parametrize(
+    "address",
+    [{}, {"url": None}, {"url": ""}, {"url": 1}, {"url": [URL]}, {"url": "[]"}]
+    + [{"url": "https://www.notion.so/new"}, {"url": URL[:-1]}, {"url": URL[:-1] + "g"}]
+    + [{"url": f'["{URL}", "{OTHER_PAGE}"]'}],
+)
+def test_row_without_one_page_id_is_unknown(
+    service: Service, address: dict[str, Any], found_later: bool
+) -> None:
+    service.address = address
+    if found_later:
+        service.after = [ManualRequiredError()]
+    for _ in range(2):
+        with pytest.raises(ManualRequiredError):
+            service.run()
+    assert service.saved() == ("UNKNOWN", None)
+    assert service.sent == 1

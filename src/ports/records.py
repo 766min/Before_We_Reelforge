@@ -10,15 +10,26 @@ Values = Mapping[str, str | int | float | list[str]]
 
 
 class RecordStore(Protocol):
-    def find(self, database: Database, key: Key) -> dict[str, Any] | None:
-        """key의 컬럼 값이 모두 같은 행. 없으면 None이고, 여러 개면 실패한다."""
+    def source_id(self, database: Database) -> str:
+        """지금 설정된 데이터 소스의 ID. 표기만 다른 설정이면 같은 값이 나온다."""
         ...
 
-    def create(self, database: Database, values: Values) -> dict[str, Any]:
+    def find(
+        self, database: Database, key: Key, *, source_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """key의 컬럼 값이 모두 같은 행. 없으면 None이고, 여러 개면 실패한다.
+
+        source_id를 넘기면 지금 설정이 그 데이터 소스일 때만 찾고, 아니면 FatalError를 낸다.
+        """
+        ...
+
+    def create(
+        self, database: Database, values: Values, *, source_id: str | None = None
+    ) -> dict[str, Any]:
         """행을 만들어 돌려준다. ID와 버전이 같은 행이 있으면 만들지 않고 그 행을 돌려준다.
 
         ManualRequiredError면 만들어졌을 수 있어 다시 부르지 않는다. 재시작이나 동시 실행에서
-        중복을 막으려면 부르는 쪽이 보내기 전에 기록을 남겨야 한다.
+        중복을 막으려면 부르는 쪽이 보내기 전에 기록을 남겨야 한다. source_id는 find와 같다.
         """
         ...
 
