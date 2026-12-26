@@ -155,7 +155,7 @@ P02의 READY는 자료 판정이고 채택이 아니다. P04로 가기 직전에
 - request_id는 실행 ID, 문서 ID와 버전, 평가 ID, 파일 해시, 근거 해시, review_round를 합친 값이다. 늦게 온 답, 두 번 보낸 답, 이전 평가나 근거를 보고 한 답은 받지 않는다.
 - 관리자의 답은 answers에 남는다. `save_adoption`은 그 답의 target을 채택 ID로, answered_at을 결정 시각으로 쓴다. 기록한 직후 오류가 나 다시 불려도 같은 기록이 된다.
 - `save_adoption`은 저장하기 직전에 근거를 다시 읽는다. 지금 조건을 통과하는지뿐 아니라 평가 ID, 파일 해시, 근거 해시가 확인했던 값과 같은지도 대조한다. 하나라도 다르면 저장하지 않고 RetryableError를 낸다. 실행 상태는 FAILED이고, 이어서 실행하면 ADOPT의 확인부터 다시 돌아 바뀐 내용으로 판단한다.
-- 채택 결정 테이블은 [SQL 파일](../../src/adapters/migrations/0003_til_adoptions.sql)로 만들고, 저장·조회는 [채택 기록 코드](../../src/adapters/adoptions.py)가 맡는다. 원문 비교, 실제 `check_adoption`과 `save_adoption`은 아직 없어 그래프와 연결하지 않았다. 자동으로 채택하는 임시 함수도 두지 않았다. 그래프는 테스트의 가짜 저장소로만 확인했다.
+- 채택 결정 테이블은 [SQL 파일](../../src/adapters/migrations/0004_til_adoptions.sql)로 만들고, 저장·조회는 [채택 기록 코드](../../src/adapters/adoptions.py)가 맡는다. 원문 비교, 실제 `check_adoption`과 `save_adoption`은 아직 없어 그래프와 연결하지 않았다. 자동으로 채택하는 임시 함수도 두지 않았다. 그래프는 테스트의 가짜 저장소로만 확인했다.
 
 **basis_sha256에 넣는 값** — 확인할 때 읽은 근거가 그대로인지 가리는 값이다. `check_adoption`과 `save_adoption`이 같은 방법으로 계산한다. 이름은 `OriginalComparison`과 `schema.md`를 따른다.
 
