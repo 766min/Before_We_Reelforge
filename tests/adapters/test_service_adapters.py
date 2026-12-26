@@ -1831,6 +1831,37 @@ each_existing = pytest.mark.parametrize(
 
 
 @each_existing
+@pytest.mark.parametrize(
+    "address",
+    [{}, {"url": None}, {"url": ""}, {"url": "https://www.notion.so/new"}]
+    + [{"url": json.dumps([PAGE_URL, NEW_URL])}],
+)
+def test_unidentified_row_is_never_fetched_or_written(
+    monkeypatch: pytest.MonkeyPatch, name: str, address: dict[str, Any]
+) -> None:
+    fake = _existing(monkeypatch, name)
+    del fake.rows[0]["url"]
+    fake.rows[0].update(address)
+    fake.fetch_error = '{"code":"validation_error"}'
+    with pytest.raises(ManualRequiredError, match="페이지 ID"):
+        _use_existing(name)
+    assert not (fake.fetched or fake.created or fake.updates)
+
+
+@each_existing
+@pytest.mark.parametrize("wrong", [{"Video ID": "other"}, {"Video Version": 1}])
+def test_wrong_key_is_fatal_even_without_address(
+    monkeypatch: pytest.MonkeyPatch, name: str, wrong: dict[str, Any]
+) -> None:
+    fake = _existing(monkeypatch, name)
+    del fake.rows[0]["url"]
+    fake.rows[0].update(wrong)
+    with pytest.raises(FatalError, match="찾는 행과 다릅니다"):
+        _use_existing(name)
+    assert not (fake.fetched or fake.created or fake.updates)
+
+
+@each_existing
 def test_existing_row_is_read_directly(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     fake = _existing(monkeypatch, name)
     _use_existing(name)

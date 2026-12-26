@@ -146,6 +146,7 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
 - `create`에서 `FatalError`나 `RetryableError`가 나면 만들어지지 않은 것이고, `ManualRequiredError`면 이미 만들어졌거나 내용이 다른 행이 있을 수 있어 **다시 부르지 않습니다.** 사람이 Notion에서 확인합니다.
 - 조회 한도(`usage_limit_reached`)나 요청 한도(`rate_limited`)를 넘으면 `RetryableError`를 냅니다. Notion이 기다릴 시간을 알려 주면 `retry_after`에 초로 넣습니다. 조회 한도는 한 시간 가까이 기다려야 할 수도 있으므로, 부르는 쪽이 이 값을 보고 다시 시도합니다. 쓴 뒤 확인하다가 한도를 넘으면 이미 반영됐으므로 `ManualRequiredError`입니다.
 - 조건으로 행을 찾는 조회(`rows`)는 `find`, `create`, `set_status`, `set_publish_info` 모두 한 번 부를 때 1번만 씁니다. Business와 Enterprise 요금제에 Notion AI가 있는 경우가 아니면 이 조회는 시간당 횟수가 정해져 있고, 작업 공간의 모든 사람과 앱이 함께 씁니다([Notion 안내](https://developers.notion.com/guides/mcp/tools-databases-reference#query-across-data-sources)). 저장된 보기(`view`)에는 이 한도가 없지만, 다른 DB의 보기거나 필터가 행을 가려도 응답으로 알 수 없어 쓰지 않습니다.
+- ID와 버전이 맞아도 행의 `url`에서 페이지 ID 하나를 확인할 수 없으면 직접 읽거나 쓰기 전에 `ManualRequiredError`를 냅니다. `save_once.create_row`는 이때 작업을 `UNKNOWN`으로 기록합니다.
 - `rows`로 찾은 행은 `notion-fetch`로 그 페이지를 직접 읽어 확인한 뒤에만 돌려주거나 고칩니다. 이미 적힌 값과 상태도 이때 읽은 값으로 판단합니다. 쓴 뒤에도 같은 페이지를 다시 읽습니다. 안내에는 시간당 한도가 `rows`와 SQL 조회에만 있습니다. 분당 요청 수 같은 [일반 한도](https://developers.notion.com/reference/request-limits)는 똑같이 적용됩니다.
   - 페이지 ID, 페이지가 속한 데이터 소스, ID와 버전이 모두 맞아야 성공입니다. 하나라도 다르거나 응답 형식을 모르면 `ManualRequiredError`를 냅니다. 쓰기 전이면 아무것도 쓰지 않습니다.
   - 쓰기 전에 페이지를 읽다가 한도를 넘거나 일시 오류가 나면 `RetryableError`, 읽을 수 없다고 거절되면 `FatalError`입니다. 둘 다 쓰지 않은 것입니다.

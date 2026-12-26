@@ -472,10 +472,15 @@ async def _find(client: Client[Any], query: dict[str, Any], key: Key) -> dict[st
         return None
     row = dict(rows[0])
     # 필터가 무시되면 엉뚱한 행을 고칠 수 있어 받은 값도 대조한다
-    if "url" not in row or any(str(row.get(name)) != str(value) for name, value in key.items()):
+    if any(str(row.get(name)) != str(value) for name, value in key.items()):
         raise FatalError("Notion이 돌려준 행이 찾는 행과 다릅니다.")
+    url = row.get("url")
+    page_id, *others = _page_ids(url) or {""}
+    # _page_ids는 ID를 찾지 못하면 받은 글자를 그대로 돌려준다
+    if not isinstance(url, str) or others or not re.fullmatch(r"[0-9a-f]{32}", page_id):
+        raise ManualRequiredError("Notion의 행에서 페이지 ID를 알 수 없습니다. 확인하세요.")
     # 조회 결과에는 실제 부모가 없고 그 뒤에 바뀌었을 수도 있어, 직접 읽은 값으로만 판단하고 쓴다
-    return await _read_page(client, query, key, row["url"])
+    return await _read_page(client, query, key, url)
 
 
 async def _read_page(
