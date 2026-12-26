@@ -83,9 +83,10 @@ class StoryboardStore(Protocol):
         ...
 
     def request_evaluation(self, packet: IndependentInput) -> None:
-        """평가를 맡기기 직전에 요청을 등록한다. 같은 요청으로 다시 불러도 순서는 처음 그대로다.
+        """평가를 맡기거나 다시 보내기 직전에 부른다. 같은 요청의 순서는 처음 등록한 그대로다.
 
-        Drive 저장까지 끝난 콘티만 받는다. 내용, TIL, 실행이 등록한 콘티와 다르면 FatalError다.
+        Drive 저장까지 끝났고 BLOCK이 아닌 콘티만 받는다. 내용, TIL, 실행이 등록한 콘티와
+        다르면 FatalError다.
         """
         ...
 

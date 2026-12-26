@@ -535,6 +535,20 @@ def test_result_must_answer_a_registered_request(run: str) -> None:
 
 
 @needs_db
+def test_blocked_storyboard_is_not_sent_but_keeps_its_result(run: str) -> None:
+    saved = board(run)
+    candidate_id = store(saved, run)
+    sent, unsent = (packet_for(saved, run, f"{run}-{name}") for name in ("r1", "r2"))
+    STORE.request_evaluation(sent)
+    STORE.block(candidate_id, 1)
+    for packet in (sent, unsent):  # 다시 보내는 것도 막는다
+        with pytest.raises(FatalError, match="공유가 금지된"):
+            STORE.request_evaluation(packet)
+    late = STORE.save_evaluation(judge(sent, f"{run}-e"))
+    assert STORE.latest_evaluation(candidate_id, 1) == late
+
+
+@needs_db
 def test_only_the_stored_storyboard_is_evaluated(run: str) -> None:
     raw = json.loads(_OUTPUT)
     for scene in raw["scenes"]:

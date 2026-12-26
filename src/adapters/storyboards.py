@@ -143,13 +143,17 @@ def request_evaluation(packet: IndependentInput) -> None:
         conn.execute(LOCK_TIMEOUT)
         # 잠가서 같은 콘티의 요청 순서를 한 번에 하나씩 정한다
         board = conn.execute(
-            "select v.content_sha256, v.til_version, c.run_id, v.status from storyboard_versions v"
+            "select v.content_sha256, v.til_version, c.run_id, v.status, v.release"
+            " from storyboard_versions v"
             " join storyboard_candidates c using (candidate_id)"
             " where v.candidate_id = %s and v.version = %s for update of v",
             (target.candidate_id, target.version),
         ).fetchone()
-        if board != (request.content_sha256, target.til_version, target.run_id, "STORED"):
+        expected = (request.content_sha256, target.til_version, target.run_id, "STORED")
+        if not board or board[:4] != expected:
             raise FatalError(f"저장을 마친 콘티와 평가할 콘티가 다릅니다: {key}")
+        if board[4] == "BLOCK":
+            raise FatalError(f"공유가 금지된 콘티는 평가를 맡기지 않습니다: {key}")
         new = (target.candidate_id, target.version, request.input_sha256)
         old = conn.execute(
             "select candidate_id, version, input_sha256 from storyboard_evaluation_requests"
