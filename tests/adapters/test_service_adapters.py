@@ -103,9 +103,14 @@ class FakeDrive:
         assert query["supportsAllDrives"] == "true"
         if step == "download":
             found = [file for file in self.files if path == f"/drive/v3/files/{file['id']}"]
+            if not found:
+                return httpx.Response(404)
             return httpx.Response(200, content=found[0]["content"])
         if step == "metadata":
-            (file,) = [file for file in self.files if path == f"/drive/v3/files/{file['id']}"]
+            found = [file for file in self.files if path == f"/drive/v3/files/{file['id']}"]
+            if not found:
+                return httpx.Response(404)
+            (file,) = found
             shown = {"id": file["id"], "name": file["title"], "mimeType": file["mimeType"]}
             shown |= {"parents": [file["parentId"]], "trashed": file.get("trashed", False)}
             shown |= {"sha256Checksum": hashlib.sha256(file["content"]).hexdigest()}
@@ -809,7 +814,7 @@ def test_saved_document_that_cannot_be_checked_is_not_a_refusal(
 def test_document_never_overwrites_the_same_id(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeDrive(monkeypatch)
     _save_document()
-    with pytest.raises(FatalError, match="덮어쓰지"):
+    with pytest.raises(ManualRequiredError, match="덮어쓰지"):
         _save_document(b"other")
     with pytest.raises(ManualRequiredError, match="요청한 것과"):
         _save_document(name="v002.md")
@@ -840,6 +845,76 @@ def test_wrong_document_never_reaches_drive(
     with pytest.raises(FatalError):
         _save_document(**changed)
     assert fake.calls == []
+
+
+def _check_document(fake: FakeDrive, **changed: Any) -> list[str]:
+    """저장이 끝난 문서를 확인하고, 그동안 보낸 요청을 돌려준다."""
+    values = {"kind": "text/markdown", "folder_id": "id-0", "name": "v001.md", "file_id": "doc-1"}
+    fake.calls.clear()
+    store: FileStore = drive.DriveFiles()
+    store.check_document(SHA, **(values | changed))  # type: ignore[arg-type]
+    return fake.calls
+
+
+@pytest.fixture
+def saved_document(monkeypatch: pytest.MonkeyPatch) -> FakeDrive:
+    fake = FakeDrive(monkeypatch)
+    fake.add("root", "til", "application/vnd.google-apps.folder")
+    _save_document(folder_id="id-0")
+    return fake
+
+
+def test_finished_document_is_only_read(saved_document: FakeDrive) -> None:
+    assert _check_document(saved_document) == ["metadata", "download"]
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [{"id": "gone"}, {"trashed": True}, {"parentId": "other"}, {"title": "v002.md"}]
+    + [{"mimeType": "text/plain"}, {"content": b"other"}],
+)
+def test_finished_document_that_is_gone_or_changed_needs_a_person(
+    saved_document: FakeDrive, changed: dict[str, Any]
+) -> None:
+    saved_document.files[1] |= changed
+    with pytest.raises(ManualRequiredError, match="없습니다|다릅니다"):
+        _check_document(saved_document)
+    assert set(saved_document.calls) <= {"metadata", "download"}
+
+
+@pytest.mark.parametrize(
+    ("answers", "expected"),
+    [
+        ({"metadata": [httpx.ReadTimeout("token-fake")]}, RetryableError),
+        ({"metadata": [503]}, RetryableError),
+        ({"metadata": [429]}, RetryableError),
+        ({"metadata": ["userRateLimitExceeded"]}, RetryableError),
+        ({"metadata": [401]}, FatalError),
+        ({"metadata": [403]}, FatalError),
+        ({"metadata": [200]}, FatalError),  # 읽을 수 없는 응답
+        (
+            {"metadata": [404, 404]},
+            FatalError,
+        ),  # 폴더도 안 보이면 계정이나 권한이 바뀐 것일 수 있다
+        ({"metadata": [404, 503]}, RetryableError),
+        ({"download": [503]}, RetryableError),
+        ({"download": [403]}, FatalError),
+    ],
+)
+def test_failed_look_at_a_finished_document_says_nothing_about_it(
+    saved_document: FakeDrive, answers: dict[str, list[Any]], expected: type[ReelforgeError]
+) -> None:
+    saved_document.answers = answers
+    with pytest.raises(expected) as caught:
+        _check_document(saved_document)
+    assert "token-fake" not in str(caught.value) and "secret-text" not in str(caught.value)
+    assert set(saved_document.calls) <= {"metadata", "download"}
+
+
+def test_wrong_check_never_reaches_drive(saved_document: FakeDrive) -> None:
+    with pytest.raises(FatalError):
+        _check_document(saved_document, name=" ")
+    assert saved_document.calls == []
 
 
 KEY: dict[str, str | int] = {"Video ID": "video-1", "Video Version": 2}
@@ -951,6 +1026,28 @@ def _row(**changed: Any) -> dict[str, Any]:
     return row | {"Publish Status": "NOT_STARTED"} | KEY | changed
 
 
+@pytest.mark.parametrize("source_id", [None, "publications-fake"])
+def test_data_source_changed_while_working_is_not_used(
+    monkeypatch: pytest.MonkeyPatch, source_id: str | None
+) -> None:
+    fake = FakeNotion(monkeypatch)
+    read: list[str] = []
+
+    def changed_after_reading(name: str) -> str:
+        read.append(name)
+        return "publications-fake" if len(read) == 1 else "other-fake"
+
+    monkeypatch.setattr(notion, "require", changed_after_reading)
+    store: RecordStore = notion.NotionRecords()
+    store.create("Publications", NEW, source_id=source_id)
+    read.clear()
+    assert store.find("Publications", KEY, source_id=source_id)
+    assert len(read) == len(fake.created) == 1
+    assert {query["data_source_url"] for query in fake.queries} == {
+        "collection://publications-fake"
+    }
+
+
 def test_status_change_is_read_back(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeNotion(monkeypatch, _row())
     store: RecordStore = notion.NotionRecords()
@@ -967,6 +1064,23 @@ def test_status_change_is_read_back(monkeypatch: pytest.MonkeyPatch) -> None:
         ("Video ID", "text", "string_is", "video-1"),
         ("Video Version", "number", "number_equals", 2),
     ]
+
+
+def test_only_the_given_data_source_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    store: RecordStore = notion.NotionRecords()
+    monkeypatch.setenv("NOTION_PUBLICATIONS_DATA_SOURCE_ID", "collection://AB-CD")
+    first = store.source_id("Publications")
+    assert store.find("Publications", KEY, source_id=first)
+    monkeypatch.setenv("NOTION_PUBLICATIONS_DATA_SOURCE_ID", "abcd")
+    assert store.source_id("Publications") == first
+    monkeypatch.setenv("NOTION_PUBLICATIONS_DATA_SOURCE_ID", "other")
+    fake.queries.clear()
+    with pytest.raises(FatalError, match="바뀌었습니다"):
+        store.find("Publications", KEY, source_id=first)
+    with pytest.raises(FatalError, match="바뀌었습니다"):
+        store.create("Publications", NEW, source_id=first)
+    assert fake.queries == fake.created == []
 
 
 def test_status_that_did_not_change_needs_a_person(monkeypatch: pytest.MonkeyPatch) -> None:

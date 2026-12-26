@@ -124,7 +124,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | 노드 | `ManualRequiredError`가 나면 | 중복을 막는 방법 | 복구 조건 |
 |---|---|---|---|
 | S01 | `CONFIRM`에서 관리자를 기다린다 | 같은 내용이면 기존 파일 ID를 돌려주고, 다르면 거절한다 | 저장됨: 파일 ID와 승인한 영상의 해시가 모두 맞아야 S02로 간다. 저장 안 됨: S01을 다시 부른다 |
-| S02 | `CONFIRM` | 같은 영상 ID와 버전의 행을 다시 쓴다. 재시작과 동시 실행까지 막으려면 `external_resources`가 필요하다 | 행 ID를 받아 승인 해시를 다시 비교한다. 만들어지지 않음: S02를 다시 부른다 |
+| S02 | `CONFIRM` | 같은 영상 ID와 버전의 행을 다시 쓴다. 재시작과 동시 실행은 [`create_row`](../src/adapters/save_once.py)로 만들어야 막는다 | 행 ID를 받아 승인 해시를 다시 비교한다. 만들어지지 않음: S02를 다시 부른다 |
 | B01 | `UNKNOWN`으로 X01 | 같은 채널·문구·시각의 예약이 있으면 새로 만들지 않는다 | 자동으로 다시 예약하지 않는다 |
 | V01 | `UNKNOWN`으로 X01 | 조회만 한다 | `PENDING`이면 `LATER`에서 기다렸다가 다시 조회한다 |
 | F01 | `CONFIRM` | 기록만 다시 한다. 게시는 다시 하지 않는다 | 관리자가 기록을 확인하면 끝낸다 |
@@ -187,7 +187,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 
 | 단계 | 확정한 정책 | 지금 코드 |
 |---|---|---|
-| 제작 완료 | 서버의 `/app/videos/{run_id}/video-vNNN.mp4`에만 둔다. 컨테이너를 새로 만들어도 남도록 Docker Volume을 쓴다 | 승인 전 Drive에 쓰는 경로가 없다. 볼륨은 없고 민지가 다음 PR에서 추가한다 |
+| 제작 완료 | 서버의 `/app/videos/{run_id}/video-vNNN.mp4`에만 둔다. 컨테이너를 새로 만들어도 남도록 Docker Volume을 쓴다 | 승인 전 Drive에 쓰는 경로가 없다. 볼륨은 [`compose.yml`](../compose.yml)의 `videos`를 `/app/videos`에 연결했다(#117) |
 | 승인 | `05_media/pending/{run_id}/video-vNNN.mp4`에 저장한다. 여기서 `pending`은 예약 대기를 뜻한다 | 구현 완료(`save_video`) |
 | 예약 성공 | 같은 파일을 `approved`로 옮긴다. File ID는 그대로다. 이동만 실패하면 예약을 다시 하지 않고 이동만 다시 시도한다 | 옮기는 기능은 구현 완료(`move_video`). 부르는 노드가 없다 |
 | 예약 여부 판단 | Drive 폴더가 아니라 DB의 게시 상태로 판단한다 | 체크포인트의 State만 있다 |
@@ -208,8 +208,8 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | 항목 | 지금까지 정해진 것 | 정할 것 |
 |---|---|---|
 | 영상 정보와 검수 기록의 원본 | 서인과 민지는 PostgreSQL에 두기로 했다 | 성수의 확인. 영상 테이블을 따로 둘지([공통 스키마 8절](schema.md#8-확인이-필요한-내용)), `external_resources`와 `review_records`로 충분한지, 이전 승인과 영상 버전을 잇는 컬럼 |
-| `external_resources` | 서인이 [공통 스키마 1절](schema.md#콘티-저장과-수정)의 컬럼과 상태값으로 [구현했다](../src/adapters/resources.py). 작업 키는 `서비스:종류:대상 ID:v버전`이고, 맡은 작업은 10분 뒤 다른 쪽이 이어받을 수 있다 | `workflow_runs`가 생기면 `run_id`에 외래키 추가. `UNKNOWN`을 사람이 확인한 뒤 푸는 방법 |
-| 재배포 뒤 복구 | 체크포인트는 `pgdata` 볼륨에, 영상은 새 볼륨에 남긴다 | 영상이 없을 때의 처리. 지금은 S01이 `FatalError`로 멈추고 다시 렌더링하는 경로가 없다 |
+| `external_resources` | 서인이 [공통 스키마 1절](schema.md#콘티-저장과-수정)의 컬럼과 상태값으로 [구현했다](../src/adapters/resources.py). 작업 키는 `서비스:종류:대상 ID:v버전`이고, 맡은 작업은 10분 뒤 다른 쪽이 이어받을 수 있다. 문서 저장과 Notion 행 생성은 [연결 함수](../src/adapters/save_once.py) `save_document`, `create_row`로 이었고, 부르는 노드는 아직 없다. 끝난 작업(`DONE`)을 다시 부르면 읽기만 하고, 없거나 다르면 `UNKNOWN`으로 바꾸며, 조회가 실패하면 `DONE`으로 둔다. Notion 행의 주소에서 페이지 ID 하나를 알 수 없을 때도 `UNKNOWN`이다. `parent_id`에는 Drive 폴더 ID나 처음 등록할 때의 Notion 데이터 소스 ID를 적고, 설정이 다른 데이터 소스로 바뀌면 만들지 않고 멈춘다. Drive 문서의 종류는 `til_raw`, `til_normalized`, `storyboard_json`, `storyboard_markdown`이다. 영상 저장과 Buffer 예약은 잇지 않았다 | `workflow_runs`가 생기면 `run_id`에 외래키 추가. `UNKNOWN`을 사람이 확인한 뒤 푸는 방법 |
+| 재배포 뒤 복구 | 체크포인트는 `pgdata` 볼륨에, 영상은 `videos` 볼륨에 남긴다 | 영상이 없을 때의 처리. 지금은 S01이 `FatalError`로 멈추고 다시 렌더링하는 경로가 없다 |
 | 파일 정리 | 기간과 담당은 위와 같다 | 정리를 실행할 곳과 주기, 기간을 세기 시작하는 시각 |
 | 이전 카드 연결 | 재제작하면 새 행을 만든다 | `Previous Version`으로 이전 카드를 이을지 여부 |
 | 예약하거나 게시한 뒤 공유 금지 | 예약 전에는 막는다 | 이미 만든 예약과 게시물을 어떻게 할지([공통 스키마 8절](schema.md#8-확인이-필요한-내용)) |
