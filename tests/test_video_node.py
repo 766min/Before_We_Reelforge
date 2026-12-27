@@ -21,7 +21,7 @@ from test_voice_node import (  # type: ignore[import-not-found]
 )
 
 from adapters.video import Video
-from common.exceptions import FatalError, ManualRequiredError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge import video_node
 from reelforge.contracts.documents import DocumentRef
 from reelforge.state import State
@@ -214,15 +214,14 @@ def test_video_is_not_handed_over_if_production_stopped_while_rendering(
         studio.render(s)
 
 
-def test_graph_goes_from_storyboard_to_approval(studio: Studio) -> None:
-    """실제 그래프의 M01, M02, M03 자리에 넣는다. 다시 만들면 음성부터 새 버전으로 만든다."""
+def graph(studio: Studio) -> Run:
     row = state()["results"][KEY]
 
     def evaluate(s: State) -> Any:
         others = {k: {**row, "candidate_id": k[:-2], "score": 50} for k in s["expected"]}
         return {"results": {**others, KEY: row}}
 
-    run = Run(
+    return Run(
         P04=lambda s: {
             "phase": "GENERAL",
             "expected": [KEY, "b@1", "c@1"],
@@ -232,7 +231,12 @@ def test_graph_goes_from_storyboard_to_approval(studio: Studio) -> None:
         M01=studio.world.node,
         M02=studio.timeline,
         M03=studio.render,
-    ).start()
+    )
+
+
+def test_graph_goes_from_storyboard_to_approval(studio: Studio) -> None:
+    """실제 그래프의 M01, M02, M03 자리에 넣는다. 다시 만들면 음성부터 새 버전으로 만든다."""
+    run = graph(studio).start()
     assert run.waiting["stage"] == "H02"
     assert (run.waiting["caption"], run.waiting["channel_id"]) == ("설명", "channel-1")
 
@@ -251,3 +255,23 @@ def test_graph_goes_from_storyboard_to_approval(studio: Studio) -> None:
     run.resume(run.answer(decision="approve", role="USER", publish_at=later))
     assert (run.state["publish_at"], run.state["video_version"]) == (later, 2)
     assert run.state["publication"] == "PUBLISHED"
+
+
+def test_failed_render_does_not_reach_the_approval(studio: Studio) -> None:
+    """영상을 그리지 못하거나 규격이 틀리면 make_video가 오류를 낸다. 이어서 돌리면 M03부터 한다."""
+
+    def fail() -> None:
+        raise RetryableError("영상이 정한 규격과 다릅니다.")
+
+    studio.while_rendering = fail
+    run = graph(studio)
+    with pytest.raises(RetryableError):
+        run.start()
+    stopped = run.app.get_state(run.config)
+    assert (stopped.next, stopped.interrupts) == (("M03",), ())
+    assert "preview_ref" not in run.state
+
+    studio.while_rendering = lambda: None
+    run.app.invoke(None, run.config)
+    assert run.waiting["stage"] == "H02"
+    assert (run.calls.count("M01"), run.calls.count("M02")) == (1, 1)
