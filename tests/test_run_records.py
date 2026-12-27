@@ -2,7 +2,7 @@
 
 import os
 from collections.abc import Callable, Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -14,7 +14,7 @@ from adapters import migrate, run_records
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
-from reelforge import runs
+from reelforge import graph, runs
 
 pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 
@@ -70,6 +70,10 @@ def steps(run_id: str) -> list[tuple[str, str]]:
     return [(event.node, event.status) for event in run_records.read(run_id)]
 
 
+def decided(run_id: str) -> list[run_records.Event]:
+    return [event for event in run_records.read(run_id) if event.decision]
+
+
 def test_whole_run_is_read_in_order(run_id: str) -> None:
     slack, build = Slack(), on_db(Run())
     waiting = runs.start(first(run_id), build, slack)
@@ -92,8 +96,8 @@ def test_whole_run_is_read_in_order(run_id: str) -> None:
         ("END", "NOTIFIED"),
     ]
     assert run_row(run_id) == (run_id, "PUBLISHED")
-    (decided,) = [event for event in run_records.read(run_id) if event.decision]
-    assert (decided.node, decided.decision, decided.actor) == ("H02", "approve", "u1")
+    (approved,) = decided(run_id)
+    assert (approved.node, approved.decision, approved.actor) == ("H02", "approve", "u1")
     assert slack.titles == ["콘티가 정해졌어요", "영상을 확인해 주세요", "인스타그램에 올라갔어요"]
     assert all(run_id in text for text in slack.sent)
     assert BODY not in repr(run_records.read(run_id)) + repr(slack.sent)
@@ -104,7 +108,7 @@ def test_wrong_answer_is_not_announced_again(run_id: str) -> None:
     waiting = runs.start(first(run_id), build, slack)
     runs.answer(run_id, reply(waiting, decision="없는 답"), build, slack)
     assert slack.titles.count("영상을 확인해 주세요") == 1
-    assert not [event for event in run_records.read(run_id) if event.decision]
+    assert not decided(run_id)
 
 
 def test_same_failure_is_announced_once(run_id: str) -> None:
@@ -178,24 +182,52 @@ def test_lost_approval_record_is_filled_in_from_the_checkpoint(
     run_id: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """같은 단계의 두 답이 같은 시각이어도 따로 남는다."""
     run, slack = Run(), Slack()
+    now = datetime.now(UTC).isoformat()
+    monkeypatch.setattr(graph, "_now", lambda: now)
     waiting = runs.start(first(run_id), on_db(run), slack)
+    waiting = runs.answer(
+        run_id, reply(waiting, decision="redo_video", feedback=BODY), on_db(run), slack
+    )
 
     def broken(*args: Any, **values: Any) -> None:
         raise RetryableError("DB 작업 실패")
 
     monkeypatch.setattr(run_records, "finished", broken)
     done = runs.answer(run_id, reply(waiting, decision="approve"), on_db(run), slack)
-    assert not [event for event in run_records.read(run_id) if event.decision]
+    assert [event.decision for event in decided(run_id)] == ["redo_video"]
     assert slack.titles[-1] == "인스타그램에 올라갔어요"
     monkeypatch.undo()
     for _ in range(2):  # 다시 열 때마다 채우지만 한 번만 남는다
         runs.proceed(run_id, on_db(run), slack)
-    (found,) = [event for event in run_records.read(run_id) if event.decision]
-    assert (found.node, found.decision, found.actor) == ("H02", "approve", "u1")
-    assert found.answered_at == datetime.fromisoformat(done.values["reviewed_at"])
+    assert [
+        (e.node, e.answer_no, e.target, e.decision, e.actor, e.answered_at) for e in decided(run_id)
+    ] == [
+        ("H02", number, said["target"], said["decision"], "u1", datetime.fromisoformat(now))
+        for number, said in enumerate(done.values["answers"], 1)
+    ]
+    assert decided(run_id)[1].target == done.values["approval_digest"]
     assert run.calls.count("B01") == 1
     assert slack.titles.count("인스타그램에 올라갔어요") == 1
+
+
+def test_answer_lost_before_it_was_saved_does_not_hide_the_next_one(run_id: str) -> None:
+    """답을 적고 체크포인트에 저장하기 전에 꺼지면 다음 답이 같은 번호를 쓴다."""
+    slack, build = Slack(), on_db(Run())
+    waiting = runs.start(first(run_id), build, slack)
+    unsaved = {"target": "x", "decision": "discard", "actor": "u1"}
+    now = datetime.now(UTC).isoformat()
+    run_records.finished(run_id, "H02", "SUCCEEDED", answer_no=1, answered_at=now, **unsaved)
+    runs.answer(run_id, reply(waiting, decision="approve"), build, slack)
+    assert [(e.answer_no, e.decision) for e in decided(run_id)] == [(1, "discard"), (1, "approve")]
+
+
+def test_unchecked_choice_is_not_recorded(run_id: str) -> None:
+    build = on_db(Run((90, 90, 50)))
+    waiting = runs.start(first(run_id), build, Slack())
+    runs.answer(run_id, reply(waiting, decision="discard", selected_id=BODY), build, Slack())
+    assert [(e.decision, e.target) for e in decided(run_id)] == [("discard", "")]
 
 
 def test_unrecorded_notice_does_not_stop_production(

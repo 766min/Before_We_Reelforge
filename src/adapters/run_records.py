@@ -15,6 +15,8 @@ EventStatus = Literal["STARTED", "SUCCEEDED", "FAILED", "UNKNOWN", "WAITING", "N
 class Event:
     node: str
     status: EventStatus
+    answer_no: int | None
+    target: str | None
     decision: str | None
     actor: str | None
     answered_at: datetime | None
@@ -43,19 +45,21 @@ def finished(
     node: str,
     status: Literal["SUCCEEDED", "FAILED", "UNKNOWN", "WAITING"],
     *,
+    answer_no: int | None = None,
+    target: str | None = None,
     decision: str | None = None,
     actor: str | None = None,
     answered_at: str | None = None,
     error: str | None = None,
 ) -> None:
-    """단계의 결과를 적는다. 사람의 답은 답한 시각으로 구별해 다시 불러도 한 번만 남긴다."""
+    """단계의 결과를 적는다. 같은 답은 다시 불러도 한 번만 남긴다."""
     with connect() as conn:
         conn.execute(
             "insert into execution_events"
-            " (run_id, node, status, decision, actor, answered_at, error)"
-            " values (%s, %s, %s, %s, %s, %s, %s)"
-            " on conflict (run_id, node, answered_at) do nothing",
-            (run_id, node, status, decision, actor, answered_at, error),
+            " (run_id, node, status, answer_no, target, decision, actor, answered_at, error)"
+            " values (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            " on conflict (run_id, answer_no, answered_at) do nothing",
+            (run_id, node, status, answer_no, target, decision, actor, answered_at, error),
         )
 
 
@@ -74,7 +78,8 @@ def read(run_id: str) -> list[Event]:
     """실행 하나에서 있었던 일을 처음부터 차례로 읽는다."""
     with connect() as conn:
         rows = conn.execute(
-            "select node, status, decision, actor, answered_at, error, notice_key, created_at"
+            "select node, status, answer_no, target, decision, actor, answered_at, error,"
+            " notice_key, created_at"
             " from execution_events where run_id = %s order by event_log_id",
             (run_id,),
         ).fetchall()

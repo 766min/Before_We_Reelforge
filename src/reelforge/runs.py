@@ -112,8 +112,8 @@ def _stopped(graph: Graph, config: RunnableConfig, run_id: str) -> Notice | None
         run_records.set_status(run_id, run_status(snapshot))
         # 답을 받은 단계의 결과를 남기지 못했으면 체크포인트에 있는 답으로 채운다
         try:
-            for said in snapshot.values.get("answers", []):
-                run_records.finished(run_id, said["stage"], "SUCCEEDED", **_decided(said))
+            for number, said in enumerate(snapshot.values.get("answers", []), 1):
+                run_records.finished(run_id, said["stage"], "SUCCEEDED", **_decided(number, said))
         except Exception:  # 기록은 다음에 열 때 채우면 되지만 알림은 지금 가야 한다
             logger.warning("빠진 답을 채우지 못함: 실행 ID %s", run_id, exc_info=True)
         notice = notice_for(snapshot)
@@ -136,13 +136,22 @@ def _saved(graph: Graph, config: RunnableConfig, run_id: str) -> StateSnapshot:
 
 def _run(graph: Graph, config: RunnableConfig, value: Any, notifier: Notifier) -> StateSnapshot:
     # 기본값은 저장이 끝나기 전에 다음 노드를 시작해, 꺼지면 끝난 노드가 다시 돌 수 있다
+    answered = 0
     for event in graph.stream(value, config, stream_mode="tasks", durability="sync"):
-        _record(config, cast(dict[str, Any], event), notifier)
+        found = cast(dict[str, Any], event)
+        if "input" in found:
+            answered = len(found["input"].get("answers", []))
+        _record(config, found, answered, notifier)
     return graph.get_state(config)
 
 
-def _record(config: RunnableConfig, event: dict[str, Any], notifier: Notifier) -> None:
-    """단계 하나의 시작이나 결과를 남긴다. 시작을 남기지 못하면 그 단계를 돌리지 않는다."""
+def _record(
+    config: RunnableConfig, event: dict[str, Any], answered: int, notifier: Notifier
+) -> None:
+    """단계 하나의 시작이나 결과를 남긴다. 시작을 남기지 못하면 그 단계를 돌리지 않는다.
+
+    answered는 이 단계를 시작할 때까지 받아들인 답의 수다.
+    """
     run_id, node = config["configurable"]["thread_id"], event["name"]
     if "input" in event:
         now = StateSnapshot(event["input"], (node,), config, None, None, None, (), ())
@@ -157,13 +166,13 @@ def _record(config: RunnableConfig, event: dict[str, Any], notifier: Notifier) -
                 logger.warning("콘티 확정 알림을 남기지 못함: 실행 ID %s", run_id, exc_info=True)
         return
     try:
-        run_records.finished(run_id, node, **_outcome(event))
+        run_records.finished(run_id, node, **_outcome(event, answered))
     except Exception:
         # 단계의 결과는 아직 저장되기 전이다. 여기서 멈추면 이미 한 예약이나 저장을 다시 한다
         logger.warning("단계의 결과를 남기지 못함: 실행 ID %s, %s", run_id, node, exc_info=True)
 
 
-def _outcome(event: dict[str, Any]) -> dict[str, Any]:
+def _outcome(event: dict[str, Any], answered: int) -> dict[str, Any]:
     """예외의 문구는 키나 본문이 섞일 수 있어 남기지 않고 종류만 쓴다."""
     found = event["result"]
     if event["error"]:
@@ -173,12 +182,16 @@ def _outcome(event: dict[str, Any]) -> dict[str, Any]:
     if found.get("unconfirmed") or found.get("publication") == "UNKNOWN":
         return {"status": "UNKNOWN"}
     # 받아들인 답만 answers에 담긴다
-    said = _decided(found["answers"][-1]) if found.get("answers") else {}
+    said = _decided(answered + 1, found["answers"][-1]) if found.get("answers") else {}
     return {"status": "SUCCEEDED", **said}
 
 
-def _decided(said: HumanAnswer) -> dict[str, str]:
+def _decided(number: int, said: HumanAnswer) -> dict[str, Any]:
+    # H01에서 콘티를 고르지 않은 답의 target은 그래프가 확인하지 않은 값이라 남기지 않는다
+    unchecked = said["stage"] == "H01" and said["decision"] not in ("select", "reevaluate")
     return {
+        "answer_no": number,
+        "target": "" if unchecked else said["target"],
         "decision": said["decision"],
         "actor": said["answered_by"],
         "answered_at": said["answered_at"],

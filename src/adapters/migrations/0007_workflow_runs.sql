@@ -17,6 +17,9 @@ create table execution_events (
     -- UNKNOWN은 외부에 썼는지 모르는 것, WAITING은 사람이나 예약 시각을 기다리는 것이다
     status text not null check (status in (
         'STARTED', 'SUCCEEDED', 'FAILED', 'UNKNOWN', 'WAITING', 'NOTIFIED')),
+    -- 아래 다섯은 사람의 답 하나다. answer_no는 그 실행에서 받아들인 몇 번째 답인지다
+    answer_no int,
+    target text,  -- 무엇에 답했는지. H02면 영상과 게시 조건을 묶은 해시다. 고른 것이 없으면 비어 있다
     decision text,
     actor text,  -- 답한 사람의 users.user_id
     answered_at timestamptz,  -- 사람이 답한 시각. 빠진 기록을 나중에 채워도 답한 때를 알 수 있다
@@ -25,9 +28,10 @@ create table execution_events (
     notice_key text,
     created_at timestamptz not null default clock_timestamp(),
     unique (run_id, notice_key),
-    unique (run_id, node, answered_at),
+    -- 답을 적고 체크포인트에 저장하기 전에 꺼지면 같은 번호로 다시 답한다. 둘 다 남기려고 시각도 본다
+    unique (run_id, answer_no, answered_at),
     check ((status = 'NOTIFIED') = (notice_key is not null)),
-    check ((decision is null) = (answered_at is null))
+    check (num_nulls(answer_no, target, decision, actor, answered_at) in (0, 5))
 );
 
 -- 0003, 0004, 0005에서 미룬 외래키. 앞으로 넣는 행만 검사하고 이미 있는 행은 그대로 둔다
