@@ -19,6 +19,27 @@ Slack 알림을 켜고 보내는 방법은 [Slack 알림](docs/slack.md)에 있�
 프롬프트를 고치고 Langfuse에 등록하는 방법은 [프롬프트 관리](docs/prompts.md)에 있습니다. AI 호출의 토큰과 시간을 Langfuse에 기록하는 방법은 [AI 호출 기록](docs/tracing.md)에 있습니다.
 콘티 대사로 음성을 만드는 설정과 결과의 모양은 [음성 합성](docs/voice.md)에 있습니다.
 
+### Offline evaluation contracts
+
+Run the five v2 revision cases through TIL assessment, independent storyboard
+scoring, comparison and production handoff. The test supplies observations
+locally. Only REV01 reaches production, and no result authorizes publishing.
+A technical retry consumes no edit or score. A passing score still needs a
+comparison that confirms the requested fix and preservation of prior content.
+
+```bash
+uv run --locked pytest -q tests/evaluation/test_persona.py::test_storyboard_current_then_revision
+uv run --locked pytest -q tests/evaluation/test_calibration.py tests/evaluation/test_architecture.py
+```
+
+The calibration check links 139 inputs to 157 judgments. Five unresolved
+judgments and three linked comparisons stay out of the scored population,
+leaving 108 single judgments and 41 comparisons. Keep keys on the test side.
+These checks measure contract behavior, not a model's ability to recognize errors.
+The architecture check inspects static imports. Only the persona adapter imports
+the storyboard pilot contract. For the full data check, follow
+[the v2 validation procedure](evals/v2/VALIDATION.md).
+
 ### Independent persona evaluation
 
 Bind each response to the request created **before** dispatch. Use the adopted
