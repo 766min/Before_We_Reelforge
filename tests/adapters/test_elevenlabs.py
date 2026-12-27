@@ -71,15 +71,18 @@ def test_line_becomes_wav_with_times(monkeypatch: pytest.MonkeyPatch) -> None:
     assert speech.starts[1] == 0.2 and speech.ends[-1] == 1
 
 
-@pytest.mark.parametrize("end", [1.08, 1.19])
-def test_time_after_the_sound_is_cut(monkeypatch: pytest.MonkeyPatch, end: float) -> None:
+@pytest.mark.parametrize(("start", "end"), [(0.8, 1.08), (1.02, 1.19)])
+def test_time_after_the_sound_is_cut(
+    monkeypatch: pytest.MonkeyPatch, start: float, end: float
+) -> None:
     """실제로 받은 음성은 마지막 시각이 소리보다 0.08초 길었다."""
-    ends = [0.2, 0.4, 0.6, 0.8, end]
-    serve(
-        monkeypatch,
-        lambda _: httpx.Response(200, json=body(character_end_times_seconds=ends)),
+    answer = body(
+        character_start_times_seconds=[0.0, 0.2, 0.4, 0.6, start],
+        character_end_times_seconds=[0.2, 0.4, 0.6, 1.02, end],
     )
-    assert ElevenLabs().speak(LINE, VOICE).ends[-1] == 1
+    serve(monkeypatch, lambda _: httpx.Response(200, json=answer))
+    speech = ElevenLabs().speak(LINE, VOICE)
+    assert (speech.starts[-1], speech.ends[-1]) == (min(start, 1), 1)
 
 
 def test_sign_and_single_character_may_have_no_length(monkeypatch: pytest.MonkeyPatch) -> None:
