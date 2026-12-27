@@ -34,7 +34,7 @@ _TOPICS = {
     r"|에러|오류|버그|디버깅|테스트|배포|협업|리뷰|서버|코드",
 }
 
-RENDER_SECONDS = 60  # 그리기를 준비하는 시간
+RENDER_SECONDS = 180  # 그리기를 준비하는 시간. render.mjs가 첫 화면을 기다리는 120초보다 길다
 FRAME_SECONDS = 1  # 한 장을 그리는 시간. CPU 4개로 잰 값의 두 배쯤이다
 FFMPEG_SECONDS = 300
 _REMOTION = Path(__file__).parents[2] / "remotion"

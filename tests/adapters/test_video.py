@@ -203,8 +203,8 @@ def test_longer_video_gets_more_time_to_render(
 ) -> None:
     make_video(timeline(), audio, "run-1", 1, tmp_path)
 
-    # 232장이면 준비 60초에 한 장마다 1초를 더한다. 스스로 끝나지 않을 때만 밖에서 멈춘다
-    assert (tools.calls[0][-1], tools.seconds[0]) == ("292", 322)
+    # 232장이면 준비 180초에 한 장마다 1초를 더한다. 스스로 끝나지 않을 때만 밖에서 멈춘다
+    assert (tools.calls[0][-1], tools.seconds[0]) == ("412", 442)
 
 
 def test_screen_gets_only_what_viewers_see(tools: Tools, audio: list[Path], tmp_path: Path) -> None:
