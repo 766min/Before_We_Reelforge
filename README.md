@@ -69,6 +69,21 @@ result = evaluate(
 assert result.report.evidence[0].ref == source.ref
 assert result.score.decision == "PASS" and result.warnings
 print(result.score.decision, result.warnings)
+
+# In-memory example of a selected first attempt. Rebuild the current input.
+from reelforge.evaluation.workflow import Attempt, Context, decide, handoff, record
+
+message = record(result)
+assert decide([Attempt(result.score)], master=False).action == "PASS"
+current = IndependentInput(target, generation, saved, author="writer1",
+                           request_id=original.request_id, aliases=packet.aliases)
+context = Context(
+    target=target, author=current.author, state="selected", selected_id="ev1",
+    saved=ledger[original.request_id], current=current.request,
+    sharing="ALLOWED", til_release="CLEAR", board_release="CLEAR",
+    master=False, history=(), revision_required=False, waiting_reason=None,
+)
+assert handoff(message, result, context) == {"action": "PRODUCE", "auto_publish": False}
 PY
 ```
 
@@ -97,6 +112,134 @@ Keep observations separate from TIL references when exporting feedback.
 The judge assesses meaning, including whether an uncited scene is purely a
 question. Run `uv run --locked pytest -q tests/evaluation/test_persona.py` for
 pilot, practice, boundary and replay cases.
+
+### Evaluation records and production checks
+
+`record` returns internal JSON including evidence text. Keep it within the
+authorized application boundary. Never forward it to a judge or tracing service.
+The score describes one evaluation. Replay the candidate's ordered events with
+`decide` for the next action. For example, an ordinary 75 means `REVISE`,
+then an explicit `"edit"` and another 75 with a rejected comparison mean
+`EXCLUDE`. Count edits from these events independently of version numbers.
+Use `"error", "retry"` for a technical retry and `"hold", "attach"` for
+missing material during independent evaluation. Neither pair spends an
+evaluation. A completed score still counts when only the comparison is pending.
+Complete that comparison on the same attempt and replay the updated history.
+A pending comparison cannot cancel a scored failure or grant another attempt.
+An ordinary candidate gets one automatic edit and a master gets up to three
+counted attempts including the first.
+Final master failure requires human review. S11, W10 and W11 remain provisional.
+
+After a selected pass, append `AdminEdit(previous_version, version)` only for a
+new version actually requested by an administrator. The caller verifies the
+selection and request authority. Keep the full history. Its first completed
+score is exempt from the cap even after holds or errors. For a newly issued evaluation
+on the same version, append `"rescore"` before its result, including while
+an edit is due. The new score counts but cannot substitute for the requested
+edit. A bare duplicate result is invalid. Completing a pending comparison
+on the original result requires no new score.
+Report a newly issued reassessment with `"rescore"` even if the candidate
+failed on its first attempt. Each completed reassessment counts toward the
+limit but cannot undo exclusion or a required human review. For example,
+ordinary scores of 59, 55 and 52 on three distinct requests for one version
+give `EXCLUDE` at counts one and two, then `OVER_LIMIT` for the group.
+After an administrator's edit, a subsequent automatic edit consumes its normal
+allowance. A hold on that candidate still triggers `EDIT_ON_HOLD`. Compare
+the automatic edit with its immediate predecessor.
+
+For example, replay the first pass, the administrator's edit, a hold and
+a successful comparison after supplying the missing material.
+
+```python
+from reelforge.evaluation.scoring import StoryboardScore
+from reelforge.evaluation.workflow import AdminEdit, Attempt, decide
+
+first = Attempt(StoryboardScore(85, "PASS"))
+edited = Attempt(StoryboardScore(80, "PASS"), "ACCEPT")
+history = [first, AdminEdit(1, 7), "hold"]
+assert decide(history, master=False).action == "EDIT_ON_HOLD"
+history.extend(["attach", edited])
+assert decide(history, master=False).valid == 1
+history.extend(["rescore", edited])
+assert decide(history, master=False).valid == 2
+assert decide([*history, "rescore", edited], master=False).action == "OVER_LIMIT"
+```
+
+Pass the group waiting reason (`EDIT_ON_HOLD` or `OVER_LIMIT`) to every
+candidate's `Context` until the administrator resolves the wait. Only pass
+`None` when no group decision is pending. Neither a different passing candidate
+nor a prior selection can bypass the wait. After an over-limit wait, the
+caller must verify the current H01 request, authenticated administrator and
+eligible choice. Supply the resulting trusted
+`reselection=Reselection("ADMIN", reviewer_id, "HUMAN_CHOICE", selected_event)`
+on the context for a passing candidate over its cap. Keep the full history.
+The selected event must match the latest evaluation and request. This never
+authorizes a failed score or an administrator override.
+
+A verified H02 edit after reselection clears the earlier wait, keeping the
+count at its cap. Its first score is exempt and a further score can exceed
+the cap again. Supply the new version's selection, not the old H01 decision.
+
+For H01 **regenerate**, verify the administrator and current group request,
+the regenerate decision and `can_regenerate`. Only `HUMAN_SELECT` permits
+regeneration. For each ordinary candidate, pin its current evaluation event
+when issuing H01. Retrieve that snapshot independently of the replayed
+history and append `Regenerate(previous_version, version,
+group_action=request["reason"], basis=pinned_event)`.
+
+For histories containing regeneration, supply the stored `PersonaEvent` on
+every `Attempt` via `event=result.report.event`. Use an `Attempt` with
+decision `HOLD` and its event for a held result immediately before H01.
+A bare `"hold"` cannot identify that result. Each assessment must have its
+own evaluation and request IDs. The last event must match the H01 snapshot,
+including candidate, version, evaluation ID, request and both hashes.
+A rescore may change the rubric or selection policy while keeping the same
+board identity and content checksum. Re-select using the new evaluation
+before handoff. The graph writes the next version for each automatic edit
+and regeneration. H01 may use updated persona and template versions for
+fresh content. Subsequent edits and rescores keep those versions.
+For example, after an automatic edit from v1 to v2, regenerate from v2 to
+v3. Reusing v2 or supplying the v1 snapshot blocks handoff. The caller
+still owns the integrity and completeness of the stored history.
+
+Selecting another candidate can resolve the group's wait while this
+candidate's history still ends in `OVER_LIMIT` or `EDIT_ON_HOLD`.
+Use the verified group reason even in that case. Regeneration creates
+fresh content under the same candidate ID. Preserve all earlier scores and
+automatic edits. As in the graph, the first score on a new generation does
+not add a rescore to an existing count. A second score on that version does.
+For example, 75 → automatic edit → 85 → regenerate → 90 leaves two counted
+scores and one automatic edit. If the automatic edit instead received only
+a hold, the first valid score after regeneration fills the second assessment
+slot. A 75 at that point excludes the candidate because the edit is spent.
+No revision comparison against the discarded
+content is needed. An automatic edit of the new content requires a new
+comparison. H01 permits at most two regenerations and none for a master.
+
+Before each production attempt, including resume, retrieve the current selection,
+actual writer, latest issued request, its evaluation (or `None` if pending),
+original sharing permission and latest TIL and storyboard releases. Supply them
+independently of the message. Rebuild the current request from live inputs as
+above. Use the greatest issued order as in `latest_evaluation`, never response
+arrival order. When the newest request has no result, pass `None` and block.
+The caller supplies the matching full persona result, not a stored summary.
+Pass the complete trusted history **before** this evaluation.
+For revisions pin the exact prior `PersonaEvent` when requesting the edit.
+Retrieve it separately as `Context.revision_basis`, including its evaluation
+ID, target, request ID and hashes. Never infer the basis from the comparison
+submitted for approval. When the history includes the assessment event
+before `"edit"` or `AdminEdit`, its event and score must also match the
+comparison source. This event is required for histories with regeneration.
+Later holds and retries do not change the source of the edit.
+Set `revision_required=True` and supply
+`revision=(previous_result, review)` to `handoff`. For earlier attempts use
+`Attempt(score, comparison)` with the corresponding `RevisionReview.decide`
+result. The caller owns provenance, history, selection and fresh lookups.
+The contract performs no storage, rendering or publishing.
+
+Run `uv run --locked pytest -q tests/evaluation/test_workflow.py` to check
+25 ordinary, 29 master and 29 handoff cases plus stale inputs, release changes
+and regression checks. Additional tests cover administrator edits and rescoring.
 
 ### Scoring one pilot storyboard
 
