@@ -37,7 +37,7 @@ uv run python -m adapters.users 이메일 --password
 이메일 가입만 쓰면 하지 않아도 됩니다.
 
 1. [Google Cloud Console](https://console.cloud.google.com/)의 사용자 인증 정보에서 OAuth 클라이언트 ID를 만듭니다. 유형은 **웹 애플리케이션**입니다. Drive에 쓰는 클라이언트와 따로 만듭니다.
-2. 승인된 리디렉션 URI에 `http://localhost:8000/auth/google/callback`을 넣습니다. 포트는 앱을 켠 포트로 바꿉니다.
+2. 승인된 리디렉션 URI에 `http://localhost:8080/auth/google/callback`을 넣습니다. 8000은 MCP 서버가 기본으로 쓰는 포트라 로그인 앱은 8080으로 켭니다. 다른 포트로 켜면 주소의 포트도 바꿉니다.
 3. OAuth 동의 화면이 테스트 상태면 로그인할 구글 계정을 테스트 사용자로 넣습니다.
 4. `.env`에 값을 넣습니다. 비밀값은 커밋하거나 채팅에 올리지 않습니다.
 
