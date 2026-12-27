@@ -32,8 +32,8 @@
 |---|---|---|
 | A01 실행 등록 | 회차, 주제, 입력 참조, 설정 | run_id(소문자 UUID. 폴더 이름으로 쓰므로 대소문자로 구별하지 않음), dedup_key. 중복 실행은 사유를 기록하고 종료 |
 | P01 수집·통합 | source_refs, topic_id | draft_ref, evidence_refs, overlap. 부분 중복은 근거를 유지해 통합 |
-| P02 원문 대조 | 초안, 근거, 중복 정보 | review_log, 판정. READY면 normalized_ref와 평가한 파일의 til_sha256. 부족한 입력도 한 번 개선 |
-| ADOPT 채택 확인 | normalized_ref, til_sha256, 관리자의 답. 평가·공유·비교 기록은 `check_adoption`이 읽음 | til_adoption, til_evaluation_id, til_basis_sha256, til_basis, til_reason. 대조를 마친 대상만 `save_adoption`으로 저장한 뒤 P04로 보냄. 반려는 저장한 뒤 끝냄 |
+| P02 원문 대조 | 초안, 근거, 중복 정보 | review_log, 판정. READY면 normalized_ref, 평가한 파일의 til_sha256, 저장한 평가의 til_evaluation_id. 부족한 입력도 한 번 개선 |
+| ADOPT 채택 확인 | normalized_ref, til_sha256, til_evaluation_id, 관리자의 답. 평가·공유·비교 기록은 `check_adoption`이 읽음 | til_adoption, til_evaluation_id, til_basis_sha256, til_basis, til_reason. 대조를 마친 대상만 `save_adoption`으로 저장한 뒤 P04로 보냄. 반려는 저장한 뒤 끝냄 |
 | H00 TIL 확인 | normalized_ref, til_evaluation_id, til_sha256, til_basis_sha256, til_reason | answers. 승인과 반려 모두 ADOPT로 돌아가 처리함. 관리자만 허용 |
 | P04 일반 콘티 | 채택본, 세 화자, 수정 시 평가 의견 | 화자별 후보 버전. 수정은 해당 후보만 갱신 |
 | E01 독립 평가 | 후보 버전, 근거, 평가 기준 | 대상 버전별 점수·판정·사유. 호출 실패는 0점으로 처리하지 않음 |
@@ -102,7 +102,7 @@ E01은 생성 기록에서 확인한 작성자 ID를 `author`로 받아 입력 �
 
 | 값 | 쓰임 |
 |---|---|
-| til_sha256, til_evaluation_id | P02가 평가한 파일의 해시(소문자 16진수 64자), ADOPT가 확인한 가장 최근 평가. normalized_ref(문서 ID@버전)와 함께 채택 대상을 가리킨다 |
+| til_sha256, til_evaluation_id | P02가 평가한 파일의 해시(소문자 16진수 64자)와 그 평가. ADOPT는 가장 최근 평가가 이와 다르면 자동으로 채택하지 않고, 확인한 가장 최근 평가로 바꿔 관리자에게 묻는다. normalized_ref(문서 ID@버전)와 함께 채택 대상을 가리킨다 |
 | til_basis_sha256 | ADOPT가 판단할 때 읽은 비교, 원문, 공유 기록의 해시. 관리자에게 물은 뒤 근거가 바뀌었는지 가린다. 넣는 값은 `graph-design.md`에 있다 |
 | til_basis | 그때 본 원문(업로드 ID, 파일 번호, 해시)과 비교 기록(ID, 규칙 버전, 결과)의 참조. 물은 뒤 근거가 바뀌어도 반려는 이 값으로 저장한다 |
 | til_adoption, til_reason | 채택 결정(ADOPTED, ASK, BLOCK, REJECTED)과, 관리자에게 묻거나 막은 짧은 이유. 원문은 넣지 않는다. 반려 이유는 answers에 있다 |

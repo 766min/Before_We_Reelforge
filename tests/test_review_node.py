@@ -11,7 +11,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+from test_graph import (  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+    Run,
+)
+from test_graph import checked as adoption
 from test_refine_node import (  # type: ignore[import-not-found]
     BODY,
     Killed,
@@ -35,7 +38,7 @@ from reelforge.evaluation import til
 from reelforge.original_comparison import Clearance, ComparisonCheck
 from reelforge.refine_node import RawTopic, RefineModel
 from reelforge.review_node import ReviewNode, _parse
-from reelforge.state import State
+from reelforge.state import AdoptionCheck, AdoptionTarget, State
 
 __all__ = ["saved", "world"]  # fixture
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
@@ -286,13 +289,14 @@ def test_supported_draft_is_ready(review: Review) -> None:
     found = review.node(review.s)
     digest = sha256(review.file["content"]).hexdigest()
     key = review.s["draft_ref"]
+    (kept,) = review.kept
     assert found == {
         "til_status": "READY",
         "review_log": ["답 · 지지됨", f"{key}#1 · 지지됨", f"{key}#2 · 지지됨"],
         "normalized_ref": key,
         "til_sha256": digest,
+        "til_evaluation_id": kept.evaluation_id,
     }
-    (kept,) = review.kept
     assert (kept.document_id, kept.version, kept.sha256) == (review.ref.document_id, 1, digest)
     assert (kept.run_id, kept.rubric_version, kept.evaluator) == (review.s["run_id"], "v2", "judge")
     assert (kept.decision, kept.release) == ("READY", "CLEAR")
@@ -734,3 +738,38 @@ def test_node_fits_the_graph(review: Review, support: str, last: str) -> None:
     found = run.app.invoke(state(review.world, review.s["run_id"]), run.config)
     assert found["til_status"] == ("READY" if last == "ADOPT" else "HOLD")
     assert ("til_adoption" in found) == (last == "ADOPT")
+
+
+@needs_db
+@pytest.mark.parametrize("again", [False, True])
+def test_only_the_evaluation_p02_saw_is_adopted(review: Review, again: bool) -> None:
+    """P02가 판정한 뒤 같은 판을 다시 평가했으면 자동으로 채택하지 않는다."""
+    adopted: list[AdoptionTarget] = []
+
+    def check(s: State) -> AdoptionCheck:
+        (mine,) = review.kept
+        with connect() as conn:
+            if again:
+                til_evaluations.save(
+                    conn, mine.model_copy(update={"evaluation_id": f"{mine.evaluation_id}-2"})
+                )
+            latest = til_evaluations.latest(conn, mine)
+        assert latest
+        found: AdoptionCheck = adoption(
+            "ADOPTED", evaluation_id=latest.evaluation_id, sha256=latest.sha256
+        )
+        return found
+
+    run = Run(
+        P01=lambda s: review.world.node(s),
+        P02=review.node,
+        check_adoption=check,
+        save_adoption=adopted.append,
+    )
+    found = run.app.invoke(state(review.world, review.s["run_id"]), run.config)
+    evaluation_id = json.loads(_local(review).read_text(encoding="utf-8"))["evaluation_id"]
+    if again:
+        assert found["til_adoption"] == "ASK" and not adopted and "P04" not in run.calls
+    else:
+        assert found["til_adoption"] == "ADOPTED" and "P04" in run.calls
+        assert [target["evaluation_id"] for target in adopted] == [evaluation_id]

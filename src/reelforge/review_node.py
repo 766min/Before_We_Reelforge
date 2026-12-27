@@ -248,6 +248,7 @@ class ReviewNode:
             "review_log": log,
             "normalized_ref": ref.key,
             "til_sha256": stored.sha256,
+            "til_evaluation_id": local.evaluation_id,
         }
 
     def _read(self, s: State, ref: DocumentRef) -> tuple[RawTopic, StoredTil, bytes]:
