@@ -105,9 +105,12 @@ def test_sample_becomes_storyboard_input() -> None:
 def test_every_fact_row_is_read() -> None:
     head, body = split(SAMPLE)
     facts = read_facts(head, body)
+    # 예시의 사실은 5개다. 함수가 돌려준 값으로 기대값을 정하면 빠진 행을 알 수 없다
+    assert [number for number, _ in facts] == [f"TIL-DOC-001@1#{n}" for n in range(1, 6)]
+    assert all(f"\n| {number} | {text} | EV-" in body for number, text in facts)
     # 마지막 행에 근거가 두 개여도 빠뜨리지 않는다
-    two = body.replace(f"{facts[-1][1]} | EV-02 |", f"{facts[-1][1]} | EV-01, EV-02 |")
-    assert two != body
+    two, count = re.subn(r"(\| \S+#5 \| .+ \|) EV-02 \|", r"\1 EV-01, EV-02 |", body)
+    assert count == 1
     assert read_facts(head, two) == facts
 
 
