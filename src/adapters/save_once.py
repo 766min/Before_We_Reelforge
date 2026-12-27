@@ -95,7 +95,12 @@ def create_row(
     if claim.status == "PENDING":
         sent = resources.mark_sent(claim)
         try:
-            row = records.create(database, values, source_id=source_id)
+            row = records.create(
+                database,
+                values,
+                source_id=source_id,
+                before_write=lambda: resources.extend(claim),
+            )
         except (RetryableError, FatalError):  # create에서는 둘 다 만들지 않았다는 뜻이다
             resources.rejected(sent)
             raise
