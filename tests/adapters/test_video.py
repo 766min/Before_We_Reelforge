@@ -53,7 +53,7 @@ def sha256(content: bytes) -> str:
 
 
 def make(board: dict[str, Any], timings: dict[str, Any]) -> dict[str, Any]:
-    content = json.dumps(timings).encode()
+    content = json.dumps(timings, ensure_ascii=False).encode()
     return make_timeline(board, content, sha256(content), "cafe")
 
 
