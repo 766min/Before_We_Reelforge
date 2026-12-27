@@ -4,7 +4,9 @@
 docker run --rm -i --network none <이미지> python - < scripts/check_video.py
 """
 
+import json
 import subprocess
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -46,8 +48,9 @@ def board(screens: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
     )
 
 
-def timings(board: dict[str, Any]) -> dict[str, Any]:
-    """음성(M01)이 남기는 시간표. 장면은 0.5초이고 단어마다 같은 시간씩 말한다."""
+def timeline(board: dict[str, Any], sound: Path) -> dict[str, Any]:
+    """음성(M01)이 남기는 시간표로 만든다. 장면은 0.5초이고 단어마다 같은 시간씩 말한다."""
+    audio_sha256 = sha256(sound.read_bytes()).hexdigest()
     scenes = []
     for n, scene in enumerate(board["scenes"]):
         words = scene["narration"].split()
@@ -59,13 +62,15 @@ def timings(board: dict[str, Any]) -> dict[str, Any]:
         scenes.append(
             {
                 "scene_id": scene["scene_id"],
+                "audio_sha256": audio_sha256,
                 "start": times[0],
                 "end": times[-1],
                 "words": spoken,
             }
         )
     same = {name: board[name] for name in ("candidate_id", "version", "content_sha256")}
-    return {**same, "scenes": scenes}
+    timings = json.dumps({**same, "scenes": scenes}).encode()
+    return make_timeline(board, timings, sha256(timings).hexdigest())
 
 
 def main() -> None:
@@ -77,12 +82,10 @@ def main() -> None:
         subprocess.run(["ffmpeg", "-v", "error", *tone], check=True)
 
         good, long = board(SCREENS), board([("code", TOO_LONG)])
-        made = make_video(
-            make_timeline(good, timings(good)), [sound] * len(SCREENS), "check", 1, folder
-        )
+        made = make_video(timeline(good, sound), [sound] * len(SCREENS), "check", 1, folder)
         print(f"영상을 만들고 규격을 확인했습니다: {made.path.stat().st_size}바이트")
         try:
-            make_video(make_timeline(long, timings(long)), [sound], "check", 2, folder)
+            make_video(timeline(long, sound), [sound], "check", 2, folder)
         except FatalError as error:
             print(f"화면보다 긴 콘티는 멈췄습니다: {error}")
         else:

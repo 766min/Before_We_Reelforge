@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,15 @@ def storyboard(narration: str = f"{SECRET}다.") -> dict[str, Any]:
     )
 
 
+def sha256(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def make(board: dict[str, Any], timings: dict[str, Any]) -> dict[str, Any]:
+    content = json.dumps(timings).encode()
+    return make_timeline(board, content, sha256(content))
+
+
 def voice(board: dict[str, Any], *seconds: float) -> dict[str, Any]:
     """M01이 남기는 timings.json. 단어마다 같은 시간씩 말한 것으로 한다."""
     scenes: list[dict[str, Any]] = []
@@ -58,11 +68,12 @@ def voice(board: dict[str, Any], *seconds: float) -> dict[str, Any]:
             {"text": text, "start": a, "end": b}
             for text, a, b in zip(words, times, times[1:], strict=False)
         ]
-        audio = f"{len(scenes) + 1:03}.wav"
+        audio = f"{len(scenes) + 1}.wav"
         scenes.append(
             {
                 "scene_id": scene["scene_id"],
                 "audio": audio,
+                "audio_sha256": sha256(audio.encode()),  # audio 픽스처가 쓰는 내용
                 "start": times[0],
                 "end": times[-1],
                 "words": spoken,
@@ -75,7 +86,7 @@ def voice(board: dict[str, Any], *seconds: float) -> dict[str, Any]:
 
 def timeline(narration: str = f"{SECRET}다.") -> dict[str, Any]:
     board = storyboard(narration)
-    return make_timeline(board, voice(board, 2.0, 3.01, 1.5))
+    return make(board, voice(board, 2.0, 3.01, 1.5))
 
 
 def captions(narration: str, *words: tuple[float, float], end: float) -> list[tuple[str, int, int]]:
@@ -84,7 +95,7 @@ def captions(narration: str, *words: tuple[float, float], end: float) -> list[tu
     timings = voice(board, 2.0, end, 1.5)
     for word, (start, stop) in zip(timings["scenes"][1]["words"], words, strict=True):
         word |= {"start": 2.0 + start, "end": 2.0 + stop}
-    made = make_timeline(board, timings)["scenes"][1]["captions"]
+    made = make(board, timings)["scenes"][1]["captions"]
     return [(caption["text"], caption["from"], caption["to"]) for caption in made]
 
 
@@ -92,13 +103,14 @@ class Tools:
     """node, ffmpeg, ffprobe 대신 부른 것을 적어 두고 정해 둔 답을 준다."""
 
     def __init__(self) -> None:
-        self.seconds: dict[str, Any] = {"1.wav": 2.0, "2.wav": 3.01, "3.wav": 1.5}
         self.exits: dict[str, int] = {}
         self.picture: dict[str, Any] = {}
         self.sound: dict[str, Any] = {}
         self.streams: list[dict[str, Any]] | None = None
         self.props: dict[str, Any] = {}
         self.calls: list[list[str]] = []
+        self.mixed: list[bytes] = []
+        self.while_rendering: Callable[[], object] = lambda: None
 
     def __call__(
         self, args: list[str], seconds: int, cwd: Path | None = None
@@ -108,11 +120,11 @@ class Tools:
         if args[0] == "node":
             self.props = json.loads(Path(args[2]).read_text(encoding="utf-8"))
             Path(args[3]).write_bytes(b"silent")
+            self.while_rendering()
         elif args[0] == "ffmpeg":
             source = args[args.index("-metadata") + 1].removeprefix("comment=")
             Path(args[-1]).write_bytes(source.encode())
-        elif (name := Path(args[-1]).name) in self.seconds:
-            answer = {"streams": [{}], "format": {"duration": str(self.seconds[name])}}
+            self.mixed = [Path(args[i + 1]).read_bytes() for i, a in enumerate(args) if a == "-i"]
         else:
             answer = self._finished(Path(args[-1]))
         done = json.dumps(answer).encode()
@@ -179,10 +191,7 @@ def test_each_scene_lasts_as_long_as_its_voice(
     assert [scene["frames"] for scene in scenes] == [72, 103, 57]
     assert [scene["captions"][-1]["to"] for scene in scenes] == [60, 90, 45]
     mixed = next(call for call in tools.calls if call[0] == "ffmpeg")
-    assert [Path(mixed[i + 1]).name for i, arg in enumerate(mixed) if arg == "-i"] == [
-        "silent.mp4",
-        *("1.wav", "2.wav", "3.wav"),
-    ]
+    assert tools.mixed == [b"silent", b"1.wav", b"2.wav", b"3.wav"]
     graph = mixed[mixed.index("-filter_complex") + 1]
     assert [f"end_sample={frames * 1600}[a" in graph for frames in (72, 103, 57)] == [True] * 3
 
@@ -192,10 +201,12 @@ def test_screen_gets_only_what_viewers_see(tools: Tools, audio: list[Path], tmp_
 
     assert tools.props["speaker"] == "doldori"
     assert [scene["visual"] for scene in tools.props["scenes"]] == [s["visual"] for s in SCENES]
-    assert tools.props["scenes"][0].keys() == {"subtitle", "visual", "frames", "captions"}
+    assert tools.props["scenes"][0].keys() == {
+        *("subtitle", "visual", "frames", "captions", "audio_sha256")
+    }
 
 
-@pytest.mark.parametrize("run_id", ["", "..", ".hidden", "a/b", "a\\b", "a b", "a\n"])
+@pytest.mark.parametrize("run_id", ["", "..", "a.", "a/b", "a\\b", "a b", "a\n", "Run-1"])
 def test_run_id_cannot_leave_the_folder(
     tools: Tools, audio: list[Path], tmp_path: Path, run_id: str
 ) -> None:
@@ -219,14 +230,25 @@ def test_every_scene_needs_a_voice(tools: Tools, audio: list[Path], tmp_path: Pa
     assert tools.count("node") == 0
 
 
-@pytest.mark.parametrize("seconds", [0, -1, "N/A", "nan", "inf"])
-def test_voice_without_length_is_rejected(
-    tools: Tools, audio: list[Path], tmp_path: Path, seconds: object
+def test_voice_changed_after_the_timeline_is_rejected(
+    tools: Tools, audio: list[Path], tmp_path: Path
 ) -> None:
-    tools.seconds["2.wav"] = seconds
-    with pytest.raises(FatalError, match="2번째 장면의 음성"):
-        make_video(timeline(), audio, "run-1", 1, tmp_path)
-    assert tools.count("node") == 0
+    made = timeline()
+    with pytest.raises(FatalError, match="1번째 장면의 음성이 시간표를"):
+        make_video(made, [audio[1], audio[0], audio[2]], "run-1", 1, tmp_path)
+    audio[1].write_bytes(b"other voice")
+    with pytest.raises(FatalError, match="2번째 장면의 음성이 시간표를"):
+        make_video(made, audio, "run-1", 1, tmp_path)
+    assert tools.calls == []
+
+
+def test_voice_changed_while_rendering_is_not_used(
+    tools: Tools, audio: list[Path], tmp_path: Path
+) -> None:
+    tools.while_rendering = lambda: audio[1].write_bytes(b"other voice")
+    make_video(timeline(), audio, "run-1", 1, tmp_path / "videos")
+    assert tools.mixed == [b"silent", b"1.wav", b"2.wav", b"3.wav"]
+    assert files(tmp_path / "videos") == ["video-v001.mp4"]
 
 
 @pytest.mark.parametrize(
@@ -307,12 +329,14 @@ def test_other_content_does_not_replace_a_video(
 
     with pytest.raises(FatalError, match="버전을 올려"):
         make_video(timeline("다른 대사다."), audio, "run-1", 1, tmp_path)
+    other = timeline()
     audio[0].write_bytes(b"other voice")
+    other["scenes"][0]["audio_sha256"] = sha256(b"other voice")
     with pytest.raises(FatalError, match="버전을 올려"):
-        make_video(timeline(), audio, "run-1", 1, tmp_path)
+        make_video(other, audio, "run-1", 1, tmp_path)
 
     assert first.path.read_bytes() == before
-    assert make_video(timeline(), audio, "run-1", 2, tmp_path).path != first.path
+    assert make_video(other, audio, "run-1", 2, tmp_path).path != first.path
 
 
 @pytest.mark.parametrize("same", [True, False])
@@ -345,7 +369,7 @@ def test_storyboard_changed_after_saving_is_rejected() -> None:
     timings = voice(board, 2.0, 3.01, 1.5)
     for changed in (board | {"title": SECRET}, board | {"scenes": SECRET}):
         with pytest.raises(FatalError, match="저장한 콘티") as error:
-            make_timeline(changed, timings)
+            make(changed, timings)
         assert SECRET not in str(error.value)
 
 
@@ -362,7 +386,7 @@ def test_storyboard_changed_after_saving_is_rejected() -> None:
 def test_voice_of_another_storyboard_is_rejected(changed: dict[str, Any]) -> None:
     board = storyboard()
     with pytest.raises(FatalError, match="이 콘티로 만든 것이 아닙니다"):
-        make_timeline(board, voice(board, 2.0, 3.01, 1.5) | changed)
+        make(board, voice(board, 2.0, 3.01, 1.5) | changed)
 
 
 @pytest.mark.parametrize("wrong", [SECRET, "1.0", None, float("nan"), float("inf")])
@@ -371,7 +395,7 @@ def test_broken_times_are_rejected(wrong: object) -> None:
     timings = voice(board, 2.0, 3.01, 1.5)
     timings["scenes"][1]["words"][0]["start"] = wrong
     with pytest.raises(FatalError, match="시간표의 형식") as error:
-        make_timeline(board, timings)
+        make(board, timings)
     assert SECRET not in str(error.value)
 
 
@@ -393,20 +417,20 @@ def test_words_must_match_the_narration_and_stay_in_the_scene(
     timings = voice(board, 2.0, 3.01, 1.5)
     timings["scenes"][1]["words"] = [{"text": w, "start": a, "end": b} for w, a, b in words]
     with pytest.raises(FatalError, match="2번째 장면의 대사와 음성 시각") as error:
-        make_timeline(board, timings)
+        make(board, timings)
     assert "비공개" not in str(error.value)
 
 
 def test_scene_too_short_to_show_is_rejected() -> None:
     board = storyboard()
     with pytest.raises(FatalError, match="2번째 장면의 대사와 음성 시각"):
-        make_timeline(board, voice(board, 2.0, 0.01, 1.5))
+        make(board, voice(board, 2.0, 0.01, 1.5))
 
 
 def test_time_lost_in_subtraction_does_not_add_a_frame() -> None:
     board = storyboard()
     # 앞 장면의 시각을 빼면 1.0이 1.0000000000000002가 된다
-    made = make_timeline(board, voice(board, 1.2, 1.0, 1.5))
+    made = make(board, voice(board, 1.2, 1.0, 1.5))
     assert made["scenes"][1]["frames"] == 42
 
 
@@ -455,19 +479,11 @@ def test_no_word_disappears_when_there_is_no_time_to_show_it(
     assert captions(narration, *words, end=2.0) == shown
 
 
-@pytest.mark.parametrize(
-    ("seconds", "fits"), [(3.03, True), (2.97, True), (3.04, False), (2.96, False)]
-)
-def test_voice_must_be_as_long_as_its_times(
-    tools: Tools, audio: list[Path], tmp_path: Path, seconds: float, fits: bool
-) -> None:
-    tools.seconds["2.wav"] = seconds
-    if fits:
-        assert make_video(timeline(), audio, "run-1", 1, tmp_path).path.exists()
-        return
-    with pytest.raises(FatalError, match="2번째 장면의 음성 길이"):
-        make_video(timeline(), audio, "run-1", 1, tmp_path)
-    assert tools.count("node") == 0
+def test_times_changed_after_the_voice_was_made_are_rejected() -> None:
+    board = storyboard()
+    content = json.dumps(voice(board, 2.0, 3.01, 1.5)).encode()
+    with pytest.raises(FatalError, match="시간표가 만든 뒤에 바뀌었습니다"):
+        make_timeline(board, content + b" ", sha256(content))
 
 
 def test_keys_are_not_given_to_other_programs(monkeypatch: pytest.MonkeyPatch) -> None:

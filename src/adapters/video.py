@@ -48,6 +48,7 @@ class _Word(BaseModel, strict=True):
 
 class _VoiceScene(BaseModel, strict=True):
     scene_id: str
+    audio_sha256: str
     start: FiniteFloat
     end: FiniteFloat
     words: list[_Word]
@@ -62,14 +63,21 @@ class _Timings(BaseModel, strict=True):
     scenes: list[_VoiceScene]
 
 
-def make_timeline(storyboard: dict[str, Any], timings: dict[str, Any]) -> dict[str, Any]:
-    """장면마다 무엇을 몇 프레임 동안 보여 줄지 정한다. 그대로 make_video와 Remotion에 넘긴다."""
+def make_timeline(
+    storyboard: dict[str, Any], timings: bytes, timings_sha256: str
+) -> dict[str, Any]:
+    """장면마다 무엇을 몇 프레임 동안 보여 줄지 정한다. 그대로 make_video와 Remotion에 넘긴다.
+
+    timings는 M01이 만든 timings.json의 내용, timings_sha256은 M01이 State로 넘긴 해시다.
+    """
     try:
         board = validate_saved(storyboard)
     except ValueError:
         raise FatalError("저장한 콘티의 형식이나 내용이 다릅니다.") from None
+    if hashlib.sha256(timings).hexdigest() != timings_sha256:
+        raise FatalError("음성 시간표가 만든 뒤에 바뀌었습니다.")
     try:
-        voice = _Timings.model_validate(timings)
+        voice = _Timings.model_validate_json(timings)
     except ValueError:  # 원래 오류에는 대사가 들어 있을 수 있다
         raise FatalError("음성 시간표의 형식이 다릅니다.") from None
     same_board = all(
@@ -91,6 +99,7 @@ def make_timeline(storyboard: dict[str, Any], timings: dict[str, Any]) -> dict[s
                 # 뺄셈에서 생긴 아주 작은 차이로 한 프레임이 늘지 않게 한다
                 "frames": math.ceil(round((seconds + PAUSE) * FPS, 3)),
                 "captions": _captions(spoken, round(seconds * FPS)),
+                "audio_sha256": spoken.audio_sha256,
             }
         )
     return {
@@ -151,17 +160,19 @@ def make_video(
     같은 시간표와 음성으로 다시 부르면 이미 만든 영상을 확인하고 돌려준다. 같은 버전에 다른 영상은
     만들지 않는다. 오류가 나면 완성된 이름의 파일은 남지 않는다.
     """
-    if not re.fullmatch(r"\w[\w.-]*", run_id) or version < 1:
+    # 음성(M01)과 같은 폴더를 쓴다. Windows와 macOS에서는 대소문자만 다르면 같은 폴더다
+    if not re.fullmatch(r"[a-z0-9_-]+", run_id) or version < 1:
         raise FatalError("실행 ID나 영상 버전이 파일 이름으로 쓸 수 없는 값입니다.")
     scenes = timeline["scenes"]
     if len(audio) != len(scenes):
         raise FatalError(f"장면은 {len(scenes)}개인데 음성은 {len(audio)}개입니다.")
-    for n, (scene, path) in enumerate(zip(scenes, audio, strict=True), start=1):
-        # 음성이 더 길면 뒤가 잘리고, 다르면 자막이 어긋난다
-        if abs(_audio_seconds(path, n) * FPS - scene["captions"][-1]["to"]) > 1:
-            raise FatalError(f"{n}번째 장면의 음성 길이가 시간표와 다릅니다.")
+    voices = [
+        _voice(path, scene["audio_sha256"], n)
+        for n, (scene, path) in enumerate(zip(scenes, audio, strict=True), start=1)
+    ]
     frames = [scene["frames"] for scene in scenes]
-    source = _source(timeline, audio)
+    # 무엇으로 만든 영상인지 파일 안에 적어 두고 다시 실행할 때 비교한다. 음성의 해시도 들어 있다
+    source = hashlib.sha256(json.dumps(timeline, sort_keys=True).encode()).hexdigest()
     target = folder / run_id / f"video-v{version:03}.mp4"
     if target.exists():
         return _made_before(target, sum(frames), source)
@@ -171,7 +182,11 @@ def make_video(
         work = Path(name)
         silent, done = work / "silent.mp4", work / "done.mp4"
         _render(timeline, work / "timeline.json", silent)
-        _add_sound(silent, audio, frames, source, done)
+        # 그리는 동안 원래 파일이 바뀌어도 확인한 음성을 쓴다
+        checked = [work / f"{n:03}.wav" for n in range(1, len(voices) + 1)]
+        for path, voice in zip(checked, voices, strict=True):
+            path.write_bytes(voice)
+        _add_sound(silent, checked, frames, source, done)
         _check(done, sum(frames), source)
         try:
             os.link(done, target)  # 그사이 다른 쪽이 만들었으면 덮어쓰지 않고 실패한다
@@ -180,12 +195,14 @@ def make_video(
     return _video(target)
 
 
-def _source(timeline: dict[str, Any], audio: Sequence[Path]) -> str:
-    """무엇으로 만든 영상인지. 파일 안에 적어 두고 다시 실행할 때 비교한다."""
-    digest = hashlib.sha256(json.dumps(timeline, sort_keys=True).encode())
-    for path in audio:
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
-    return digest.hexdigest()
+def _voice(path: Path, sha256: str, number: int) -> bytes:
+    try:
+        voice = path.read_bytes()
+    except FileNotFoundError:
+        raise FatalError(f"{number}번째 장면의 음성 파일이 없습니다.") from None
+    if hashlib.sha256(voice).hexdigest() != sha256:
+        raise FatalError(f"{number}번째 장면의 음성이 시간표를 만들 때와 다릅니다.")
+    return voice
 
 
 def _render(timeline: dict[str, Any], file: Path, output: Path) -> None:
@@ -261,19 +278,6 @@ def _made_before(target: Path, frames: int, source: str) -> Video:
 
 def _video(path: Path) -> Video:
     return Video(path, hashlib.sha256(path.read_bytes()).hexdigest())
-
-
-def _audio_seconds(path: Path, number: int) -> float:
-    if not path.is_file():
-        raise FatalError(f"{number}번째 장면의 음성 파일이 없습니다.")
-    try:
-        info = _probe(path, "-select_streams", "a:0")
-        seconds = float(info["format"]["duration"]) if info["streams"] else 0
-    except (RetryableError, LookupError, ValueError):
-        seconds = 0
-    if not 0 < seconds < math.inf:
-        raise FatalError(f"{number}번째 장면의 음성을 읽을 수 없거나 길이가 0입니다.")
-    return seconds
 
 
 def _probe(path: Path, *options: str) -> dict[str, Any]:
