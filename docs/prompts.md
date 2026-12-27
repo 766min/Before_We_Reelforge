@@ -84,16 +84,20 @@ REELFORGE_PROMPT_LABEL=production uv run python -m reelforge.prompts
 from dataclasses import asdict
 from reelforge.prompts import resume_pilot_prompt, start_pilot_prompt
 
-# 새 실행에서 한 번만 읽고 첫 생성 전에 두 값을 함께 보관합니다.
-prompt, template_version = start_pilot_prompt()
+# 새 실행에서 한 번만 읽고 첫 생성 전에 세 값을 함께 보관합니다.
+prompt, template_version, production = start_pilot_prompt()
 prompt_refs = {prompt.name: asdict(prompt.ref)}
 
-# 재개할 때는 이 실행에 저장해 둔 두 값을 읽어 사용합니다.
-resumed = resume_pilot_prompt(prompt_refs.get("storyboard-pilot"), template_version)
+# 재개할 때는 이 실행에 저장해 둔 세 값을 읽어 사용합니다.
+resumed = resume_pilot_prompt(
+    prompt_refs.get("storyboard-pilot"), template_version, started_in_production=production
+)
 assert resumed.ref == prompt.ref
 ```
 
 예제는 메모리에서 동작합니다. `prompt_refs`는 기존 설계의 `run_manifests.prompt_refs`에 맞춰 이름별로 `name`, `version`, `source_id`, `content_sha256`을 보관합니다. DB 저장과 그래프 연결은 아직 구현되지 않았습니다. 호출자는 확인을 통과한 `Prompt`를 생성기에 전달합니다.
+
+시작 시 반환한 운영 여부(`production`)는 프롬프트 참조와 템플릿 버전과 함께 같은 실행의 신뢰할 수 있는 기록에서 읽습니다. 사용자 입력이나 재개 시점의 라벨로 이 값을 채우지 않습니다. 운영 여부가 누락되거나 바뀌면 재개할 수 없습니다. 같은 프로젝트라도 시험용 글을 운영 설정에서 이어 쓰지 못하게 하기 위해서입니다. 운영으로 시작해 승인을 확인한 글은 운영 라벨이 이동해도 고정한 버전으로 읽습니다.
 
 시작할 때의 `template_version`이 없거나 현재와 다르면 프롬프트를 조회하기 전에 멈춥니다. 저장한 참조가 없거나 불완전할 때도 재개를 중단합니다. 이때 새 실행 함수를 호출하면 현재 라벨을 읽게 되므로 재개에 사용하지 마세요. [가짜 서버를 쓰는 테스트](../tests/adapters/test_prompts.py)에서 라벨을 옮긴 뒤 첫 콘티를 생성하는 경우를 확인할 수 있습니다.
 

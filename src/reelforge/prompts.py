@@ -19,16 +19,22 @@ PRODUCTION = "production"
 
 def get_prompt_source() -> PromptSource:
     """REELFORGE_PROMPT_LABEL이 비어 있으면 저장소 파일, 있으면 그 라벨의 Langfuse 버전을 쓴다."""
-    label = optional("REELFORGE_PROMPT_LABEL", "")
+    return _source_for_label(optional("REELFORGE_PROMPT_LABEL", ""))
+
+
+def _source_for_label(label: str) -> PromptSource:
     return _langfuse(label) if label else BundledPrompts(BUNDLED)
 
 
-def start_pilot_prompt() -> tuple[Prompt, str]:
-    """첫 콘티를 쓰기 전에 호출한다. 호출자는 prompt.ref와 템플릿 버전을 함께 보관한다."""
-    return get_prompt_source().get(PILOT), TEMPLATE_VERSION
+def start_pilot_prompt() -> tuple[Prompt, str, bool]:
+    """첫 콘티를 쓰기 전에 호출한다. 호출자는 참조, 템플릿, 운영 여부를 함께 보관한다."""
+    label = optional("REELFORGE_PROMPT_LABEL", "")
+    return _source_for_label(label).get(PILOT), TEMPLATE_VERSION, label == PRODUCTION
 
 
-def resume_pilot_prompt(saved: object, template_version: str | None) -> Prompt:
+def resume_pilot_prompt(
+    saved: object, template_version: str | None, *, started_in_production: bool | None
+) -> Prompt:
     """첫 콘티가 없어도 시작 시점의 템플릿과 저장된 참조가 모두 있어야 재개한다."""
     if template_version != TEMPLATE_VERSION:
         raise FatalError("실행 시작 당시의 콘티 템플릿 버전을 확인할 수 없거나 변경됐습니다.")
@@ -42,7 +48,10 @@ def resume_pilot_prompt(saved: object, template_version: str | None) -> Prompt:
         raise FatalError("저장된 프롬프트 참조 형식이 잘못됐습니다.") from None
     if ref.name != PILOT or not re.fullmatch(r"[0-9a-f]{64}", ref.content_sha256):
         raise FatalError("저장된 콘티 프롬프트 이름 또는 해시가 잘못됐습니다.")
-    return get_prompt_source().get(PILOT, ref)
+    label = optional("REELFORGE_PROMPT_LABEL", "")
+    if started_in_production is not (label == PRODUCTION):
+        raise FatalError("실행 시작 당시의 운영 여부가 없거나 현재 설정과 다릅니다.")
+    return _source_for_label(label).get(PILOT, ref)
 
 
 def _langfuse(label: str) -> LangfusePrompts:

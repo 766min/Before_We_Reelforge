@@ -527,15 +527,15 @@ def test_production_can_be_registered_over_an_unapproved_text(
 def test_resume_before_first_board_uses_starting_prompt(
     server: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    source = _prompts(server.url)
-    monkeypatch.setattr(prompts, "get_prompt_source", lambda: source)
-    first, template = prompts.start_pilot_prompt()
+    _use(monkeypatch, server.url, "dev")
+    first, template, production = prompts.start_pilot_prompt()
+    assert production is False
     assert template == TEMPLATE_VERSION
-    assert first.ref == Prompt(NAME, "3", "글", "fake").ref
+    assert (first.name, first.version, first.text) == (NAME, "3", "글")
     saved = json.loads(json.dumps(asdict(first.ref)))
     server.versions[4] = "바뀐 글"
     server.label_version = 4
-    resumed = prompts.resume_pilot_prompt(saved, template)
+    resumed = prompts.resume_pilot_prompt(saved, template, started_in_production=production)
     assert resumed == first
 
     example = Path(__file__).parents[2] / "docs/storyboard/파일럿_콘티_입출력예시.md"
@@ -560,7 +560,7 @@ def test_resume_before_first_board_uses_starting_prompt(
 
     server.versions[3] = "같은 번호의 다른 글"
     with pytest.raises(FatalError):
-        prompts.resume_pilot_prompt(saved, template)
+        prompts.resume_pilot_prompt(saved, template, started_in_production=production)
 
 
 @pytest.mark.parametrize("template", [None, "", "pilot@old"])
@@ -568,9 +568,9 @@ def test_missing_or_changed_template_stops_before_lookup(
     template: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ref = asdict(Prompt(NAME, "3", "글", "fake").ref)
-    monkeypatch.setattr(prompts, "get_prompt_source", lambda: pytest.fail("조회하면 안 됨"))
+    monkeypatch.setattr(prompts, "_source_for_label", lambda _: pytest.fail("조회하면 안 됨"))
     with pytest.raises(FatalError):
-        prompts.resume_pilot_prompt(ref, template)
+        prompts.resume_pilot_prompt(ref, template, started_in_production=False)
 
 
 @pytest.mark.parametrize("missing", [None, "name", "version", "source_id", "content_sha256"])
@@ -580,9 +580,11 @@ def test_resume_never_falls_back_to_label(
     ref = asdict(Prompt(NAME, "3", "글", "fake").ref)
     if missing:
         del ref[missing]
-    monkeypatch.setattr(prompts, "get_prompt_source", lambda: pytest.fail("조회하면 안 됨"))
+    monkeypatch.setattr(prompts, "_source_for_label", lambda _: pytest.fail("조회하면 안 됨"))
     with pytest.raises(FatalError):
-        prompts.resume_pilot_prompt(ref if missing else None, TEMPLATE_VERSION)
+        prompts.resume_pilot_prompt(
+            ref if missing else None, TEMPLATE_VERSION, started_in_production=False
+        )
 
 
 @pytest.mark.parametrize(
@@ -593,6 +595,34 @@ def test_invalid_pilot_ref_stops_before_lookup(
     invalid: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ref = asdict(Prompt(NAME, "3", "글", "fake").ref)
-    monkeypatch.setattr(prompts, "get_prompt_source", lambda: pytest.fail("조회하면 안 됨"))
+    monkeypatch.setattr(prompts, "_source_for_label", lambda _: pytest.fail("조회하면 안 됨"))
     with pytest.raises(FatalError):
-        prompts.resume_pilot_prompt(ref | invalid, TEMPLATE_VERSION)
+        prompts.resume_pilot_prompt(ref | invalid, TEMPLATE_VERSION, started_in_production=False)
+
+
+def test_trial_pilot_cannot_resume_in_production(
+    monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    _use(monkeypatch, server.url, "dev")
+    first, template, production = prompts.start_pilot_prompt()
+    assert production is False
+    monkeypatch.setenv("REELFORGE_PROMPT_LABEL", "production")
+    with pytest.raises(FatalError):
+        prompts.resume_pilot_prompt(asdict(first.ref), template, started_in_production=production)
+    assert server.methods == ["GET"]
+
+
+def test_approved_pilot_survives_production_label_move(
+    monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    _use(monkeypatch, server.url, "production")
+    server.versions[3] = PROMPT
+    first, template, production = prompts.start_pilot_prompt()
+    assert production is True
+    server.versions[4], server.label_version = "다른 글", 4
+    saved = asdict(first.ref)
+    with pytest.raises(FatalError):
+        prompts.resume_pilot_prompt(saved, template, started_in_production=None)
+    assert server.methods == ["GET"]
+    resumed = prompts.resume_pilot_prompt(saved, template, started_in_production=production)
+    assert resumed == first
