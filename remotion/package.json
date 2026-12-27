@@ -16,8 +16,11 @@
     "@react-three/fiber": "9.8.2",
     "@remotion/cli": "4.0.551",
     "@remotion/three": "4.0.551",
+    "@shikijs/langs": "4.8.2",
+    "@shikijs/themes": "4.8.2",
     "@types/react": "19.3.4",
     "@types/three": "0.188.0",
+    "shiki": "4.8.2",
     "three": "0.188.0",
     "typescript": "5.9.3"
   }

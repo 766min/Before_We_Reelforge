@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { interpolate, useCurrentFrame } from "remotion";
 import { beatsOf, resultOf } from "./beats";
+import { Code } from "./Code";
 import { Fit, keepOptions } from "./Fit";
 import type { Scene, VideoProps } from "./props";
 import { THEMES } from "./theme";
@@ -77,36 +78,6 @@ const Pair = ({ sides, on, title, beats, theme }: { sides: string[]; on: boolean
   </div>
 );
 
-const Code = ({ code, on, from, theme }: { code: string; on: number[]; from: number; theme: Theme }) => {
-  const lit = useCurrentFrame() >= from;
-  return (
-    <div style={{ borderRadius: 28, background: theme.panel, padding: "34px 0", textShadow: "none" }}>
-      {/* 긴 코드는 화자를 가리더라도 다 보여 준다 */}
-      <Fit width={940} height={760}>
-        {code.split(/\r\n|\r|\n/).map((line, n) => (
-          <div
-            key={n}
-            style={{
-              minHeight: 66,
-              padding: "7px 44px",
-              fontSize: 52,
-              fontWeight: 700,
-              letterSpacing: 0,
-              lineHeight: 1.3,
-              whiteSpace: "pre-wrap",
-              fontFamily: "'Noto Sans Mono CJK KR', monospace",
-              color: "white",
-              opacity: lit && !on.includes(n + 1) ? 0.42 : 1,
-            }}
-          >
-            {keepOptions(line)}
-          </div>
-        ))}
-      </Fit>
-    </div>
-  );
-};
-
 /** 콘티의 단계, 비교, 코드. */
 export const Board = ({ scene, theme }: { scene: Scene; theme: Theme }) => {
   const beats = beatsOf(scene);
@@ -119,6 +90,6 @@ export const Board = ({ scene, theme }: { scene: Scene; theme: Theme }) => {
     const on = [visual.highlight !== "right", visual.highlight !== "left"];
     return <Pair sides={[visual.left, visual.right]} on={on} title={visual.difference} beats={beats} theme={theme} />;
   }
-  if ("code" in visual) return <Code code={visual.code} on={visual.highlight_lines} from={beats[1]} theme={theme} />;
+  if ("code" in visual) return <Code language={visual.language} code={visual.code} on={visual.highlight_lines} from={beats[1]} />;
   return null;
 };
