@@ -10,9 +10,10 @@ from typing import Any
 import httpx
 import pytest
 
-from adapters.elevenlabs import RATE, ElevenLabs
+from adapters.elevenlabs import RATE, ElevenLabs, speaker_voices
 from common.exceptions import FatalError, RetryableError
 from ports.speech import Word
+from storyboard.generate import PERSONAS
 
 KEY = "fake-tts-key"
 LINE = "비밀 대사"
@@ -206,3 +207,13 @@ def test_missing_setting_is_named(monkeypatch: pytest.MonkeyPatch, name: str) ->
     monkeypatch.setenv(name, "")
     with pytest.raises(FatalError, match=name):
         ElevenLabs()
+
+
+def test_every_speaker_has_its_own_voice(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = {"suseong": "A", "ieum": "B", "doldori": "C", "master": "MS"}
+    for speaker, name in names.items():
+        monkeypatch.setenv(f"TTS_VOICE_ID_{name}", f"voice{speaker}")
+    assert speaker_voices() == {speaker: f"voice{speaker}" for speaker in PERSONAS}
+    monkeypatch.setenv("TTS_VOICE_ID_B", "")
+    with pytest.raises(FatalError, match="TTS_VOICE_ID_B"):
+        speaker_voices()

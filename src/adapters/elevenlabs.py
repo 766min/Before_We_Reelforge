@@ -19,6 +19,18 @@ RATE = 24000  # output_format의 pcm_24000. 16비트 모노라 ffprobe 없이 �
 # 마지막 시각이 소리보다 이만큼 길어도 받는다. MP3 16개와 PCM 5개가 모두 0.08초 길었다
 # 더 넓히면 끝 음절이 잘린 소리도 받는다
 _OVERRUN = 0.1
+# 화자 ID와 음성 ID를 적는 설정
+_VOICES = {
+    "suseong": "TTS_VOICE_ID_A",
+    "ieum": "TTS_VOICE_ID_B",
+    "doldori": "TTS_VOICE_ID_C",
+    "master": "TTS_VOICE_ID_MS",
+}
+
+
+def speaker_voices() -> dict[str, str]:
+    """화자 ID마다 쓸 음성 ID. VoiceNode의 voices에 넣는다. 하나라도 비었으면 FatalError다."""
+    return {speaker: require(name) for speaker, name in _VOICES.items()}
 
 
 class _Alignment(BaseModel):
