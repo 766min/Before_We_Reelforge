@@ -113,7 +113,9 @@ class World:
     drive: dict[str, dict[str, Any]] = field(default_factory=dict)
     after_ask: Callable[[], None] = lambda: None
     check: Callable[..., RefinementBatch] | None = None
-    checks: int = 0
+    safe: Callable[[str], Any] = lambda text: True
+    inspected: list[str] = field(default_factory=list)  # may_save가 본 글
+    named: int = 0  # 새 파일 ID를 받은 횟수
 
     @property
     def node(self) -> RefineNode:
@@ -121,6 +123,7 @@ class World:
             load=lambda s: RawTopic(category=self.category, sources=tuple(self.sources)),
             check=self.check or allow,
             llm=self,
+            may_save=self.may_save,
             files=self,  # type: ignore[arg-type]  # 쓰는 함수만 있다
             folder_id="folder",
             folder=self.folder,
@@ -131,19 +134,26 @@ class World:
         self.after_ask()
         return self.answer if isinstance(self.answer, str) else json.dumps(self.answer)
 
+    def may_save(self, text: str) -> Any:
+        self.inspected.append(text)
+        return self.safe(text)
+
     def new_file_id(self) -> str:
+        self.named += 1
         return "file-" + os.urandom(4).hex()
 
     def save_document(self, content: bytes, digest: str, **values: Any) -> None:
         item = values | {"content": content}
         assert self.drive.setdefault(values["file_id"], item) == item
 
-    def check_document(self, digest: str, **values: Any) -> None:
-        self.checks += 1
+    def read_document(self, **values: Any) -> bytes:
         saved = self.drive.get(values["file_id"])
         if saved is None or saved != values | {"content": saved["content"]}:
             raise ManualRequiredError("없음")
-        if sha256(saved["content"]).hexdigest() != digest:
+        return bytes(saved["content"])
+
+    def check_document(self, digest: str, **values: Any) -> None:
+        if sha256(self.read_document(**values)).hexdigest() != digest:
             raise ManualRequiredError("다름")
 
     @property
@@ -513,7 +523,7 @@ def test_same_content_from_another_run_uses_the_stored_version(
     # 다른 날에 돌면 파일의 날짜가 다르지만 내용은 같다
     monkeypatch.setattr(refine_node, "datetime", Tomorrow)
     assert saved.node(state(saved, made_runs[1])) == first
-    assert saved.checks == 1 and len(saved.drive) == versions(made_runs[0]) == 1
+    assert len(saved.drive) == versions(made_runs[0]) == 1
 
 
 @needs_db
@@ -531,6 +541,81 @@ def test_same_content_being_saved_by_another_run_waits(
     first = saved.node(state(saved, made_runs[0]))
     assert saved.node(state(saved, made_runs[1])) == first
     assert len(saved.asked) == 2 and len(saved.drive) == 1
+
+
+def not_written(world: World, run_id: str) -> None:
+    """Drive에 쓰지 않았고, 파일 ID를 받거나 작업 기록을 남기지도 않았다."""
+    with connect() as conn:
+        rows = conn.execute(
+            "select 1 from external_resources where run_id = %s", (run_id,)
+        ).fetchall()
+    assert not world.drive and not world.named and not rows
+
+
+SECRET = "010-1234-5678"
+
+
+@needs_db
+@pytest.mark.parametrize("where", ["title", "facts", "observation", "contributor"])
+def test_private_text_in_the_draft_is_not_saved(
+    saved: World, made_runs: list[str], where: str
+) -> None:
+    if where == "contributor":
+        saved.sources = [raw(contributor=SECRET)]
+    else:
+        fact = {"text": SECRET, "evidence": ["EV-01"]}
+        changes: dict[str, Any] = {
+            "title": {"title": SECRET},
+            "facts": {"facts": [fact]},
+            "observation": {"evidence": [evidence(observation=SECRET)]},
+        }
+        saved.answer = written(**changes[where])
+    saved.safe = lambda text: SECRET not in text
+    with pytest.raises(ManualRequiredError) as caught:
+        saved.node(state(saved, made_runs[0]))
+    assert SECRET not in str(caught.value)
+    not_written(saved, made_runs[0])
+
+
+@needs_db
+@pytest.mark.parametrize("answer", [False, None, 1, "yes"])
+def test_only_true_allows_the_save(saved: World, made_runs: list[str], answer: Any) -> None:
+    saved.safe = lambda text: answer
+    with pytest.raises(ManualRequiredError):
+        saved.node(state(saved, made_runs[0]))
+    not_written(saved, made_runs[0])
+
+
+@needs_db
+def test_draft_is_inspected_again_on_resume(
+    saved: World, made_runs: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = state(saved, made_runs[0])
+    with monkeypatch.context() as patch:
+        patch.setattr(refine_node, "save_document", lambda *a, **k: (_ for _ in ()).throw(Killed))
+        with pytest.raises(Killed):
+            saved.node(s)
+    saved.safe = lambda text: False
+    with pytest.raises(ManualRequiredError):
+        saved.node(s)
+    not_written(saved, made_runs[0])
+    assert len(saved.asked) == 1
+
+
+@needs_db
+def test_inspected_text_is_exactly_what_is_stored(
+    saved: World, made_runs: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved.node(state(saved, made_runs[0]))
+    # 다른 날에 같은 내용을 쓰면 방금 만든 글이 아니라 저장된 글을 돌려주므로 그 글을 본다
+    monkeypatch.setattr(refine_node, "datetime", Tomorrow)
+    saved.node(state(saved, made_runs[1]))
+    assert saved.inspected == [saved.text] * 2
+    saved.safe = lambda text: None
+    for run_id in made_runs:
+        with pytest.raises(ManualRequiredError):
+            saved.node(state(saved, run_id))
+    assert len(saved.asked) == 2 and saved.inspected == [saved.text] * 4
 
 
 @needs_db

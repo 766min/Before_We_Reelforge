@@ -210,6 +210,8 @@ class RefineNode:
     load: 이 실행의 source_refs가 가리키는 원문을 업로드 기록에서 새로 읽는다. 부를 때마다 최신
         공유 결정을 담고, 원문을 찾지 못하면 예외를 낸다. 다시 올린 원문이면 처음 등록한 행이다.
     check: 이 글을 지금 외부 AI에 보내도 되는가. 보내기 직전에 부르고 원문마다 새로 검사한다.
+    may_save: 이 글을 Drive에 남겨도 되는가. AI가 쓴 글과 작성자 이름까지 든 Markdown 전체를 본다.
+        True가 아니면 확인하지 못한 것으로 보고 멈춘다. 초안을 돌려주기 전에 매번 부른다.
     files, folder_id: 정제본을 모아 두는, 사람이 미리 만든 Drive 폴더.
     folder: AI가 쓴 초안을 DB와 Drive보다 먼저 남기는 폴더. 서버를 다시 켜도 남아 있어야 하고,
         검수 전 글이라 다른 사용자가 들어올 수 없어야 한다 (0700).
@@ -218,6 +220,7 @@ class RefineNode:
     load: Callable[[State], RawTopic]
     check: MayRefine
     llm: TextGenerator
+    may_save: Callable[[str], bool]
     files: FileStore
     folder_id: str
     folder: Path
@@ -358,17 +361,21 @@ class RefineNode:
                 work.external_id,
             ) != ("DONE", issued.drive_file_id):
                 raise ManualRequiredError(f"저장한 초안의 기록이 맞지 않습니다: {ref.key}")
-            self.files.check_document(
-                work.content_hash,
+            # 날짜는 이번에 만든 글과 다를 수 있어 저장된 글을 읽어 확인한다
+            stored = self.files.read_document(
                 kind="text/markdown",
                 folder_id=work.parent_id,
                 name=name,
                 file_id=work.external_id or "",
             )
+            if sha256(stored).hexdigest() != work.content_hash:
+                raise ManualRequiredError(f"저장한 초안의 내용이 바뀌었습니다: {ref.key}")
+            self._inspect(ref, stored)
             return ref
         if work and work.content_hash != sha256(content).hexdigest():
             # 내용은 같고 날짜만 다른 초안이다. 그쪽이 끝나면 위에서 그 버전을 쓴다
             raise RetryableError(f"다른 실행이 같은 초안을 저장하고 있습니다: {ref.key}")
+        self._inspect(ref, content)  # 파일 ID를 받거나 작업을 기록하기 전에 막는다
         file_id = save_document(
             self.files,
             content,
@@ -382,6 +389,10 @@ class RefineNode:
         )
         documents.mark_stored(ref.document_id, ref.version, file_id)
         return ref
+
+    def _inspect(self, ref: DocumentRef, content: bytes) -> None:
+        if self.may_save(content.decode()) is not True:
+            raise ManualRequiredError(f"저장해도 되는지 확인되지 않은 초안입니다: {ref.key}")
 
 
 def _basis(s: State, topic: RawTopic) -> str:
