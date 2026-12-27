@@ -4,6 +4,9 @@ import { cancelRender } from "remotion";
 // 이보다 줄이면 휴대폰에서 읽기 어렵다. 넘치면 잘린 영상을 만들지 않고 멈춘다
 const MIN_SCALE = 0.65;
 
+/** "-v" 같은 옵션이 "-" 뒤에서 두 줄로 갈라지지 않게 한다. */
+export const keepOptions = (text: string) => text.replaceAll("-", "-\u2060");
+
 /** 정해진 칸보다 내용이 크면 글자를 줄인다. 내용이 작으면 자리도 그만큼만 차지한다. */
 export const Fit = ({
   width,

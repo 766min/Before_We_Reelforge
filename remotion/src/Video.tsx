@@ -1,6 +1,6 @@
 import { AbsoluteFill, interpolate, Sequence, useCurrentFrame, useVideoConfig } from "remotion";
 import { Card, hasCard } from "./Card";
-import { Fit } from "./Fit";
+import { Fit, keepOptions } from "./Fit";
 import type { Scene, VideoProps } from "./props";
 import { Stage } from "./Stage";
 
@@ -42,7 +42,7 @@ const Words = ({ scene }: { scene: Scene }) => {
         }}
       >
         <Fit width={920} height={card ? 220 : 440}>
-          {scene.subtitle}
+          {keepOptions(scene.subtitle)}
         </Fit>
       </div>
       {/* 아래 320은 인스타그램 버튼과 글에 가려진다 */}
@@ -59,7 +59,7 @@ const Words = ({ scene }: { scene: Scene }) => {
         {caption && (
           <div style={{ ...outlined, fontSize: 58, lineHeight: 1.35, textAlign: "center", color: "#ffe3b8" }}>
             <Fit key={caption.from} width={920} height={160}>
-              {caption.text}
+              {keepOptions(caption.text)}
             </Fit>
           </div>
         )}

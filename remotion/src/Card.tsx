@@ -1,4 +1,5 @@
 import { interpolate, useCurrentFrame } from "remotion";
+import { keepOptions } from "./Fit";
 import type { Scene } from "./props";
 
 type Line = { text: string; on: boolean };
@@ -84,7 +85,7 @@ export const Card = ({ scene }: { scene: Scene }) => {
                 borderLeft: `8px solid ${on ? "#ffc454" : "transparent"}`,
               }}
             >
-              {text}
+              {keepOptions(text)}
             </div>
           );
         })}
