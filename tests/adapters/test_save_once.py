@@ -12,6 +12,7 @@ from typing import Any, cast
 import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from test_service_adapters import FIXED, NEW_URL, FakeNotion  # type: ignore[import-not-found]
 
 from adapters import migrate, notion, resources, save_once
 from adapters.db import connect
@@ -153,12 +154,146 @@ def service(request: pytest.FixtureRequest) -> Iterator[Service]:
     yield (made := Service(request.param))
     with connect() as conn:
         conn.execute(
-            "delete from external_resources where operation_key like %s", (f"%:{made.target}:v1",)
+            "delete from external_resources where operation_key like %s or operation_key = %s",
+            (f"%:{made.target}:v1", f"notion:personas:{made.target}:v2"),
         )
 
 
 only_drive = pytest.mark.parametrize("service", ["drive"], indirect=True)
 only_notion = pytest.mark.parametrize("service", ["notion"], indirect=True)
+
+
+@only_notion
+@pytest.mark.parametrize("url", [None, ""])
+def test_invalid_persona_url_does_not_block_corrected_request(
+    service: Service, monkeypatch: pytest.MonkeyPatch, url: str | None
+) -> None:
+    fake = FakeNotion(monkeypatch, source="personas-fake")
+    values = FIXED["Personas"] | {"Persona ID": service.target}
+    invalid = values.copy()
+    if url is None:
+        del invalid["Drive URL"]
+    else:
+        invalid["Drive URL"] = url
+    with pytest.raises(FatalError, match="Drive URL"):
+        save_once.create_row(notion.NotionRecords(), "Personas", invalid)
+    assert fake.queries == fake.created == []
+    assert resources.read(f"notion:personas:{service.target}:v1") is None
+    assert save_once.create_row(notion.NotionRecords(), "Personas", values)["url"] == NEW_URL
+    assert fake.created == [values]
+
+
+@only_notion
+@pytest.mark.parametrize("lost", [False, True])
+def test_persona_version_is_saved_once(
+    service: Service, monkeypatch: pytest.MonkeyPatch, lost: bool
+) -> None:
+    first = FIXED["Personas"] | {"Persona ID": service.target}
+    fake = FakeNotion(monkeypatch, first | {"url": URL}, source="personas-fake")
+    fake.lost = lost
+    second = first | {
+        "Version": 2,
+        "Drive File ID": "file-2",
+        "Drive URL": "https://example.com/file-2",
+        "Content Hash": "b" * 64,
+        "Previous Version": [PAGE],
+    }
+    for _ in range(2):
+        assert save_once.create_row(notion.NotionRecords(), "Personas", first)["url"] == URL
+        row = save_once.create_row(notion.NotionRecords(), "Personas", second)
+        assert row == second | {"url": NEW_URL}
+    assert fake.created == [second]
+    assert service.saved() == ("DONE", PAGE)
+    work = resources.read(f"notion:personas:{service.target}:v2")
+    assert work and work.status == "DONE" and work.url == NEW_URL
+    assert work.external_id == NEW_URL.rsplit("/", 1)[1]
+
+
+@only_notion
+def test_concurrent_persona_saves_create_only_one_page(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeNotion(monkeypatch, source="personas-fake")
+    values = FIXED["Personas"] | {"Persona ID": service.target}
+
+    def attempt(_: int) -> None:
+        with suppress(RetryableError):
+            assert (
+                save_once.create_row(notion.NotionRecords(), "Personas", values)["url"] == NEW_URL
+            )
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(attempt, range(8)))
+    assert fake.created == [values]
+    assert service.saved() == ("DONE", NEW_URL.rsplit("/", 1)[1])
+
+
+@only_notion
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"Drive File ID": "file-2"},
+        {"Content Hash": "b" * 64},
+        {"Drive URL": "https://example.com/file-2"},
+        {"Previous Version": [OTHER_PAGE]},
+        None,  # 같은 키의 행이 두 개
+    ],
+)
+def test_conflicting_persona_is_unknown(
+    service: Service, monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any] | None
+) -> None:
+    values = FIXED["Personas"] | {"Persona ID": service.target}
+    row = values | {"url": URL}
+    fake = FakeNotion(monkeypatch, row, source="personas-fake")
+    if changed:
+        fake.shown = changed  # 조회 결과와 달라도 직접 읽은 페이지를 기준으로 판단한다
+        fake.early = True
+    else:
+        fake.rows.append(values | {"url": NEW_URL})
+    for _ in range(2):
+        with pytest.raises(ManualRequiredError):
+            save_once.create_row(notion.NotionRecords(), "Personas", values)
+        assert service.saved() == ("UNKNOWN", None)
+    assert fake.created == []
+
+
+@only_notion
+def test_missing_persona_after_lost_answer_is_not_recreated(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeNotion(monkeypatch, source="personas-fake")
+    fake.lost = True
+    fake.more = {"has_more": False, "results": []}  # 만들었지만 조회에 아직 보이지 않는다
+    values = FIXED["Personas"] | {"Persona ID": service.target}
+    for _ in range(2):
+        with pytest.raises(ManualRequiredError):
+            save_once.create_row(notion.NotionRecords(), "Personas", values)
+        assert service.saved() == ("UNKNOWN", None)
+    assert fake.created == [values]
+
+
+@only_notion
+def test_persona_with_old_work_hash_is_not_rewritten(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeNotion(monkeypatch, source="personas-fake")
+    values = FIXED["Personas"] | {"Persona ID": service.target}
+    old = {"Drive File ID": values["Drive File ID"], "Content Hash": values["Content Hash"]}
+    old["Previous Version"] = []
+    claim = resources.claim(
+        "notion",
+        "personas",
+        service.target,
+        1,
+        parent_id=notion.NotionRecords().source_id("Personas"),
+        content_hash=hashlib.sha256(json.dumps(old).encode()).hexdigest(),
+    )
+    resources.mark_sent(claim)
+    resources.done(claim, PAGE, URL)
+    with pytest.raises(FatalError, match="다른 내용"):
+        save_once.create_row(notion.NotionRecords(), "Personas", values)
+    assert service.saved() == ("DONE", PAGE)
+    assert fake.queries == fake.created == []
 
 
 def test_saved_once_and_other_content_is_refused(service: Service) -> None:

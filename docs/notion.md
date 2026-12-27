@@ -144,7 +144,7 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
   | DB | 꼭 넣고 비교하는 값 | 있을 때만 넣지만 항상 비교하는 값 |
   |---|---|---|
   | Documents | `Type`, `Drive File ID`, `Content Hash`, 정제본의 `Source Documents` | 원문의 `Source Documents`, `Previous Version` |
-  | Personas | `Drive File ID`, `Content Hash` | `Previous Version` |
+  | Personas | `Drive File ID`, `Content Hash`, `Drive URL` | `Previous Version` |
   | Storyboards | `Run ID`, `Drive File ID`, `Content Hash`, `Source TIL`, `Persona` | |
   | Publications | `Drive File ID`, `Video Hash`, `Storyboard` | `Previous Version` |
 
@@ -207,3 +207,31 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
   - 글에 든 특수 문자 앞에는 두 조회 모두 `\[시험\]`처럼 `\`가 붙습니다. 대상은 ``\ * ~ ` $ [ ] < > { } | ^``이고 `_`와 `-`는 아닙니다([Notion 안내](https://developers.notion.com/guides/data-apis/enhanced-markdown)). 지금 비교하는 ID와 해시에는 이런 글자가 없습니다. 제목이나 메모를 비교하려면 이 차이를 먼저 처리해야 합니다.
   - 이름이 `url`이나 `id`인 컬럼만 `userDefined:URL`처럼 바뀝니다(MCP `notion-update-page` 도구 설명). 네 DB에는 그런 이름이 없습니다.
 - 아직 **미확인**입니다: 날짜 컬럼의 이름과 모양(값이 있을 때와 비었을 때), 값이 있는 관계 컬럼의 형식, 쓴 직후에 새 값이 바로 보이는지, 한도를 넘었을 때의 실제 응답. 날짜는 `date:컬럼:start`와 컬럼 이름을 모두 보고, 연결한 페이지는 목록과 JSON 글을 모두 읽습니다. 쓴 뒤 확인할 때 값이 예상과 다르면 성공으로 보지 않습니다. 쓰기 전에 날짜가 다른 이름으로 오면 빈 칸으로 볼 수 있어, 위의 `set_publish_info` 필수 조건은 그대로 남아 있습니다.
+
+### 페르소나 판본 저장
+
+콘티의 `persona_version`이 `ieum@1`이면 Personas의 키는 `{"Persona ID": "ieum", "Version": 1}`입니다. 호출자가 이 판본의 Markdown 파일 ID, SHA-256 해시, 읽기 링크를 확인해 함께 넘깁니다. 실행 전에 등록하므로 `run_id`는 생략합니다.
+
+```python
+from adapters.notion import NotionRecords
+from adapters.save_once import create_row
+
+row = create_row(
+    NotionRecords(),
+    "Personas",
+    {
+        "Name": "이음",
+        "Persona ID": "ieum",
+        "Version": 1,
+        "Drive File ID": file_id,
+        "Content Hash": sha256,
+        "Drive URL": drive_url,
+    },
+)
+```
+
+첫 판본은 `Previous Version`을 생략합니다. 다음 판본은 새 파일의 세 값과 새 버전을 넣고, 같은 페르소나의 직전 판본 페이지 ID를 `"Previous Version": [previous_page_id]`로 넘깁니다. 직전 페이지가 맞는지는 호출자가 확인합니다. Storyboards의 `Persona` 연결은 #85에서 다룹니다.
+
+- `external_resources`의 작업 키는 `notion:personas:ieum:v1`입니다. 같은 키에 파일 ID, 해시, 링크 문자열, 이전 페이지가 모두 같으면 기존 행을 돌려줍니다.
+- 행이 여러 개거나 읽은 값이 다르면 `UNKNOWN`으로 기록하고 `ManualRequiredError`를 냅니다. 생성 응답을 잃으면 조회로 확인하며, 행이 보이지 않아도 다시 만들지 않습니다.
+- 같은 키로 다른 값을 요청하면 `FatalError`로 멈춥니다. `Drive URL`을 비교하기 전에 등록한 작업도 비교용 해시가 달라 이 경우에 해당합니다. 기존 기록을 지우거나 다시 만들지 않고, 사람이 저장된 행과 원본을 대조합니다.

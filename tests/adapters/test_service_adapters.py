@@ -937,7 +937,12 @@ NEW_URL = f"https://www.notion.so/{NEW_ID.replace('-', '')}"
 
 
 class FakeNotion:
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, *rows: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *rows: dict[str, Any],
+        source: str = "publications-fake",
+    ) -> None:
         self.rows = list(rows)
         self.queries: list[dict[str, Any]] = []
         self.updates: list[dict[str, Any]] = []
@@ -968,7 +973,15 @@ class FakeNotion:
             self.queries.append(data)
             if self.query_error:
                 raise ToolError(self.query_error)
-            return {"results": self.rows} | self.more
+            rows = self.rows
+            if source == "personas-fake":
+                filters = data["filter"]["filters"]
+                rows = [
+                    row
+                    for row in rows
+                    if all(row.get(f["property"]) == f["value"]["value"] for f in filters)
+                ]
+            return {"results": rows} | self.more
 
         @server.tool(name="notion-fetch")
         def fetch(id: str) -> Any:
@@ -1005,7 +1018,7 @@ class FakeNotion:
         def create(
             parent: dict[str, str], pages: list[dict[str, Any]], allow_async: bool
         ) -> dict[str, Any]:
-            assert parent == {"type": "data_source_id", "data_source_id": "publications-fake"}
+            assert parent == {"type": "data_source_id", "data_source_id": source}
             assert allow_async is False
             if self.refusal:
                 raise ToolError(self.refusal)
@@ -1491,7 +1504,7 @@ CONTENT = {"Title": "제목", "Version": 1, "Drive File ID": "file-1", "Content 
 FIXED: dict[Database, dict[str, Any]] = {
     "Documents": CONTENT
     | {"Document ID": "TIL-1", "Type": "NORMALIZED", "Source Documents": [PAGE, OTHER_PAGE]},
-    "Personas": {"Name": "이름", "Persona ID": "p-1"}
+    "Personas": {"Name": "이름", "Persona ID": "p-1", "Drive URL": "https://example.com/file-1"}
     | {name: value for name, value in CONTENT.items() if name != "Title"},
     "Storyboards": CONTENT
     | {"Candidate ID": "c-1", "Run ID": "run-1", "Source TIL": [PAGE], "Persona": [PAGE]},
@@ -1503,7 +1516,7 @@ FIXED: dict[Database, dict[str, Any]] = {
     ("database", "column"),
     [
         *[("Documents", name) for name in ("Type", "Drive File ID", "Source Documents")],
-        *[("Personas", name) for name in ("Drive File ID", "Content Hash")],
+        *[("Personas", name) for name in ("Drive File ID", "Content Hash", "Drive URL")],
         *[("Storyboards", name) for name in ("Content Hash", "Run ID", "Source TIL", "Persona")],
         *[("Publications", name) for name in ("Video Hash", "Drive File ID", "Storyboard")],
     ],
@@ -1524,6 +1537,7 @@ def test_row_without_its_references_never_reaches_notion(
         ("Documents", {"Type": "RAW"}),
         ("Documents", {"Source Documents": [PAGE]}),
         ("Documents", {"Previous Version": [PAGE]}),  # 요청에는 없는 관계
+        ("Personas", {"Drive URL": "https://example.com/file-2"}),
         ("Personas", {"Previous Version": [PAGE]}),
         ("Storyboards", {"Source TIL": [OTHER_PAGE]}),
         ("Storyboards", {"Persona": [OTHER_PAGE]}),

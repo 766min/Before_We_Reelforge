@@ -179,7 +179,7 @@ _IDENTITY: dict[Database, tuple[str, str]] = {
 # 상태나 메모는 만든 뒤에 바뀌므로 넣지 않는다
 _FIXED: dict[Database, tuple[str, ...]] = {
     "Documents": ("Type", "Drive File ID", "Content Hash", "Source Documents", "Previous Version"),
-    "Personas": ("Drive File ID", "Content Hash", "Previous Version"),
+    "Personas": ("Drive File ID", "Content Hash", "Drive URL", "Previous Version"),
     "Storyboards": ("Run ID", "Drive File ID", "Content Hash", "Source TIL", "Persona"),
     "Publications": ("Drive File ID", "Video Hash", "Storyboard", "Previous Version"),
 }
@@ -223,17 +223,7 @@ class NotionRecords:
         source_id: str | None = None,
         before_write: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        key = _identity(database, values)
-        for column, value in values.items():
-            if not _fits(COLUMNS[_env_name(database)].get(column, "없음"), value):
-                raise FatalError(f"{database}의 {column}에 넣을 수 없는 값입니다.")
-        if not any(COLUMNS[_env_name(database)][column] == "title" for column in values):
-            raise FatalError(f"{database}에 만들 행의 제목이 없습니다.")
-        optional_columns = {"Previous Version"}  # 첫 판본에는 없다
-        if values.get("Type") == "RAW":
-            optional_columns.add("Source Documents")
-        if missing := set(_FIXED[database]) - optional_columns - values.keys():
-            raise FatalError(f"{database}에 꼭 필요한 값이 없습니다: {', '.join(sorted(missing))}")
+        key = _create_key(database, values)
         query = _query(database, key)
         # 설정은 _query에서 한 번만 읽는다. 도중에 바뀌어도 찾은 곳에만 만든다
         source = query["data_source_url"].removeprefix("collection://")
@@ -386,6 +376,23 @@ def _identity(database: Database, values: Values) -> Key:
     ):
         raise FatalError(f"{database}의 행에는 {id_column}와 {version_column}이 있어야 합니다.")
     return {id_column: logical_id, version_column: version}
+
+
+def _create_key(database: Database, values: Values) -> Key:
+    """잘못된 요청이 같은 키의 저장을 막지 않도록 작업 등록 전에 검사한다."""
+    key = _identity(database, values)
+    columns = COLUMNS[_env_name(database)]
+    for column, value in values.items():
+        if not _fits(columns.get(column, "없음"), value):
+            raise FatalError(f"{database}의 {column}에 넣을 수 없는 값입니다.")
+    if not any(columns[column] == "title" for column in values):
+        raise FatalError(f"{database}에 만들 행의 제목이 없습니다.")
+    optional_columns = {"Previous Version"}  # 첫 판본에는 없다
+    if values.get("Type") == "RAW":
+        optional_columns.add("Source Documents")
+    if missing := set(_FIXED[database]) - optional_columns - values.keys():
+        raise FatalError(f"{database}에 꼭 필요한 값이 없습니다: {', '.join(sorted(missing))}")
+    return key
 
 
 def _fits(spec: str, value: object) -> bool:
