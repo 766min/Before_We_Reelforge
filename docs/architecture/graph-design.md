@@ -259,11 +259,12 @@ def build(checkpointer):
     return build_graph(..., checkpointer=checkpointer)
 
 
-start(first_input, build)
+notifier = SlackNotifier()  # 멈추면 사람이 봐야 할 일을 Slack으로 알린다
+start(first_input, build, notifier)
 # 검토 요청을 확인하고 인증된 응답을 받은 시점
-answer(run_id, reply, build)
+answer(run_id, reply, build, notifier)
 # 프로그램이 꺼졌거나 다시 시도할 오류로 멈췄을 때, 게시를 다시 확인할 시각이 됐을 때
-proceed(run_id, build)
+proceed(run_id, build, notifier)
 ~~~
 
 - `proceed`는 멈춘 노드를 처음부터 다시 돌린다. 외부에 쓰던 중에 꺼졌을 수 있으므로 S01·S02·B01은 `external_resources` 기록으로 중복을 막아야 한다. 오류 없이 꺼졌거나 RetryableError로 멈춘 실행만 이어 간다. ManualRequiredError면 사람이 확인하고, FatalError와 알 수 없는 오류면 원인을 고칠 때까지 다시 돌리지 않는다. 원인을 고친 뒤 다시 여는 기능은 아직 없다. `build`는 저장된 `config_rev`의 설정으로 그래프를 만들어야 하며, 이 확인은 호출하는 코드를 연결할 때 넣는다.

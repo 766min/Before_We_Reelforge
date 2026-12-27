@@ -98,7 +98,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 
 ## 노드별 저장 계약
 
-노드 ID와 경로는 [그래프 설계](architecture/graph-design.md)를 따른다. S01부터 C01까지의 실제 노드는 아직 없다. "읽는 값"과 "돌려주는 값"은 그래프와 어댑터가 요구하는 것만 적었고, 노드 안의 처리 순서는 노드 담당자가 정한다. PostgreSQL 칸의 `external_resources`는 테이블과 [기록 코드](../src/adapters/resources.py)가 있지만 부르는 노드가 없고, `execution_events`는 테이블도 없다.
+노드 ID와 경로는 [그래프 설계](architecture/graph-design.md)를 따른다. S01부터 C01까지의 실제 노드는 아직 없다. "읽는 값"과 "돌려주는 값"은 그래프와 어댑터가 요구하는 것만 적었고, 노드 안의 처리 순서는 노드 담당자가 정한다. PostgreSQL 칸의 `external_resources`는 테이블과 [기록 코드](../src/adapters/resources.py)가 있지만 부르는 노드가 없다. `execution_events`에는 [`runs.py`](../src/reelforge/runs.py)가 단계의 시작과 결과, 사람의 결정을 남긴다. V01의 조회 결과와 X01의 확인 근거는 아직 남기지 않는다.
 
 ### 입력과 저장 대상
 
@@ -220,7 +220,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | 항목 | 지금까지 정해진 것 | 정할 것 |
 |---|---|---|
 | 영상 정보와 검수 기록의 원본 | 서인과 민지는 PostgreSQL에 두기로 했다 | 성수의 확인. 영상 테이블을 따로 둘지([공통 스키마 8절](schema.md#8-확인이-필요한-내용)), `external_resources`와 `review_records`로 충분한지, 이전 승인과 영상 버전을 잇는 컬럼. 공통 형식의 [`VideoRef`](../src/reelforge/contracts/publication.py)는 `drive_file_id`가 필수라 승인 전 영상에는 쓸 수 없다 |
-| `external_resources` | 서인이 [공통 스키마 1절](schema.md#콘티-저장과-수정)의 컬럼과 상태값으로 [구현했다](../src/adapters/resources.py). 작업 키는 `서비스:종류:대상 ID:v버전`이고, 맡은 작업은 10분 뒤 다른 쪽이 이어받을 수 있다. 문서 저장과 Notion 행 생성은 [연결 함수](../src/adapters/save_once.py) `save_document`, `create_row`로 이었고, 콘티 JSON은 [콘티 저장 함수](drive.md#콘티-json-저장과-조회)가 이것으로 저장하고 다시 찾는다. 부르는 노드는 아직 없다. 끝난 작업(`DONE`)을 다시 부르면 읽기만 하고, 없거나 다르면 `UNKNOWN`으로 바꾸며, 조회가 실패하면 `DONE`으로 둔다. Notion 행의 주소에서 페이지 ID 하나를 알 수 없을 때도 `UNKNOWN`이다. `parent_id`에는 Drive 폴더 ID나 처음 등록할 때의 Notion 데이터 소스 ID를 적고, 설정이 다른 데이터 소스로 바뀌면 만들지 않고 멈춘다. Drive 문서의 종류는 `til_raw`, `til_normalized`, `storyboard_json`, `storyboard_markdown`이다. 영상 저장과 Buffer 예약은 잇지 않았다 | `workflow_runs`가 생기면 `run_id`에 외래키 추가. `UNKNOWN`을 사람이 확인한 뒤 푸는 방법 |
+| `external_resources` | 서인이 [공통 스키마 1절](schema.md#콘티-저장과-수정)의 컬럼과 상태값으로 [구현했다](../src/adapters/resources.py). 작업 키는 `서비스:종류:대상 ID:v버전`이고, 맡은 작업은 10분 뒤 다른 쪽이 이어받을 수 있다. 문서 저장과 Notion 행 생성은 [연결 함수](../src/adapters/save_once.py) `save_document`, `create_row`로 이었고, 콘티 JSON은 [콘티 저장 함수](drive.md#콘티-json-저장과-조회)가 이것으로 저장하고 다시 찾는다. 부르는 노드는 아직 없다. 끝난 작업(`DONE`)을 다시 부르면 읽기만 하고, 없거나 다르면 `UNKNOWN`으로 바꾸며, 조회가 실패하면 `DONE`으로 둔다. Notion 행의 주소에서 페이지 ID 하나를 알 수 없을 때도 `UNKNOWN`이다. `parent_id`에는 Drive 폴더 ID나 처음 등록할 때의 Notion 데이터 소스 ID를 적고, 설정이 다른 데이터 소스로 바뀌면 만들지 않고 멈춘다. Drive 문서의 종류는 `til_raw`, `til_normalized`, `storyboard_json`, `storyboard_markdown`이다. 영상 저장과 Buffer 예약은 잇지 않았다 | `UNKNOWN`을 사람이 확인한 뒤 푸는 방법 |
 | 재배포 뒤 복구 | 체크포인트는 `pgdata` 볼륨에, 영상은 `videos` 볼륨에 남긴다 | 영상이 없을 때의 처리. 지금은 S01이 `FatalError`로 멈추고 다시 렌더링하는 경로가 없다 |
 | 파일 정리 | 기간, 세기 시작하는 시점, 담당은 위와 같다 | 정리를 실행할 곳과 주기, DB 작업권과 외부 편집 제한을 보장하는 방법, 결정한 시각과 사람을 읽어 올 업무 기록. 지금은 체크포인트의 `answers`에만 있다 |
 | 이전 카드 연결 | 재제작하면 새 행을 만든다 | `Previous Version`으로 이전 카드를 이을지 여부 |
