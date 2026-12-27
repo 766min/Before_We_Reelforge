@@ -19,12 +19,14 @@ try {
     logLevel: "error",
     chromiumOptions: { gl: "swangle" }, // 그래픽 카드 없이 3D를 그린다
     onBrowserLog: () => {},
+    timeoutInMilliseconds: 120_000, // 털을 심는 첫 화면은 느린 CPU에서 기본값 30초를 넘긴다
   };
   const composition = await selectComposition({ ...options, id: "Video" });
   await renderMedia({
     ...options,
     composition,
     codec: "h264",
+    crf: 22, // 기본값 18은 털 때문에 파일이 두 배로 커져, 1분이 조금 넘으면 Buffer의 100MB를 넘긴다
     muted: true,
     outputLocation: output,
   });

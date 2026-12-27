@@ -34,7 +34,8 @@ _TOPICS = {
     r"|에러|오류|버그|디버깅|테스트|배포|협업|리뷰|서버|코드",
 }
 
-RENDER_SECONDS = 900
+RENDER_SECONDS = 60  # 그리기를 준비하는 시간
+FRAME_SECONDS = 1  # 한 장을 그리는 시간. CPU 4개로 잰 값의 두 배쯤이다
 FFMPEG_SECONDS = 300
 _REMOTION = Path(__file__).parents[2] / "remotion"
 _DOES_NOT_FIT = 2  # render.mjs의 종료 코드
@@ -231,7 +232,7 @@ def make_video(
     with TemporaryDirectory(dir=target.parent, prefix=".making-") as name:
         work = Path(name)
         silent, done = work / "silent.mp4", work / "done.mp4"
-        _render(timeline, work / "timeline.json", silent)
+        _render(timeline, sum(frames), work / "timeline.json", silent)
         # 그리는 동안 원래 파일이 바뀌어도 확인한 음성을 쓴다
         checked = [work / f"{n:03}.wav" for n in range(1, len(voices) + 1)]
         for path, voice in zip(checked, voices, strict=True):
@@ -255,11 +256,12 @@ def _voice(path: Path, sha256: str, number: int) -> bytes:
     return voice
 
 
-def _render(timeline: dict[str, Any], file: Path, output: Path) -> None:
+def _render(timeline: dict[str, Any], frames: int, file: Path, output: Path) -> None:
+    seconds = RENDER_SECONDS + frames * FRAME_SECONDS
     file.write_text(json.dumps(timeline), encoding="utf-8")
     args = ["node", "render.mjs", str(file.resolve()), str(output.resolve())]
     # 시간이 지나면 render.mjs가 브라우저까지 닫고 스스로 끝난다. 여기서는 그것도 안 될 때 멈춘다
-    done = _run([*args, str(RENDER_SECONDS)], RENDER_SECONDS + 30, cwd=_REMOTION)
+    done = _run([*args, str(seconds)], seconds + 30, cwd=_REMOTION)
     if done.returncode == _DOES_NOT_FIT:
         raise FatalError("콘티의 글이 길어 화면에 다 들어가지 않습니다. 콘티를 줄여야 합니다.")
     if done.returncode:

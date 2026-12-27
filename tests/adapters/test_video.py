@@ -109,6 +109,7 @@ class Tools:
         self.streams: list[dict[str, Any]] | None = None
         self.props: dict[str, Any] = {}
         self.calls: list[list[str]] = []
+        self.seconds: list[int] = []
         self.mixed: list[bytes] = []
         self.while_rendering: Callable[[], object] = lambda: None
 
@@ -116,6 +117,7 @@ class Tools:
         self, args: list[str], seconds: int, cwd: Path | None = None
     ) -> subprocess.CompletedProcess[bytes]:
         self.calls.append(args)
+        self.seconds.append(seconds)
         answer: dict[str, Any] = {}
         if args[0] == "node":
             self.props = json.loads(Path(args[2]).read_text(encoding="utf-8"))
@@ -194,6 +196,15 @@ def test_each_scene_lasts_as_long_as_its_voice(
     assert tools.mixed == [b"silent", b"1.wav", b"2.wav", b"3.wav"]
     graph = mixed[mixed.index("-filter_complex") + 1]
     assert [f"end_sample={frames * 1600}[a" in graph for frames in (72, 103, 57)] == [True] * 3
+
+
+def test_longer_video_gets_more_time_to_render(
+    tools: Tools, audio: list[Path], tmp_path: Path
+) -> None:
+    make_video(timeline(), audio, "run-1", 1, tmp_path)
+
+    # 232장이면 준비 60초에 한 장마다 1초를 더한다. 스스로 끝나지 않을 때만 밖에서 멈춘다
+    assert (tools.calls[0][-1], tools.seconds[0]) == ("292", 322)
 
 
 def test_screen_gets_only_what_viewers_see(tools: Tools, audio: list[Path], tmp_path: Path) -> None:
