@@ -264,10 +264,12 @@ class RefineNode:
     def _load(self, s: State) -> RawTopic:
         """원문 전부가 요청과 맞고, 바뀌지 않았고, 지금 공유가 허용됐을 때만 돌려준다."""
         topic = self.load(s)
-        sources = topic.sources
+        sources, requested = topic.sources, s["source_refs"]
         if topic.category not in CATEGORIES:
             raise ManualRequiredError("등록하지 않은 대주제입니다.")
-        if not sources or sorted(r.requested for r in sources) != sorted(set(s["source_refs"])):
+        if len(set(requested)) != len(requested):
+            raise ManualRequiredError("같은 원문을 두 번 요청했습니다.")
+        if not sources or sorted(r.requested for r in sources) != sorted(requested):
             raise ManualRequiredError("요청한 원문과 읽은 원문의 목록이 다릅니다.")
         if len({(r.ref.source_id, r.ref.revision) for r in sources}) != len(sources) or len(
             {(r.source.upload_id, r.source.file_number) for r in sources}
