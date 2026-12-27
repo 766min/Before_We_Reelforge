@@ -13,7 +13,7 @@
 
 | 이름 | 화자 ID | 페르소나 |
 |---|---|---|
-| `TTS_VOICE_ID_A` | `suseong` | 수성. 페르소나 파일은 아직 없고 [#121](https://github.com/766min/Before_We_Reelforge/issues/121)에서 등록합니다 |
+| `TTS_VOICE_ID_A` | `suseong` | 수성 |
 | `TTS_VOICE_ID_B` | `ieum` | 이음 |
 | `TTS_VOICE_ID_C` | `doldori` | 돌돌이 |
 | `TTS_VOICE_ID_MS` | `master` | 마스터 |

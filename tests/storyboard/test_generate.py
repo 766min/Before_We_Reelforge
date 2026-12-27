@@ -357,5 +357,6 @@ def test_changed_guide_needs_a_new_version() -> None:
     assert found == {
         "doldori@1": "23b9be0ede8ec00e3446da8236801a81a963e74feb9eaa55181fb0004e365660",
         "ieum@1": "53948d0d665b0d46e160bdac2f64cd80fa1b25424ba17f502876e4225f7b58cb",
+        "suseong@1": "2db21d505325b70141901770dbcfded6f5e91a541172954958b4ba1bc38654be",
         "master@1": "367d7d12f22eda3eba51037287a0472e7bc4c1df4e913169a3e372647b80c735",
     }
