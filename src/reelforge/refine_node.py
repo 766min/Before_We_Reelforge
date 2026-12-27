@@ -64,6 +64,10 @@ CONFIRMATIONS = {
     "unverified": "미확인",
 }
 UNCONFIRMED = {"initial_hypothesis", "unverified"}
+# 초안에서 P02와 콘티가 읽는 부분
+HANDOFF = "## 콘티 인계용 공통 학습 자료"
+RECORDS = "## P01·P02 처리 기록 (시스템 작성)"
+FACT_HEADER = ("ref", "text", "원문 근거 ID")
 
 
 class RawSource(Contract):
@@ -735,7 +739,7 @@ def _markdown(ref: DocumentRef, topic_id: str, topic: RawTopic, local: _Local) -
         "### 출처 간 교차 검증 및 남은 쟁점",
         *alone,
         *(checks if w.cross_checks else [] if alone else ["기록된 비교 없음"]),
-        "## 콘티 인계용 공통 학습 자료",
+        HANDOFF,
         "\n".join(
             [
                 f"- topic · {question}",
@@ -745,10 +749,10 @@ def _markdown(ref: DocumentRef, topic_id: str, topic: RawTopic, local: _Local) -
             ]
         ),
         _table(
-            ("ref", "text", "원문 근거 ID"),
+            FACT_HEADER,
             [(ref.fact(n), f.text, _ids(f.evidence)) for n, f in enumerate(w.facts, 1)],
         ),
-        "## P01·P02 처리 기록 (시스템 작성)",
+        RECORDS,
         "\n".join(
             [
                 f"- P01 · 원문 {originals} · 최초 통합 초안 {draft_ref}",
