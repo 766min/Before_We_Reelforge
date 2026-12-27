@@ -176,8 +176,17 @@ wf["selection"].each do |r|
     "FINISH_ORDINARY"
   elsif states.uniq==["HOLD"]
     policy["selection"]["all_hold"]
+  elsif states.count("PASS")>1
+    scores=r["histories"].zip(states).select{|_,state| state=="PASS"}.map{|h,_| h.last.to_i}
+    top=scores.max
+    if scores.count(top)>1
+      policy["selection"]["top_tie"]
+    else
+      raise r["id"] unless r["basis"]=="TOP_SCORE" && r["selected_score"]==top
+      policy["selection"]["multiple"]
+    end
   else
-    policy["selection"][[ "none","single","multiple" ][[states.count("PASS"),2].min]]
+    policy["selection"][states.include?("PASS") ? "single" : "none"]
   end
   raise r["id"] unless action==r["expected"]
 end

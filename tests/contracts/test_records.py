@@ -109,6 +109,14 @@ def test_selected_target(change: dict[str, Any]) -> None:
         assert not SelectionRecord.model_validate(ROW | change | {key: value}).matches(event)
 
 
+def test_selection_rejects_til_evaluation_with_same_id() -> None:
+    row = SelectionRecord.model_validate(ROW)
+    til = TilIdentity(row.run_id, "TIL-DOC-001@2", row.rubric_version)
+    event = EvaluationEvent(til, row.evaluation_id, "judge")
+
+    assert row.matches(event) is False
+
+
 @pytest.mark.parametrize(
     "change",
     [
