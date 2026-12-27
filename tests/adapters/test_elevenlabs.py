@@ -1,0 +1,196 @@
+"""가짜 HTTP로 음성 합성 요청과 응답 검사를 본다. 실제 ElevenLabs는 부르지 않는다."""
+
+import base64
+import io
+import json
+import wave
+from collections.abc import Callable
+from typing import Any
+
+import httpx
+import pytest
+
+from adapters.elevenlabs import RATE, ElevenLabs
+from common.exceptions import FatalError, RetryableError
+from ports.speech import Word
+
+KEY = "fake-tts-key"
+LINE = "비밀 대사"
+VOICE = "voice123"
+PCM = b"\x01\x00" * RATE  # 1초
+Reply = Callable[[httpx.Request], httpx.Response]
+
+
+@pytest.fixture(autouse=True)
+def settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TTS_API_KEY", KEY)
+    monkeypatch.setenv("TTS_MODEL_ID", "model-1")
+
+
+def body(pcm: bytes = PCM, **changed: Any) -> dict[str, Any]:
+    alignment = {
+        "characters": list(LINE),
+        "character_start_times_seconds": [0.0, 0.2, 0.4, 0.6, 0.8],
+        "character_end_times_seconds": [0.2, 0.4, 0.6, 0.8, 1.0],
+        **changed,
+    }
+    return {"audio_base64": base64.b64encode(pcm).decode(), "alignment": alignment}
+
+
+def serve(monkeypatch: pytest.MonkeyPatch, reply: Reply) -> list[httpx.Request]:
+    """진짜 클라이언트의 설정은 그대로 두고 연결만 가짜로 바꾼다."""
+    asked: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        return reply(request)
+
+    real = httpx.Client
+
+    def client(**options: Any) -> httpx.Client:
+        return real(transport=httpx.MockTransport(handle), **options)
+
+    monkeypatch.setattr(httpx, "Client", client)
+    return asked
+
+
+def test_line_becomes_wav_with_times(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = serve(monkeypatch, lambda _: httpx.Response(200, json=body()))
+    speech = ElevenLabs().speak(LINE, VOICE)
+    (request,) = asked
+    assert request.method == "POST" and str(request.url) == (
+        "https://api.elevenlabs.io/v1/text-to-speech/voice123/with-timestamps"
+        "?output_format=pcm_24000"
+    )
+    assert request.headers["xi-api-key"] == KEY
+    assert json.loads(request.content) == {"text": LINE, "model_id": "model-1"}
+    with wave.open(io.BytesIO(speech.wav)) as wav:
+        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, RATE)
+        assert wav.readframes(RATE + 1) == PCM
+    assert speech.duration == 1 and "".join(speech.characters) == LINE
+    assert speech.starts[1] == 0.2 and speech.ends[-1] == 1
+
+
+def test_rounded_time_is_cut_to_the_sound(monkeypatch: pytest.MonkeyPatch) -> None:
+    ends = [0.2, 0.4, 0.6, 0.8, 1.04]
+    serve(
+        monkeypatch,
+        lambda _: httpx.Response(200, json=body(character_end_times_seconds=ends)),
+    )
+    assert ElevenLabs().speak(LINE, VOICE).ends[-1] == 1
+
+
+def test_sign_and_single_character_may_have_no_length(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = "비밀 - 대사!"
+    answer = body(
+        characters=list(text),
+        character_start_times_seconds=[0.0, 0.2, 0.4, 0.4, 0.4, 0.4, 0.4, 0.9],
+        character_end_times_seconds=[0.2, 0.4, 0.4, 0.4, 0.4, 0.4, 0.9, 0.9],
+    )
+    serve(monkeypatch, lambda _: httpx.Response(200, json=answer))
+    assert ElevenLabs().speak(text, VOICE).words() == [
+        Word("비밀", 0, 0.4),
+        Word("-", 0.4, 0.4),
+        Word("대사!", 0.4, 0.9),
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        body(b"", character_start_times_seconds=[0] * 5, character_end_times_seconds=[0] * 5),
+        body(PCM + b"\x01"),
+        body(PCM[: len(PCM) // 2]),  # 소리가 시각보다 짧다
+        body(characters=list("다른 대사")),
+        body(characters=list(LINE)[:-1]),
+        body(character_start_times_seconds=[0.0, 0.2, 0.4, 0.6]),
+        body(character_end_times_seconds=[0.2, 0.4, 0.6, 0.8]),
+        body(
+            character_start_times_seconds=[0.0, 0.2, 0.4, 0.6],
+            character_end_times_seconds=[0.2, 0.4, 0.6, 0.8],
+        ),
+        body(character_start_times_seconds=[0.0, 0.3, 0.2, 0.6, 0.8]),
+        body(character_end_times_seconds=[0.2, 0.6, 0.5, 0.8, 1.0]),
+        body(character_start_times_seconds=[0.0, 0.2, 0.4, 0.6, 1.02]),
+        body(character_start_times_seconds=[-0.1, 0.2, 0.4, 0.6, 0.8]),
+        body(character_start_times_seconds=[float("nan"), 0.2, 0.4, 0.6, 0.8]),
+        body(character_start_times_seconds=[0] * 5, character_end_times_seconds=[0] * 5),
+        body(character_start_times_seconds=[0] * 5, character_end_times_seconds=[1] * 5),
+        body(
+            character_start_times_seconds=[0.0, 0.2, 0.4, 0.6, 0.6],
+            character_end_times_seconds=[0.2, 0.4, 0.6, 0.6, 0.6],
+        ),
+        body(
+            character_start_times_seconds=[0.0, 0.2, 0.4, 0.6, 0.8],
+            character_end_times_seconds=[0.2, 1, 1, 1, 1],
+        ),
+        body(characters=["비밀 대", "사", "", "", ""]),
+        {**body(), "alignment": None},
+        {**body(), "audio_base64": "**" + body()["audio_base64"]},
+        [],
+    ],
+    ids=(
+        "빈 소리,잘린 소리,소리보다 긴 시각,다른 글,글자 부족,시작 부족,끝 부족,시각 부족,"
+        "시작 역전,끝 역전,끝보다 늦은 시작,음수,숫자 아님,모두 0초,모든 단어가 같은 구간,"
+        "길이 없는 단어,함께 끝나는 단어,단어로 나눌 수 없음,시각 없음,base64 아님,모양 다름"
+    ).split(","),
+)
+def test_incomplete_answer_is_refused(monkeypatch: pytest.MonkeyPatch, answer: Any) -> None:
+    serve(monkeypatch, lambda _: httpx.Response(200, content=json.dumps(answer)))
+    with pytest.raises(RetryableError, match="응답") as error:
+        ElevenLabs().speak(LINE, VOICE)
+    assert LINE not in str(error.value) and error.value.__suppress_context__
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "kind", "wait"),
+    [
+        (429, {"Retry-After": "7"}, RetryableError, 7),
+        (429, {"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, RetryableError, 0),
+        (503, {}, RetryableError, 0),
+        *((status, {}, FatalError, 0) for status in (400, 401, 403, 404, 422)),
+        (307, {"Location": "https://example.com/steal"}, FatalError, 0),
+    ],
+)
+def test_refusal_says_whether_to_try_again(
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    headers: dict[str, str],
+    kind: type[Exception],
+    wait: int,
+) -> None:
+    text = f"{KEY} {LINE}"
+    asked = serve(monkeypatch, lambda _: httpx.Response(status, headers=headers, text=text))
+    with pytest.raises(kind) as error:
+        ElevenLabs().speak(LINE, VOICE)
+    assert len(asked) == 1  # 다른 주소로 키를 들고 가지 않는다
+    assert KEY not in str(error.value) and LINE not in str(error.value)
+    assert getattr(error.value, "retry_after", 0) == wait
+
+
+@pytest.mark.parametrize("kind", [httpx.ConnectError, httpx.ReadTimeout])
+def test_lost_connection_can_be_tried_again(
+    monkeypatch: pytest.MonkeyPatch, kind: type[httpx.TransportError]
+) -> None:
+    def lost(_: httpx.Request) -> httpx.Response:
+        raise kind(f"{KEY} {LINE}")
+
+    serve(monkeypatch, lost)
+    with pytest.raises(RetryableError) as error:
+        ElevenLabs().speak(LINE, VOICE)
+    assert KEY not in str(error.value) and error.value.__suppress_context__
+
+
+@pytest.mark.parametrize("voice", ["", "../history", "a?b=c", "음성"])
+def test_voice_id_cannot_change_the_address(monkeypatch: pytest.MonkeyPatch, voice: str) -> None:
+    asked = serve(monkeypatch, lambda _: httpx.Response(200, json=body()))
+    with pytest.raises(FatalError):
+        ElevenLabs().speak(LINE, voice)
+    assert asked == []
+
+
+@pytest.mark.parametrize("name", ["TTS_API_KEY", "TTS_MODEL_ID"])
+def test_missing_setting_is_named(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    monkeypatch.setenv(name, "")
+    with pytest.raises(FatalError, match=name):
+        ElevenLabs()

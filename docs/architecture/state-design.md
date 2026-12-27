@@ -30,7 +30,7 @@
 
 | 노드 | 읽는 값 | 남기는 값과 조건 |
 |---|---|---|
-| A01 실행 등록 | 회차, 주제, 입력 참조, 설정 | run_id, dedup_key. 중복 실행은 사유를 기록하고 종료 |
+| A01 실행 등록 | 회차, 주제, 입력 참조, 설정 | run_id(소문자 UUID. 폴더 이름으로 쓰므로 대소문자로 구별하지 않음), dedup_key. 중복 실행은 사유를 기록하고 종료 |
 | P01 수집·통합 | source_refs, topic_id | draft_ref, evidence_refs, overlap. 부분 중복은 근거를 유지해 통합 |
 | P02 원문 대조 | 초안, 근거, 중복 정보 | review_log, 판정. READY면 normalized_ref와 평가한 파일의 til_sha256. 부족한 입력도 한 번 개선 |
 | ADOPT 채택 확인 | normalized_ref, til_sha256, 관리자의 답. 평가·공유·비교 기록은 `check_adoption`이 읽음 | til_adoption, til_evaluation_id, til_basis_sha256, til_reason. 대조를 마친 대상만 `save_adoption`으로 저장한 뒤 P04로 보냄 |
@@ -40,9 +40,9 @@
 | E02 집계 | 최신 평가, 예상 후보 목록, 마스터 실행 여부 | eligible_ids, next_action. 단독 통과나 최고점으로 자동 선정하면 selected_id |
 | P05 마스터 | 채택본, 근거, 마스터 설정 | 새 후보와 마스터 시도 이력. E01에서 다시 평가 |
 | H01 콘티 선택 | 후보·점수·근거, 선택 허용 범위, 묻는 이유 | selected_id와 결정 기록. 보류된 콘티를 다시 평가하면 새 키를 담은 expected와 candidates. 관리자만 허용 |
-| M01 음성 | 선택 대본, 화자 | audio_refs, timings |
-| M02 시각 자료 | 장면, timings | visual_refs, timeline |
-| M03 렌더링 | 음성, 화면, 타임라인 | video_id, video_version, preview_ref, preview_sha256, qc와 게시안(caption, channel_id, publish_at) |
+| M01 음성 | 선택 대본, 화자 | audio_refs(장면별 소리 파일), timings_ref(장면과 단어의 시각, 소리 파일의 해시), timings_sha256. 모양은 [음성 합성](../voice.md#결과) |
+| M02 시각 자료 | 장면, timings_ref | visual_refs, timeline |
+| M03 렌더링 | 음성, 화면, 타임라인, timings_sha256(음성과 시간표가 바뀌지 않았는지 먼저 확인) | video_id, video_version, preview_ref, preview_sha256, qc와 게시안(caption, channel_id, publish_at) |
 | H02 영상 확인 | 검수본, 자막·음성, 캡션, 대상, 예약안 | 승인 기록 또는 반려 사유. 미승인 시 예약 금지 |
 | S01 영상 저장 | 승인 기록, 검수본 참조와 해시, 영상 버전 | drive_file_id |
 | S02 발행 카드 | 선택 버전, drive_file_id, 게시 계획 | notion_id |
@@ -52,7 +52,7 @@
 | C01 정리 | 생성 자원 목록, 미게시 및 예약 부재 증거 | 정리 내역과 남은 자원 |
 | X01 수동 복구 | 중단 단계, 오류, 외부 ID | 조사 결과와 재개 가능한 지점 |
 
-`overlap`, `timings`, `timeline`은 `state.py`에 없다. V01이 확인한 실제 게시 시각을 담을 값도 아직 없다. 다음 노드로 넘기는 방법은 노드를 만들 때 정한다. S01부터 C01까지의 저장 계약은 [저장 항목 대조표](../BEF-34-storage-mapping.md#노드별-저장-계약)에 있다.
+`overlap`, `timeline`은 `state.py`에 없다. V01이 확인한 실제 게시 시각을 담을 값도 아직 없다. 다음 노드로 넘기는 방법은 노드를 만들 때 정한다. S01부터 C01까지의 저장 계약은 [저장 항목 대조표](../BEF-34-storage-mapping.md#노드별-저장-계약)에 있다.
 
 ## P02에서 P04·P05로 전달하는 값
 

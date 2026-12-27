@@ -12,3 +12,4 @@ tests
 **/*.pem
 **/*.dump
 logs
+videos
