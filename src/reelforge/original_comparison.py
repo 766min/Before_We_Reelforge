@@ -8,10 +8,12 @@ No result means manual review, never permission to adopt.
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import uuid4
 
 from reelforge.contracts.adoption import AdoptionSource, OriginalComparison
+from reelforge.contracts.base import Identifier
 from reelforge.contracts.documents import SourceRef, StoredTil
 from reelforge.contracts.preflight import RefinementBatch, TransmissionCheck, check_fields
 
@@ -45,10 +47,17 @@ class Request:
     first: str = field(repr=False)
 
 
+class ComparisonCheck(TransmissionCheck):
+    """A fresh local decision for one file, including its exact digest."""
+
+    comparison_id: Identifier
+    file: AdoptionSource | StoredTil
+
+
 @dataclass(frozen=True)
 class Clearance:
     comparison_id: str
-    checks: tuple[TransmissionCheck, ...]
+    checks: tuple[ComparisonCheck, ...]
 
 
 @dataclass(frozen=True)
@@ -86,8 +95,18 @@ def _verified(data: InputSet) -> bool:
     )
 
 
-def _allowed(data: InputSet, checks: tuple[TransmissionCheck, ...]) -> bool:
+def _allowed(data: InputSet, clearance: Clearance, started: datetime) -> bool:
+    checks = clearance.checks
     if len(checks) != len(data.originals) + 1:
+        return False
+    finished = datetime.now(UTC)
+    if any(
+        c.comparison_id != clearance.comparison_id
+        or not started <= datetime.fromisoformat(c.checked_at) <= finished
+        for c in checks
+    ):
+        return False
+    if {(c.source, c.file) for c in checks[:-1]} != set(data.manifest):
         return False
     first = checks[-1]
     batch = RefinementBatch(
@@ -98,6 +117,7 @@ def _allowed(data: InputSet, checks: tuple[TransmissionCheck, ...]) -> bool:
     )
     return (
         batch.allowed
+        and first.file == data.first
         and first.allowed
         and first.purpose == "EVALUATE_TIL"
         and first.target_id == data.first.document_id
@@ -121,16 +141,27 @@ def _cited(body: str, number: int) -> bool:
 
 def compare_originals(
     data: InputSet,
+    read_sharing: Callable[[AdoptionSource | StoredTil], bool | None],
     preflight: Callable[[InputSet, Request], Clearance],
     judge: Callable[[Request], Verdict | None],
 ) -> Result | None:
-    """Check all sources then the first document. Reject stale or incomplete replies."""
+    """Trust the caller to read live permissions and run preflight on these bytes.
+
+    Never stamp cached checks with a new time or ID. These local consistency
+    checks cannot authenticate a dishonest adapter or prevent a concurrent
+    revocation after the final read. The judge must use the checked destination.
+    """
     try:
         if not _verified(data):
             return None
         request = Request(uuid4().hex, RULE, tuple(o.body for o in data.originals), data.first_body)
+        started = datetime.now(UTC)
         clearance = preflight(data, request)
-        if clearance.comparison_id != request.comparison_id or not _allowed(data, clearance.checks):
+        if clearance.comparison_id != request.comparison_id or not _allowed(
+            data, clearance, started
+        ):
+            return None
+        if not all(read_sharing(c.file) is True for c in clearance.checks):
             return None
         reply = judge(request)
         if (

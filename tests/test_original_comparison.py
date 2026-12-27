@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import replace
+from datetime import UTC, datetime
 from hashlib import sha256
 from unittest.mock import Mock
 
@@ -8,9 +9,9 @@ import pytest
 
 from reelforge.contracts.adoption import AdoptionSource
 from reelforge.contracts.documents import SourceRef, StoredTil
-from reelforge.contracts.preflight import TransmissionCheck
 from reelforge.original_comparison import (
     Clearance,
+    ComparisonCheck,
     InputSet,
     Original,
     Request,
@@ -44,27 +45,33 @@ def sample(text: str = GOOD) -> InputSet:
     )
 
 
-def checks(data: InputSet) -> tuple[TransmissionCheck, ...]:
-    def check(ref: SourceRef | None) -> TransmissionCheck:
-        return TransmissionCheck(
+def shared_now(file: AdoptionSource | StoredTil) -> bool:
+    return True
+
+
+def checks(data: InputSet, request: Request) -> tuple[ComparisonCheck, ...]:
+    def check(ref: SourceRef | None, file: AdoptionSource | StoredTil) -> ComparisonCheck:
+        return ComparisonCheck(
+            comparison_id=request.comparison_id,
+            file=file,
             source=ref,
             target_id=None if ref else data.first.document_id,
             version=None if ref else data.first.version,
             purpose="REFINE_TIL" if ref else "EVALUATE_TIL",
             service="fake",
             project="lab",
-            checked_at="2026-12-25T09:00:00Z",
+            checked_at=datetime.now(UTC).isoformat(),
             allowed_fields=("originals" if ref else "first", "comparison_id", "rule_version"),
             sharing_ok=True,
             fields_ok=True,
             redaction_ok=True,
         )
 
-    return (*(check(o.ref) for o in data.originals), check(None))
+    return (*(check(o.ref, o.source) for o in data.originals), check(None, data.first))
 
 
 def approve(data: InputSet, request: Request) -> Clearance:
-    return Clearance(request.comparison_id, checks(data))
+    return Clearance(request.comparison_id, checks(data, request))
 
 
 def fake(request: Request) -> Verdict:
@@ -85,7 +92,7 @@ def fake(request: Request) -> Verdict:
 )
 def test_comparison(text: str, passed: bool | None) -> None:
     data = sample(text)
-    result = compare_originals(data, approve, fake)
+    result = compare_originals(data, shared_now, approve, fake)
     assert result is not None
     assert result.comparison.comparison_passed is passed
     assert result.comparison.sources == tuple(o.source for o in data.originals)
@@ -106,15 +113,20 @@ def test_no_send() -> None:
         replace(data, originals=(a, replace(b, ref=a.ref))),
         replace(data, first_body=FACT),
     ):
-        assert compare_originals(bad, approve, ai) is None
+        assert compare_originals(bad, shared_now, approve, ai) is None
 
-    def denied(rows: tuple[TransmissionCheck, ...]) -> None:
-        assert compare_originals(data, lambda d, r: Clearance(r.comparison_id, rows), ai) is None
+    def denied(index: int, change: dict[str, object]) -> None:
+        def inspect(snapshot: InputSet, request: Request) -> Clearance:
+            rows = list(checks(snapshot, request))
+            rows[index] = rows[index].model_copy(update=change)
+            return Clearance(request.comparison_id, tuple(rows))
 
-    allowed = checks(data)
-    denied((*allowed[:-1], allowed[-1].model_copy(update={"version": 2})))
-    for items in (allowed[:-1], allowed[1:], (allowed[0], allowed[0], allowed[2])):
-        denied(items)
+        assert compare_originals(data, shared_now, inspect, ai) is None
+
+    denied(-1, {"version": 2})
+    denied(-1, {"file": sample(FACT).first})
+    denied(0, {"file": a.source.model_copy(update={"sha256": digest("different")})})
+    denied(0, {"file": b.source})
     for index in range(3):
         for change in (
             {"sharing_ok": None},
@@ -122,24 +134,37 @@ def test_no_send() -> None:
             {"redaction_ok": False},
             {"allowed_fields": ("other",)},
             {"service": "elsewhere"},
+            {"checked_at": "2020-01-01T00:00:00Z"},
+            {"checked_at": "2099-01-01T00:00:00Z"},
+            {"comparison_id": "old"},
         ):
-            items_list = list(allowed)
-            items_list[index] = allowed[index].model_copy(update=change)
-            denied(tuple(items_list))
-    stale = Clearance("old", allowed)
-    assert compare_originals(data, Mock(return_value=stale), ai) is None
+            denied(index, dict(change))
+    for indices in ((0, 1), (1, 2), (0, 0, 2)):
+
+        def partial_checks(
+            snapshot: InputSet, request: Request, selected: tuple[int, ...] = indices
+        ) -> Clearance:
+            rows = checks(snapshot, request)
+            return Clearance(request.comparison_id, tuple(rows[i] for i in selected))
+
+        assert compare_originals(data, shared_now, partial_checks, ai) is None
+    assert (
+        compare_originals(data, shared_now, lambda d, r: Clearance("old", checks(d, r)), ai) is None
+    )
     ai.assert_not_called()
 
 
 def test_replay_and_failure() -> None:
     data = sample()
-    old = compare_originals(data, approve, fake)
+    old = compare_originals(data, shared_now, approve, fake)
     assert old
     for other in (data, sample(FACT)):
-        assert compare_originals(other, approve, Mock(return_value=old.verdict)) is None
+        assert compare_originals(other, shared_now, approve, Mock(return_value=old.verdict)) is None
     for value in (None, True, "pass"):
-        assert compare_originals(data, approve, Mock(return_value=value)) is None
-    assert compare_originals(data, approve, Mock(side_effect=TimeoutError(FACT))) is None
+        assert compare_originals(data, shared_now, approve, Mock(return_value=value)) is None
+    assert (
+        compare_originals(data, shared_now, approve, Mock(side_effect=TimeoutError(FACT))) is None
+    )
     for update in (
         {"rule_version": "old"},
         {"source_lines": (1,)},
@@ -150,7 +175,7 @@ def test_replay_and_failure() -> None:
         def invalid(request: Request, change: Mapping[str, object] = update) -> Verdict:
             return replace(fake(request), **change)  # type: ignore[arg-type]
 
-        assert compare_originals(data, approve, invalid) is None
+        assert compare_originals(data, shared_now, approve, invalid) is None
 
 
 @pytest.mark.parametrize(
@@ -165,7 +190,7 @@ def test_adoption_branch(text: str, version: int, monkeypatch: pytest.MonkeyPatc
     data = sample(text)
     # A lower version can still be RESERVED when this one is first STORED.
     data = replace(data, first=data.first.model_copy(update={"version": version}))
-    result = compare_originals(data, approve, fake)
+    result = compare_originals(data, shared_now, approve, fake)
     assert result
     assert result.comparison.version == version
     ref = data.first
@@ -198,3 +223,41 @@ def test_adoption_branch(text: str, version: int, monkeypatch: pytest.MonkeyPatc
         )
     wrong = result.comparison.model_copy(update={"sha256": "0" * 64})
     assert node._blocked("run-1", ref, replace(evidence, comparison=wrong))
+
+
+@pytest.mark.parametrize("scenario", ["rewrap", "original", "first", "revoked"])
+def test_cached_permission_never_sends(scenario: str) -> None:
+    data = sample()
+    cached: list[Clearance] = []
+    shared = True
+
+    def remember(snapshot: InputSet, request: Request) -> Clearance:
+        if not cached:
+            assert shared
+            cached.append(approve(snapshot, request))
+        return replace(cached[0], comparison_id=request.comparison_id)
+
+    def current(file: AdoptionSource | StoredTil) -> bool:
+        return shared or file != data.originals[0].source
+
+    assert compare_originals(data, current, remember, fake)
+    if scenario == "first":
+        data = sample(FACT)
+    elif scenario == "original":
+        a, b = data.originals
+        changed = replace(
+            a, body="Private", source=a.source.model_copy(update={"sha256": digest("Private")})
+        )
+        data = replace(
+            data,
+            originals=(changed, b),
+            manifest=((changed.ref, changed.source), (b.ref, b.source)),
+        )
+    elif scenario == "revoked":
+        shared = False
+    judge = Mock(return_value=None)
+    assert compare_originals(data, current, remember, judge) is None
+    if scenario == "revoked":
+        # Even a freshly issued allow must lose to the current permission.
+        assert compare_originals(data, current, approve, judge) is None
+    judge.assert_not_called()

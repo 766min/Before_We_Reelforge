@@ -19,8 +19,21 @@ the condition or adding “Always” requires administrator review.
 
 Pass the authoritative upload manifest, matching UTF-8 bodies and the lowest `STORED` version of the
 file to [compare_originals](../src/reelforge/original_comparison.py) in an
-`InputSet`. Supply fresh checks for every source followed by the TIL, bound
-to this request ID. Pass `result.comparison if result else None` to the adoption
+`InputSet`. Call `compare_originals(data, read_sharing, preflight, judge)`.
+For each request, preflight must inspect the actual bytes and issue one
+`ComparisonCheck` per source followed by the TIL. Each check binds the request
+ID and exact file (including SHA-256) to its purpose, service and project.
+Use a timezone-aware timestamp with full precision from the same clock during
+preflight. Never reissue cached decisions with a new ID or timestamp.
+
+The trusted caller must read the current permission for each exact file via
+`read_sharing` immediately before judging. A missing or revoked permission
+blocks the call. Local checks cannot detect fabricated decisions or a change
+after the final read. The adapter must send only the inspected fields to the
+checked destination. Confirm that the combined purposes are authorized before
+connecting a real provider.
+
+Pass `result.comparison if result else None` to the adoption
 evidence. Retain `result.refs` and the verdict’s one-based line numbers in
 request order for inspection. Only an explicit pass can support automatic
 adoption. The example uses no live provider or database.
