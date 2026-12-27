@@ -405,16 +405,128 @@ def test_basis_changed_after_automatic_adoption_is_asked(doc: Til) -> None:
     assert [record.actor for record in doc.saved()] == ["SYSTEM", "ADMIN"]
 
 
-def test_unknown_commit_can_be_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+def reject(run: Run) -> None:
+    run.resume(run.answer(decision="reject", feedback="조건이 빠졌습니다"))
+
+
+@needs_db
+@pytest.mark.parametrize("passed", [False, None])
+def test_rejection_is_recorded_before_the_run_ends(doc: Til, passed: bool | None) -> None:
+    doc.now = replace(doc.evidence, comparison=compared(doc.ref.document_id, passed))
+    run = doc.run().start()
+    basis = run.waiting["basis_sha256"]
+    reject(run)
+    assert (run.status, run.state["til_adoption"]) == ("DISCARDED", "REJECTED")
+    assert "P04" not in run.calls
+    (record,) = doc.saved()
+    (answer,) = run.state["answers"]
+    assert (record.actor, record.decision, record.reason, record.decided_by) == (
+        *("ADMIN", "REJECTED"),
+        *("조건이 빠졌습니다", "u1"),
+    )
+    assert datetime.fromisoformat(record.decided_at) == datetime.fromisoformat(
+        answer["answered_at"]
+    )
+    assert basis_of(record) == basis == basis_sha256(doc.evidence)
+    assert (record.comparison_id, record.comparison_passed) == ("cmp-1", passed)
+
+
+@needs_db
+@pytest.mark.parametrize("change_basis", [False, True])
+@pytest.mark.parametrize("after_saving", [False, True])
+def test_interrupted_rejection_continues_to_one_record(
+    doc: Til, after_saving: bool, change_basis: bool
+) -> None:
+    def save(target: AdoptionTarget) -> None:
+        if after_saving or failed:
+            doc.node.save(target)
+        if not failed:
+            failed.append(True)
+            raise RetryableError("끊김")
+
+    failed: list[bool] = []
+    doc.now = replace(doc.evidence, comparison=compared(doc.ref.document_id, None))
+    run = doc.run(save).start()
+    basis = run.waiting["basis_sha256"]
+    with pytest.raises(RetryableError):
+        reject(run)
+    before = doc.saved()
+    assert (run.status, len(before)) == ("FAILED", int(after_saving))
+    if change_basis:  # 멈춘 사이에 원문 비교가 통과하고 공유도 금지됐다
+        doc.now = shared(normal(doc.ref.document_id), "FORBIDDEN")
+    run.app.invoke(None, run.config)
+    assert (run.status, run.state["til_adoption"]) == ("DISCARDED", "REJECTED")
+    (record,) = after = doc.saved()
+    assert not before or after == before
+    (answer,) = run.state["answers"]
+    assert datetime.fromisoformat(record.decided_at) == datetime.fromisoformat(
+        answer["answered_at"]
+    )
+    assert (record.decision, basis_of(record)) == ("REJECTED", basis)
+    # 저장하기 전에 근거가 바뀌었으면 관리자가 보지 않은 비교를 적지 않는다
+    unseen = change_basis and not after_saving
+    assert record.comparison_id == (None if unseen else "cmp-1")
+
+
+@needs_db
+def test_rejection_without_evidence_does_not_end_the_run(doc: Til) -> None:
+    evidence = doc.now = replace(doc.evidence, comparison=None)
+    run = doc.run().start()
+    doc.now = None
+    with pytest.raises(RetryableError):
+        reject(run)
+    assert (run.status, doc.saved()) == ("FAILED", [])
+    doc.now = evidence
+    run.app.invoke(None, run.config)
+    assert (run.status, len(doc.saved())) == ("DISCARDED", 1)
+
+
+@needs_db
+def test_rejected_til_is_asked_in_the_next_run_even_if_the_comparison_passes(doc: Til) -> None:
+    evidence = doc.evidence
+    doc.now = replace(evidence, comparison=None)
+    reject(doc.run().start())
+
+    doc.now = replace(evidence, assessment=assess(doc.ref.key, run_id="run-2"))
+    run = doc.run()
+    run.config = {"configurable": {"thread_id": "run-2"}}
+    run.app.invoke({"run_id": "run-2", "dedup_key": "run-2"}, run.config)
+    assert (run.status, run.waiting["reason"]) == ("HELD", "이전에 반려한 정제본입니다.")
+    assert "P04" not in run.calls and [r.decision for r in doc.saved()] == ["REJECTED"]
+    run.resume(run.answer(decision="approve"))
+    assert run.state["til_adoption"] == "ADOPTED" and run.calls.count("P04") == 1
+
+
+@pytest.mark.parametrize("decision", [None, "approve", "reject"])
+def test_unknown_commit_can_be_retried(
+    decision: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     def lost() -> Any:
         raise ManualRequiredError("DB에 저장됐는지 알 수 없습니다.")
 
     evidence = normal()
+    target = adoption_node._target("run-1", evidence.current, evidence)
+    if decision:
+        asked = request_id(
+            run_id="run-1",
+            normalized_ref=target["normalized_ref"],
+            evaluation_id=target["evaluation_id"],
+            sha256=target["sha256"],
+            basis_sha256=target["basis_sha256"],
+            review_round=0,
+        )
+        target["approval"] = {
+            "stage": "H00",
+            "target": asked,
+            "decision": decision,
+            "answered_by": "u1",
+            "role": "ADMIN",
+            "answered_at": "2026-12-27T00:00:00+00:00",
+            "feedback": "이유",
+        }
     monkeypatch.setattr(adoption_node, "connect", lost)
     with pytest.raises(RetryableError):
-        AdoptionNode(lambda run_id, ref: evidence).save(
-            adoption_node._target("run-1", evidence.current, evidence)
-        )
+        AdoptionNode(lambda run_id, ref: evidence).save(target)
 
 
 def test_basis_follows_the_document() -> None:

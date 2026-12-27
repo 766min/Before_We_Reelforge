@@ -228,7 +228,21 @@ def adopt(
     check: Callable[[State], AdoptionCheck],
     save: Callable[[AdoptionTarget], None],
 ) -> Update:
-    """ADOPT. P04로 가기 직전에 채택을 확인한다. 관리자가 승인한 뒤에도 다시 돈다."""
+    """ADOPT. P04로 가기 직전에 채택을 확인한다. 관리자가 승인하거나 반려한 뒤에도 다시 돈다."""
+    answers = s.get("answers", [])
+    if answers and answers[-1]["decision"] == "reject":
+        # 답이 체크포인트에 남은 뒤라, 저장하다 끊겨도 같은 사유와 시각으로 다시 저장한다
+        save(
+            {
+                "run_id": s["run_id"],
+                "normalized_ref": s["normalized_ref"],
+                "evaluation_id": s["til_evaluation_id"],
+                "sha256": s["til_sha256"],
+                "basis_sha256": s["til_basis_sha256"],
+                "approval": answers[-1],
+            }
+        )
+        return {"til_adoption": "REJECTED"}
     if not _is_sha256(s.get("til_sha256")):
         reason = "P02가 남긴 파일 해시가 없거나 형식이 다릅니다."
         return {"til_adoption": "BLOCK", "til_reason": reason}
@@ -247,7 +261,6 @@ def adopt(
             result, reason = "ASK", "관리자에게 물은 뒤 평가나 비교 근거가 바뀌었습니다."
     if result == "ADOPTED":
         # 대조하기 전에 저장하면 P04를 막아도 잘못된 채택 기록이 남는다
-        answers = s.get("answers", [])
         save(
             {
                 "run_id": s["run_id"],
@@ -255,7 +268,7 @@ def adopt(
                 "evaluation_id": evaluation_id,
                 "sha256": s["til_sha256"],
                 "basis_sha256": basis,
-                # H00에 물은 뒤 ADOPT로 돌아오는 길은 승인뿐이라 마지막 답이 이 대상의 승인이다
+                # 반려는 위에서 끝났으므로 마지막 답은 H00 승인이다
                 "approval": answers[-1] if answers else None,
             }
         )
@@ -268,7 +281,10 @@ def adopt(
 
 
 def check_til(s: State) -> Command[str]:
-    """H00. 승인해도 바로 P04로 가지 않고 ADOPT에서 다시 확인한다. role은 H01처럼 서버가 채운다."""
+    """H00. 답을 남기고 ADOPT로 돌아간다. 승인은 거기서 다시 확인하고 반려는 저장한 뒤 끝낸다.
+
+    role은 H01처럼 서버가 채운다.
+    """
     round_ = s.get("review_round", 0)
     request_id = adoption_ids.request_id(
         run_id=s["run_id"],
@@ -303,8 +319,6 @@ def check_til(s: State) -> Command[str]:
         "answers": [_record("H00", request_id, answer)],
         "review_round": round_ + 1,
     }
-    if answer["decision"] == "reject":
-        return Command(update={**update, "til_adoption": "REJECTED"}, goto=END)
     return Command(update=update, goto="ADOPT")
 
 
@@ -692,7 +706,8 @@ def build_graph(
         읽어 조건을 통과하는지, 평가 ID와 두 해시가 넘겨받은 값과 같은지 모두 확인한다. 하나라도
         다르면 저장하지 않고 RetryableError를 낸다. 이어서 실행하면 확인부터 다시 한다.
         관리자 승인이면 approval의 target을 채택 ID로, answered_at을 결정 시각으로 쓴다. 다시 불려도
-        같은 기록이 하나만 남아야 한다.
+        같은 기록이 하나만 남아야 한다. 관리자의 반려도 approval에 담아 넘긴다. 근거가 바뀌었어도
+        저장하고, 저장하지 못했으면 예외를 낸다.
     """
     if nodes.keys() != set(NODES):
         raise ValueError(f"노드 구성이 다릅니다: {sorted(nodes.keys() ^ set(NODES))}")

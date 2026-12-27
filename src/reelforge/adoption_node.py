@@ -1,12 +1,14 @@
 """그래프의 ADOPT에 넣는 채택 확인과 저장. 규칙은 graph-design.md의 "TIL 채택과 관리자 확인"이다."""
 
 import json
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Literal
+from typing import Any, Literal
 
+from psycopg import Connection
 from pydantic import ValidationError
 
 from adapters import adoptions
@@ -104,6 +106,8 @@ class AdoptionNode:
         P04의 load_til이 한 번 더 확인한다.
         """
         run_id, ref, approval = target["run_id"], _ref(target["normalized_ref"]), target["approval"]
+        if approval and approval["decision"] == "reject":
+            return self._save_rejection(target, ref)
         evidence = self.read(run_id, ref)
         if (
             evidence is None
@@ -121,11 +125,8 @@ class AdoptionNode:
         ):
             raise _changed(ref)
         try:
-            with connect() as conn:
+            with _db() as conn:
                 latest = adoptions.save(conn, record)
-        except ManualRequiredError:
-            # 같은 채택 ID로 다시 저장해도 한 건만 남으므로 사람이 확인할 필요가 없다
-            raise RetryableError(f"채택 기록이 저장됐는지 알 수 없습니다: {ref.key}") from None
         except FatalError:
             # 확인한 뒤 반려나 다른 근거의 채택이 먼저 저장됐으면 관리자에게 다시 물을 수 있다
             if _question(target, ref, evidence):
@@ -133,6 +134,22 @@ class AdoptionNode:
             raise
         if latest.adoption_id != record.adoption_id:
             raise _changed(ref)
+
+    def _save_rejection(self, target: AdoptionTarget, ref: DocumentRef) -> None:
+        """반려는 근거가 그사이 바뀌었어도 저장한다. 관리자가 본 근거의 해시는 채택 ID에 남는다."""
+        own = _adoption_id(target, ref)
+        with _db() as conn:
+            history = adoptions.history(conn, ref)
+        if any((old.adoption_id, old.decision) == (own, "REJECTED") for old in history):
+            return  # 저장한 뒤 끊겼다. 그사이 근거가 바뀌었어도 처음 기록을 그대로 둔다
+        evidence = self.read(target["run_id"], ref)
+        if evidence is None or not evidence.sources:
+            raise RetryableError(f"반려 기록에 넣을 원문 목록을 읽지 못했습니다: {ref.key}")
+        if basis_sha256(evidence) != target["basis_sha256"]:
+            # 관리자가 보지 않은 비교 결과를 보고 반려한 것처럼 적지 않는다
+            evidence = replace(evidence, comparison=None)
+        with _db() as conn:
+            adoptions.save(conn, _record(target, ref, evidence))
 
 
 def basis_sha256(evidence: Evidence) -> str:
@@ -202,7 +219,7 @@ def _blocked(run_id: str, ref: DocumentRef, evidence: Evidence) -> str:
 
 def _question(target: AdoptionTarget, ref: DocumentRef, evidence: Evidence) -> str:
     """관리자에게 물어야 하는 이유. 승인을 받았거나 자동 채택할 수 있으면 빈 문자열이다."""
-    with connect() as conn:
+    with _db() as conn:
         history, latest = adoptions.history(conn, ref), adoptions.latest(conn, ref)
     approval, own = target["approval"], _adoption_id(target, ref)
     if not approval:
@@ -238,10 +255,21 @@ def _target(run_id: str, ref: DocumentRef, evidence: Evidence) -> AdoptionTarget
     }
 
 
+@contextmanager
+def _db() -> Iterator[Connection[tuple[Any, ...]]]:
+    try:
+        with connect() as conn:
+            yield conn
+    except ManualRequiredError:
+        # 같은 채택 ID로 다시 저장해도 한 건만 남으므로 사람이 확인할 필요가 없다
+        raise RetryableError("채택 기록이 저장됐는지 알 수 없습니다.") from None
+
+
 def _record(target: AdoptionTarget, ref: DocumentRef, evidence: Evidence) -> TilAdoption:
-    approval, comparison = target["approval"], evidence.comparison
-    if approval and (approval["stage"], approval["decision"]) != ("H00", "approve"):
-        raise FatalError(f"TIL을 승인한 답이 아닙니다: {ref.key}")
+    answer, comparison = target["approval"], evidence.comparison
+    if answer and (answer["stage"] != "H00" or answer["decision"] not in ("approve", "reject")):
+        raise FatalError(f"TIL을 확인한 답이 아닙니다: {ref.key}")
+    rejected = answer is not None and answer["decision"] == "reject"
     try:
         return TilAdoption(
             adoption_id=_adoption_id(target, ref),
@@ -251,13 +279,14 @@ def _record(target: AdoptionTarget, ref: DocumentRef, evidence: Evidence) -> Til
             sha256=target["sha256"],
             evaluation_id=target["evaluation_id"],
             sources=tuple(row.source for row in evidence.sources),
-            actor="ADMIN" if approval else "SYSTEM",
+            actor="ADMIN" if answer else "SYSTEM",
             comparison_id=comparison.comparison_id if comparison else None,
             rule_version=comparison.rule_version if comparison else None,
             comparison_passed=comparison.comparison_passed if comparison else None,
-            decision="APPROVED",
-            decided_by=approval["answered_by"] if approval else None,
-            decided_at=approval["answered_at"] if approval else datetime.now(UTC).isoformat(),
+            decision="REJECTED" if rejected else "APPROVED",
+            reason=answer["feedback"] if answer and rejected else None,
+            decided_by=answer["answered_by"] if answer else None,
+            decided_at=answer["answered_at"] if answer else datetime.now(UTC).isoformat(),
         )
     except ValidationError:
         raise FatalError(f"채택 기록을 만들 수 없습니다: {ref.key}") from None
