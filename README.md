@@ -4,7 +4,7 @@
 
 **Before We Reelforge turns developers’ learning notes into short Instagram Reels for people stuck on the same problem.** Each video starts with one question and walks a beginner through the answer.
 
-We’re piloting this with our own team’s *Today I Learned* (TIL) notes. We use AI to draft and compare explanations. A team member watches the finished video and decides whether and when to publish it.
+We’re piloting this with our own team’s *Today I Learned* (TIL) notes. We use AI to draft and compare explanations. We schedule a Reel on Instagram only after a team member or the team lead reviews the finished video and approves it for publication.
 
 ## Why we built it
 
@@ -28,11 +28,12 @@ Here’s a fictional example of what a viewer might hear.
 >
 > Now your phone sends the same reference number when it tries again. The shop recognizes it and sends back the first order’s confirmation.”
 
-## How we choose the explanation
+## Who selects the storyboard and who approves the video?
 
-1. **Check the facts.** We bring together notes about the same question and check what the evidence supports. If the accounts disagree, production pauses while an administrator investigates.
+1. **Check the facts.** We bring together notes about the same question and check what the evidence supports. If the accounts disagree, production pauses while the team lead (administrator) investigates.
 2. **Compare explanations.** AI drafts storyboards that explain the same facts in different ways. One might start with the shopper’s surprise, another with the server’s timeline. We compare how accurately and clearly each explains the problem to a beginner. We’re still developing the third teaching style.
-3. **Watch before publishing.** The selected storyboard becomes a video with narration, captions and visuals. A team member can reject it or approve it and choose when to schedule it on Instagram.
+3. **Select a storyboard.** By default, the highest-scoring storyboard that passes evaluation is selected automatically. **Only the team lead can approve a storyboard for production.** For example, if several storyboards tie for first place, the team lead chooses which one to use.
+4. **Review the finished video.** The selected storyboard becomes a video with narration, captions and visuals. **Both team members and the team lead** can approve publication and set the posting time. **Only the team lead** can reject the video by requesting a remake, asking for storyboard changes or discarding it.
 
 ## Explore the project
 
