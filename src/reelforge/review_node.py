@@ -177,6 +177,10 @@ PROMPT = """\
 ## 출력 형식(JSON Schema)
 
 """
+# 자료 앞에 붙여 보내는 글 전체. 바뀌면 앞서 받은 판정을 다시 쓰지 않는다
+INSTRUCTIONS = (
+    PROMPT + json.dumps(_Verdict.model_json_schema(), ensure_ascii=False) + "\n\n## 입력\n\n"
+)
 
 
 @dataclass(frozen=True)
@@ -268,7 +272,8 @@ class ReviewNode:
 
     def _basis(self, s: State, topic: RawTopic, stored: StoredTil) -> str:
         """무엇을 누가 어떤 기준으로 판정했는지."""
-        return _hash([_basis(s, topic), stored.model_dump(), RUBRIC, self.author, self.evaluator])
+        judge = [self.author, self.evaluator, self.model.service, self.model.project]
+        return _hash([_basis(s, topic), stored.model_dump(), RUBRIC, INSTRUCTIONS, *judge])
 
     def _ask(self, topic: RawTopic, stored: StoredTil, draft: _Draft, basis: str) -> _Local:
         data = {
@@ -276,8 +281,7 @@ class ReviewNode:
             "draft": [f"{n}: {line}" for n, line in enumerate(draft.lines, 1)],
             "items": list(draft.items),
         }
-        schema = json.dumps(_Verdict.model_json_schema(), ensure_ascii=False)
-        text = f"{PROMPT}{schema}\n\n## 입력\n\n{json.dumps(data, ensure_ascii=False)}"
+        text = INSTRUCTIONS + json.dumps(data, ensure_ascii=False)
         evaluation_id, model = uuid4().hex, self.model
         sources = tuple((raw.ref, raw.source) for raw in topic.sources)
         started = datetime.now(UTC)

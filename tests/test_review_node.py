@@ -704,6 +704,31 @@ def test_judgement_of_another_setting_is_not_reused(review: Review, change: Any)
     assert len(review.asked) == 1
 
 
+@needs_db
+@pytest.mark.parametrize("change", [{"service": "other"}, {"project": "other"}])
+def test_judgement_of_another_destination_is_not_reused(review: Review, change: Any) -> None:
+    review.node(review.s)
+    moved = replace(review.node, model=replace(review.node.model, **change))
+    with pytest.raises(ManualRequiredError):
+        moved(review.s)
+    assert len(review.asked) == 1
+
+
+@needs_db
+def test_judgement_by_another_prompt_is_not_reused(
+    review: Review, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    review.node(review.s)
+    sent = review_node.INSTRUCTIONS
+    schema = json.dumps(review_node._Verdict.model_json_schema(), ensure_ascii=False)
+    # 해시에 넣는 글이 실제로 보낸 안내와 출력 형식 전체다
+    assert review.asked[0].startswith(sent) and review_node.PROMPT in sent and schema in sent
+    monkeypatch.setattr(review_node, "INSTRUCTIONS", sent + " ")
+    with pytest.raises(ManualRequiredError):
+        review.node(review.s)
+    assert len(review.asked) == 1
+
+
 def _local(review: Review) -> Path:
     folder: Path = review.world.folder
     (path,) = folder.glob("*.review.json")
