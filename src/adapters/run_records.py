@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from psycopg import Connection
 
+from common.exceptions import FatalError
+
 from .db import connect
 
 EventStatus = Literal["STARTED", "SUCCEEDED", "FAILED", "UNKNOWN", "WAITING", "NOTIFIED"]
@@ -45,22 +47,45 @@ def finished(
     node: str,
     status: Literal["SUCCEEDED", "FAILED", "UNKNOWN", "WAITING"],
     *,
-    answer_no: int | None = None,
-    target: str | None = None,
-    decision: str | None = None,
-    actor: str | None = None,
-    answered_at: str | None = None,
     error: str | None = None,
 ) -> None:
-    """단계의 결과를 적는다. 같은 답은 다시 불러도 한 번만 남긴다."""
+    """단계의 결과를 적는다. 사람의 답을 받은 결과는 answered로 적는다."""
     with connect() as conn:
         conn.execute(
-            "insert into execution_events"
-            " (run_id, node, status, answer_no, target, decision, actor, answered_at, error)"
-            " values (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
-            " on conflict (run_id, answer_no, answered_at, decision, target, actor) do nothing",
-            (run_id, node, status, answer_no, target, decision, actor, answered_at, error),
+            "insert into execution_events (run_id, node, status, error) values (%s, %s, %s, %s)",
+            (run_id, node, status, error),
         )
+
+
+def answered(
+    run_id: str,
+    node: str,
+    answer_no: int,
+    *,
+    target: str,
+    decision: str,
+    actor: str,
+    answered_at: str,
+) -> None:
+    """체크포인트에 저장된 답을 적는다. 이미 적은 답이면 그대로 두고, 내용이 다르면 FatalError다."""
+    said = (node, target, decision, actor, answered_at)
+    with connect() as conn:
+        added = conn.execute(
+            "insert into execution_events"
+            " (run_id, answer_no, status, node, target, decision, actor, answered_at)"
+            " values (%s, %s, 'SUCCEEDED', %s, %s, %s, %s, %s)"
+            " on conflict (run_id, answer_no) do nothing",
+            (run_id, answer_no, *said),
+        )
+        if added.rowcount:
+            return
+        same = conn.execute(
+            "select 1 from execution_events where run_id = %s and answer_no = %s and node = %s"
+            " and target = %s and decision = %s and actor = %s and answered_at = %s",
+            (run_id, answer_no, *said),
+        ).fetchone()
+    if not same:
+        raise FatalError(f"이미 적힌 기록이 저장된 답과 다릅니다: {run_id}, {answer_no}번째 답")
 
 
 def claim_notice(run_id: str, node: str, key: str) -> bool:
