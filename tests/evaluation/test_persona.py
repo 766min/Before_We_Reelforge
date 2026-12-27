@@ -609,6 +609,12 @@ def test_storyboard_current_then_revision() -> None:
             assessed, prev, packet.request, rebuilt, a, b, check, delta["can_accept_if_passed"]
         )
 
+        if key["id"] == "REV01":
+            assert b.score.decision == "PASS" and check.decide(a, b) == "ACCEPT"
+            assert_revision_handoff(
+                restricted, prev, packet.request, rebuilt, a, b, check, eligible=False
+            )
+
 
 def assess_http_source(source: pilot.PilotInput) -> til.Assessment:
     target = TilIdentity("run", "http@1", "v2")

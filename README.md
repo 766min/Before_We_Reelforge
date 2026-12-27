@@ -23,7 +23,8 @@ Slack 알림을 켜고 보내는 방법은 [Slack 알림](docs/slack.md)에 있�
 
 Run the five v2 revision cases through TIL assessment, independent storyboard
 scoring, comparison and production handoff. The test supplies observations
-locally. Only REV01 reaches production, and no result authorizes publishing.
+locally. Only REV01 passes handoff with a cleared TIL. A sharing restriction
+blocks the same passing revision, and no result authorizes publishing.
 A technical retry consumes no edit or score. A passing score still needs a
 comparison that confirms the requested fix and preservation of prior content.
 
@@ -32,7 +33,7 @@ uv run --locked pytest -q tests/evaluation/test_persona.py::test_storyboard_curr
 uv run --locked pytest -q tests/evaluation/test_calibration.py tests/evaluation/test_architecture.py
 ```
 
-The calibration check links 139 inputs to 157 judgments. Five unresolved
+The calibration tests verify the 48 v2 checksums and link 139 inputs to 157 judgments. Five unresolved
 judgments and three linked comparisons stay out of the scored population,
 leaving 108 single judgments and 41 comparisons. Keep keys on the test side.
 These checks measure contract behavior, not a model's ability to recognize errors.

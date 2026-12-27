@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -36,3 +37,17 @@ def test_learning_requests_and_scoring_populations() -> None:
     scored = [case for case in cases if case not in excluded]
     assert len(scored) == 149
     assert sum(case["task"] == "pairs" for case in scored) == 41
+
+
+def test_v2_manifest_matches_fixture_bytes() -> None:
+    root = V2.parent.resolve()
+    entries = (root / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    checked = set()
+    for entry in entries:
+        digest, name = entry.split("  ", 1)
+        path = (root / name).resolve()
+        assert path.is_relative_to(root) and path not in checked
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, name
+        checked.add(path)
+    assert len(checked) == 48
+    assert {V2 / "learning-input.jsonl", V2 / "learning-key.yaml"} <= checked
