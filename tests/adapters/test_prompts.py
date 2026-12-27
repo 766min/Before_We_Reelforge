@@ -1,9 +1,11 @@
 import json
+import re
 import threading
 import traceback
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -14,8 +16,10 @@ from langfuse.api import LangfuseAPI
 from adapters.prompts import BundledPrompts, LangfusePrompts
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.prompt import Prompt, PromptRef
+from reelforge import prompts
 from reelforge.prompts import BUNDLED, get_prompt_source, main
-from storyboard.pilot import PROMPT
+from storyboard.generate import Draft, generate_storyboard, load_persona
+from storyboard.pilot import PROMPT, TEMPLATE_VERSION, PilotInput
 
 NAME = "storyboard-pilot"
 CONNECTION = ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_BASE_URL")
@@ -518,3 +522,107 @@ def test_production_can_be_registered_over_an_unapproved_text(
     _use(monkeypatch, server.url, "production")
     main()
     assert get_prompt_source().get(NAME).text == PROMPT
+
+
+def test_resume_before_first_board_uses_starting_prompt(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use(monkeypatch, server.url, "dev")
+    first, template, production = prompts.start_pilot_prompt()
+    assert production is False
+    assert template == TEMPLATE_VERSION
+    assert (first.name, first.version, first.text) == (NAME, "3", "글")
+    saved = json.loads(json.dumps(asdict(first.ref)))
+    server.versions[4] = "바뀐 글"
+    server.label_version = 4
+    resumed = prompts.resume_pilot_prompt(saved, template, started_in_production=production)
+    assert resumed == first
+
+    example = Path(__file__).parents[2] / "docs/storyboard/파일럿_콘티_입출력예시.md"
+    data, output, *_ = re.findall(r"```json\n(.*?)\n```", example.read_text(encoding="utf-8"), re.S)
+
+    class FakeAI:
+        def generate(self, prompt: str) -> str:
+            assert prompt.startswith(first.text + "\n\n")
+            assert isinstance(output, str)
+            return output
+
+    draft = generate_storyboard(
+        PilotInput.model_validate(json.loads(data) | {"persona": load_persona("doldori")[0]}),
+        run_id="first-board",
+        prompt=resumed,
+        llm=FakeAI(),
+        may_send=lambda _: True,
+    )
+    assert isinstance(draft, Draft)
+    assert draft.prompt_ref == first.ref
+    assert draft.storyboard["template_version"] == template
+
+    server.versions[3] = "같은 번호의 다른 글"
+    with pytest.raises(FatalError):
+        prompts.resume_pilot_prompt(saved, template, started_in_production=production)
+
+
+@pytest.mark.parametrize("template", [None, "", "pilot@old"])
+def test_missing_or_changed_template_stops_before_lookup(
+    template: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref = asdict(Prompt(NAME, "3", "글", "fake").ref)
+    monkeypatch.setattr(prompts, "_source_for_label", lambda _: pytest.fail("조회하면 안 됨"))
+    with pytest.raises(FatalError):
+        prompts.resume_pilot_prompt(ref, template, started_in_production=False)
+
+
+@pytest.mark.parametrize("missing", [None, "name", "version", "source_id", "content_sha256"])
+def test_resume_never_falls_back_to_label(
+    missing: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref = asdict(Prompt(NAME, "3", "글", "fake").ref)
+    if missing:
+        del ref[missing]
+    monkeypatch.setattr(prompts, "_source_for_label", lambda _: pytest.fail("조회하면 안 됨"))
+    with pytest.raises(FatalError):
+        prompts.resume_pilot_prompt(
+            ref if missing else None, TEMPLATE_VERSION, started_in_production=False
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [{"version": None}, {"name": "other"}, {"source_id": " "}, {"content_sha256": "short"}],
+)
+def test_invalid_pilot_ref_stops_before_lookup(
+    invalid: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref = asdict(Prompt(NAME, "3", "글", "fake").ref)
+    monkeypatch.setattr(prompts, "_source_for_label", lambda _: pytest.fail("조회하면 안 됨"))
+    with pytest.raises(FatalError):
+        prompts.resume_pilot_prompt(ref | invalid, TEMPLATE_VERSION, started_in_production=False)
+
+
+def test_trial_pilot_cannot_resume_in_production(
+    monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    _use(monkeypatch, server.url, "dev")
+    first, template, production = prompts.start_pilot_prompt()
+    assert production is False
+    monkeypatch.setenv("REELFORGE_PROMPT_LABEL", "production")
+    with pytest.raises(FatalError):
+        prompts.resume_pilot_prompt(asdict(first.ref), template, started_in_production=production)
+    assert server.methods == ["GET"]
+
+
+def test_approved_pilot_survives_production_label_move(
+    monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    _use(monkeypatch, server.url, "production")
+    server.versions[3] = PROMPT
+    first, template, production = prompts.start_pilot_prompt()
+    assert production is True
+    server.versions[4], server.label_version = "다른 글", 4
+    saved = asdict(first.ref)
+    with pytest.raises(FatalError):
+        prompts.resume_pilot_prompt(saved, template, started_in_production=None)
+    assert server.methods == ["GET"]
+    resumed = prompts.resume_pilot_prompt(saved, template, started_in_production=production)
+    assert resumed == first
