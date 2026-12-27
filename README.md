@@ -32,7 +32,7 @@ Here’s a fictional example of what a viewer might hear.
 
 1. **Check the facts.** We bring together notes about the same question and check what the evidence supports. If the accounts disagree, production pauses while the team lead (administrator) investigates.
 2. **Compare explanations.** AI drafts storyboards that explain the same facts in different ways. One might start with the shopper’s surprise, another with the server’s timeline. We compare how accurately and clearly each explains the problem to a beginner. We’re still developing the third teaching style.
-3. **Select a storyboard.** By default, the highest-scoring storyboard that passes evaluation is selected automatically. **Only the team lead can approve a storyboard for production.** For example, if several storyboards tie for first place, the team lead chooses which one to use.
+3. **Select a storyboard.** By default, we automatically select the highest-scoring storyboard that passes evaluation. It goes straight to pre-production checks without separate approval. When a manual choice is needed, such as a tie for first place, **only the team lead** can choose which storyboard to produce.
 4. **Review the finished video.** The selected storyboard becomes a video with narration, captions and visuals. **Both team members and the team lead** can approve publication and set the posting time. **Only the team lead** can reject the video by requesting a remake, asking for storyboard changes or discarding it.
 
 ## Explore the project
