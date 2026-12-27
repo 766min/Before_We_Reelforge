@@ -103,6 +103,7 @@ class VoiceNode:
                 {
                     "scene_id": scene.scene_id,
                     "audio": _name(n),
+                    "audio_sha256": old.wav_sha256,
                     "start": round(start, 3),
                     "end": round(start + old.duration, 3),
                     "words": [
@@ -117,17 +118,20 @@ class VoiceNode:
             )
             start += old.duration
         self._check_production(s)  # 음성을 만드는 사이에 금지됐을 수 있다
-        timings = {
-            "candidate_id": board.candidate_id,
-            "version": board.version,
-            "content_sha256": board.content_sha256,
-            "duration": round(start, 3),
-            "scenes": scenes,
-        }
-        _write(folder / "timings.json", _json(timings))
+        timings = _json(
+            {
+                "candidate_id": board.candidate_id,
+                "version": board.version,
+                "content_sha256": board.content_sha256,
+                "duration": round(start, 3),
+                "scenes": scenes,
+            }
+        )
+        _write(folder / "timings.json", timings)
         return {
             "audio_refs": [str(folder / _name(n)) for n in range(1, len(lines) + 1)],
             "timings_ref": str(folder / "timings.json"),
+            "timings_sha256": _hash(timings),
         }
 
     def _check_production(self, s: State) -> None:

@@ -7,6 +7,7 @@ import sys
 import wave
 from collections.abc import Callable
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
@@ -153,6 +154,7 @@ def test_scenes_are_spoken_in_order_and_put_on_one_timeline(world: World, tmp_pa
     assert done == {
         "audio_refs": [str(folder / f"00{n}.wav") for n in (1, 2, 3)],
         "timings_ref": str(folder / "timings.json"),
+        "timings_sha256": sha256((folder / "timings.json").read_bytes()).hexdigest(),
     }
     assert [Path(ref).read_bytes() for ref in done["audio_refs"]] == [
         sound(n, len(line) / 2) for n, line in enumerate(LINES, start=1)
@@ -164,6 +166,9 @@ def test_scenes_are_spoken_in_order_and_put_on_one_timeline(world: World, tmp_pa
         ("s1", "001.wav", 0, 4),
         ("s2", "002.wav", 4, 6.5),
         ("s3", "003.wav", 6.5, 7.5),
+    ]
+    assert [s["audio_sha256"] for s in timings["scenes"]] == [
+        sha256(Path(ref).read_bytes()).hexdigest() for ref in done["audio_refs"]
     ]
     assert timings["duration"] == 7.5
     assert timings["scenes"][0]["words"] == [
@@ -529,7 +534,8 @@ def test_graph_goes_from_voice_to_video_review(world: World) -> None:
         }
 
     def render(s: State) -> Any:
-        assert Path(s["timings_ref"]).exists() and len(s["audio_refs"]) == 3
+        assert s["timings_sha256"] == sha256(Path(s["timings_ref"]).read_bytes()).hexdigest()
+        assert len(s["audio_refs"]) == 3
         return VIDEO
 
     run = Run(

@@ -40,9 +40,9 @@
 | E02 집계 | 최신 평가, 예상 후보 목록, 마스터 실행 여부 | eligible_ids, next_action. 단독 통과나 최고점으로 자동 선정하면 selected_id |
 | P05 마스터 | 채택본, 근거, 마스터 설정 | 새 후보와 마스터 시도 이력. E01에서 다시 평가 |
 | H01 콘티 선택 | 후보·점수·근거, 선택 허용 범위, 묻는 이유 | selected_id와 결정 기록. 보류된 콘티를 다시 평가하면 새 키를 담은 expected와 candidates. 관리자만 허용 |
-| M01 음성 | 선택 대본, 화자 | audio_refs(장면별 소리 파일), timings_ref(장면과 단어의 시각). 모양은 [음성 합성](../voice.md#결과) |
+| M01 음성 | 선택 대본, 화자 | audio_refs(장면별 소리 파일), timings_ref(장면과 단어의 시각, 소리 파일의 해시), timings_sha256. 모양은 [음성 합성](../voice.md#결과) |
 | M02 시각 자료 | 장면, timings_ref | visual_refs, timeline |
-| M03 렌더링 | 음성, 화면, 타임라인 | video_id, video_version, preview_ref, preview_sha256, qc와 게시안(caption, channel_id, publish_at) |
+| M03 렌더링 | 음성, 화면, 타임라인, timings_sha256(음성과 시간표가 바뀌지 않았는지 먼저 확인) | video_id, video_version, preview_ref, preview_sha256, qc와 게시안(caption, channel_id, publish_at) |
 | H02 영상 확인 | 검수본, 자막·음성, 캡션, 대상, 예약안 | 승인 기록 또는 반려 사유. 미승인 시 예약 금지 |
 | S01 영상 저장 | 승인 기록, 검수본 참조와 해시, 영상 버전 | drive_file_id |
 | S02 발행 카드 | 선택 버전, drive_file_id, 게시 계획 | notion_id |
