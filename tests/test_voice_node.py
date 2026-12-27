@@ -241,7 +241,7 @@ def test_wrong_times_are_not_used_again(world: World, changed: dict[str, Any]) -
     path = next(world.node.folder.rglob("002.json"))
     saved = json.loads(path.read_bytes())
     assert saved["words"] == _words(*RIGHT)["words"]
-    path.write_text(json.dumps({**saved, **changed}))
+    path.write_text(json.dumps({**saved, **changed}), encoding="utf-8")
     done = world.node(state())
     assert world.spoken[3:] == [(LINES[1], "voiceA")]
     assert Path(done["timings_ref"]).read_bytes() == right
