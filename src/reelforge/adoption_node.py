@@ -3,7 +3,7 @@
 import json
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any, Literal
@@ -32,11 +32,18 @@ class SharedSource(Contract):
 
 
 class PreviousTil(Contract):
-    """이전 판의 가장 최근 평가와, 그 판과 비교한 결과."""
+    """이전 판의 가장 최근 평가."""
 
     evaluation_id: Identifier
     release: Literal["CLEAR", "BLOCK"]
-    adopted: bool | None = None
+
+
+class RevisionComparison(Contract):
+    """이 판을 이전 판과 비교한 결과와, 비교에 쓴 두 평가."""
+
+    evaluation_id: Identifier
+    compared_evaluation_id: Identifier
+    adopted: bool
 
 
 @dataclass(frozen=True)
@@ -51,6 +58,7 @@ class Evidence:
     sources: tuple[SharedSource, ...]
     comparison: OriginalComparison | None  # 원문과 first를 비교한 기록
     previous: PreviousTil | None  # first보다 뒤의 판이면 비교한 이전 판
+    revision: RevisionComparison | None  # previous와 비교한 기록
 
 
 @dataclass(frozen=True)
@@ -72,6 +80,7 @@ class AdoptionNode:
                 "evaluation_id": "",
                 "sha256": "",
                 "basis_sha256": "",
+                "basis": None,
                 "reason": "이 정제본의 평가 기록이 없습니다.",
             }
         target = _target(run_id, ref, evidence)
@@ -95,6 +104,7 @@ class AdoptionNode:
             "evaluation_id": target["evaluation_id"],
             "sha256": target["sha256"],
             "basis_sha256": target["basis_sha256"],
+            "basis": target["basis"],
             "reason": reason,
         }
 
@@ -106,7 +116,10 @@ class AdoptionNode:
         """
         run_id, ref, approval = target["run_id"], _ref(target["normalized_ref"]), target["approval"]
         if approval and approval["decision"] == "reject":
-            return self._save_rejection(target, ref)
+            # 근거가 그사이 바뀌었거나 읽을 수 없어도, 관리자에게 물을 때의 근거로 저장한다
+            with _db() as conn:
+                adoptions.save(conn, _record(target, ref))
+            return
         evidence = self.read(run_id, ref)
         if (
             evidence is None
@@ -114,7 +127,7 @@ class AdoptionNode:
             or {**_target(run_id, ref, evidence), "approval": approval} != target
         ):
             raise _changed(ref)
-        record = _record(target, ref, evidence)
+        record = _record(target, ref)
         if basis_of(record) != target["basis_sha256"] or not record.matches(
             evidence.assessment,
             evidence.current,
@@ -133,22 +146,6 @@ class AdoptionNode:
             raise
         if latest.adoption_id != record.adoption_id:
             raise _changed(ref)
-
-    def _save_rejection(self, target: AdoptionTarget, ref: DocumentRef) -> None:
-        """반려는 근거가 그사이 바뀌었어도 저장한다. 관리자가 본 근거의 해시는 채택 ID에 남는다."""
-        own = _adoption_id(target, ref)
-        with _db() as conn:
-            history = adoptions.history(conn, ref)
-        if any((old.adoption_id, old.decision) == (own, "REJECTED") for old in history):
-            return  # 저장한 뒤 끊겼다. 그사이 근거가 바뀌었어도 처음 기록을 그대로 둔다
-        evidence = self.read(target["run_id"], ref)
-        if evidence is None or not evidence.sources:
-            raise RetryableError(f"반려 기록에 넣을 원문 목록을 읽지 못했습니다: {ref.key}")
-        if basis_sha256(evidence) != target["basis_sha256"]:
-            # 관리자가 보지 않은 비교 결과를 보고 반려한 것처럼 적지 않는다
-            evidence = replace(evidence, comparison=None)
-        with _db() as conn:
-            adoptions.save(conn, _record(target, ref, evidence))
 
 
 def basis_sha256(evidence: Evidence) -> str:
@@ -203,8 +200,13 @@ def _blocked(run_id: str, ref: DocumentRef, evidence: Evidence) -> str:
     if first.version == ref.version:
         if first.sha256 != current.sha256 or evidence.previous:
             return "최초 정제본의 기록이 서로 다릅니다."
-    elif not evidence.previous or evidence.previous.adopted is not True:
+    elif not evidence.previous or not evidence.revision or not evidence.revision.adopted:
         return "이전 판과 비교해 통과한 기록이 없습니다."
+    elif (evidence.revision.evaluation_id, evidence.revision.compared_evaluation_id) != (
+        event.evaluation_id,
+        evidence.previous.evaluation_id,
+    ):
+        return "비교한 뒤 이 판이나 이전 판을 다시 평가했습니다."
     elif evidence.previous.release != "CLEAR":
         return "이전 판의 공유가 금지됐습니다."
     if comparison and (
@@ -229,9 +231,12 @@ def _question(target: AdoptionTarget, ref: DocumentRef, evidence: Evidence) -> s
             return "원문 비교에서 누락이나 새 오류가 의심되거나 결과가 불확실합니다."
         if any(record.decision == "REJECTED" for record in history):
             return "이전에 반려한 정제본입니다."
-        key = (target["run_id"], ref.document_id, ref.version, target["evaluation_id"])
-        if any(record.system_key == key and record.adoption_id != own for record in history):
-            return "자동으로 채택한 뒤 확인한 근거가 바뀌었습니다."
+        if any(
+            (record.actor, record.run_id) == ("SYSTEM", target["run_id"])
+            and record.adoption_id != own
+            for record in history
+        ):
+            return "자동으로 채택한 뒤 다시 평가했거나 확인한 근거가 바뀌었습니다."
     saved = next((record.decided_at for record in history if record.adoption_id == own), None)
     decided_at = saved or (approval and approval["answered_at"])
     if (
@@ -245,12 +250,22 @@ def _question(target: AdoptionTarget, ref: DocumentRef, evidence: Evidence) -> s
 
 
 def _target(run_id: str, ref: DocumentRef, evidence: Evidence) -> AdoptionTarget:
+    comparison = evidence.comparison
     return {
         "run_id": run_id,
         "normalized_ref": ref.key,
         "evaluation_id": evidence.assessment.record.event.evaluation_id,
         "sha256": evidence.current.sha256,
         "basis_sha256": basis_sha256(evidence),
+        "basis": {
+            "sources": [
+                source.model_dump()
+                for source in sorted((row.source for row in evidence.sources), key=_order)
+            ],
+            "comparison_id": comparison.comparison_id if comparison else None,
+            "rule_version": comparison.rule_version if comparison else None,
+            "comparison_passed": comparison.comparison_passed if comparison else None,
+        },
         "approval": None,
     }
 
@@ -265,8 +280,10 @@ def _db() -> Iterator[Connection[tuple[Any, ...]]]:
         raise RetryableError("채택 기록이 저장됐는지 알 수 없습니다.") from None
 
 
-def _record(target: AdoptionTarget, ref: DocumentRef, evidence: Evidence) -> TilAdoption:
-    answer, comparison = target["approval"], evidence.comparison
+def _record(target: AdoptionTarget, ref: DocumentRef) -> TilAdoption:
+    answer, basis = target["approval"], target["basis"]
+    if basis is None:
+        raise FatalError(f"채택을 판단할 때 읽은 근거가 없습니다: {ref.key}")
     if answer and (answer["stage"] != "H00" or answer["decision"] not in ("approve", "reject")):
         raise FatalError(f"TIL을 확인한 답이 아닙니다: {ref.key}")
     rejected = answer is not None and answer["decision"] == "reject"
@@ -278,11 +295,11 @@ def _record(target: AdoptionTarget, ref: DocumentRef, evidence: Evidence) -> Til
             version=ref.version,
             sha256=target["sha256"],
             evaluation_id=target["evaluation_id"],
-            sources=tuple(row.source for row in evidence.sources),
+            sources=tuple(AdoptionSource(**source) for source in basis["sources"]),
             actor="ADMIN" if answer else "SYSTEM",
-            comparison_id=comparison.comparison_id if comparison else None,
-            rule_version=comparison.rule_version if comparison else None,
-            comparison_passed=comparison.comparison_passed if comparison else None,
+            comparison_id=basis["comparison_id"],
+            rule_version=basis["rule_version"],
+            comparison_passed=basis["comparison_passed"],
             decision="REJECTED" if rejected else "APPROVED",
             reason=answer["feedback"] if answer and rejected else None,
             decided_by=answer["answered_by"] if answer else None,

@@ -59,6 +59,7 @@ def checked(
         "evaluation_id": evaluation_id,
         "sha256": sha256,
         "basis_sha256": basis_sha256,
+        "basis": None,
         "reason": reason,
     }
 
@@ -1521,6 +1522,7 @@ def test_normal_til_is_adopted_without_waiting() -> None:
             "evaluation_id": "til-ev-1",
             "sha256": TIL_SHA256,
             "basis_sha256": BASIS,
+            "basis": None,
             "approval": None,
         }
     ]

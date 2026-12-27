@@ -16,7 +16,14 @@ from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge import adoption_node
 from reelforge.adoption_ids import basis_of, request_id
-from reelforge.adoption_node import AdoptionNode, Evidence, PreviousTil, SharedSource, basis_sha256
+from reelforge.adoption_node import (
+    AdoptionNode,
+    Evidence,
+    PreviousTil,
+    RevisionComparison,
+    SharedSource,
+    basis_sha256,
+)
 from reelforge.contracts.adoption import AdoptionSource, OriginalComparison, TilAdoption
 from reelforge.contracts.documents import DocumentRef, StoredTil
 from reelforge.evaluation import EvaluationEvent, EvaluationFindings, TilIdentity, til
@@ -86,6 +93,7 @@ def normal(document_id: str = "TIL-DOC-001") -> Evidence:
         ),
         comparison=compared(document_id),
         previous=None,
+        revision=None,
     )
 
 
@@ -186,17 +194,22 @@ def test_unclear_comparison_waits_and_approval_is_recorded(doc: Til, passed: Any
     )
 
 
-def later(evidence: Evidence, **previous: Any) -> Evidence:
+def later(evidence: Evidence, release: Any = "CLEAR", **revision: Any) -> Evidence:
     """최초본을 고친 2판."""
     document_id = evidence.current.document_id
     key = f"{document_id}@2"
-    base: dict[str, Any] = {"evaluation_id": "ev-0", "release": "CLEAR", "adopted": True}
+    base: dict[str, Any] = {
+        "evaluation_id": "ev-1",
+        "compared_evaluation_id": "ev-0",
+        "adopted": True,
+    }
     return replace(
         evidence,
         assessment=assess(key),
         current=stored(document_id, 2),
         written_refs=(key, f"{key}#1"),
-        previous=PreviousTil(**(base | previous)),
+        previous=PreviousTil(evaluation_id="ev-0", release=release),
+        revision=RevisionComparison(**(base | revision)),
     )
 
 
@@ -218,7 +231,9 @@ BLOCKED: dict[str, Callable[[Evidence], Evidence]] = {
     "최초본 해시 불일치": lambda e: replace(e, first=stored(e.current.document_id, 1, "c" * 64)),
     "이전 판 기록 없음": lambda e: replace(later(e), previous=None),
     "이전 판 비교 실패": lambda e: later(e, adopted=False),
-    "이전 판 비교 없음": lambda e: later(e, adopted=None),
+    "이전 판 비교 없음": lambda e: replace(later(e), revision=None),
+    "비교 없이 다시 평가함": lambda e: later(e, evaluation_id="ev-old"),
+    "비교한 뒤 이전 판을 다시 평가함": lambda e: later(e, compared_evaluation_id="ev-old"),
     "이전 판 공유 금지": lambda e: later(e, release="BLOCK"),
     "다른 원문의 비교": lambda e: replace(
         e, comparison=compared(e.current.document_id, sources=SOURCES[:1])
@@ -405,6 +420,32 @@ def test_basis_changed_after_automatic_adoption_is_asked(doc: Til) -> None:
     assert [record.actor for record in doc.saved()] == ["SYSTEM", "ADMIN"]
 
 
+@needs_db
+def test_reevaluation_after_automatic_adoption_is_asked(doc: Til) -> None:
+    """채택을 저장한 직후 끊긴 사이에 다시 평가했으면 통과여도 관리자에게 묻는다."""
+
+    def save(target: AdoptionTarget) -> None:
+        doc.node.save(target)
+        if not failed:
+            failed.append(True)
+            raise RetryableError("기록한 직후 끊김")
+
+    failed: list[bool] = []
+    run = doc.run(save)
+    with pytest.raises(RetryableError):
+        run.start()
+    doc.now = replace(doc.evidence, assessment=assess(evaluation_id="ev-2", key=doc.ref.key))
+    run.app.invoke(None, run.config)
+    assert (run.status, run.waiting["stage"], len(doc.saved())) == ("HELD", "H00", 1)
+    assert "P04" not in run.calls
+    run.resume(run.answer(decision="approve"))
+    assert [(r.actor, r.evaluation_id) for r in doc.saved()] == [
+        ("SYSTEM", "ev-1"),
+        ("ADMIN", "ev-2"),
+    ]
+    assert run.calls.count("P04") == 1
+
+
 def reject(run: Run) -> None:
     run.resume(run.answer(decision="reject", feedback="조건이 빠졌습니다"))
 
@@ -452,8 +493,9 @@ def test_interrupted_rejection_continues_to_one_record(
         reject(run)
     before = doc.saved()
     assert (run.status, len(before)) == ("FAILED", int(after_saving))
-    if change_basis:  # 멈춘 사이에 원문 비교가 통과하고 공유도 금지됐다
-        doc.now = shared(normal(doc.ref.document_id), "FORBIDDEN")
+    if change_basis:  # 멈춘 사이에 원문 비교가 통과하고, 원문이 하나로 줄고, 공유도 금지됐다
+        changed = shared(normal(doc.ref.document_id), "FORBIDDEN")
+        doc.now = replace(changed, sources=changed.sources[1:])
     run.app.invoke(None, run.config)
     assert (run.status, run.state["til_adoption"]) == ("DISCARDED", "REJECTED")
     (record,) = after = doc.saved()
@@ -463,22 +505,22 @@ def test_interrupted_rejection_continues_to_one_record(
         answer["answered_at"]
     )
     assert (record.decision, basis_of(record)) == ("REJECTED", basis)
-    # 저장하기 전에 근거가 바뀌었으면 관리자가 보지 않은 비교를 적지 않는다
-    unseen = change_basis and not after_saving
-    assert record.comparison_id == (None if unseen else "cmp-1")
+    # 근거가 바뀌었어도 관리자에게 물을 때의 원문과 비교를 적는다
+    assert (record.sources, record.comparison_id, record.comparison_passed) == (
+        *(SOURCES, "cmp-1"),
+        None,
+    )
 
 
 @needs_db
-def test_rejection_without_evidence_does_not_end_the_run(doc: Til) -> None:
-    evidence = doc.now = replace(doc.evidence, comparison=None)
+def test_rejection_is_recorded_even_if_the_evidence_is_gone(doc: Til) -> None:
+    doc.now = replace(doc.evidence, comparison=None)
     run = doc.run().start()
     doc.now = None
-    with pytest.raises(RetryableError):
-        reject(run)
-    assert (run.status, doc.saved()) == ("FAILED", [])
-    doc.now = evidence
-    run.app.invoke(None, run.config)
-    assert (run.status, len(doc.saved())) == ("DISCARDED", 1)
+    reject(run)
+    assert run.status == "DISCARDED"
+    (record,) = doc.saved()
+    assert (record.decision, record.sources) == ("REJECTED", SOURCES)
 
 
 @needs_db
@@ -576,6 +618,6 @@ def test_basis_follows_the_document() -> None:
     assert basis_sha256(turned) == digest()
     value["comparison"] = None
     assert basis_sha256(replace(evidence, comparison=None)) == digest()
-    previous = PreviousTil(evaluation_id="ev-0", release="CLEAR", adopted=True)
+    previous = PreviousTil(evaluation_id="ev-0", release="CLEAR")
     value["previous_evaluation_id"] = "ev-0"
     assert basis_sha256(replace(evidence, comparison=None, previous=previous)) == digest()
