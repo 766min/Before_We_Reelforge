@@ -259,10 +259,15 @@ def test_sources_must_match_the_request(world: World, asked: list[str]) -> None:
 @pytest.mark.parametrize("read", [[raw()], [raw(), raw()], [raw(), raw(2, requested="원문-1")]])
 def test_same_request_twice_is_refused(world: World, read: list[RawSource]) -> None:
     world.sources = read
-    inspected: list[str] = []
-    world.check = lambda text, **to: inspected.append(text) or allow(text, **to)
+    checked_texts: list[str] = []
+
+    def check(text: str, **to: Any) -> RefinementBatch:
+        checked_texts.append(text)
+        return allow(text, **to)
+
+    world.check = check
     refused(world, source_refs=["원문-1", "원문-1"])
-    assert not inspected
+    assert not checked_texts
 
 
 def test_unrequested_source_is_not_sent(world: World) -> None:
