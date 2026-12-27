@@ -86,7 +86,21 @@ class RawTopic(Contract):
 
 
 class MayRefine(Protocol):
-    def __call__(self, text: str, *, sources: tuple[SourceRef, ...]) -> RefinementBatch: ...
+    def __call__(
+        self, text: str, *, sources: tuple[SourceRef, ...], service: str, project: str
+    ) -> RefinementBatch: ...
+
+
+@dataclass(frozen=True)
+class RefineModel:
+    """정제할 모델과 그 모델이 글을 받는 곳. 전송 검사를 이 이름으로 받는다.
+
+    이름이 실제 모델과 맞는지는 노드가 알 수 없다. 모델을 만드는 쪽이 같은 설정에서 함께 채운다.
+    """
+
+    llm: TextGenerator
+    service: str
+    project: str
 
 
 class _Json(BaseModel):
@@ -219,7 +233,7 @@ class RefineNode:
 
     load: Callable[[State], RawTopic]
     check: MayRefine
-    llm: TextGenerator
+    model: RefineModel
     may_save: Callable[[str], bool]
     files: FileStore
     folder_id: str
@@ -286,9 +300,11 @@ class RefineNode:
         text = f"{PROMPT}{schema}\n\n## 입력\n\n{json.dumps(data, ensure_ascii=False)}"
         refs = tuple(raw.ref for raw in topic.sources)
         started = datetime.now(UTC)
-        batch = self.check(text, sources=refs)
+        model = self.model
+        batch = self.check(text, sources=refs, service=model.service, project=model.project)
         if (
             batch.sources != refs
+            or (batch.service, batch.project) != (model.service, model.project)
             or not batch.allowed
             or not all(
                 check_fields(c.allowed_fields, FIELDS)
@@ -298,7 +314,7 @@ class RefineNode:
             )
         ):
             raise ManualRequiredError("원문을 외부 AI에 보낼 수 없습니다.")
-        answer = self.llm.generate(text)
+        answer = model.llm.generate(text)
         try:
             written = _Written.model_validate_json(answer)
             _check_evidence(written, topic)

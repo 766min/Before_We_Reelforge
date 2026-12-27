@@ -23,7 +23,7 @@ from reelforge import refine_node
 from reelforge.contracts.adoption import AdoptionSource
 from reelforge.contracts.documents import SourceRef
 from reelforge.contracts.preflight import RefinementBatch, TransmissionCheck
-from reelforge.refine_node import CATEGORIES, FIELDS, RawSource, RawTopic, RefineNode
+from reelforge.refine_node import CATEGORIES, FIELDS, RawSource, RawTopic, RefineModel, RefineNode
 from reelforge.state import State
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
@@ -122,7 +122,7 @@ class World:
         return RefineNode(
             load=lambda s: RawTopic(category=self.category, sources=tuple(self.sources)),
             check=self.check or allow,
-            llm=self,
+            model=RefineModel(self, "ai", "p"),
             may_save=self.may_save,
             files=self,  # type: ignore[arg-type]  # 쓰는 함수만 있다
             folder_id="folder",
@@ -166,8 +166,6 @@ def checked(ref: SourceRef, **change: Any) -> TransmissionCheck:
     values: dict[str, Any] = {
         "source": ref,
         "purpose": "REFINE_TIL",
-        "service": "ai",
-        "project": "p",
         "checked_at": datetime.now(UTC).isoformat(),
         "allowed_fields": tuple(FIELDS),
         "sharing_ok": True,
@@ -177,12 +175,14 @@ def checked(ref: SourceRef, **change: Any) -> TransmissionCheck:
     return TransmissionCheck(**(values | change))
 
 
-def allow(text: str, *, sources: tuple[SourceRef, ...], **change: Any) -> RefinementBatch:
+def allow(
+    text: str, *, sources: tuple[SourceRef, ...], service: str, project: str, **change: Any
+) -> RefinementBatch:
+    place = {"service": service, "project": project}
     return RefinementBatch(
         sources=sources,
-        service="ai",
-        project="p",
-        checks=tuple(checked(ref, **change) for ref in sources),
+        **place,
+        checks=tuple(checked(ref, **place, **change) for ref in sources),
     )
 
 
@@ -299,14 +299,21 @@ def test_other_namespace_or_category_is_refused(world: World) -> None:
     ],
 )
 def test_every_check_must_pass_now(world: World, change: dict[str, Any]) -> None:
-    world.check = lambda text, *, sources: allow(text, sources=sources, **change)
+    world.check = lambda text, **to: allow(text, **to, **change)
     refused(world)
 
 
 @pytest.mark.parametrize("kept", [slice(0, 1), slice(None, None, -1)])
 def test_check_must_cover_exactly_these_sources(world: World, kept: slice) -> None:
     world.sources = [raw(), raw(2)]
-    world.check = lambda text, *, sources: allow(text, sources=sources[kept])
+    world.check = lambda text, sources, **to: allow(text, sources=sources[kept], **to)
+    refused(world)
+
+
+@pytest.mark.parametrize("other", [{"service": "other"}, {"project": "other"}])
+def test_check_for_another_destination_is_refused(world: World, other: dict[str, str]) -> None:
+    """검사가 모두 통과했어도 실제로 부를 모델의 것이 아니면 보내지 않는다."""
+    world.check = lambda text, **to: allow(text, **{**to, **other})
     refused(world)
 
 
