@@ -67,7 +67,8 @@ master:
 auto_publish: false
 selection:
   single: PRODUCTION_CHECK
-  multiple: HUMAN_SELECT
+  multiple: PRODUCTION_CHECK  # 최초 선정에서 최고점이 한 편일 때
+  top_tie: HUMAN_SELECT
   none: NEW_MASTER
   all_hold: CHECK_INPUT
   all_below_60: NEW_MASTER
