@@ -3,11 +3,14 @@
 공유해도 되는 자료인지 여기서는 알 수 없어 제목과 본문, 오류 문구는 넣지 않는다.
 """
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
-from langgraph.types import StateSnapshot
+from langgraph.types import PregelTask, StateSnapshot
 
 from common.notifications import Alert
 
@@ -64,38 +67,51 @@ def notice_for(snapshot: StateSnapshot) -> Notice | None:
         # 게시를 다시 조회할 때마다 체크포인트가 바뀌어 처음 한 번만 보내려면 key가 고정이어야 한다
         return Notice(Alert.SCHEDULED, "SCHEDULED", {"예약": _korean_time(s["publish_at"])})
     if status == "PUBLISHED":
-        link = s.get("permalink")
-        return notice(Alert.PUBLISHED, 릴스=link) if link else None
+        return notice(Alert.PUBLISHED, 릴스=_reel(s))
     if status == "HELD":
         if s.get("production") == "BLOCK":
             return notice(Alert.FAILED, 이유="제작 전 확인을 통과하지 못했어요")
         return notice(Alert.CHECK_TIL)
+    # X01이 멈췄으면 publication이 FAILED여도 예약이 남았을 수 있어 오류부터 본다
+    if task := next((task for task in snapshot.tasks if task.error), None):
+        return _failed(task, s, where)
     if status in ("MANUAL_REQUIRED", "COMPENSATED"):
         if waiting:
             if waiting["node"] == "F01":
-                link = s.get("permalink")
-                return notice(Alert.CHECK_RECORD, **({"릴스": link} if link else {}))
+                return notice(Alert.CHECK_RECORD, 릴스=_reel(s))
             return notice(Alert.CHECK_RESULT, **{"확인할 것": CHECKS[waiting["node"]]})
         if publication == "UNKNOWN" or (s.get("approval_digest") and not publication):
             return notice(Alert.CHECK_POST)
         if publication == "FAILED":
             return notice(Alert.PUBLISH_FAILED)
     if status in ("MANUAL_REQUIRED", "FAILED"):
-        return _failed(snapshot, where)
+        return notice(Alert.FAILED)
     return None
 
 
-def _failed(snapshot: StateSnapshot, where: str) -> Notice:
-    task = next((task for task in snapshot.tasks if task.error), None)
-    if not task:
-        return Notice(Alert.FAILED, f"FAILED:{where}")
+def _failed(task: PregelTask, s: Mapping[str, Any], where: str) -> Notice:
     # DB에서 읽은 오류는 "종류('문구')" 모양의 문자열이다. 문구에는 무엇이 있을지 몰라 종류만 쓴다
     kind = str(task.error).partition("(")[0]
     if not kind.isidentifier():  # pydantic 오류처럼 종류 대신 넣은 값이 섞인 글로 시작한다
         kind = "Error"
     reason = ERRORS.get(kind, "원인을 고쳐야 이어서 할 수 있어요")
+    alert, details = Alert.FAILED, {"멈춘 단계": task.name, "이유": reason}
+    if task.name == "F01":  # 게시를 확인한 뒤에만 온다
+        alert, details = Alert.RECORD_FAILED, {"릴스": _reel(s), "이유": reason}
+    elif task.name in ("V01", "X01") or (
+        # 예약하지 않은 것이 분명한 오류가 아니면 예약됐을 수 있다
+        task.name == "B01" and kind not in ("RetryableError", "FatalError")
+    ):
+        details["주의"] = "Buffer 예약과 인스타그램을 확인하기 전에 다시 올리지 마세요"
     # 같은 단계라도 다른 이유로 멈췄으면 다시 알린다
-    return Notice(Alert.FAILED, f"FAILED:{where}:{kind}", {"멈춘 단계": task.name, "이유": reason})
+    return Notice(alert, f"{alert.name}:{where}:{kind}", details)
+
+
+def _reel(s: Mapping[str, Any]) -> str:
+    """인스타그램 주소일 때만 보낸다. 누구나 볼 수 있는 게시물인지는 여기서 알 수 없다."""
+    link = s.get("permalink") or ""
+    known = re.fullmatch(r"https://(www\.)?instagram\.com/[\w./?=&%-]+", link, re.ASCII)
+    return link if known else "링크 확인 필요"
 
 
 def _korean_time(value: str) -> str:

@@ -19,12 +19,15 @@ create table execution_events (
         'STARTED', 'SUCCEEDED', 'FAILED', 'UNKNOWN', 'WAITING', 'NOTIFIED')),
     decision text,
     actor text,  -- 답한 사람의 users.user_id
+    answered_at timestamptz,  -- 사람이 답한 시각. 빠진 기록을 나중에 채워도 답한 때를 알 수 있다
     error text,
     -- 같은 알림을 두 번 보내지 않게 하는 값. 보내려고 했다는 뜻이고 실제로 갔는지는 모른다
     notice_key text,
     created_at timestamptz not null default clock_timestamp(),
     unique (run_id, notice_key),
-    check ((status = 'NOTIFIED') = (notice_key is not null))
+    unique (run_id, node, answered_at),
+    check ((status = 'NOTIFIED') = (notice_key is not null)),
+    check ((decision is null) = (answered_at is null))
 );
 
 -- 0003, 0004, 0005에서 미룬 외래키. 앞으로 넣는 행만 검사하고 이미 있는 행은 그대로 둔다

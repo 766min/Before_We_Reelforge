@@ -139,7 +139,10 @@ class Run:
             "S01": {"drive_file_id": "drive"},
             "S02": {"notion_id": "notion"},
             "B01": {"buffer_post_id": "post"},
-            "V01": {"publication": "PUBLISHED", "permalink": "https://example.com/p"},
+            "V01": {
+                "publication": "PUBLISHED",
+                "permalink": "https://www.instagram.com/reel/fake/",
+            },
             "F01": {},
             "X01": {},
             "C01": {},

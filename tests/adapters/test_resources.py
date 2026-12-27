@@ -20,10 +20,11 @@ HASH = "a" * 64
 
 
 @pytest.fixture
-def target() -> Iterator[str]:
+def target(made_runs: list[str]) -> Iterator[str]:
     migrate.run()
     name = "bef53_" + os.urandom(4).hex()
     for run_id in ("run-1", "run-2"):
+        made_runs.append(run_id)
         run_records.set_status(run_id, "DRAFT")
     yield name
     with connect() as conn:

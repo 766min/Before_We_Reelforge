@@ -17,6 +17,7 @@ class Event:
     status: EventStatus
     decision: str | None
     actor: str | None
+    answered_at: datetime | None
     error: str | None
     notice_key: str | None
     created_at: datetime
@@ -44,13 +45,17 @@ def finished(
     *,
     decision: str | None = None,
     actor: str | None = None,
+    answered_at: str | None = None,
     error: str | None = None,
 ) -> None:
+    """단계의 결과를 적는다. 사람의 답은 답한 시각으로 구별해 다시 불러도 한 번만 남긴다."""
     with connect() as conn:
         conn.execute(
-            "insert into execution_events (run_id, node, status, decision, actor, error)"
-            " values (%s, %s, %s, %s, %s, %s)",
-            (run_id, node, status, decision, actor, error),
+            "insert into execution_events"
+            " (run_id, node, status, decision, actor, answered_at, error)"
+            " values (%s, %s, %s, %s, %s, %s, %s)"
+            " on conflict (run_id, node, answered_at) do nothing",
+            (run_id, node, status, decision, actor, answered_at, error),
         )
 
 
@@ -69,7 +74,7 @@ def read(run_id: str) -> list[Event]:
     """실행 하나에서 있었던 일을 처음부터 차례로 읽는다."""
     with connect() as conn:
         rows = conn.execute(
-            "select node, status, decision, actor, error, notice_key, created_at"
+            "select node, status, decision, actor, answered_at, error, notice_key, created_at"
             " from execution_events where run_id = %s order by event_log_id",
             (run_id,),
         ).fetchall()

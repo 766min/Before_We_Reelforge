@@ -91,15 +91,15 @@ class Til:
 
 
 @pytest.fixture
-def til() -> Iterator[Til]:
+def til(made_runs: list[str]) -> Iterator[Til]:
     migrate.run()
+    made_runs.append("run-1")
     run_records.set_status("run-1", "DRAFT")
     til = Til()
     yield til
     with connect() as conn:
-        conn.execute(
-            "delete from til_adoptions where document_id = %s", (til.document.document_id,)
-        )
+        query = "delete from til_adoptions where document_id = %s returning run_id"
+        made_runs += [run_id for (run_id,) in conn.execute(query, (til.document.document_id,))]
 
 
 def basis(

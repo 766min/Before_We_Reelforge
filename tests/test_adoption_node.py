@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 
-from adapters import adoptions, migrate
+from adapters import adoptions, migrate, run_records
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge import adoption_node
@@ -156,8 +156,11 @@ class Til:
 
 
 @pytest.fixture
-def doc() -> Iterator[Til]:
+def doc(made_runs: list[str]) -> Iterator[Til]:
     migrate.run()
+    for run_id in ("run-1", "run-2"):
+        made_runs.append(run_id)
+        run_records.set_status(run_id, "DRAFT")
     doc = Til()
     yield doc
     with connect() as conn:

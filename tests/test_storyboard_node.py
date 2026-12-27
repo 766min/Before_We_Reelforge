@@ -84,9 +84,10 @@ def three_speakers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 @pytest.fixture
-def run_id() -> Iterator[str]:
+def run_id(made_runs: list[str]) -> Iterator[str]:
     migrate.run()
     name = "run-" + os.urandom(4).hex()
+    made_runs.append(name)
     run_records.set_status(name, "DRAFT")
     yield name
     with open_run(name) as saver:

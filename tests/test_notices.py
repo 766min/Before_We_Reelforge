@@ -11,6 +11,7 @@ from reelforge.graph import Update
 from reelforge.notices import Notice, notice_for
 
 SECRET = "TIL 본문과 비밀"
+REEL = "https://www.instagram.com/reel/fake/"
 
 
 def fails(error: Exception) -> Callable[[Any], Update]:
@@ -30,7 +31,7 @@ def stopped(*args: Any, answers: int = 0, **options: Any) -> Any:
     for step in range(answers + 1):
         try:
             run.approve() if step else run.start()
-        except (FatalError, ManualRequiredError, RetryableError):
+        except (FatalError, KeyError, ManualRequiredError, RetryableError):
             pass
     return run
 
@@ -48,7 +49,7 @@ def _edit_on_hold() -> Any:
 
 UNKNOWN = ManualRequiredError(SECRET)
 NOT_POSTED = gives(cleanup_verified=True)
-CASES: dict[str, tuple[Callable[[], Any], str | None, dict[str, str]]] = {
+CASES: dict[str, tuple[Callable[[], Any], str, dict[str, str]]] = {
     "동점": (lambda: stopped((90, 90, 50)), "SELECT_STORYBOARD", {}),
     "마스터도 탈락": (lambda: stopped((50, 50, 50), 50), "CHECK_STORYBOARD", {}),
     "수정본 보류": (
@@ -82,11 +83,57 @@ CASES: dict[str, tuple[Callable[[], Any], str | None, dict[str, str]]] = {
         "SCHEDULED",
         {"예약": "12월 25일 (금) 09:00"},
     ),
-    "게시": (lambda: stopped(answers=1), "PUBLISHED", {"릴스": "https://example.com/p"}),
+    "게시": (lambda: stopped(answers=1), "PUBLISHED", {"릴스": REEL}),
     "링크 없는 게시": (
         lambda: stopped(answers=1, V01=gives(publication="PUBLISHED")),
-        None,
-        {},
+        "PUBLISHED",
+        {"릴스": "링크 확인 필요"},
+    ),
+    "게시 확인 중 오류": (
+        lambda: stopped(answers=1, V01=fails(FatalError(SECRET))),
+        "FAILED",
+        {
+            "멈춘 단계": "V01",
+            "이유": "원인을 고쳐야 이어서 할 수 있어요",
+            "주의": "Buffer 예약과 인스타그램을 확인하기 전에 다시 올리지 마세요",
+        },
+    ),
+    "예약을 모른 채 복구 중 오류": (
+        lambda: stopped(answers=1, B01=fails(UNKNOWN), X01=fails(RetryableError(SECRET))),
+        "FAILED",
+        {
+            "멈춘 단계": "X01",
+            "이유": "잠시 안 된 거라 이어서 실행하면 돼요",
+            "주의": "Buffer 예약과 인스타그램을 확인하기 전에 다시 올리지 마세요",
+        },
+    ),
+    "게시 실패를 확인하던 중 결과 모름": (
+        lambda: stopped(answers=1, V01=gives(publication="FAILED"), X01=fails(UNKNOWN)),
+        "FAILED",
+        {
+            "멈춘 단계": "X01",
+            "이유": "결과를 사람이 확인해야 해요",
+            "주의": "Buffer 예약과 인스타그램을 확인하기 전에 다시 올리지 마세요",
+        },
+    ),
+    "예약하다 뜻밖의 오류": (
+        lambda: stopped(answers=1, B01=fails(KeyError(SECRET))),
+        "FAILED",
+        {
+            "멈춘 단계": "B01",
+            "이유": "원인을 고쳐야 이어서 할 수 있어요",
+            "주의": "Buffer 예약과 인스타그램을 확인하기 전에 다시 올리지 마세요",
+        },
+    ),
+    "예약 거절": (
+        lambda: stopped(answers=1, B01=fails(FatalError(SECRET))),
+        "FAILED",
+        {"멈춘 단계": "B01", "이유": "원인을 고쳐야 이어서 할 수 있어요"},
+    ),
+    "게시 뒤 노션 기록 실패": (
+        lambda: stopped(answers=1, F01=fails(RetryableError(SECRET))),
+        "RECORD_FAILED",
+        {"릴스": REEL, "이유": "잠시 안 된 거라 이어서 실행하면 돼요"},
     ),
     "Drive 결과 모름": (
         lambda: stopped(answers=1, S01=fails(UNKNOWN)),
@@ -108,7 +155,7 @@ CASES: dict[str, tuple[Callable[[], Any], str | None, dict[str, str]]] = {
     "게시 기록 모름": (
         lambda: stopped(answers=1, F01=fails(UNKNOWN)),
         "CHECK_RECORD",
-        {"릴스": "https://example.com/p"},
+        {"릴스": REEL},
     ),
     "예약 결과 모름": (lambda: stopped(answers=1, B01=fails(UNKNOWN)), "CHECK_POST", {}),
     "게시 결과 모름": (lambda: stopped(answers=1, V01=fails(UNKNOWN)), "CHECK_POST", {}),
@@ -122,13 +169,25 @@ CASES: dict[str, tuple[Callable[[], Any], str | None, dict[str, str]]] = {
 
 @pytest.mark.parametrize(("make", "alert", "details"), CASES.values(), ids=CASES)
 def test_each_stop_has_its_notice(
-    make: Callable[[], Any], alert: str | None, details: dict[str, str]
+    make: Callable[[], Any], alert: str, details: dict[str, str]
 ) -> None:
     found = notice(make())
-    assert (found and found.alert.name) == alert
-    if found:
-        assert found.details == details
-        assert SECRET not in repr(found)
+    assert found and (found.alert.name, found.details) == (alert, details)
+    assert SECRET not in repr(found)
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://example.com/reel/fake/",
+        "http://www.instagram.com/reel/fake/",
+        "https://www.instagram.com.example.com/reel/",
+        f"{REEL}\n{SECRET}",
+    ],
+)
+def test_only_an_instagram_link_is_sent(link: str) -> None:
+    found = notice(stopped(answers=1, V01=gives(publication="PUBLISHED", permalink=link)))
+    assert found and found.details == {"릴스": "링크 확인 필요"}
 
 
 def test_discarded_run_is_not_announced() -> None:

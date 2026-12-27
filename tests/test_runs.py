@@ -22,9 +22,10 @@ pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험�
 
 
 @pytest.fixture
-def run_id() -> Iterator[str]:
+def run_id(made_runs: list[str]) -> Iterator[str]:
     migrate.run()
     name = "bef66_" + os.urandom(4).hex()
+    made_runs += [name, name + "_other"]
     yield name
     for each in (name, name + "_other"):
         with open_run(each) as saver:

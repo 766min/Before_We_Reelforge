@@ -15,14 +15,13 @@ from langgraph.types import Command, StateSnapshot
 
 from adapters import run_records
 from adapters.checkpoint import open_run
-from common.exceptions import FatalError, ManualRequiredError, ReelforgeError
-from common.logger import mask
+from common.exceptions import FatalError, ManualRequiredError
 from common.notifications import Alert, notify
 from ports.notifier import Notifier
 
 from .graph import run_status
 from .notices import Notice, notice_for
-from .state import Input, State
+from .state import HumanAnswer, Input, State
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +110,9 @@ def _stopped(graph: Graph, config: RunnableConfig, run_id: str) -> Notice | None
         if snapshot.values.get("run_id") != run_id:
             return None
         run_records.set_status(run_id, run_status(snapshot))
+        # 답을 받은 단계의 결과를 남기지 못했으면 체크포인트에 있는 답으로 채운다
+        for said in snapshot.values.get("answers", []):
+            run_records.finished(run_id, said["stage"], "SUCCEEDED", **_decided(said))
         notice = notice_for(snapshot)
         node = snapshot.next[0] if snapshot.next else "END"
         if notice and run_records.claim_notice(run_id, node, notice.key):
@@ -145,8 +147,11 @@ def _record(config: RunnableConfig, event: dict[str, Any], notifier: Notifier) -
         # 제작에 들어가면 콘티가 정해진 것이다. 영상만 다시 만들 때는 콘티가 같아 알리지 않는다
         if node == "M01":
             key = f"STORYBOARD_SELECTED:{event['input']['selected_id']}"
-            if run_records.claim_notice(run_id, node, key):
-                notify(notifier, run_id, Alert.STORYBOARD_SELECTED)
+            try:
+                if run_records.claim_notice(run_id, node, key):
+                    notify(notifier, run_id, Alert.STORYBOARD_SELECTED)
+            except Exception:
+                logger.warning("콘티 확정 알림을 남기지 못함: 실행 ID %s", run_id, exc_info=True)
         return
     try:
         run_records.finished(run_id, node, **_outcome(event))
@@ -156,24 +161,22 @@ def _record(config: RunnableConfig, event: dict[str, Any], notifier: Notifier) -
 
 
 def _outcome(event: dict[str, Any]) -> dict[str, Any]:
+    """예외의 문구는 키나 본문이 섞일 수 있어 남기지 않고 종류만 쓴다."""
     found = event["result"]
     if event["error"]:
-        return {"status": "FAILED", "error": _reason(event["error"])}
+        return {"status": "FAILED", "error": type(event["error"]).__name__}
     if event["interrupts"]:
         return {"status": "WAITING"}
     if found.get("unconfirmed") or found.get("publication") == "UNKNOWN":
-        why = found.get("unconfirmed_error") or found.get("publication_error")
-        return {"status": "UNKNOWN", "error": mask(why) if why else None}
+        return {"status": "UNKNOWN"}
     # 받아들인 답만 answers에 담긴다
-    said = found["answers"][-1] if found.get("answers") else {}
+    said = _decided(found["answers"][-1]) if found.get("answers") else {}
+    return {"status": "SUCCEEDED", **said}
+
+
+def _decided(said: HumanAnswer) -> dict[str, str]:
     return {
-        "status": "SUCCEEDED",
-        "decision": said.get("decision"),
-        "actor": said.get("answered_by"),
+        "decision": said["decision"],
+        "actor": said["answered_by"],
+        "answered_at": said["answered_at"],
     }
-
-
-def _reason(error: BaseException) -> str:
-    """우리 예외의 문구만 남긴다. 다른 예외의 문구에는 키나 본문이 섞일 수 있어 종류만 쓴다."""
-    kind = type(error).__name__
-    return f"{kind}: {mask(str(error))}" if isinstance(error, ReelforgeError) else kind

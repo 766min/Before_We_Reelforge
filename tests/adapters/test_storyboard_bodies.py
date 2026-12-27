@@ -95,9 +95,10 @@ class Case:
 
 
 @pytest.fixture
-def case(monkeypatch: pytest.MonkeyPatch) -> Iterator[Case]:
+def case(monkeypatch: pytest.MonkeyPatch, made_runs: list[str]) -> Iterator[Case]:
     migrate.run()
     made = Case(monkeypatch)
+    made_runs.append(made.run_id)
     run_records.set_status(made.run_id, "DRAFT")
     yield made
     with connect() as conn:

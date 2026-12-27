@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Callable, Iterator
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -21,9 +22,10 @@ BODY = "TIL 본문 문장"
 
 
 @pytest.fixture
-def run_id() -> Iterator[str]:
+def run_id(made_runs: list[str]) -> Iterator[str]:
     migrate.run()
     name = "bef70_" + os.urandom(4).hex()
+    made_runs.append(name)
     yield name
     with open_run(name) as saver:
         saver.delete_thread(name)
@@ -172,6 +174,45 @@ def test_lost_result_record_does_not_repeat_the_reservation(
     assert done.values["publication"] == "PUBLISHED" and run.calls.count("B01") == 1
 
 
+def test_lost_approval_record_is_filled_in_from_the_checkpoint(
+    run_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run, slack = Run(), Slack()
+    waiting = runs.start(first(run_id), on_db(run), slack)
+
+    def broken(*args: Any, **values: Any) -> None:
+        raise RetryableError("DB 작업 실패")
+
+    monkeypatch.setattr(run_records, "finished", broken)
+    done = runs.answer(run_id, reply(waiting, decision="approve"), on_db(run), slack)
+    assert not [event for event in run_records.read(run_id) if event.decision]
+    monkeypatch.undo()
+    for _ in range(2):  # 다시 열 때마다 채우지만 한 번만 남는다
+        runs.proceed(run_id, on_db(run), slack)
+    (found,) = [event for event in run_records.read(run_id) if event.decision]
+    assert (found.node, found.decision, found.actor) == ("H02", "approve", "u1")
+    assert found.answered_at == datetime.fromisoformat(done.values["reviewed_at"])
+    assert run.calls.count("B01") == 1
+
+
+def test_unrecorded_notice_does_not_stop_production(
+    run_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claim_notice = run_records.claim_notice
+
+    def broken(run_id: str, node: str, key: str) -> bool:
+        if node == "M01":
+            raise RetryableError("DB 작업 실패")
+        return claim_notice(run_id, node, key)
+
+    monkeypatch.setattr(run_records, "claim_notice", broken)
+    slack = Slack()
+    assert runs.start(first(run_id), on_db(Run()), slack).next == ("H02",)
+    assert slack.titles == ["영상을 확인해 주세요"]
+
+
 def test_step_does_not_run_without_a_start_record(
     run_id: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -197,13 +238,11 @@ def test_step_does_not_run_without_a_start_record(
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
-        # 우리 예외는 문구를 남기되 키와 이메일을 가린다
-        (FatalError("키 sk-fake-12345678 a@b.co"), "FatalError: 키 sk-*** ***"),
-        # 다른 예외의 문구에는 본문이 있을 수 있다
+        (FatalError(BODY), "FatalError"),
         (ValueError(BODY), "ValueError"),
     ],
 )
-def test_error_record_has_no_secret(
+def test_error_record_has_only_the_kind(
     run_id: str,
     error: Exception,
     expected: str,
@@ -231,11 +270,11 @@ def test_validation_error_keeps_the_body_out(run_id: str) -> None:
 
 def test_unknown_result_is_recorded(run_id: str) -> None:
     slack = Slack()
-    build = on_db(Run(S01=fails(ManualRequiredError("저장됐는지 모릅니다"))))
+    build = on_db(Run(S01=fails(ManualRequiredError(BODY))))
     waiting = runs.start(first(run_id), build, slack)
     runs.answer(run_id, reply(waiting, decision="approve"), build, slack)
     (event,) = [event for event in run_records.read(run_id) if event.status == "UNKNOWN"]
-    assert (event.node, event.error) == ("S01", "저장됐는지 모릅니다")
+    assert (event.node, event.error) == ("S01", None)
     assert run_row(run_id) == (run_id, "MANUAL_REQUIRED")
     assert slack.titles[-1] == "제대로 됐는지 확인해 주세요"
 
