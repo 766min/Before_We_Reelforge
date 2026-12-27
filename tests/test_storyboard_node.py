@@ -39,13 +39,13 @@ from reelforge.evaluation.persona import IndependentInput, PersonaEvent, evaluat
 from reelforge.graph import Update, run_status
 from reelforge.state import State
 from reelforge.storyboard_node import MASTER, AdoptedTil, FoundBody, StoryboardNode, _location
-from storyboard.generate import MAX_CALLS, PERSONAS
+from storyboard.generate import MAX_CALLS
 from storyboard.pilot import TEMPLATE_VERSION, Persona, PilotInput, Storyboard, to_saved
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 windows = pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL 전용")
 posix = pytest.mark.skipif(sys.platform == "win32", reason="macOS와 Linux 권한 전용")
-SPEAKERS = ("doldori", "ieum", "third")
+SPEAKERS = ("doldori", "ieum", "suseong")
 REF = DocumentRef(document_id="TIL-DOC-001", version=1)
 _DOC = Path(__file__).parents[1] / "docs/storyboard/파일럿_콘티_입출력예시.md"
 _INPUT, OUTPUT = (
@@ -75,8 +75,7 @@ def _persona(speaker_id: str) -> tuple[Persona, str]:
 
 @pytest.fixture(autouse=True)
 def three_speakers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """세 번째 일반 화자의 지침을 아직 받지 못해 가짜로 채운다. 재시도할 때 기다리지도 않는다."""
-    monkeypatch.setitem(PERSONAS, "third", 1)
+    """화자 지침을 짧은 가짜로 바꾼다. 재시도할 때 기다리지도 않는다."""
     monkeypatch.setattr("storyboard.generate.load_persona", _persona)
     monkeypatch.setattr("reelforge.storyboard_node.load_persona", _persona)
     monkeypatch.setattr("storyboard.generate.time.sleep", lambda _: None)
@@ -111,6 +110,7 @@ class World:
         self.bodies: dict[str, dict[str, Any]] = {}
         self.til = TIL
         self.loads = 0
+        self.prompt_loads = 0
         self.meet: Callable[[], object] = lambda: None
         self.node = StoryboardNode(
             speakers=SPEAKERS,
@@ -119,7 +119,7 @@ class World:
             folder=self.folder,
             save_body=self.save_body,
             find_body=self.find_body,
-            prompt=Prompt("storyboard-pilot", "local-test", "지침", "bundled"),
+            load_prompt=self.load_prompt,
             llm=self,
             may_send=self.may_send,
         )
@@ -127,6 +127,10 @@ class World:
     def load_til(self, s: State) -> AdoptedTil:
         self.loads += 1
         return self.til
+
+    def load_prompt(self, s: State) -> Prompt:
+        self.prompt_loads += 1
+        return Prompt("storyboard-pilot", "local-test", "지침", "bundled")
 
     def may_send(self, text: str, *, purpose: str, target_id: str, version: int) -> bool:
         assert text.startswith("지침")
@@ -306,7 +310,7 @@ def test_only_the_failed_storyboard_is_revised(run_id: str) -> None:
     world = World()
     run = start(world, run_id, (82,), (70, 85), (55,))
     name = f"{run_id}-ieum"
-    assert run.state["expected"] == [f"{run_id}-doldori@1", f"{name}@2", f"{run_id}-third@1"]
+    assert run.state["expected"] == [f"{run_id}-doldori@1", f"{name}@2", f"{run_id}-suseong@1"]
     # 이전 콘티의 참조가 사라지면 고르거나 다시 볼 수 없다
     assert run.state["candidates"].keys() == {*run.state["expected"], f"{name}@1"}
     assert run.state["selected_id"] == f"{name}@2"
@@ -332,7 +336,7 @@ def test_regenerated_storyboards_are_written_anew(run_id: str) -> None:
         None
     ] * 6
     name = f"{run_id}-doldori"
-    assert run.state["expected"] == [f"{name}@3", f"{run_id}-ieum@2", f"{run_id}-third@2"]
+    assert run.state["expected"] == [f"{name}@3", f"{run_id}-ieum@2", f"{run_id}-suseong@2"]
     revision = world.asked("doldori")[2]["revision"]
     assert (revision["previous_version"], revision["feedback"]) == (2, found_in(f"{name}@2"))
     assert counts(run_id) == [1, 0, 0]
@@ -589,7 +593,7 @@ def test_master_stopped_by_a_temporary_error_is_continued(
 def test_saved_storyboards_are_not_written_again(run_id: str) -> None:
     world = World()
     failed = RetryableError("AI 호출 실패")
-    world.replies = {"ieum": [failed] * MAX_CALLS, "third": [failed]}
+    world.replies = {"ieum": [failed] * MAX_CALLS, "suseong": [failed]}
     run = start(world, run_id, (95,), (84,), (59,), error=RetryableError)
     assert "expected" not in run.state
     assert again(run).state["selected_id"] == f"{run_id}-doldori@1"
@@ -648,11 +652,25 @@ def test_stopped_storyboard_continues_without_the_ai(
         again(run)
     assert again(run).state["selected_id"] == f"{name}@2"
     assert [len(world.asked(speaker)) for speaker in SPEAKERS] == [1, 2, 1]
+    assert world.prompt_loads == 2  # 새로 쓸 때와 고칠 때만. 써 둔 콘티를 저장할 때는 안 읽는다
     assert world.bodies.keys() == set(run.state["candidates"].values())
     row = storyboards.read(name, 2)
     assert row and (row.status, row.drive_file_id) == ("STORED", f"file-{name}@2")
     assert row.content_sha256 == world.bodies[f"file-{name}@2"]["content_sha256"]
     assert counts(run_id) == [0, 1, 0]
+
+
+@needs_db
+def test_no_ai_call_without_the_prompt(run_id: str) -> None:
+    world = World()
+
+    def refuse(s: State) -> Prompt:
+        raise RetryableError("연결 실패")
+
+    world.node = replace(world.node, load_prompt=refuse)
+    start(world, run_id, (95,), (84,), (59,), error=RetryableError)
+    assert (world.inputs, list(world.folder.iterdir())) == ([], [])
+    assert storyboards.last_version(f"{run_id}-doldori") == 0
 
 
 @needs_db
@@ -669,6 +687,36 @@ def test_retry_count_survives_a_stop(run_id: str, monkeypatch: pytest.MonkeyPatc
     again(run)
     assert counts(run_id, "technical_retry_count") == [0, 1, 0]
     assert [len(world.asked(speaker)) for speaker in SPEAKERS] == [1, 2, 1]
+
+
+@needs_db
+@pytest.mark.parametrize("registered", [True, False])
+def test_new_template_is_not_mixed_into_a_stopped_run(
+    run_id: str, registered: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """돌돌이만 예전 템플릿으로 쓰고 멈춘 사이에 템플릿이 바뀐다."""
+    world, name = World(), f"{run_id}-doldori"
+    failed = RetryableError("AI 호출 실패")
+    world.replies = {"ieum": [failed] * MAX_CALLS, "suseong": [failed] * MAX_CALLS}
+
+    def refuse(*args: Any, **options: Any) -> Any:
+        raise RetryableError("연결 실패")
+
+    with monkeypatch.context() as before:
+        before.setattr("storyboard.pilot.TEMPLATE_VERSION", "pilot@0.9.8")
+        if not registered:  # 서버 폴더에만 남는다
+            before.setattr(storyboards, "reserve", refuse)
+        run = start(world, run_id, (95,), (84,), (59,), error=RetryableError)
+    files = {path.name: path.read_bytes() for path in world.folder.iterdir()}
+    saved, row = dict(world.bodies), storyboards.read(name, 1)
+    calls = len(world.inputs)
+    with pytest.raises(ManualRequiredError, match=f"템플릿.*{name}"):
+        again(run)
+    assert len(world.inputs) == calls
+    assert {path.name: path.read_bytes() for path in world.folder.iterdir()} == files
+    assert (world.bodies, storyboards.read(name, 1)) == (saved, row)
+    assert bool(row) == registered
+    assert run.status == "MANUAL_REQUIRED"
 
 
 @needs_db
@@ -689,7 +737,7 @@ def test_retryable_error_does_not_hide_a_worse_one(
     world = World()
     world.replies = {"doldori": [RetryableError("AI 호출 실패")] * MAX_CALLS, "ieum": [failure]}
     run = start(world, run_id, (95,), (84,), (59,), error=expected)
-    row = storyboards.read(f"{run_id}-third", 1)
+    row = storyboards.read(f"{run_id}-suseong", 1)
     assert row and row.status == "STORED"
     assert run.status == ("FAILED" if expected is FatalError else "MANUAL_REQUIRED")
 
@@ -797,12 +845,12 @@ def test_wrong_til_is_not_sent(til: AdoptedTil, reason: str) -> None:
 def test_one_empty_persona_stops_all_three(monkeypatch: pytest.MonkeyPatch) -> None:
     def load(speaker_id: str) -> tuple[Persona, str]:
         persona, version = _persona(speaker_id)
-        guide = " " if speaker_id == "third" else persona.guide
+        guide = " " if speaker_id == "suseong" else persona.guide
         return persona.model_copy(update={"guide": guide}), version
 
     monkeypatch.setattr("reelforge.storyboard_node.load_persona", load)
     world = World(SimpleNamespace(last_version=lambda _: 0))
-    with pytest.raises(ManualRequiredError, match="run-1-third.*persona"):
+    with pytest.raises(ManualRequiredError, match="run-1-suseong.*persona"):
         world.node(state())
     assert not world.inputs
 
@@ -1214,7 +1262,7 @@ def test_only_its_own_storyboards_of_this_run_are_written(speakers: Any, candida
         ("doldori", "ieum", "ieum"),
         ("doldori", "ieum", "master"),
         ("doldori", "ieum", "unknown"),
-        ("doldori", "ieum", "third", "ieum"),
+        ("doldori", "ieum", "suseong", "ieum"),
         ("ieum",),
         ("master", "master"),
         (),

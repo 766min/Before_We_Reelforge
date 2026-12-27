@@ -26,6 +26,7 @@ from storyboard.generate import (
     same_guides,
 )
 from storyboard.pilot import (
+    TEMPLATE_VERSION,
     Feedback,
     PilotInput,
     Revision,
@@ -72,6 +73,7 @@ class FoundBody(NamedTuple):
 class _Saved(NamedTuple):
     key: str
     drive_file_id: str
+    template_version: str
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,13 @@ class _Job(NamedTuple):
     after_evaluation: bool
 
 
+def _written_with(plan: _Job | _Saved) -> str | None:
+    """앞서 써 둔 콘티의 템플릿 버전. 새로 쓸 콘티면 None."""
+    if isinstance(plan, _Saved):
+        return plan.template_version
+    return plan.write.storyboard["template_version"] if isinstance(plan.write, _Local) else None
+
+
 @dataclass(frozen=True)
 class StoryboardNode:
     """build_graph에 넣는 P04와 P05.
@@ -105,6 +114,8 @@ class StoryboardNode:
     find_body: save_body가 Drive에 저장한 콘티의 파일 ID와 원문을 찾는다. DB에 파일 ID를 적기 전에
         멈췄어도 외부 작업 기록으로 찾는다. 저장하지 않은 것이 확실할 때만 None이고, 저장됐는지
         모르면 ManualRequiredError다.
+    load_prompt: 이 실행이 시작할 때 고정한 프롬프트. 새로 쓰거나 고칠 콘티가 있을 때만 한 번 읽어
+        함께 쓴다. 부를 때마다 라벨의 최신 글을 읽으면 한 실행의 콘티가 서로 다른 글로 쓰인다.
     may_send: 이 글을 지금 외부 AI에 보내도 되는가. 새로 쓰면 TIL, 고치면 이전 콘티가 대상이다.
         고칠 때 보내는 글에는 TIL의 사실과 고칠 점도, 다시 생성할 때는 관리자의 의견도 들어 있다.
     """
@@ -115,7 +126,7 @@ class StoryboardNode:
     folder: Path
     save_body: Callable[[dict[str, Any]], str]
     find_body: Callable[[StoredStoryboard], FoundBody | None]
-    prompt: Prompt
+    load_prompt: Callable[[State], Prompt]
     llm: TextGenerator
     may_send: MaySend
 
@@ -146,9 +157,15 @@ class StoryboardNode:
         plans = {
             id_: self._plan(s, til, id_, speakers[id_], old.get(id_)) for id_ in old or speakers
         }
+        # 멈춘 사이에 템플릿이 바뀌면, 나머지를 새로 써도 조건이 달라 서로 비교할 수 없다
+        written = {id_: _written_with(plan) for id_, plan in plans.items()}
+        other = sorted(id_ for id_, v in written.items() if v not in (None, TEMPLATE_VERSION))
+        if other and None in written.values():
+            raise ManualRequiredError(f"다른 템플릿으로 쓴 콘티와 섞이게 됩니다: {other}")
+        prompt = self.load_prompt(s) if None in written.values() else None
         with ThreadPoolExecutor(len(plans)) as pool:
             writing = {
-                id_: pool.submit(self._write, s["run_id"], til, plan)
+                id_: pool.submit(self._write, s["run_id"], til, plan, prompt)
                 for id_, plan in plans.items()
                 if isinstance(plan, _Job)
             }
@@ -165,7 +182,10 @@ class StoryboardNode:
             "expected": [new_keys.get(key, key) for key in s["expected"]]
             if old
             else [row.key for row in saved.values()],
-            "candidates": {**s.get("candidates", {}), **dict(saved.values())},
+            "candidates": {
+                **s.get("candidates", {}),
+                **{row.key: row.drive_file_id for row in saved.values()},
+            },
         }
 
     def _plan(
@@ -203,7 +223,7 @@ class StoryboardNode:
                 raise ManualRequiredError(f"어떤 평가나 의견으로 쓴 콘티인지 알 수 없습니다: {key}")
             found = self._find(row)
             self.store.mark_stored(candidate_id, version, found.file_id)
-            return _Saved(key, found.file_id)
+            return _Saved(key, found.file_id, found.storyboard["template_version"])
 
         try:
             data = PilotInput(
@@ -327,13 +347,13 @@ class StoryboardNode:
             for finding in found.findings
         ]
 
-    def _write(self, run_id: str, til: AdoptedTil, job: _Job) -> _Saved:
+    def _write(self, run_id: str, til: AdoptedTil, job: _Job, prompt: Prompt | None) -> _Saved:
         """서버 폴더 → DB 등록 → Drive → DB에 파일 ID 순서로 남긴다 (docs/schema.md 1절)."""
-        local = (
-            job.write
-            if isinstance(job.write, _Local)
-            else self._ask(run_id, til, job.version, job.basis, job.write)
-        )
+        if isinstance(job.write, _Local):
+            local = job.write
+        else:
+            assert prompt  # 새로 쓸 콘티가 있으면 __call__에서 읽었다
+            local = self._ask(run_id, til, job.version, job.basis, job.write, prompt)
         row = self.store.reserve(
             local.storyboard,
             run_id=run_id,
@@ -344,10 +364,18 @@ class StoryboardNode:
         )
         file_id = self.save_body(local.storyboard)
         self.store.mark_stored(row.candidate_id, row.version, file_id)
-        return _Saved(f"{row.candidate_id}@{row.version}", file_id)
+        return _Saved(
+            f"{row.candidate_id}@{row.version}", file_id, local.storyboard["template_version"]
+        )
 
     def _ask(
-        self, run_id: str, til: AdoptedTil, version: int, basis: str, data: PilotInput
+        self,
+        run_id: str,
+        til: AdoptedTil,
+        version: int,
+        basis: str,
+        data: PilotInput,
+        prompt: Prompt,
     ) -> _Local:
         old = data.revision
 
@@ -362,7 +390,7 @@ class StoryboardNode:
         draft = generate_storyboard(
             data,
             run_id=run_id,
-            prompt=self.prompt,
+            prompt=prompt,
             llm=self.llm,
             may_send=allowed,
             last_version=version - 1,
