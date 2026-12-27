@@ -1,97 +1,93 @@
 import { useMemo } from "react";
 import { random } from "remotion";
-import { Box, codeScreen, Mat, nightCity, type Spot } from "./parts";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { cutout, plank, puff } from "./craft";
+import { board, books, lampPole, lampShade, plant, rack, windowFrame } from "./furniture";
+import { Painted } from "./Painted";
+import { cloth, codeScreen, Glow, KeyLight, type Spot } from "./parts";
 
-const BOOKS = ["#c8553d", "#e0a458", "#4f7c78", "#7d6b91", "#d8c7a3"];
+const LEVELS = [0.1, 0.56, 1.02, 1.48, 1.94];
 
-const Monitor = ({ at, turn, seed }: { at: Spot; turn: number; seed: string }) => {
-  const code = useMemo(() => codeScreen(seed), [seed]);
-  return (
-    <group position={at} rotation={[0, turn, 0]}>
-      <Box at={[0, 0.03, 0]} size={[0.5, 0.05, 0.32]} color="#20242f" />
-      <Box at={[0, 0.25, -0.05]} size={[0.09, 0.45, 0.06]} color="#20242f" />
-      <Box at={[0, 0.93, 0]} size={[1.5, 0.95, 0.07]} color="#171a23" />
-      <mesh position={[0, 0.93, 0.04]}>
-        <planeGeometry args={[1.4, 0.85]} />
-        <meshBasicMaterial map={code} />
-      </mesh>
-    </group>
+/** 가운데가 [x, y]인 별. */
+const star = (x: number, y: number, size: number, color: string) =>
+  cutout(Array.from({ length: 10 }, (_, n): [number, number] => {
+    const [a, r] = [(n * Math.PI) / 5 + Math.PI / 2, n % 2 ? size * 0.5 : size];
+    return [x + r * Math.cos(a), y + r * Math.sin(a)];
+  }), 0.02, color);
+
+/** 달이 보이는 창문. */
+const glass = () => mergeGeometries([plank([0, 0, 0], [1.24, 0.94, 0.04], "#27306a"), puff([{ at: [-0.3, 0.14, 0.03], r: [0.15, 0.15, 0.04], color: "#ffedb5" }]), star(0.2, 0.24, 0.05, "#ffe9a8"), star(0.42, -0.02, 0.035, "#ffe9a8"), star(0.12, -0.2, 0.03, "#ffe9a8")]);
+const monitor = () => mergeGeometries([plank([0, 0.04, 0.02], [0.56, 0.08, 0.36], "#4a4560"), plank([0, 0.28, -0.05], [0.12, 0.46, 0.09], "#4a4560"), plank([0, 0.9, 0], [1.56, 1.02, 0.12], "#565073")]);
+
+const pile = () =>
+  mergeGeometries(
+    ["#c26a55", "#e0a95f", "#6c9a8f", "#8d76a8", "#d8c49a"].map((color, n) =>
+      plank([0, 0, 0], [0.64, 0.12, 0.46], color).rotateY((random(`bt${n}`) - 0.5) * 0.4).translate((random(`bx${n}`) - 0.5) * 0.08, 0.06 + n * 0.12, 0),
+    ),
   );
-};
 
-const Shelf = () => (
-  <group position={[2.35, 0, -2.0]}>
-    {[1.15, 1.95, 2.75].map((y, row) => (
-      <group key={y}>
-        <Box at={[0, y, 0]} size={[1.7, 0.07, 0.45]} color="#5a3d2e" />
-        {Array.from({ length: 8 }, (_, n) => {
-          const height = 0.36 + random(`bh${row}-${n}`) * 0.22;
-          const color = BOOKS[Math.floor(random(`bc${row}-${n}`) * BOOKS.length)];
-          return (
-            <Box key={n} at={[-0.7 + n * 0.17, y + 0.035 + height / 2, 0]} size={[0.13, height, 0.3]} color={color} />
-          );
-        })}
-      </group>
-    ))}
-  </group>
+const make = () => ({
+  paper: cloth("#4d4866", 8, 4, 0.08),
+  desk: cloth("#7c625e", 6, 4, 0.2),
+  screens: [codeScreen("left"), codeScreen("right")],
+  glass: glass(),
+  frame: windowFrame("#8d8094", ["#6f6486", "#605676"]),
+  monitor: monitor(),
+  pile: pile(),
+  bookcase: mergeGeometries([rack(1.2, LEVELS, 0.36, "#7d6358"), ...LEVELS.slice(0, 4).map((y, n) => books(`office${n}`, 1.2, y, ["#8f6f7c", "#6f7f98", "#a08a72", "#6b8480"]))]),
+  board: board("#8a7263", ["#d8cfa4", "#c9a69c", "#a3b8ae", "#a7b0cc", "#d8cfa4"]),
+  plant: plant("#8a7a8c"),
+  stand: lampPole(1.0, "#7a5a55"),
+  shade: lampShade("#eeb574"),
+});
+
+const light = (
+  <>
+    <ambientLight color="#6a5a92" intensity={0.9} />
+    <KeyLight color="#ffcf9f" intensity={140} at={[2.3, 4.4, 4.2]} />
+    <pointLight position={[1.28, 1.2, -1.6]} intensity={11} color="#ffa65c" />
+  </>
 );
+const MONITORS: { at: Spot; turn: Spot }[] = [
+  { at: [-0.98, 0, -1.8], turn: [0, 0.12, 0] },
+  { at: [0.62, 0, -1.85], turn: [0, -0.16, 0] },
+];
 
-/** 늦은 밤의 작업실. */
+/** 스탠드 하나만 켜 둔 밤의 작업실. */
 export const Office = ({ time }: { time: number }) => {
-  const city = useMemo(nightCity, []);
+  const { paper, desk, screens, glass, frame, monitor, pile, bookcase, board, plant, stand, shade } = useMemo(make, []);
   return (
     <>
-      <ambientLight color="#8a78b8" intensity={0.85} />
-      {/* 모니터 빛은 아주 조금 흔들린다 */}
-      <pointLight position={[0.3, 1.0, -0.9]} intensity={5 + 0.4 * Math.sin(time * 7)} color="#7fc4ff" />
-      <pointLight position={[-2.1, 1.35, -0.7]} intensity={9} color="#ffb066" />
-      <Box at={[0, 1.5, -2.4]} size={[16, 9, 0.2]} color="#584468" />
-      <Box at={[0, -2.55, 0]} size={[30, 0.1, 30]} color="#33262f" />
-      {/* 창문 */}
-      <group position={[-2.1, 2.75, -2.28]}>
-        <Box at={[0, 0, 0]} size={[2.1, 1.7, 0.06]} color="#2b2130" />
-        <mesh position={[0, 0, 0.04]}>
-          <planeGeometry args={[1.9, 1.5]} />
-          <meshBasicMaterial map={city} />
-        </mesh>
-        <Box at={[0, 0, 0.06]} size={[0.06, 1.5, 0.04]} color="#2b2130" />
-      </group>
-      <Shelf />
-      {/* 책상 */}
-      <Box at={[0, -0.07, -0.35]} size={[6.4, 0.14, 2.9]} color="#a8693f" />
-      <Box at={[0, -0.07, 1.12]} size={[6.4, 0.16, 0.06]} color="#7c4a2b" />
-      <Box at={[-2.6, -1.3, -0.4]} size={[0.9, 2.35, 2.4]} color="#2a2233" />
-      <Box at={[2.6, -1.3, -0.4]} size={[0.9, 2.35, 2.4]} color="#2a2233" />
-      <Monitor at={[-0.35, 0, -1.45]} turn={0.08} seed="left" />
-      <Monitor at={[1.22, 0, -1.3]} turn={-0.28} seed="right" />
-      <Box at={[0.75, 0.03, 0.2]} size={[0.95, 0.05, 0.34]} color="#d9d3c7" turn={-0.2} />
-      <Box at={[1.55, 0.03, 0.35]} size={[0.16, 0.06, 0.24]} color="#d9d3c7" turn={-0.2} />
-      {/* 스탠드 */}
-      <group position={[-2.1, 0, -0.75]}>
-        <mesh position={[0, 0.03, 0]} castShadow>
-          <cylinderGeometry args={[0.22, 0.25, 0.06, 10]} />
-          <Mat color="#3b3242" />
-        </mesh>
-        <mesh position={[0, 0.6, 0]}>
-          <cylinderGeometry args={[0.03, 0.03, 1.15, 6]} />
-          <Mat color="#3b3242" />
-        </mesh>
-        <mesh position={[0, 1.35, 0]}>
-          <cylinderGeometry args={[0.16, 0.42, 0.46, 8]} />
-          <meshBasicMaterial color="#ffd9a0" />
-        </mesh>
-      </group>
-      {/* 머그컵 */}
-      <mesh position={[0.1, 0.17, 0.85]} castShadow>
-        <cylinderGeometry args={[0.16, 0.14, 0.34, 10]} />
-        <Mat color="#4f9d8f" />
+      {light}
+      <pointLight position={[-0.4, 1.0, -1.2]} intensity={5 + 0.3 * Math.sin(time * 7)} color="#7fa8ff" />
+      <mesh position={[0, 2.5, -2.6]} receiveShadow>
+        <planeGeometry args={[16, 9]} />
+        <meshLambertMaterial map={paper} />
       </mesh>
-      <mesh position={[0.27, 0.18, 0.85]}>
-        <torusGeometry args={[0.08, 0.025, 6, 12]} />
-        <Mat color="#4f9d8f" />
+      <mesh position={[0, 0, 0.6]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+        <planeGeometry args={[12, 6.4]} />
+        <meshLambertMaterial map={desk} />
       </mesh>
-      <Box at={[-1.55, 0.05, 0.6]} size={[0.6, 0.1, 0.42]} color="#c8553d" turn={0.35} />
-      <Box at={[-1.55, 0.14, 0.6]} size={[0.52, 0.08, 0.38]} color="#e0c27a" turn={0.15} />
+      <Painted shape={glass} at={[-1.3, 1.66, -2.56]} fur={0.022} dense={8000} wide={0.005} />
+      <Painted shape={frame} shadow={frame} light={light} at={[-1.3, 1.66, -2.52]} fur={0.022} dense={8000} wide={0.005} />
+      {MONITORS.map(({ at, turn }, n) => (
+        <group key={n}>
+          <Painted shape={monitor} shadow={monitor} light={light} at={at} turn={turn} fur={0.02} dense={10000} wide={0.005} />
+          <group position={at} rotation={turn}>
+            <mesh position={[0, 0.9, 0.075]}>
+              <planeGeometry args={[1.38, 0.84]} />
+              <meshBasicMaterial map={screens[n]} color="#7d859a" />
+            </mesh>
+          </group>
+        </group>
+      ))}
+      <Painted shape={pile} shadow={pile} light={light} at={[-1.6, 0, -1.3]} fur={0.018} dense={11000} wide={0.005} />
+      <Painted shape={stand} shadow={stand} light={light} at={[1.28, 0, -1.2]} fur={0.018} dense={11000} wide={0.005} />
+      <Painted shape={shade} at={[1.28, 1.03, -1.19]} fur={0.025} dense={9000} wide={0.005} />
+      <Glow at={[1.28, 1.2, -0.9]} size={3.2} color="#ff9440" strength={0.42} />
+      <Painted shape={bookcase} shadow={bookcase} light={light} at={[2.7, 0, -2.3]} fur={0.02} dense={9000} wide={0.005} />
+      <Painted shape={board} shadow={board} light={light} at={[-2.9, 1.7, -2.56]} fur={0.02} dense={9000} wide={0.005} />
+      <Painted shape={plant} shadow={plant} light={light} at={[-2.6, 0, -2]} fur={0.025} dense={8000} wide={0.005} />
     </>
   );
 };

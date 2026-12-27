@@ -1,35 +1,60 @@
-import { type ReactNode, useLayoutEffect, useRef } from "react";
+import { useMemo } from "react";
 import { random } from "remotion";
 import * as THREE from "three";
 
 export type Spot = [number, number, number];
 
-/** 각진 느낌이 나는 칠. 빛을 받는 물건은 모두 이것을 쓴다. */
-export const Mat = ({ color, rough = 0.8 }: { color: string; rough?: number }) => (
-  <meshStandardMaterial color={color} roughness={rough} flatShading />
+/** 그림자를 만드는 가장 큰 빛. 배경마다 색과 세기가 다르다. */
+export const KeyLight = ({ color, intensity, at = [1.4, 4.8, 3.6] }: { color: string; intensity: number; at?: Spot }) => (
+  <spotLight
+    position={at}
+    angle={0.75}
+    penumbra={0.9}
+    intensity={intensity}
+    color={color}
+    castShadow
+    shadow-mapSize={[1024, 1024]}
+    shadow-bias={-0.002}
+  />
 );
 
-export const Box = ({ at, size, color, turn = 0 }: { at: Spot; size: Spot; color: string; turn?: number }) => (
-  <mesh position={at} rotation={[0, turn, 0]} castShadow receiveShadow>
-    <boxGeometry args={size} />
-    <Mat color={color} />
-  </mesh>
-);
-
-/** 같은 모양을 여러 곳에 한 번에 그린다. 하나씩 그리면 영상 만드는 시간이 크게 는다. */
-export const Many = ({ spots, children }: { spots: Spot[]; children: ReactNode }) => {
-  const ref = useRef<THREE.InstancedMesh>(null);
-  useLayoutEffect(() => {
-    const place = new THREE.Matrix4();
-    spots.forEach((spot, n) => ref.current?.setMatrixAt(n, place.makeTranslation(...spot)));
-    if (ref.current) ref.current.instanceMatrix.needsUpdate = true;
-  });
+/** 불빛 둘레에 번지는 빛. */
+export const Glow = ({ at, size, color, strength = 0.8 }: { at: Spot; size: number; color: string; strength?: number }) => {
+  const map = useMemo(
+    () =>
+      paint(128, 128, (pen) => {
+        const fill = pen.createRadialGradient(64, 64, 0, 64, 64, 64);
+        fill.addColorStop(0, "rgba(255,255,255,1)");
+        fill.addColorStop(0.25, "rgba(255,255,255,0.42)");
+        fill.addColorStop(0.6, "rgba(255,255,255,0.1)");
+        fill.addColorStop(1, "rgba(255,255,255,0)");
+        pen.fillStyle = fill;
+        pen.fillRect(0, 0, 128, 128);
+      }),
+    [],
+  );
   return (
-    <instancedMesh ref={ref} args={[undefined, undefined, spots.length]} frustumCulled={false}>
-      {children}
-    </instancedMesh>
+    <sprite position={at} scale={[size, size, 1]}>
+      <spriteMaterial map={map} color={color} opacity={strength} blending={THREE.AdditiveBlending} depthWrite={false} fog={false} />
+    </sprite>
   );
 };
+
+/** 양모 천. 바탕을 칠한 뒤 짧은 섬유를 사방으로 긋는다. */
+export const wool = (width: number, height: number, base: (pen: CanvasRenderingContext2D) => void, long = 20, strength = 0.1) =>
+  paint(width, height, (pen) => {
+    base(pen);
+    pen.lineWidth = 1.6;
+    for (let n = 0; n < (width * height) / 70; n++) {
+      const [x, y, a, size] = ["x", "y", "a", "s"].map((name) => random(`wool${name}${n}`));
+      pen.strokeStyle = n % 2 ? `rgba(255,255,255,${strength})` : `rgba(60,40,20,${strength * 0.55})`;
+      pen.beginPath();
+      const [dx, dy] = [Math.cos(a * 6.3) * long * (0.4 + size), Math.sin(a * 6.3) * long * (0.4 + size)];
+      pen.moveTo(x * width, y * height);
+      pen.quadraticCurveTo(x * width + dx * 0.5 + dy * 0.25, y * height + dy * 0.5 - dx * 0.25, x * width + dx, y * height + dy);
+      pen.stroke();
+    }
+  });
 
 export const paint = (
   width: number,
@@ -47,45 +72,33 @@ export const paint = (
   return texture;
 };
 
-/** 글자 없이 색 막대로만 그린 코드 화면. 콘티의 코드는 아래 창에 따로 보여 준다. */
+/** 바닥과 벽에 까는 한 가지 색 천. */
+export const cloth = (color: string, across: number, down: number, strength = 0.3) =>
+  Object.assign(
+    wool(1024, 1024, (pen) => {
+      pen.fillStyle = color;
+      pen.fillRect(0, 0, 1024, 1024);
+    }, 16, strength),
+    { wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping, repeat: new THREE.Vector2(across, down), anisotropy: 2 },
+  );
+
+/** 털실을 붙인 것 같은 코드 화면. 글자 없이 색 막대로만 그린다. 콘티의 코드는 아래 창에 따로 보여 준다. */
 export const codeScreen = (seed: string) =>
-  paint(256, 160, (pen) => {
-    pen.fillStyle = "#10141f";
-    pen.fillRect(0, 0, 256, 160);
-    const colors = ["#7fd1ff", "#ffb86b", "#c792ea", "#a5e075"];
-    for (let row = 0; row < 11; row++) {
-      let x = 12 + 14 * Math.floor(random(`${seed}in${row}`) * 3);
+  wool(1024, 640, (pen) => {
+    pen.fillStyle = "#1b2236";
+    pen.fillRect(0, 0, 1024, 640);
+    pen.lineCap = "round";
+    pen.lineWidth = 27;
+    for (let row = 0; row < 10; row++) {
+      let x = 60 + 56 * Math.floor(random(`${seed}in${row}`) * 3);
       for (let n = 0; n < 3; n++) {
-        const width = 16 + random(`${seed}w${row}-${n}`) * 46;
-        pen.fillStyle = colors[Math.floor(random(`${seed}c${row}-${n}`) * 4)];
-        pen.fillRect(x, 12 + row * 13, width, 6);
-        x += width + 7;
+        const width = 64 + random(`${seed}w${row}-${n}`) * 184;
+        pen.strokeStyle = ["#7fd1ff", "#ffb86b", "#c792ea", "#a5e075"][Math.floor(random(`${seed}c${row}-${n}`) * 4)];
+        pen.beginPath();
+        pen.moveTo(x, 52 + row * 59);
+        pen.lineTo(x + width, 52 + row * 59);
+        pen.stroke();
+        x += width + 56;
       }
     }
-  });
-
-/** 밤의 창밖. 불 켜진 창문과 번진 불빛. */
-export const nightCity = () => {
-  const sharp = paint(1280, 960, (pen) => {
-    pen.fillStyle = "#16234d";
-    pen.fillRect(0, 0, 1280, 960);
-    for (let n = 0; n < 190; n++) {
-      pen.fillStyle = ["#ffc46b", "#ffdf9e", "#7ea6ff", "#a9c4ff"][Math.floor(random(`k${n}`) * 4)];
-      pen.globalAlpha = 0.5 + random(`g${n}`) * 0.45;
-      const x = Math.floor(random(`x${n}`) * 28) * 46;
-      pen.fillRect(x + 6, Math.floor(random(`y${n}`) * 20) * 48 + 5, 29, 32);
-    }
-    for (let n = 0; n < 26; n++) {
-      pen.fillStyle = n % 3 ? "#9db8ff" : "#ffb070";
-      pen.globalAlpha = 0.25;
-      pen.beginPath();
-      pen.arc(random(`ox${n}`) * 1280, random(`oy${n}`) * 960, 16 + random(`os${n}`) * 26, 0, 7);
-      pen.fill();
-    }
-  });
-  // 하나씩 흐리게 그리면 첫 화면이 나오는 데 1분이 넘게 걸려서 한 번에 흐리게 한다
-  return paint(1280, 960, (pen) => {
-    pen.filter = "blur(4px)";
-    pen.drawImage(sharp.image, 0, 0);
-  });
-};
+  }, 9, 0.2);

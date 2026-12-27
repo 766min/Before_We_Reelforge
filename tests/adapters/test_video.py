@@ -484,7 +484,7 @@ def test_only_drawn_backgrounds_can_be_chosen() -> None:
     content = json.dumps(voice(board, 2.0, 3.01, 1.5)).encode()
     for name in BACKGROUNDS:
         assert make_timeline(board, content, sha256(content), name)["background"] == name
-    with pytest.raises(FatalError, match="고를 수 있는 배경: cafe, office"):
+    with pytest.raises(FatalError, match="고를 수 있는 배경: room, office, warehouse, cafe"):
         make_timeline(board, content, sha256(content), "beach")
 
 

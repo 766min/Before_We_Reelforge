@@ -11,7 +11,11 @@ export type Visual =
   | { language: string; code: string; highlight_lines: number[] }
   | Record<string, never>;
 
-export type Caption = { text: string; from: number; to: number };
+export type Caption = {
+  text: string;
+  from: number;
+  to: number;
+};
 
 export type Scene = {
   subtitle: string;
@@ -22,7 +26,7 @@ export type Scene = {
 
 export type VideoProps = {
   speaker: string;
-  background: "cafe" | "office";
+  background: "room" | "office" | "warehouse" | "cafe";
   width: number;
   height: number;
   fps: number;

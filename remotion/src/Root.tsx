@@ -19,7 +19,13 @@ const example: VideoProps = {
         highlight: "right",
       },
       frames: 90,
-      captions: [{ text: "상자는 바꿔도 창고는 그대로란 말이제?", from: 0, to: 90 }],
+      captions: [
+        {
+          text: "상자는 바꿔도",
+          from: 0,
+          to: 90,
+        },
+      ],
     },
   ],
 };

@@ -1,4 +1,4 @@
-"""배경마다 화면 종류를 한 장면씩 넣어 실제로 영상을 만들어 본다. AI와 외부 서비스는 부르지 않는다.
+"""화면 종류와 배경을 모두 한 번씩 넣어 실제로 영상을 만들어 본다. AI와 외부 서비스는 부르지 않는다.
 
 도커 이미지 안에서 돌린다.
 docker run --rm -i --network none <이미지> python - < scripts/check_video.py
@@ -81,10 +81,16 @@ def main() -> None:
         tone = ["-f", "lavfi", "-i", "sine=duration=0.5:sample_rate=24000", "-ac", "1", str(sound)]
         subprocess.run(["ffmpeg", "-v", "error", *tone], check=True)
 
-        good, long = board(SCREENS), board([("code", TOO_LONG)])
+        long = board([("code", TOO_LONG)])
         for version, background in enumerate(BACKGROUNDS, start=1):
-            sounds = [sound] * len(SCREENS)
-            made = make_video(timeline(good, sound, background), sounds, "check", version, folder)
+            screens = SCREENS if version == 1 else SCREENS[:1]
+            made = make_video(
+                timeline(board(screens), sound, background),
+                [sound] * len(screens),
+                "check",
+                version,
+                folder,
+            )
             size = made.path.stat().st_size
             print(f"{background} 배경으로 영상을 만들고 규격을 확인했습니다: {size}바이트")
         try:

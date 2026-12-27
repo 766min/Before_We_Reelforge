@@ -1,71 +1,49 @@
-import { AbsoluteFill, interpolate, Sequence, useCurrentFrame, useVideoConfig } from "remotion";
-import { Card, hasCard } from "./Card";
+import { useMemo } from "react";
+import { AbsoluteFill, Sequence, useCurrentFrame, useVideoConfig } from "remotion";
+import { type Shot, shotsOf } from "./beats";
+import { Board } from "./Board";
 import { Fit, keepOptions } from "./Fit";
 import type { Scene, VideoProps } from "./props";
 import { Stage } from "./Stage";
+import { THEMES } from "./theme";
 
-const SHORTEST_SHOT = 2; // 카메라를 이보다 자주(초) 바꾸면 어지럽다
-
-// 밝은 배경 위에서도 읽히게 글자에 두꺼운 테두리를 두른다
-const outlined = { WebkitTextStroke: "12px #0b0d14", paintOrder: "stroke fill" } as const;
+const TITLE_SECONDS = 1.7; // 첫 장면에서 제목만 크게 보여 주는 시간
 
 const captionAt = (scene: Scene, frame: number) =>
   scene.captions.find(({ from, to }) => from <= frame && frame < to);
 
-/** 자막이 바뀔 때 카메라도 바꾼다. 장면의 첫 카메라는 0에서 시작한다. */
-const cutsOf = ({ captions, frames }: Scene, shortest: number) => {
-  const cuts = [0];
-  for (const { from } of captions) {
-    if (from - cuts[cuts.length - 1] >= shortest && frames - from >= shortest) cuts.push(from);
-  }
-  return cuts;
-};
-
-const Words = ({ scene }: { scene: Scene }) => {
+const Words = ({ scene, shots, first, background }: { scene: Scene; shots: Shot[]; first: boolean; background: VideoProps["background"] }) => {
   const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  const theme = THEMES[background];
   const caption = captionAt(scene, frame);
-  const card = hasCard(scene);
-  const pop = interpolate(frame, [0, 9], [0, 1], { extrapolateRight: "clamp" });
+  const empty = Object.keys(scene.visual).length === 0;
+  const shot = shots.findLast(({ from }) => from <= frame) ?? shots[0];
+  // 첫 화면은 멈춰 있어도 무슨 영상인지 보이게 처음부터 다 나와 있다
+  const title = empty || (first && frame < Math.min(TITLE_SECONDS * fps, shots[0].to));
   return (
-    <AbsoluteFill>
-      <div
-        style={{
-          ...outlined,
-          position: "absolute",
-          left: 80,
-          top: 190,
-          fontSize: card ? 82 : 116,
-          lineHeight: 1.25,
-          textAlign: "center",
-          opacity: pop,
-          transform: `scale(${0.94 + 0.06 * pop})`,
-        }}
-      >
-        <Fit width={920} height={card ? 220 : 440}>
-          {keepOptions(scene.subtitle)}
-        </Fit>
+    <AbsoluteFill style={{ color: theme.ink, textShadow: `0 0 26px rgba(${theme.shade},0.75), 0 2px 8px rgba(${theme.shade},0.6)` }}>
+      {shot.kind === "word" && "left" in scene.visual && (
+        <AbsoluteFill style={{ background: `rgb(${theme.shade})`, color: theme.accent, justifyContent: "center", alignItems: "center", paddingBottom: 260 }}>
+          <Fit width={940} height={420}>
+            <div style={{ fontSize: 132, lineHeight: 1.18, textAlign: "center", textWrap: "balance" }}>{keepOptions(scene.visual.difference)}</div>
+          </Fit>
+        </AbsoluteFill>
+      )}
+      <div style={{ position: "absolute", left: 70, top: 230, width: 940 }}>
+        {shot.kind === "word" ? null : title ? (
+          <Fit width={940} height={420}>
+            <div style={{ fontSize: 132, lineHeight: 1.18, textAlign: "center" }}>{keepOptions(scene.subtitle)}</div>
+          </Fit>
+        ) : (
+          <Board scene={scene} theme={theme} />
+        )}
       </div>
       {/* 아래 320은 인스타그램 버튼과 글에 가려진다 */}
-      <div
-        style={{
-          position: "absolute",
-          left: 80,
-          bottom: card ? 320 : 460,
-          display: "flex",
-          flexDirection: "column",
-          gap: 30,
-        }}
-      >
+      <div style={{ position: "absolute", left: 70, bottom: 370 }}>
         {caption && (
-          <div style={{ ...outlined, fontSize: 58, lineHeight: 1.35, textAlign: "center", color: "#ffe3b8" }}>
-            <Fit key={caption.from} width={920} height={160}>
-              {keepOptions(caption.text)}
-            </Fit>
-          </div>
-        )}
-        {card && (
-          <Fit width={920} height={640}>
-            <Card scene={scene} />
+          <Fit key={caption.from} width={940} height={200}>
+            <div style={{ fontSize: 74, lineHeight: 1.32, textAlign: "center", textWrap: "balance" }}>{keepOptions(caption.text)}</div>
           </Fit>
         )}
       </div>
@@ -80,18 +58,19 @@ export const Video = ({ scenes, speaker, background }: VideoProps) => {
     scenes.slice(0, n).reduce((sum, scene) => sum + scene.frames, 0),
   );
   const now = starts.findLastIndex((start) => start <= frame);
-  const scene = scenes[now];
   const inside = frame - starts[now];
-  const cuts = cutsOf(scene, SHORTEST_SHOT * fps);
-  const cut = cuts.findLastIndex((start) => start <= inside);
-  const end = cuts[cut + 1] ?? scene.frames;
-  const caption = captionAt(scene, inside);
+  const shots = useMemo(() => scenes.map(shotsOf), [scenes]);
+  const cut = shots[now].findLastIndex(({ from }) => from <= inside);
+  const caption = captionAt(scenes[now], inside);
+  const { shade, ink } = THEMES[background];
+  const close = shots[now][cut].kind !== "wide"; // 가까이 보면 글자 뒤가 복잡해진다
+  const top = ink === "#ffffff" ? 0.5 : close ? 0.38 : 0.2;
   return (
     <AbsoluteFill
       style={{
-        color: "white",
         fontFamily: "'Noto Sans CJK KR', 'Malgun Gothic', sans-serif",
         fontWeight: 700,
+        letterSpacing: "-0.03em",
         wordBreak: "keep-all",
         overflowWrap: "anywhere",
       }}
@@ -99,23 +78,23 @@ export const Video = ({ scenes, speaker, background }: VideoProps) => {
       <Stage
         background={background}
         speaker={speaker}
+        scene={scenes[now]}
+        shot={shots[now][cut]}
+        turn={shots.slice(0, now).flat().length + cut}
+        frame={inside}
         time={frame / fps}
-        scene={now}
-        cut={cut}
-        progress={(inside - cuts[cut]) / (end - cuts[cut])}
-        lift={hasCard(scene) ? 290 : -20}
         talking={caption !== undefined}
         asking={caption?.text.endsWith("?") ?? false}
       />
+      {/* 글자가 있는 위아래만 은은하게 눌러 준다 */}
       <AbsoluteFill
         style={{
-          background:
-            "radial-gradient(ellipse at 50% 42%, transparent 50%, rgba(3,5,14,.6) 100%), linear-gradient(rgba(5,8,20,.4), transparent 24%, transparent 58%, rgba(5,8,20,.5))",
+          background: `linear-gradient(rgba(${shade},${top}), rgba(${shade},0) 36%, rgba(${shade},0) 60%, rgba(${shade},0.6) 78%, rgba(${shade},0.7))`,
         }}
       />
-      {scenes.map((words, n) => (
-        <Sequence key={n} from={starts[n]} durationInFrames={words.frames}>
-          <Words scene={words} />
+      {scenes.map((scene, n) => (
+        <Sequence key={n} from={starts[n]} durationInFrames={scene.frames}>
+          <Words scene={scene} shots={shots[n]} first={n === 0} background={background} />
         </Sequence>
       ))}
     </AbsoluteFill>

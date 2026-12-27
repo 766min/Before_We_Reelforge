@@ -1,0 +1,55 @@
+import type { Scene } from "./props";
+
+/** 장면의 내용을 몇 단계로 나눠 언제 보여 줄지. 말이 바뀌는 때에 맞춘다. */
+export const beatsOf = (scene: Scene): number[] => {
+  const { visual, captions } = scene;
+  const count = "steps" in visual ? visual.steps.length : "left" in visual ? 2 : "code" in visual ? 2 : 1;
+  return Array.from({ length: count }, (_, n) => captions[Math.floor((n * captions.length) / count)].from);
+};
+
+/** 단계의 결과("없어짐")를 보여 주는 때. 그 단계의 마지막 말과 함께 나온다. */
+export const resultOf = (scene: Scene, step: number): number => {
+  const beats = beatsOf(scene);
+  const end = beats[step + 1] ?? scene.frames;
+  const last = scene.captions.findLast(({ from }) => from < end)?.from ?? 0;
+  return Math.max(last, beats[step] + 12);
+};
+
+/** 콘티가 강조하라고 한 일이 벌어지는 때. 카메라와 화자가 여기에 반응한다. */
+export const punchOf = (scene: Scene): number => {
+  const beats = beatsOf(scene);
+  const { visual } = scene;
+  if ("steps" in visual) {
+    const step = visual.highlight_steps[0] - 1;
+    return visual.steps[step].includes(": ") ? resultOf(scene, step) : beats[step];
+  }
+  if ("left" in visual) return beats[visual.highlight === "right" ? 1 : 0];
+  return "code" in visual ? beats[1] : Infinity;
+};
+
+export type Shot = { from: number; to: number; kind: "wide" | "side" | "face" | "word" };
+
+const SHORT = 39; // 이보다 짧은 컷은 만들지 않는다
+const LONG = 50; // 별일이 없어도 이만큼 지나면 다음 자막에서 보는 곳을 바꾼다
+
+/** 한 장면을 여러 컷으로 나눈다. 자막이 바뀌는 때에만 자른다. */
+export const shotsOf = (scene: Scene): Shot[] => {
+  const { captions, frames, visual } = scene;
+  const punch = punchOf(scene);
+  const starts: Omit<Shot, "to">[] = [];
+  captions.forEach(({ text, from }, n) => {
+    const talk = /[?,]$/.test(text) || (from <= punch && punch < (captions[n + 1]?.from ?? frames)); // 묻거나 말을 끌거나 놀랄 때는 얼굴을 본다
+    if (n === 0) {
+      // 비교는 무엇을 한 뒤인지 글자만 먼저 보여 준다
+      if ("left" in visual) starts.push({ from: 0, kind: "word" }, { from: SHORT, kind: "wide" });
+      else starts.push({ from: 0, kind: talk ? "face" : "wide" });
+      return;
+    }
+    const last = starts[starts.length - 1];
+    const age = from - last.from;
+    if (age < SHORT || frames - from < SHORT) return;
+    if (talk && last.kind !== "face") starts.push({ from, kind: "face" });
+    else if (age >= LONG) starts.push({ from, kind: last.kind === "wide" ? "side" : "wide" });
+  });
+  return starts.map((shot, n) => ({ ...shot, to: starts[n + 1]?.from ?? frames }));
+};

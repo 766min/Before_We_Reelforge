@@ -25,7 +25,7 @@ from storyboard.pilot import validate_saved
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
 PAUSE = 0.4  # 장면이 바뀌기 전에 쉬는 시간(초)
 CAPTION_LENGTH = 32  # 자막 하나에 넣는 최대 글자 수
-BACKGROUNDS = ("cafe", "office")  # remotion/src/Stage.tsx에 있는 배경
+BACKGROUNDS = ("room", "office", "warehouse", "cafe")  # remotion/src/Stage.tsx에 있는 배경
 
 RENDER_SECONDS = 900
 FFMPEG_SECONDS = 300
