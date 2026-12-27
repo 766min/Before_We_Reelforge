@@ -4,9 +4,10 @@ import asyncio
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from fastmcp import Client
@@ -152,6 +153,20 @@ def connect(login: bool = False) -> Client[Any]:
     return Client(URL, auth=auth)
 
 
+# shortcut: 프로세스 하나 안에서만 막는다, Notion을 부르는 프로세스를 늘리면 DB 잠금으로 바꾼다
+_LOGIN_LOCK = Lock()
+
+
+def _run[T](work: Callable[[Client[Any]], Awaitable[T]]) -> T:
+    """Notion 연결은 한 번에 하나만 연다.
+
+    갱신 토큰은 쓸 때마다 바뀌고, 이미 바뀐 토큰을 다시 보내면 Notion이 로그인을 끊을 수 있다.
+    https://developers.notion.com/guides/mcp/build-mcp-client
+    """
+    with _LOGIN_LOCK:
+        return run(connect, work)
+
+
 # 행 하나가 판본 하나다. 상태는 이 두 컬럼으로 정확한 판본을 가리킬 때만 바꾼다
 _IDENTITY: dict[Database, tuple[str, str]] = {
     "Documents": ("Document ID", "Version"),
@@ -198,7 +213,7 @@ class NotionRecords:
     ) -> dict[str, Any] | None:
         query = _query(database, key)
         _check_source(database, query, source_id)
-        return run(connect, lambda client: _find(client, query, key))
+        return _run(lambda client: _find(client, query, key))
 
     def create(
         self, database: Database, values: Values, *, source_id: str | None = None
@@ -241,7 +256,7 @@ class NotionRecords:
             return _same_content(database, row, values)
 
         _check_source(database, query, source_id)
-        return run(connect, work)
+        return _run(work)
 
     def set_status(self, database: Database, key: Key, column: str, value: str) -> None:
         kind, *options = COLUMNS[_env_name(database)].get(column, "없음").split()
@@ -273,7 +288,7 @@ class NotionRecords:
                 pass  # 처리한 뒤의 응답이라 이미 바뀌었을 수 있어 아래에서 읽어 본다
             await _read_back(client, database, query, key, row["url"], {column: value})
 
-        run(connect, work)
+        _run(work)
 
     def set_publish_info(self, key: Key, values: Mapping[str, str | datetime | None]) -> None:
         database: Database = "Publications"
@@ -340,7 +355,7 @@ class NotionRecords:
             # 그사이 다른 실행이 바꿨을 수 있어 새로 적은 컬럼만 보지 않는다
             await _read_back(client, database, query, key, row["url"], wanted)
 
-        run(connect, work)
+        _run(work)
 
 
 def _env_name(database: Database) -> str:

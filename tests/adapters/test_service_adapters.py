@@ -4,8 +4,9 @@ import asyncio
 import base64
 import hashlib
 import json
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import AsyncIterator, Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -2358,3 +2359,32 @@ def test_works_inside_async_code(monkeypatch: pytest.MonkeyPatch) -> None:
         return notion.NotionRecords().find("Publications", KEY)
 
     assert asyncio.run(node()) is not None
+
+
+def test_notion_connects_one_at_a_time_even_after_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    FakeNotion(monkeypatch)
+    steps: list[str] = []
+
+    @asynccontextmanager
+    async def connect() -> AsyncIterator[object]:
+        steps.append("연결")
+        await asyncio.sleep(0.05)
+        try:
+            yield object()  # 도구를 부를 수 없어 모든 호출이 실패한다
+        finally:
+            await asyncio.sleep(0.05)
+            steps.append("닫기")
+
+    monkeypatch.setattr(notion, "connect", connect)
+    store = notion.NotionRecords()
+    with ThreadPoolExecutor(4) as pool:
+        calls: list[Future[Any]] = [
+            pool.submit(store.find, "Publications", KEY),
+            pool.submit(store.create, "Publications", NEW),
+            pool.submit(store.set_status, "Publications", KEY, "Review Decision", "APPROVED"),
+            pool.submit(store.set_publish_info, KEY, {"Buffer Post ID": "post-1"}),
+        ]
+    assert [type(call.exception()) for call in calls] == [RetryableError] * 4
+    assert steps == ["연결", "닫기"] * 4
