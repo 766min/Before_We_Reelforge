@@ -1,0 +1,453 @@
+"""TIL 채택 확인과 저장. 근거는 가짜로 읽고 채택 기록은 시험용 DB에 쌓는다. DB는 CI에만 있다."""
+
+import json
+import os
+from collections.abc import Callable, Iterator
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from typing import Any
+
+import pytest
+from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+
+from adapters import adoptions, migrate
+from adapters.db import connect
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from reelforge import adoption_node
+from reelforge.adoption_ids import basis_of, request_id
+from reelforge.adoption_node import AdoptionNode, Evidence, PreviousTil, SharedSource, basis_sha256
+from reelforge.contracts.adoption import AdoptionSource, OriginalComparison, TilAdoption
+from reelforge.contracts.documents import DocumentRef, StoredTil
+from reelforge.evaluation import EvaluationEvent, EvaluationFindings, TilIdentity, til
+from reelforge.evaluation import Evidence as Proof
+from reelforge.state import AdoptionTarget, State
+
+needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+FILE = "a" * 64
+SOURCES = tuple(
+    AdoptionSource(upload_id=f"upload-{n}", file_number=n, sha256="b" * 64) for n in (1, 2)
+)
+
+
+def assess(
+    key: str,
+    *,
+    run_id: str = "run-1",
+    evaluation_id: str = "ev-1",
+    support: Any = "SUPPORTED",
+    sharing: bool = True,
+) -> til.Assessment:
+    target = TilIdentity(run_id, key, "v2")
+    return til.Assessment(
+        EvaluationFindings(
+            EvaluationEvent(target, evaluation_id, "judge"), (Proof(target, "E1", "근거"),)
+        ),
+        "본문",
+        "질문",
+        "조건",
+        (til.Claim("사실", "DOCUMENT", support, ("E1",)),),
+        answers_one_question=True,
+        sharing_allowed=sharing,
+    )
+
+
+def stored(document_id: str, version: int = 1, digest: str = FILE) -> StoredTil:
+    return StoredTil(document_id=document_id, version=version, drive_file_id="f", sha256=digest)
+
+
+def compared(document_id: str, passed: bool | None = True, **changes: Any) -> OriginalComparison:
+    base: dict[str, Any] = {
+        "document_id": document_id,
+        "version": 1,
+        "comparison_id": "cmp-1",
+        "rule_version": "v1",
+        "comparison_passed": passed,
+        "sha256": FILE,
+        "sources": SOURCES,
+    }
+    return OriginalComparison(**(base | changes))
+
+
+def normal(document_id: str = "TIL-DOC-001") -> Evidence:
+    """모든 조건을 통과한 최초 정제본."""
+    key = f"{document_id}@1"
+    return Evidence(
+        assessment=assess(key),
+        evaluated_sha256=FILE,
+        current=stored(document_id),
+        written_refs=(key, f"{key}#1", f"{key}#2"),
+        first=stored(document_id),
+        sources=tuple(
+            SharedSource(
+                source=source, sharing="ALLOWED", sharing_decided_at="2026-12-25T09:00:00+09:00"
+            )
+            for source in SOURCES
+        ),
+        comparison=compared(document_id),
+        previous=None,
+    )
+
+
+def shared(evidence: Evidence, sharing: Any) -> Evidence:
+    last = evidence.sources[-1].model_copy(update={"sharing": sharing})
+    return replace(evidence, sources=(*evidence.sources[:-1], last))
+
+
+class Til:
+    """시험마다 다른 정제본 하나와 지금의 근거."""
+
+    def __init__(self) -> None:
+        self.ref = DocumentRef(document_id=f"TIL-{os.urandom(4).hex().upper()}-001", version=1)
+        self.now: Evidence | None = normal(self.ref.document_id)
+        self.node = AdoptionNode(lambda run_id, ref: self.now)
+
+    @property
+    def evidence(self) -> Evidence:
+        assert self.now
+        return self.now
+
+    def run(self, save: Callable[[AdoptionTarget], None] | None = None) -> Run:
+        ready = {"til_status": "READY", "normalized_ref": self.ref.key, "til_sha256": FILE}
+        return Run(
+            check_adoption=self.node.check,
+            save_adoption=save or self.node.save,
+            P02=lambda s: ready,
+        )
+
+    def saved(self) -> list[TilAdoption]:
+        with connect() as conn:
+            return adoptions.history(conn, self.ref)
+
+    def decide(self, decision: str, at: datetime | None = None, run_id: str = "run-2") -> None:
+        """다른 실행에서 관리자가 한 결정."""
+        id_ = request_id(
+            run_id=run_id,
+            normalized_ref=self.ref.key,
+            evaluation_id="ev-9",
+            sha256=FILE,
+            basis_sha256="d" * 64,
+            review_round=0,
+        )
+        record = TilAdoption(
+            adoption_id=id_,
+            run_id=run_id,
+            document_id=self.ref.document_id,
+            version=1,
+            sha256=FILE,
+            evaluation_id="ev-9",
+            sources=SOURCES,
+            actor="ADMIN",
+            decision=decision,  # type: ignore[arg-type]
+            reason="조건 누락" if decision == "REJECTED" else None,
+            decided_by="admin-9",
+            decided_at=(at or datetime.now(UTC)).isoformat(),
+        )
+        with connect() as conn:
+            adoptions.save(conn, record)
+
+
+@pytest.fixture
+def doc() -> Iterator[Til]:
+    migrate.run()
+    doc = Til()
+    yield doc
+    with connect() as conn:
+        conn.execute("delete from til_adoptions where document_id = %s", (doc.ref.document_id,))
+
+
+@needs_db
+def test_normal_first_version_is_adopted_without_a_person(doc: Til) -> None:
+    run = doc.run().start()
+    assert run.state["til_adoption"] == "ADOPTED" and run.calls.count("P04") == 1
+    (record,) = doc.saved()
+    assert (record.actor, record.decision, record.decided_by) == ("SYSTEM", "APPROVED", None)
+    assert (record.comparison_id, record.sources) == ("cmp-1", SOURCES)
+
+
+@needs_db
+@pytest.mark.parametrize("passed", ["없음", False, None])
+def test_unclear_comparison_waits_and_approval_is_recorded(doc: Til, passed: Any) -> None:
+    comparison = None if passed == "없음" else compared(doc.ref.document_id, passed)
+    doc.now = replace(doc.evidence, comparison=comparison)
+    run = doc.run().start()
+    assert (run.status, run.waiting["stage"], doc.saved()) == ("HELD", "H00", [])
+    run.resume(run.answer(decision="approve"))
+    assert run.state["til_adoption"] == "ADOPTED" and run.calls.count("P04") == 1
+    (record,) = doc.saved()
+    (answer,) = run.state["answers"]
+    assert (record.actor, record.decided_by, record.adoption_id) == (
+        "ADMIN",
+        "u1",
+        answer["target"],
+    )
+    assert datetime.fromisoformat(record.decided_at) == datetime.fromisoformat(
+        answer["answered_at"]
+    )
+
+
+def later(evidence: Evidence, **previous: Any) -> Evidence:
+    """최초본을 고친 2판."""
+    document_id = evidence.current.document_id
+    key = f"{document_id}@2"
+    base: dict[str, Any] = {"evaluation_id": "ev-0", "release": "CLEAR", "adopted": True}
+    return replace(
+        evidence,
+        assessment=assess(key),
+        current=stored(document_id, 2),
+        written_refs=(key, f"{key}#1"),
+        previous=PreviousTil(**(base | previous)),
+    )
+
+
+BLOCKED: dict[str, Callable[[Evidence], Evidence]] = {
+    "다른 실행의 평가": lambda e: replace(e, assessment=assess(e.current.key, run_id="run-2")),
+    "다른 판의 평가": lambda e: replace(e, assessment=assess(f"{e.current.document_id}@2")),
+    "평가한 뒤 바뀐 파일": lambda e: replace(e, evaluated_sha256="c" * 64),
+    "보류": lambda e: replace(e, assessment=assess(e.current.key, support="MISSING")),
+    "탈락": lambda e: replace(e, assessment=assess(e.current.key, support="UNSUPPORTED")),
+    "평가의 공유 금지": lambda e: replace(e, assessment=assess(e.current.key, sharing=False)),
+    "원문 공유 금지": lambda e: shared(e, "FORBIDDEN"),
+    "원문 공유 미확인": lambda e: shared(e, "UNKNOWN"),
+    "원문 없음": lambda e: replace(e, sources=()),
+    "적힌 번호 없음": lambda e: replace(e, written_refs=()),
+    "다른 판의 사실": lambda e: replace(
+        e, written_refs=(e.current.key, f"{e.current.document_id}@2#1")
+    ),
+    "다른 문서의 최초본": lambda e: replace(e, first=stored("TIL-OTHER-001")),
+    "최초본 해시 불일치": lambda e: replace(e, first=stored(e.current.document_id, 1, "c" * 64)),
+    "이전 판 기록 없음": lambda e: replace(later(e), previous=None),
+    "이전 판 비교 실패": lambda e: later(e, adopted=False),
+    "이전 판 비교 없음": lambda e: later(e, adopted=None),
+    "이전 판 공유 금지": lambda e: later(e, release="BLOCK"),
+    "다른 원문의 비교": lambda e: replace(
+        e, comparison=compared(e.current.document_id, sources=SOURCES[:1])
+    ),
+    "다른 최초본의 비교": lambda e: replace(
+        e, comparison=compared(e.current.document_id, sha256="c" * 64)
+    ),
+}
+
+
+def state(evidence: Evidence, **values: Any) -> State:
+    return {"run_id": "run-1", "normalized_ref": evidence.current.key, **values}  # type: ignore[typeddict-item]
+
+
+@pytest.mark.parametrize("change", BLOCKED.values(), ids=BLOCKED.keys())
+def test_broken_condition_blocks_before_the_database(
+    change: Callable[[Evidence], Evidence], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(adoption_node, "connect", lambda: pytest.fail("DB를 읽으면 안 된다"))
+    evidence = change(normal())
+    node = AdoptionNode(lambda run_id, ref: evidence)
+    found = node.check(state(evidence))
+    assert found["result"] == "BLOCK" and found["reason"]
+    # 확인한 뒤 저장하기 전에 바뀐 경우에도 저장하지 않는다
+    with pytest.raises(RetryableError):
+        node.save(adoption_node._target("run-1", evidence.current, evidence))
+
+
+def test_missing_evaluation_is_blocked() -> None:
+    node = AdoptionNode(lambda run_id, ref: None)
+    assert node.check(state(normal()))["result"] == "BLOCK"
+
+
+@pytest.mark.parametrize("key", ["TIL-DOC-001", "TIL-DOC-001@0", "TIL-DOC-001@01", "본문@1", ""])
+def test_wrong_reference_stops_without_repeating_it(key: str) -> None:
+    node = AdoptionNode(lambda run_id, ref: pytest.fail("읽으면 안 된다"))
+    with pytest.raises(FatalError) as error:
+        node.check({"run_id": "run-1", "normalized_ref": key})  # type: ignore[typeddict-item]
+    assert not key or key not in str(error.value)
+
+
+@needs_db
+def test_later_version_compared_with_the_previous_one_is_adopted(doc: Til) -> None:
+    doc.ref = DocumentRef(document_id=doc.ref.document_id, version=2)
+    doc.now = later(doc.evidence)
+    assert doc.run().start().state["til_adoption"] == "ADOPTED"
+    (record,) = doc.saved()
+    assert record.version == 2
+
+
+@needs_db
+@pytest.mark.parametrize("sharing", ["FORBIDDEN", "UNKNOWN"])
+def test_approval_does_not_override_sharing(doc: Til, sharing: str) -> None:
+    doc.now = replace(doc.evidence, comparison=None)
+    run = doc.run().start()
+    doc.now = shared(doc.evidence, sharing)
+    run.resume(run.answer(decision="approve"))
+    assert (run.status, run.state["til_adoption"], doc.saved()) == ("HELD", "BLOCK", [])
+    assert "P04" not in run.calls
+
+
+@needs_db
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda e: replace(e, assessment=assess(evaluation_id="ev-2", key=e.current.key)),
+        lambda e: replace(e, comparison=compared(e.current.document_id)),
+    ],
+    ids=["다시 평가함", "비교를 통과함"],
+)
+def test_change_after_approval_is_asked_again(
+    doc: Til, change: Callable[[Evidence], Evidence]
+) -> None:
+    doc.now = replace(doc.evidence, comparison=None)
+    run = doc.run().start()
+    doc.now = change(doc.evidence)
+    run.resume(run.answer(decision="approve"))
+    assert (run.status, run.waiting["stage"], doc.saved()) == ("HELD", "H00", [])
+    run.resume(run.answer(decision="approve"))
+    assert run.state["til_adoption"] == "ADOPTED"
+    (record,) = doc.saved()
+    assert record.actor == "ADMIN"
+
+
+@needs_db
+def test_change_between_check_and_save_is_checked_again(doc: Til) -> None:
+    def save(target: AdoptionTarget) -> None:
+        if not changed:
+            changed.append(True)
+            doc.now = shared(doc.evidence, "FORBIDDEN")
+        doc.node.save(target)
+
+    changed: list[bool] = []
+    run = doc.run(save)
+    with pytest.raises(RetryableError):
+        run.start()
+    assert (run.status, doc.saved()) == ("FAILED", [])
+    run.app.invoke(None, run.config)
+    assert (run.status, run.state["til_adoption"], doc.saved()) == ("HELD", "BLOCK", [])
+
+
+@needs_db
+def test_new_comparison_between_check_and_save_is_recorded_as_read(doc: Til) -> None:
+    """확인한 근거와 다른 내용을 이전 근거 해시로 저장하지 않는다."""
+
+    def save(target: AdoptionTarget) -> None:
+        doc.now = replace(
+            doc.evidence, comparison=compared(doc.ref.document_id, comparison_id="cmp-2")
+        )
+        doc.node.save(target)
+
+    run = doc.run(save)
+    with pytest.raises(RetryableError):
+        run.start()
+    assert doc.saved() == []
+    run.app.invoke(None, run.config)
+    (record,) = doc.saved()
+    assert record.comparison_id == "cmp-2" and run.state["til_adoption"] == "ADOPTED"
+    assert basis_of(record) == run.state["til_basis_sha256"]
+
+
+@needs_db
+def test_earlier_rejection_is_not_adopted_automatically(doc: Til) -> None:
+    doc.decide("REJECTED", datetime.now(UTC) - timedelta(days=1))
+    run = doc.run().start()
+    assert (run.status, run.waiting["reason"]) == ("HELD", "이전에 반려한 정제본입니다.")
+    run.resume(run.answer(decision="approve"))
+    assert run.state["til_adoption"] == "ADOPTED" and len(doc.saved()) == 2
+
+
+@needs_db
+@pytest.mark.parametrize("passed", [True, None])
+def test_rejection_between_check_and_save_is_asked_again(doc: Til, passed: bool | None) -> None:
+    """다른 실행이 먼저 반려하면 실행이 끝나지 않고, 이어서 실행할 때 관리자에게 다시 묻는다."""
+    doc.now = replace(doc.evidence, comparison=compared(doc.ref.document_id, passed))
+
+    def save(target: AdoptionTarget) -> None:
+        if not rejected:
+            rejected.append(True)
+            doc.decide("REJECTED")
+        doc.node.save(target)
+
+    rejected: list[bool] = []
+    run = doc.run(save)
+    with pytest.raises(RetryableError):
+        run.start()
+        run.resume(run.answer(decision="approve"))
+    assert "P04" not in run.calls
+    run.app.invoke(None, run.config)
+    assert (run.status, run.waiting["stage"]) == ("HELD", "H00")
+    run.resume(run.answer(decision="approve"))
+    assert run.state["til_adoption"] == "ADOPTED" and run.calls.count("P04") == 1
+
+
+@needs_db
+@pytest.mark.parametrize("passed", [True, None])
+def test_retry_after_recording_leaves_one_record(doc: Til, passed: bool | None) -> None:
+    doc.now = replace(doc.evidence, comparison=compared(doc.ref.document_id, passed))
+
+    def save(target: AdoptionTarget) -> None:
+        doc.node.save(target)
+        if not failed:
+            failed.append(True)
+            raise RetryableError("기록한 직후 끊김")
+
+    failed: list[bool] = []
+    run = doc.run(save)
+    with pytest.raises(RetryableError):
+        run.start()
+        run.resume(run.answer(decision="approve"))
+    before = doc.saved()
+    run.app.invoke(None, run.config)
+    assert run.state["til_adoption"] == "ADOPTED"
+    assert len(before) == 1 and doc.saved() == before
+
+
+@needs_db
+def test_basis_changed_after_automatic_adoption_is_asked(doc: Til) -> None:
+    doc.node.save(adoption_node._target("run-1", doc.ref, doc.evidence))
+    doc.now = replace(doc.evidence, comparison=compared(doc.ref.document_id, comparison_id="cmp-2"))
+    run = doc.run().start()
+    assert (run.status, run.waiting["stage"], len(doc.saved())) == ("HELD", "H00", 1)
+    run.resume(run.answer(decision="approve"))
+    assert [record.actor for record in doc.saved()] == ["SYSTEM", "ADMIN"]
+
+
+def test_unknown_commit_can_be_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    def lost() -> Any:
+        raise ManualRequiredError("DB에 저장됐는지 알 수 없습니다.")
+
+    evidence = normal()
+    monkeypatch.setattr(adoption_node, "connect", lost)
+    with pytest.raises(RetryableError):
+        AdoptionNode(lambda run_id, ref: evidence).save(
+            adoption_node._target("run-1", evidence.current, evidence)
+        )
+
+
+def test_basis_follows_the_document() -> None:
+    """graph-design.md의 표대로 계산한 값과 같고, 읽은 순서와 시간대 표기는 상관없다."""
+    evidence = normal()
+    first = {"document_id": "TIL-DOC-001", "version": 1, "sha256": FILE}
+    sources = [{"upload_id": f"upload-{n}", "file_number": n, "sha256": "b" * 64} for n in (1, 2)]
+    comparison = {"comparison_id": "cmp-1", "rule_version": "v1", "comparison_passed": True}
+    decided = {"sharing": "ALLOWED", "sharing_decided_at": "2026-12-25T00:00:00+00:00"}
+    value: dict[str, Any] = {
+        "comparison": comparison | first | {"sources": sources},
+        "first": first,
+        "sources": [source | decided for source in sources],
+        "previous_evaluation_id": None,
+    }
+
+    def digest() -> str:
+        text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return sha256(text.encode()).hexdigest()
+
+    assert basis_sha256(evidence) == digest()
+    utc = [
+        row.model_copy(update={"sharing_decided_at": "2026-12-25T00:00:00Z"})
+        for row in evidence.sources
+    ]
+    turned = replace(
+        evidence,
+        sources=tuple(reversed(utc)),
+        comparison=compared("TIL-DOC-001", sources=SOURCES[::-1]),
+    )
+    assert basis_sha256(turned) == digest()
+    value["comparison"] = None
+    assert basis_sha256(replace(evidence, comparison=None)) == digest()
+    previous = PreviousTil(evaluation_id="ev-0", release="CLEAR", adopted=True)
+    value["previous_evaluation_id"] = "ev-0"
+    assert basis_sha256(replace(evidence, comparison=None, previous=previous)) == digest()

@@ -155,7 +155,7 @@ P02의 READY는 자료 판정이고 채택이 아니다. P04로 가기 직전에
 - request_id는 실행 ID, 문서 ID와 버전, 평가 ID, 파일 해시, 근거 해시, review_round를 합친 값이다. 늦게 온 답, 두 번 보낸 답, 이전 평가나 근거를 보고 한 답은 받지 않는다.
 - 관리자의 답은 answers에 남는다. `save_adoption`은 그 답의 target을 채택 ID로, answered_at을 결정 시각으로 쓴다. 기록한 직후 오류가 나 다시 불려도 같은 기록이 된다.
 - `save_adoption`은 저장하기 직전에 근거를 다시 읽는다. 지금 조건을 통과하는지뿐 아니라 평가 ID, 파일 해시, 근거 해시가 확인했던 값과 같은지도 대조한다. 하나라도 다르면 저장하지 않고 RetryableError를 낸다. 실행 상태는 FAILED이고, 이어서 실행하면 ADOPT의 확인부터 다시 돌아 바뀐 내용으로 판단한다.
-- 채택 결정 테이블은 [SQL 파일](../../src/adapters/migrations/0005_til_adoptions.sql)로 만들고, 저장·조회는 [채택 기록 코드](../../src/adapters/adoptions.py)가 맡는다. 원문 비교, 실제 `check_adoption`과 `save_adoption`은 아직 없어 그래프와 연결하지 않았다. 자동으로 채택하는 임시 함수도 두지 않았다. 그래프는 테스트의 가짜 저장소로만 확인했다.
+- 채택 결정 테이블은 [SQL 파일](../../src/adapters/migrations/0005_til_adoptions.sql)로 만들고, 저장·조회는 [채택 기록 코드](../../src/adapters/adoptions.py)가 맡는다. `check_adoption`과 `save_adoption`은 [채택 노드](../../src/reelforge/adoption_node.py)의 `check`와 `save`다. 근거를 읽는 `read` 함수는 밖에서 받는다. TIL 평가를 저장하는 테이블과 원문 비교([#99](https://github.com/766min/Before_We_Reelforge/issues/99))가 아직 없어 실제 `read`는 없고, 테스트에서만 가짜 근거로 그래프와 이었다. 비교 기록이 없으면 언제나 관리자에게 묻는다.
 
 **basis_sha256에 넣는 값** — 확인할 때 읽은 근거가 그대로인지 가리는 값이다. `check_adoption`과 `save_adoption`이 같은 방법으로 계산한다. 이름은 `OriginalComparison`과 `schema.md`를 따른다.
 
@@ -180,7 +180,7 @@ P02의 READY는 자료 판정이고 채택이 아니다. P04로 가기 직전에
   - 자동 채택: `실행 ID:문서 ID:버전:평가 ID:파일 해시:근거 해시`. `system_id`로 만든다. 근거만 바뀐 재시도는 ID가 달라 거절하고 기존 기록은 그대로 둔다.
   - 관리자 결정: H00의 request_id인 `실행 ID:H00:문서 ID@버전:평가 ID:파일 해시:근거 해시:review_round`. 근거가 바뀌어 다시 물은 결정은 새 기록으로 쌓는다.
   - 각 값에 든 `%`는 `%25`, `:`은 `%3A`로 바꾼 뒤 합친다. 서로 다른 결정의 ID가 같아지지 않는다.
-- 자동 채택을 저장한 뒤 근거가 바뀌면 필수 검사가 유효할 때는 새 ASK, 공유 금지나 파일·평가 불일치면 BLOCK이다. 기존 기록은 덮어쓰지 않는다. 이 판단은 [#86](https://github.com/766min/Before_We_Reelforge/issues/86)에서 `check_adoption`을 연결할 때 만든다.
+- 자동 채택을 저장한 뒤 근거가 바뀌면 필수 검사가 유효할 때는 새 ASK, 공유 금지나 파일·평가 불일치면 BLOCK이다. 기존 기록은 덮어쓰지 않는다. 승인하거나 자동으로 채택한 뒤 같은 판본에 다른 결정이 저장돼도 새 ASK다. 이 판단은 [채택 노드](../../src/reelforge/adoption_node.py)가 한다.
 - 채택 기록 코드의 `save`는 그 판본의 최신 결정을 돌려준다. 그 뒤의 반려나 다른 실행, 다른 평가의 승인이 돌아올 수 있으므로 APPROVED만 보고 P04로 보내지 않는다. `save_adoption`은 평가, 파일, 비교 기록을 새로 읽어 `matches()`로 같은 실행과 최신 평가인지 확인한다. `matches()`는 근거 해시를 보지 않으므로, basis_sha256을 새로 계산해 `basis_of`로 꺼낸 값과 같은지도 대조한다. 하나라도 다르면 정상으로 끝내지 않는다.
 - 같은 판본의 결정 시각이 같으면 반려를 최신으로 본다(성수 확인). 결정 시각은 화면이나 요청에서 받지 않고 서버가 정한다. 관리자의 answered_at은 이미 그렇게 하고 있고, 자동 채택도 `save_adoption`이 서버 시각을 넣는다.
 - 원문과 최초 정제본의 비교를 연결한다.
