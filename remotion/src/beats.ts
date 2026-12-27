@@ -55,3 +55,11 @@ export const shotsOf = (scene: Scene): Shot[] => {
   });
   return starts.map((shot, n) => ({ ...shot, to: starts[n + 1]?.from ?? frames }));
 };
+
+const TITLE = 51; // 첫 장면에서 제목만 크게 보여 주는 시간
+
+/** 첫 장면의 제목이 사라지는 때. 첫 단계도 0.5초는 보이게 둘째 단계보다 먼저 비켜 준다. */
+export const titleEnd = (scene: Scene): number => {
+  const next = beatsOf(scene)[1] ?? scene.frames;
+  return Math.min(TITLE, shotsOf(scene)[0].to, Math.max(next - 15, next / 2));
+};

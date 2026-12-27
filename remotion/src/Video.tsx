@@ -1,32 +1,29 @@
 import { useMemo } from "react";
 import { AbsoluteFill, Sequence, useCurrentFrame, useVideoConfig } from "remotion";
-import { type Shot, shotsOf } from "./beats";
+import { type Shot, shotsOf, titleEnd } from "./beats";
 import { Board } from "./Board";
 import { Fit, keepOptions } from "./Fit";
 import type { Scene, VideoProps } from "./props";
 import { Stage } from "./Stage";
 import { THEMES } from "./theme";
 
-const TITLE_SECONDS = 1.7; // 첫 장면에서 제목만 크게 보여 주는 시간
-
 const captionAt = (scene: Scene, frame: number) =>
   scene.captions.find(({ from, to }) => from <= frame && frame < to);
 
 const Words = ({ scene, shots, first, background }: { scene: Scene; shots: Shot[]; first: boolean; background: VideoProps["background"] }) => {
   const frame = useCurrentFrame();
-  const { fps } = useVideoConfig();
   const theme = THEMES[background];
   const caption = captionAt(scene, frame);
   const empty = Object.keys(scene.visual).length === 0;
   const shot = shots.findLast(({ from }) => from <= frame) ?? shots[0];
   // 첫 화면은 멈춰 있어도 무슨 영상인지 보이게 처음부터 다 나와 있다
-  const title = empty || (first && frame < Math.min(TITLE_SECONDS * fps, shots[0].to, scene.frames / 2));
+  const title = empty || (first && frame < titleEnd(scene));
   return (
     <AbsoluteFill style={{ color: theme.ink, textShadow: `0 0 26px rgba(${theme.shade},0.75), 0 2px 8px rgba(${theme.shade},0.6)` }}>
       {shot.kind === "word" && "left" in scene.visual && (
         <AbsoluteFill style={{ background: `rgb(${theme.shade})`, color: theme.accent, justifyContent: "center", alignItems: "center", paddingBottom: 260 }}>
           <Fit width={940} height={420}>
-            <div style={{ fontSize: 132, lineHeight: 1.18, textAlign: "center", textWrap: "balance" }}>{keepOptions(scene.visual.difference)}</div>
+            <div style={{ fontSize: 132, lineHeight: 1.18, textAlign: "center", textWrap: "balance" }}>{keepOptions(first ? scene.subtitle : scene.visual.difference)}</div>
           </Fit>
         </AbsoluteFill>
       )}
