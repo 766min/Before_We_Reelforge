@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -492,9 +493,16 @@ def test_state_pointing_at_another_file_or_run_is_refused(world: World) -> None:
     assert world.spoken == []
 
 
-@pytest.mark.parametrize("run_id", ["..", "a/b", "../x", ""])
-def test_run_id_cannot_leave_the_folder(world: World, run_id: str) -> None:
+@pytest.mark.parametrize("run_id", ["..", "a/b", "../x", "", "Run-1", "run-1.", "실행", "run-1\n"])
+def test_run_id_cannot_leave_or_share_the_folder(world: World, run_id: str) -> None:
     with pytest.raises(FatalError, match="폴더 이름"):
+        world.node(state(run_id=run_id))
+
+
+def test_uuid_can_be_the_run_id(tmp_path: Path) -> None:
+    run_id = str(uuid4())
+    world = World(tmp_path / "videos", board(run_id=run_id))
+    with pytest.raises(ManualRequiredError, match="고른 콘티"):  # 폴더 이름 검사는 지났다
         world.node(state(run_id=run_id))
 
 

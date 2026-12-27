@@ -63,7 +63,8 @@ class VoiceNode:
     folder: Path
 
     def __call__(self, s: State) -> Update:
-        if not re.fullmatch(r"\w[\w.-]*", s["run_id"]):  # 폴더 이름이 된다
+        # 폴더 이름이 된다. Windows와 macOS에서는 대소문자만 다르면 같은 폴더다
+        if not re.fullmatch(r"[a-z0-9_-]+", s["run_id"]):
             raise FatalError("실행 ID를 폴더 이름으로 쓸 수 없습니다.")
         self._check_production(s)
         board = self._board(s)
