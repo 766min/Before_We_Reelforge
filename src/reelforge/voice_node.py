@@ -33,7 +33,7 @@ class VoiceNode:
     find_body: StoryboardNode에 넣는 것과 같다.
     voices: 화자 ID마다 쓸 음성 ID.
     may_send: 이 콘티의 대사를 지금 음성 서비스에 보내도 되는가. 보내기 직전마다 부른다.
-    can_produce, reevaluated: build_graph에 넣는 것과 같다. 멈췄다 이어 가면 CHECK를 거치지 않으므로,
+    can_produce, reevaluated: build_graph에 넣는 것과 같다. 멈췄다 이어 가면 CHECK를 거치지 않아,
         앞서 만든 음성이 있어도 시작할 때와 결과를 돌려주기 직전에 다시 확인한다.
     folder: 영상과 같은 폴더(/app/videos). 서버를 다시 켜도 남아 있어야 한다.
     """

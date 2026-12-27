@@ -12,6 +12,7 @@ import pytest
 
 from adapters.elevenlabs import RATE, ElevenLabs
 from common.exceptions import FatalError, RetryableError
+from ports.speech import Word
 
 KEY = "fake-tts-key"
 LINE = "비밀 대사"
@@ -79,6 +80,21 @@ def test_rounded_time_is_cut_to_the_sound(monkeypatch: pytest.MonkeyPatch) -> No
     assert ElevenLabs().speak(LINE, VOICE).ends[-1] == 1
 
 
+def test_sign_and_single_character_may_have_no_length(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = "비밀 - 대사!"
+    answer = body(
+        characters=list(text),
+        character_start_times_seconds=[0.0, 0.2, 0.4, 0.4, 0.4, 0.4, 0.4, 0.9],
+        character_end_times_seconds=[0.2, 0.4, 0.4, 0.4, 0.4, 0.4, 0.9, 0.9],
+    )
+    serve(monkeypatch, lambda _: httpx.Response(200, json=answer))
+    assert ElevenLabs().speak(text, VOICE).words() == [
+        Word("비밀", 0, 0.4),
+        Word("-", 0.4, 0.4),
+        Word("대사!", 0.4, 0.9),
+    ]
+
+
 @pytest.mark.parametrize(
     "answer",
     [
@@ -98,13 +114,25 @@ def test_rounded_time_is_cut_to_the_sound(monkeypatch: pytest.MonkeyPatch) -> No
         body(character_start_times_seconds=[0.0, 0.2, 0.4, 0.6, 1.02]),
         body(character_start_times_seconds=[-0.1, 0.2, 0.4, 0.6, 0.8]),
         body(character_start_times_seconds=[float("nan"), 0.2, 0.4, 0.6, 0.8]),
+        body(character_start_times_seconds=[0] * 5, character_end_times_seconds=[0] * 5),
+        body(character_start_times_seconds=[0] * 5, character_end_times_seconds=[1] * 5),
+        body(
+            character_start_times_seconds=[0.0, 0.2, 0.4, 0.6, 0.6],
+            character_end_times_seconds=[0.2, 0.4, 0.6, 0.6, 0.6],
+        ),
+        body(
+            character_start_times_seconds=[0.0, 0.2, 0.4, 0.6, 0.8],
+            character_end_times_seconds=[0.2, 1, 1, 1, 1],
+        ),
+        body(characters=["비밀 대", "사", "", "", ""]),
         {**body(), "alignment": None},
         {**body(), "audio_base64": "**" + body()["audio_base64"]},
         [],
     ],
     ids=(
         "빈 소리,잘린 소리,소리보다 긴 시각,다른 글,글자 부족,시작 부족,끝 부족,시각 부족,"
-        "시작 역전,끝 역전,끝보다 늦은 시작,음수,숫자 아님,시각 없음,base64 아님,모양 다름"
+        "시작 역전,끝 역전,끝보다 늦은 시작,음수,숫자 아님,모두 0초,모든 단어가 같은 구간,"
+        "길이 없는 단어,함께 끝나는 단어,단어로 나눌 수 없음,시각 없음,base64 아님,모양 다름"
     ).split(","),
 )
 def test_incomplete_answer_is_refused(monkeypatch: pytest.MonkeyPatch, answer: Any) -> None:

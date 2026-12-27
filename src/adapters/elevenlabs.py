@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, FiniteFloat
 
 from common.config import require
 from common.exceptions import FatalError, RetryableError
-from ports.speech import Speech
+from ports.speech import Speech, words_match
 
 # 키를 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://api.elevenlabs.io/v1/text-to-speech"
@@ -90,13 +90,16 @@ def _speech(body: bytes, text: str) -> Speech:
         wav.setsampwidth(2)
         wav.setframerate(RATE)
         wav.writeframes(pcm)
-    return Speech(
+    speech = Speech(
         file.getvalue(),
         duration,
         found.characters,
         [min(time, duration) for time in found.starts],
         [min(time, duration) for time in found.ends],
     )
+    if not words_match(speech.words(), text, duration):
+        raise ValueError("단어의 시각이 몰려 있다")
+    return speech
 
 
 def _client() -> httpx.Client:
