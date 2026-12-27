@@ -6,7 +6,17 @@ export const beatsOf = (scene: Scene): number[] => {
   const count = "steps" in visual ? visual.steps.length : "left" in visual ? 2 : "code" in visual ? 2 : 1;
   // 자막보다 단계가 많으면 시간을 똑같이 나눈다. 그러지 않으면 화면에 나오지 않는 단계가 생긴다
   if (count > captions.length) return Array.from({ length: count }, (_, n) => Math.floor((n * scene.frames) / count));
-  return Array.from({ length: count }, (_, n) => captions[Math.floor((n * captions.length) / count)].from);
+  const even = Array.from({ length: count }, (_, n) => captions[Math.floor((n * captions.length) / count)].from);
+  // 단계는 말이 끊긴 곳에서 바꾼다. 그러지 않으면 앞말이 끝나기 전에 다음 단계가 나온다
+  const pauses = captions.filter((_, n) => n > 0 && /[.?!,]$/.test(captions[n - 1].text)).map(({ from }) => from);
+  if (!("steps" in visual) || pauses.length < count - 1) return even;
+  const beats = [0];
+  for (const target of even.slice(1)) {
+    const left = pauses.filter((at) => at > beats[beats.length - 1]);
+    const free = left.slice(0, left.length - (count - beats.length) + 1); // 남은 단계의 몫은 남겨 둔다
+    beats.push(free.reduce((best, at) => (Math.abs(at - target) < Math.abs(best - target) ? at : best)));
+  }
+  return beats;
 };
 
 /** 단계의 결과("없어짐")를 보여 주는 때. 그 단계의 마지막 말과 함께 나온다. */
@@ -29,24 +39,19 @@ export const punchOf = (scene: Scene): number => {
   return "code" in visual ? beats[1] : Infinity;
 };
 
-export type Shot = { from: number; to: number; kind: "wide" | "side" | "face" | "word" };
+export type Shot = { from: number; to: number; kind: "wide" | "side" | "face" };
 
 const SHORT = 39; // 이보다 짧은 컷은 만들지 않는다
 const LONG = 50; // 별일이 없어도 이만큼 지나면 다음 자막에서 보는 곳을 바꾼다
 
 /** 한 장면을 여러 컷으로 나눈다. 자막이 바뀌는 때에만 자른다. */
 export const shotsOf = (scene: Scene): Shot[] => {
-  const { captions, frames, visual } = scene;
+  const { captions, frames } = scene;
   const punch = punchOf(scene);
   const starts: Omit<Shot, "to">[] = [];
   captions.forEach(({ text, from }, n) => {
     const talk = /[?,]$/.test(text) || (from <= punch && punch < (captions[n + 1]?.from ?? frames)); // 묻거나 말을 끌거나 놀랄 때는 얼굴을 본다
-    if (n === 0) {
-      // 비교는 무엇을 한 뒤인지 글자만 먼저 보여 준다
-      if ("left" in visual) starts.push({ from: 0, kind: "word" }, { from: Math.min(SHORT, Math.floor(frames / 2)), kind: "wide" });
-      else starts.push({ from: 0, kind: talk ? "face" : "wide" });
-      return;
-    }
+    if (n === 0) return void starts.push({ from: 0, kind: talk ? "face" : "wide" });
     const last = starts[starts.length - 1];
     const age = from - last.from;
     if (age < SHORT || frames - from < SHORT) return;
