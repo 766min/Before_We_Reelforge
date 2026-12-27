@@ -10,6 +10,21 @@ Run the examples from the repository root. The examples cover evaluation and pro
 
 TIL 원문과 정제본을 대조한 뒤 콘티를 평가합니다. 일반 후보는 한 번 수정할 수 있습니다. 통과작이 없으면 마스터가 검증된 TIL에서 새로 작성하고 최초 평가 포함 최대 세 번 평가받습니다. 제작 전 검사와 사람의 최종 영상 승인을 구분합니다.
 
+### Comparing originals with the first TIL
+
+Run the [synthetic comparison cases](../tests/test_original_comparison.py) with
+`uv run --locked pytest -q tests/test_original_comparison.py`. The fake judge
+compares a probe result and its port condition with the first TIL. Removing
+the condition or adding “Always” requires administrator review.
+
+Pass the authoritative upload manifest, matching UTF-8 bodies and the lowest `STORED` version of the
+file to [compare_originals](../src/reelforge/original_comparison.py) in an
+`InputSet`. Supply fresh checks for every source followed by the TIL, bound
+to this request ID. Pass `result.comparison if result else None` to the adoption
+evidence. Retain `result.refs` and the verdict’s one-based line numbers in
+request order for inspection. Only an explicit pass can support automatic
+adoption. The example uses no live provider or database.
+
 ### Offline evaluation contracts
 
 Run the five v2 revision cases through TIL assessment, independent storyboard
