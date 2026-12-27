@@ -3,13 +3,19 @@ import copy
 import json
 import stat
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Thread
 from typing import Any
 
 import pytest
+import uvicorn
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
-from mcp.shared.auth import OAuthToken
+from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
 from adapters import notion
 from common.exceptions import FatalError, RetryableError
@@ -180,3 +186,88 @@ def test_login_is_kept_for_the_next_run() -> None:
 def test_token_folder_is_private(tmp_path: Path) -> None:
     notion.connect()
     assert stat.S_IMODE((tmp_path / "notion").stat().st_mode) == 0o700
+
+
+def test_expired_login_is_refreshed_once_by_concurrent_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """갱신할 때마다 토큰을 바꾸는 가짜 서버에 실제 로그인 코드로 동시에 연결한다."""
+    server = FastMCP("fake-notion")
+    sent: list[str] = []  # 서버가 받은 갱신 토큰
+
+    @server.tool(name="notion-query-data-sources")
+    def query(data: dict[str, Any]) -> dict[str, Any]:
+        return {"results": [], "has_more": False}
+
+    @server.custom_route("/.well-known/oauth-protected-resource/mcp", methods=["GET"])
+    async def resource(request: Request) -> Response:
+        return JSONResponse({"resource": f"{url}/mcp", "authorization_servers": [url]})
+
+    @server.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])
+    async def metadata(request: Request) -> Response:
+        return JSONResponse(
+            {
+                "issuer": url,
+                "authorization_endpoint": f"{url}/authorize",
+                "token_endpoint": f"{url}/token",
+                "response_types_supported": ["code"],
+            }
+        )
+
+    @server.custom_route("/token", methods=["POST"])
+    async def token(request: Request) -> Response:
+        old = str((await request.form())["refresh_token"])
+        reused = old in sent
+        sent.append(old)
+        await asyncio.sleep(0.3)  # 그사이 다른 연결이 저장된 옛 토큰을 읽을 수 있다
+        if reused:
+            return JSONResponse({"error": "invalid_grant"}, 400)
+        new = {"access_token": "access-new", "refresh_token": "refresh-new"}
+        return JSONResponse(new | {"token_type": "Bearer", "expires_in": 3600})
+
+    mcp = server.http_app(stateless_http=True)
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("path") == "/mcp":
+            if dict(scope["headers"]).get(b"authorization") != b"Bearer access-new":
+                await Response(status_code=401)(scope, receive, send)
+                return
+        await mcp(scope, receive, send)
+
+    http = uvicorn.Server(uvicorn.Config(app, port=0, log_level="error", lifespan="on"))
+    thread = Thread(target=http.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not http.started:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        url = f"http://127.0.0.1:{http.servers[0].sockets[0].getsockname()[1]}"
+        monkeypatch.setattr(notion, "URL", f"{url}/mcp")
+
+        async def save_expired_login() -> None:
+            auth: Any = notion.connect().transport.auth
+            storage = auth.token_storage_adapter
+            await storage.set_client_info(
+                OAuthClientInformationFull(
+                    client_id="client-fake",
+                    redirect_uris=auth.context.client_metadata.redirect_uris,
+                    token_endpoint_auth_method="none",
+                    issuer=url,
+                )
+            )
+            expired = OAuthToken(access_token="access-old", refresh_token="refresh-old")
+            expired.expires_in = -1
+            expired.bound_issuer, expired.bound_client_id = url, "client-fake"
+            await storage.set_tokens(expired)
+            await storage.set_token_issuer(url)
+
+        asyncio.run(save_expired_login())
+        store = notion.NotionRecords()
+        with ThreadPoolExecutor(4) as pool:
+            calls = [pool.submit(store.find, "Documents", {"Version": 1}) for _ in range(4)]
+        errors = [call.exception() for call in calls]
+    finally:
+        http.should_exit = True
+        thread.join(10)
+    assert (sent, errors) == (["refresh-old"], [None] * 4)

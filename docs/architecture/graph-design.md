@@ -19,8 +19,8 @@ flowchart TD
   ADOPT -->|채택 기록 저장됨| P04[세 화자 병렬 생성 P04]
   ADOPT -->|누락 의심, 불확실, 비교 결과 없음| H00[관리자의 TIL 확인 H00]
   ADOPT -->|공유 금지, 파일 변경| HOLD
-  H00 -->|승인 · 다시 확인| ADOPT
-  H00 -->|반려| STOP
+  H00 -->|승인 · 반려| ADOPT
+  ADOPT -->|반려 기록 저장됨| STOP
   P04 --> E01[후보별 독립 평가 E01]
   E01 --> E02{집계 E02}
   E02 -->|고칠 일반 콘티가 남음 · 1회| P04
@@ -148,14 +148,15 @@ P02의 READY는 자료 판정이고 채택이 아니다. P04로 가기 직전에
 | ADOPTED | 필수 검사와 비교를 모두 통과했거나 관리자가 승인했고, 채택 기록을 저장함 | P04로 간다 |
 | ASK | 누락 의심, 비교 불확실, 비교 결과 없음. 관리자에게 물은 뒤 다시 평가됐거나 근거가 바뀜 | H00에서 기다린다. HELD |
 | BLOCK | 공유 금지 등 관리자도 승인할 수 없는 조건. 파일 해시가 P02가 남긴 값과 다름. 평가 ID, 파일 해시, 근거 해시가 없거나 해시 형식이 다름 | END. HELD |
-| REJECTED | 관리자가 반려함 | END. DISCARDED. V1은 다시 정제하지 않는다 |
+| REJECTED | 관리자가 반려했고, 반려 기록을 저장함 | END. DISCARDED. V1은 다시 정제하지 않는다 |
 
 - H00은 관리자의 approve와 reject만 받는다. reject에는 이유가 필요하다. H00은 외부에 아무것도 쓰지 않는다.
 - 승인해도 바로 P04로 가지 않고 ADOPT에서 처음부터 다시 확인한다. 그사이 공유가 금지됐거나 파일이 바뀌었으면 막는다. 다시 평가됐거나 근거가 바뀌었으면 결과가 통과여도 새 요청으로 다시 묻는다.
+- 반려해도 바로 끝내지 않고 ADOPT가 `save_adoption`으로 반려를 저장한 뒤 끝낸다. 사유, 답한 사람, 시각은 answers의 값이고 근거 해시는 채택 ID에 들어 있다. 저장하지 못하면 FAILED로 멈추고, 이어서 실행하면 같은 기록 한 건만 남는다. 그사이 근거가 바뀌었거나 읽을 수 없어도 다시 묻지 않는다. 물을 때 til_basis에 남긴 원문과 비교 기록의 참조로 저장한다.
 - request_id는 실행 ID, 문서 ID와 버전, 평가 ID, 파일 해시, 근거 해시, review_round를 합친 값이다. 늦게 온 답, 두 번 보낸 답, 이전 평가나 근거를 보고 한 답은 받지 않는다.
 - 관리자의 답은 answers에 남는다. `save_adoption`은 그 답의 target을 채택 ID로, answered_at을 결정 시각으로 쓴다. 기록한 직후 오류가 나 다시 불려도 같은 기록이 된다.
 - `save_adoption`은 저장하기 직전에 근거를 다시 읽는다. 지금 조건을 통과하는지뿐 아니라 평가 ID, 파일 해시, 근거 해시가 확인했던 값과 같은지도 대조한다. 하나라도 다르면 저장하지 않고 RetryableError를 낸다. 실행 상태는 FAILED이고, 이어서 실행하면 ADOPT의 확인부터 다시 돌아 바뀐 내용으로 판단한다.
-- 채택 결정 테이블은 [SQL 파일](../../src/adapters/migrations/0005_til_adoptions.sql)로 만들고, 저장·조회는 [채택 기록 코드](../../src/adapters/adoptions.py)가 맡는다. 원문 비교, 실제 `check_adoption`과 `save_adoption`은 아직 없어 그래프와 연결하지 않았다. 자동으로 채택하는 임시 함수도 두지 않았다. 그래프는 테스트의 가짜 저장소로만 확인했다.
+- 채택 결정 테이블은 [SQL 파일](../../src/adapters/migrations/0005_til_adoptions.sql)로 만들고, 저장·조회는 [채택 기록 코드](../../src/adapters/adoptions.py)가 맡는다. `check_adoption`과 `save_adoption`은 [채택 노드](../../src/reelforge/adoption_node.py)의 `check`와 `save`다. 근거를 읽는 `read` 함수는 밖에서 받는다. TIL 평가를 저장하는 테이블과 원문 비교([#99](https://github.com/766min/Before_We_Reelforge/issues/99))가 아직 없어 실제 `read`는 없고, 테스트에서만 가짜 근거로 그래프와 이었다. 비교 기록이 없으면 언제나 관리자에게 묻는다.
 
 **basis_sha256에 넣는 값** — 확인할 때 읽은 근거가 그대로인지 가리는 값이다. `check_adoption`과 `save_adoption`이 같은 방법으로 계산한다. 이름은 `OriginalComparison`과 `schema.md`를 따른다.
 
@@ -174,16 +175,17 @@ P02의 READY는 자료 판정이고 채택이 아니다. P04로 가기 직전에
 **실제 저장소를 연결할 때의 조건** — 기본 항목은 `schema.md`의 "TIL 채택 결정"과 `TilAdoption`에 이미 있다. 연결하는 작업에서 아래를 갖추고 시험한다.
 
 - `adoption_id`는 중복될 수 없다. 시스템 채택에만 (`run_id`, `document_id`, `version`, `evaluation_id`)의 조건부 고유 제약을 둔다.
-- 관리자의 승인과 반려 이력을 모두 보존한다. 지금 반려는 answers에만 남으므로 테이블에도 저장하고, 다음 실행이 이전 반려를 보고 자동 채택하지 않게 한다.
+- 관리자의 승인과 반려 이력을 모두 보존한다. 반려는 answers뿐 아니라 테이블에도 저장하고, 다음 실행은 이전 반려가 있으면 자동 채택하지 않고 관리자에게 묻는다.
 - 다시 실행했을 때 기록이 이미 있으면 원문, 해시, 비교 근거를 대조한다. 같으면 그대로 쓰고 다르면 멈춘다.
 - 근거 해시(basis_sha256)는 자동 채택과 관리자의 승인·반려 모두 필수이고 `adoption_id`에 넣어 저장한다. ID를 만들고 근거 해시를 꺼내는 일은 [채택 ID 코드](../../src/reelforge/adoption_ids.py)가 맡고, H00과 채택 기록이 함께 쓴다. ID가 아래 형식이 아니거나 기록의 값과 다르면 저장하지 않고, 이미 저장된 행이면 조회를 FatalError로 멈춘다. 건너뛰면 반려를 놓칠 수 있다.
   - 자동 채택: `실행 ID:문서 ID:버전:평가 ID:파일 해시:근거 해시`. `system_id`로 만든다. 근거만 바뀐 재시도는 ID가 달라 거절하고 기존 기록은 그대로 둔다.
   - 관리자 결정: H00의 request_id인 `실행 ID:H00:문서 ID@버전:평가 ID:파일 해시:근거 해시:review_round`. 근거가 바뀌어 다시 물은 결정은 새 기록으로 쌓는다.
   - 각 값에 든 `%`는 `%25`, `:`은 `%3A`로 바꾼 뒤 합친다. 서로 다른 결정의 ID가 같아지지 않는다.
-- 자동 채택을 저장한 뒤 근거가 바뀌면 필수 검사가 유효할 때는 새 ASK, 공유 금지나 파일·평가 불일치면 BLOCK이다. 기존 기록은 덮어쓰지 않는다. 이 판단은 [#86](https://github.com/766min/Before_We_Reelforge/issues/86)에서 `check_adoption`을 연결할 때 만든다.
+- 자동 채택을 저장한 뒤 같은 실행에서 다시 평가했거나 근거가 바뀌면 필수 검사가 유효할 때는 새 ASK, 공유 금지나 파일·평가 불일치면 BLOCK이다. 기존 기록은 덮어쓰지 않는다. 승인하거나 자동으로 채택한 뒤 같은 판본에 다른 결정이 저장돼도 새 ASK다. 이 판단은 [채택 노드](../../src/reelforge/adoption_node.py)가 한다.
 - 채택 기록 코드의 `save`는 그 판본의 최신 결정을 돌려준다. 그 뒤의 반려나 다른 실행, 다른 평가의 승인이 돌아올 수 있으므로 APPROVED만 보고 P04로 보내지 않는다. `save_adoption`은 평가, 파일, 비교 기록을 새로 읽어 `matches()`로 같은 실행과 최신 평가인지 확인한다. `matches()`는 근거 해시를 보지 않으므로, basis_sha256을 새로 계산해 `basis_of`로 꺼낸 값과 같은지도 대조한다. 하나라도 다르면 정상으로 끝내지 않는다.
 - 같은 판본의 결정 시각이 같으면 반려를 최신으로 본다(성수 확인). 결정 시각은 화면이나 요청에서 받지 않고 서버가 정한다. 관리자의 answered_at은 이미 그렇게 하고 있고, 자동 채택도 `save_adoption`이 서버 시각을 넣는다.
 - 원문과 최초 정제본의 비교를 연결한다.
+- 최초본이 아니면 이전 판과 비교한 기록의 두 평가 ID가 이 판과 이전 판의 가장 최근 평가와 같아야 한다. 비교한 뒤 어느 쪽이든 다시 평가했으면 BLOCK이다.
 - 위 basis_sha256을 한 함수로 만들어 확인과 저장이 함께 쓰고, 순서만 다른 근거의 값이 같은지 시험한다.
 - 마지막으로 다시 읽은 뒤 저장할 때까지 근거가 바뀌지 않게 할 수 있는지 따로 확인한다. PostgreSQL 기록은 한 트랜잭션에서 다룰 수 있지만 Drive 파일 같은 외부 상태는 DB 트랜잭션이 고정하지 못한다.
 - P04나 P05를 다시 부를 때도 최신 공유 여부와 채택한 판본을 다시 확인한다. 지금 ADOPT는 처음 P04로 갈 때만 확인한다.
@@ -257,11 +259,12 @@ def build(checkpointer):
     return build_graph(..., checkpointer=checkpointer)
 
 
-start(first_input, build)
+notifier = SlackNotifier()  # 멈추면 사람이 봐야 할 일을 Slack으로 알린다
+start(first_input, build, notifier)
 # 검토 요청을 확인하고 인증된 응답을 받은 시점
-answer(run_id, reply, build)
+answer(run_id, reply, build, notifier)
 # 프로그램이 꺼졌거나 다시 시도할 오류로 멈췄을 때, 게시를 다시 확인할 시각이 됐을 때
-proceed(run_id, build)
+proceed(run_id, build, notifier)
 ~~~
 
 - `proceed`는 멈춘 노드를 처음부터 다시 돌린다. 외부에 쓰던 중에 꺼졌을 수 있으므로 S01·S02·B01은 `external_resources` 기록으로 중복을 막아야 한다. 오류 없이 꺼졌거나 RetryableError로 멈춘 실행만 이어 간다. ManualRequiredError면 사람이 확인하고, FatalError와 알 수 없는 오류면 원인을 고칠 때까지 다시 돌리지 않는다. 원인을 고친 뒤 다시 여는 기능은 아직 없다. `build`는 저장된 `config_rev`의 설정으로 그래프를 만들어야 하며, 이 확인은 호출하는 코드를 연결할 때 넣는다.

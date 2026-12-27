@@ -16,9 +16,9 @@ from typing import Any
 
 import pytest
 from test_graph import TIL_SHA256, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
-from test_runs import first, on_db  # type: ignore[import-not-found]
+from test_runs import QUIET, first, on_db  # type: ignore[import-not-found]
 
-from adapters import migrate, storyboards
+from adapters import migrate, run_records, storyboards
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
@@ -40,7 +40,7 @@ from reelforge.graph import Update, run_status
 from reelforge.state import State
 from reelforge.storyboard_node import MASTER, AdoptedTil, FoundBody, StoryboardNode, _location
 from storyboard.generate import MAX_CALLS, PERSONAS
-from storyboard.pilot import Persona, PilotInput, Storyboard, to_saved
+from storyboard.pilot import TEMPLATE_VERSION, Persona, PilotInput, Storyboard, to_saved
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 windows = pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL 전용")
@@ -84,9 +84,11 @@ def three_speakers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 @pytest.fixture
-def run_id() -> Iterator[str]:
+def run_id(made_runs: list[str]) -> Iterator[str]:
     migrate.run()
     name = "run-" + os.urandom(4).hex()
+    made_runs.append(name)
+    run_records.set_status(name, "DRAFT")
     yield name
     with open_run(name) as saver:
         saver.delete_thread(name)
@@ -337,6 +339,53 @@ def test_regenerated_storyboards_are_written_anew(run_id: str) -> None:
 
 
 @needs_db
+def test_regeneration_uses_only_the_newest_comment(run_id: str) -> None:
+    """의견은 새로 쓸 때만 넘긴다. 그 콘티가 평가에서 걸려 고칠 때는 넘기지 않는다."""
+    world = World()
+    run = start(world, run_id, (90, 90, 70, 95), (90, 90, 50), (50, 50, 50))
+    run.resume(run.answer(decision="regenerate", feedback="도입이 지루함"))
+    run.resume(run.answer(decision="regenerate", feedback=" 예시를 더 쉽게 "))
+    for speaker in SPEAKERS:
+        asked = world.asked(speaker)[:3]
+        assert [data["comment"] for data in asked] == [None, "도입이 지루함", "예시를 더 쉽게"]
+        assert [data["revision"] for data in asked] == [None] * 3
+    revised = world.asked("doldori")[3]
+    assert (revised["comment"], revised["revision"]["previous_version"]) == (None, 3)
+
+
+@needs_db
+@pytest.mark.parametrize("comment", ["", "  ", None])
+def test_regeneration_does_not_need_a_comment(run_id: str, comment: str | None) -> None:
+    world = World()
+    run = start(world, run_id, (90, 95), (90, 50), (50, 50))
+    run.resume(run.answer(decision="regenerate", feedback=comment))
+    assert [data["comment"] for data in world.inputs] == [None] * 6
+    assert run.state["selected_id"] == f"{run_id}-doldori@2"
+
+
+@needs_db
+def test_regeneration_comment_is_not_given_to_the_master(run_id: str) -> None:
+    world = World()
+    run = start(world, run_id, (90, 50), (90, 50), (50, 50), master=(85,))
+    run.resume(run.answer(decision="regenerate", feedback="도입이 지루함"))
+    assert run.state["feedback"] == "도입이 지루함"
+    (asked,) = world.asked("master")
+    assert (asked["comment"], asked["revision"]) == (None, None)
+
+
+@needs_db
+def test_blocked_comment_is_not_sent(run_id: str) -> None:
+    """의견도 전송 검사를 거친다. 거절되면 AI를 부르지 않고, 오류에 의견을 남기지 않는다."""
+    world = World()
+    world.node = replace(world.node, may_send=lambda text, **_: "비공개 의견" not in text)
+    run = start(world, run_id, (90,), (90,), (50,))
+    with pytest.raises(FatalError, match="보낼 수 없습니다") as error:
+        run.resume(run.answer(decision="regenerate", feedback="비공개 의견"))
+    assert "비공개 의견" not in str(error.value)
+    assert len(world.inputs) == 3  # 처음 쓴 세 편뿐이다
+
+
+@needs_db
 def test_admin_edit_uses_the_comment_and_is_not_counted(run_id: str) -> None:
     """관리자가 고치게 한 콘티가 평가에서 걸리면 그때는 평가의 고칠 점을 쓴다."""
     world = World()
@@ -488,10 +537,10 @@ def test_failed_master_is_not_continued(
         )
     build = on_db(make_run(world, *FAILED, master=(85,)))
     with pytest.raises(error):
-        runs.start(first(run_id), build)
+        runs.start(first(run_id), build, QUIET)
     for _ in range(2):
         with pytest.raises(error, match="실행입니다"):
-            runs.proceed(run_id, build)
+            runs.proceed(run_id, build, QUIET)
     with open_run(run_id) as saver:
         stopped = build(saver).get_state({"configurable": {"thread_id": run_id}})
     assert (stopped.next, run_status(stopped)) == (("P05",), status)
@@ -524,9 +573,9 @@ def test_master_stopped_by_a_temporary_error_is_continued(
 
     world.node = replace(world.node, save_body=save_body)
     with pytest.raises(RetryableError):
-        runs.start(first(run_id), on_db(make_run(world, *FAILED, master=(70, 85))))
+        runs.start(first(run_id), on_db(make_run(world, *FAILED, master=(70, 85))), QUIET)
     # 서버를 다시 켠 것처럼 그래프를 새로 만들어 DB에 남은 상태에서 이어 간다
-    done = runs.proceed(run_id, on_db(make_run(world, *FAILED, master=(70, 85))))
+    done = runs.proceed(run_id, on_db(make_run(world, *FAILED, master=(70, 85))), QUIET)
     assert (run_status(done), done.values["selected_id"]) == ("PENDING_APPROVAL", f"{name}@2")
     assert storyboards.last_version(name) == 2
     assert [len(world.asked(speaker)) for speaker in SPEAKERS] == [1, 1, 1]
@@ -794,6 +843,72 @@ def test_unusable_storyboard_stops_everything(
     assert not world.inputs
 
 
+@pytest.mark.parametrize(
+    ("template_version", "persona_version", "stops"),
+    [
+        (TEMPLATE_VERSION, "ieum@1", False),
+        ("pilot@0.9.7", "ieum@1", True),
+        (TEMPLATE_VERSION, "ieum@0", True),
+    ],
+)
+def test_one_storyboard_from_other_guides_stops_all_revisions(
+    template_version: str, persona_version: str, stops: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """섞여 있으면 지금 지침으로 쓴 콘티도 고치지 않는다."""
+    versions = {
+        "doldori": (TEMPLATE_VERSION, "doldori@1"),
+        "ieum": (template_version, persona_version),
+    }
+    rows, bodies, results = {}, {}, {}
+    for speaker, (template, persona) in versions.items():
+        name = f"run-1-{speaker}"
+        with monkeypatch.context() as before:
+            before.setattr("storyboard.pilot.TEMPLATE_VERSION", template)
+            body = to_saved(
+                Storyboard.model_validate_json(OUTPUT),
+                candidate_id=name,
+                version=1,
+                speaker_id=speaker,
+                persona_version=persona,
+            )
+        file_id = f"file-{name}@1"
+        bodies[file_id] = body
+        rows[name] = StoredStoryboard(
+            name, 1, body["content_sha256"], "STORED", file_id, REF.key, "UNKNOWN"
+        )
+        results[speaker] = {"candidate_id": name, "revision": 1, "evaluation_id": "ev"}
+
+    finding = {
+        "finding_id": "F1",
+        "location": {"scene_id": None, "field": "title"},
+        "description": "문제",
+        "suggestion": "쉽게 쓴다",
+        "evidence_refs": [],
+    }
+    evaluation = SimpleNamespace(**EVALUATION | {"findings": [finding], "requests": []})
+
+    def stop(*args: Any, **options: Any) -> None:
+        raise RetryableError("등록까지 왔다")
+
+    world = World(
+        SimpleNamespace(
+            last_version=lambda name: 1,
+            read=lambda name, version: rows[name],
+            latest_evaluation=lambda name, version: evaluation,
+            reserve=stop,
+        )
+    )
+    world.bodies = bodies
+    keys = list(results)
+    s = state(expected=keys, to_revise=keys, next_action="FINISH_ORDINARY", results=results)
+    with pytest.raises(
+        ManualRequiredError if stops else RetryableError,
+        match="지침으로 쓴 콘티.*run-1-ieum@1" if stops else "등록까지",
+    ):
+        world.node(s)
+    assert len(world.inputs) == (0 if stops else 2)
+
+
 def test_only_a_registered_storyboard_is_revised() -> None:
     world = World(Store(version=0))
     with pytest.raises(ManualRequiredError, match="버전이 맞지 않습니다"):
@@ -899,6 +1014,7 @@ EDIT = {
     "closed_selections": [{"selected_id": "key"}],
     "feedback": "비밀 의견",
 }
+AGAIN = {"next_action": "HUMAN_SELECT", "feedback": "비밀 의견"}
 
 
 @pytest.mark.parametrize(
@@ -910,6 +1026,10 @@ EDIT = {
         (EDIT, f"ADMIN {sha256('예전 의견'.encode()).hexdigest()}", False),
         (EDIT, "EVALUATION ev", False),
         ({"next_action": "HUMAN_SELECT"}, "NEW", True),
+        (AGAIN, f"REGENERATE {sha256('비밀 의견'.encode()).hexdigest()}", True),
+        (AGAIN, f"REGENERATE {sha256('예전 의견'.encode()).hexdigest()}", False),
+        (AGAIN, f"ADMIN {sha256('비밀 의견'.encode()).hexdigest()}", False),
+        (AGAIN, "NEW", False),
         ({"next_action": "HUMAN_SELECT"}, "EVALUATION ev", False),
     ],
 )
@@ -928,6 +1048,35 @@ def test_local_file_is_used_only_for_the_same_reason(
         world.node(revise_state() | change)
     assert ("등록까지" if same else "다른 평가나 의견") in str(error.value)
     assert "비밀" not in str(error.value)
+    assert not world.inputs
+
+
+def test_local_file_keeps_the_template_version_it_was_written_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """멈춘 사이에 템플릿이 바뀌어도 새 버전으로 쓴 콘티처럼 등록하지 않는다."""
+    with monkeypatch.context() as before:
+        before.setattr("storyboard.pilot.TEMPLATE_VERSION", "pilot@0.9.7")
+        old = to_saved(
+            Storyboard.model_validate_json(OUTPUT),
+            candidate_id="run-1-ieum",
+            version=2,
+            speaker_id="ieum",
+            persona_version="ieum@1",
+        )
+    store: Any = Store()
+    registered: list[dict[str, Any]] = []
+
+    def stop(storyboard: dict[str, Any], **options: Any) -> None:
+        registered.append(storyboard)
+        raise RetryableError("등록까지 왔다")
+
+    store.reserve = stop
+    world = World(store)
+    keep(world, "run-1-ieum@2", LOCAL | {"basis": "EVALUATION ev", "storyboard": old})
+    with pytest.raises(RetryableError, match="등록까지"):
+        world.node(revise_state())
+    assert [board["template_version"] for board in registered] == ["pilot@0.9.7"]
     assert not world.inputs
 
 

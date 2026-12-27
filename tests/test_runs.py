@@ -22,9 +22,10 @@ pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험�
 
 
 @pytest.fixture
-def run_id() -> Iterator[str]:
+def run_id(made_runs: list[str]) -> Iterator[str]:
     migrate.run()
     name = "bef66_" + os.urandom(4).hex()
+    made_runs += [name, name + "_other"]
     yield name
     for each in (name, name + "_other"):
         with open_run(each) as saver:
@@ -39,6 +40,14 @@ def first(run_id: str) -> Input:
         "topic_id": "topic",
         "source_refs": ["source"],
     }
+
+
+class Quiet:
+    def send(self, text: str) -> None:
+        pass
+
+
+QUIET = Quiet()
 
 
 def on_db(run: Any) -> Build:
@@ -59,7 +68,7 @@ def _child(
         os._exit(9)
 
     try:
-        start(first(run_id), on_db(Run(scores, **({stops_in: stop} if stops_in else {}))))
+        start(first(run_id), on_db(Run(scores, **({stops_in: stop} if stops_in else {}))), QUIET)
     except Exception:
         os._exit(9)
     os._exit(0)
@@ -92,12 +101,12 @@ def when_free(work: Callable[[], Any]) -> Any:
 def test_people_answer_after_a_restart(run_id: str) -> None:
     in_another_process(run_id, (80, 80, 59))
     run = Run((80, 80, 59))
-    waiting = when_free(lambda: proceed(run_id, on_db(run)))
+    waiting = when_free(lambda: proceed(run_id, on_db(run), QUIET))
     assert (run_status(waiting), run.calls) == ("PENDING_SELECT", [])
-    chosen = answer(run_id, reply(waiting, decision="select", selected_id="b@1"), on_db(run))
+    chosen = answer(run_id, reply(waiting, decision="select", selected_id="b@1"), on_db(run), QUIET)
     assert (run_status(chosen), run.calls) == ("PENDING_APPROVAL", ["M01", "M02", "M03"])
     after = Run((80, 80, 59))
-    done = answer(run_id, reply(chosen, decision="approve"), on_db(after))
+    done = answer(run_id, reply(chosen, decision="approve"), on_db(after), QUIET)
     assert (run_status(done), done.values["selected_id"]) == ("PUBLISHED", "b@1")
     assert after.calls == ["S01", "S02", "B01", "V01", "F01"]
 
@@ -106,7 +115,7 @@ def test_people_answer_after_a_restart(run_id: str) -> None:
 def test_killed_run_continues_from_the_stopped_step(run_id: str, dies_in: str) -> None:
     in_another_process(run_id, (80, 59, 58), dies_in)
     run = Run((80, 59, 58))
-    snapshot = when_free(lambda: proceed(run_id, on_db(run)))
+    snapshot = when_free(lambda: proceed(run_id, on_db(run), QUIET))
     assert run_status(snapshot) == "PENDING_APPROVAL"
     assert run.calls[0] == dies_in
     assert run.calls[-1] == "M03"
@@ -124,16 +133,16 @@ def test_each_step_is_saved_before_the_next_one_starts(run_id: str) -> None:
             seen.append(conn.execute(query, (run_id,)).fetchone())
         return {"visual_refs": ["visual"]}
 
-    start(first(run_id), on_db(Run(M02=render_images)))
+    start(first(run_id), on_db(Run(M02=render_images)), QUIET)
     assert seen == [(True,)]
 
 
 def test_missing_run_is_refused(run_id: str) -> None:
     run = Run()
     with pytest.raises(FatalError, match="저장된 실행이 없습니다"):
-        proceed(run_id, on_db(run))
+        proceed(run_id, on_db(run), QUIET)
     with pytest.raises(FatalError, match="저장된 실행이 없습니다"):
-        answer(run_id, {"request_id": "x"}, on_db(run))
+        answer(run_id, {"request_id": "x"}, on_db(run), QUIET)
     assert run.calls == []
 
 
@@ -145,30 +154,30 @@ def test_state_of_another_run_is_refused(run_id: str) -> None:
         )
     run.calls.clear()
     with pytest.raises(FatalError, match="다른 실행"):
-        proceed(run_id, on_db(run))
+        proceed(run_id, on_db(run), QUIET)
     assert run.calls == []
 
 
 def test_answer_for_another_run_changes_neither(run_id: str) -> None:
     run, other = Run(), Run()
-    mine = start(first(run_id), on_db(run))
-    theirs = start(first(run_id + "_other"), on_db(other))
+    mine = start(first(run_id), on_db(run), QUIET)
+    theirs = start(first(run_id + "_other"), on_db(other), QUIET)
     run.calls.clear()
     other.calls.clear()
     with pytest.raises(FatalError, match="기다리는 요청"):
-        answer(run_id, reply(theirs, decision="approve"), on_db(run))
-    assert proceed(run_id, on_db(run)).config == mine.config
-    assert proceed(run_id + "_other", on_db(other)).config == theirs.config
+        answer(run_id, reply(theirs, decision="approve"), on_db(run), QUIET)
+    assert proceed(run_id, on_db(run), QUIET).config == mine.config
+    assert proceed(run_id + "_other", on_db(other), QUIET).config == theirs.config
     assert run.calls == other.calls == []
 
 
 def test_repeated_answers_book_once(run_id: str) -> None:
     run = Run(V01=lambda s: {"publication": "PENDING", "next_check_at": "later"})
-    approval = reply(start(first(run_id), on_db(run)), decision="approve")
+    approval = reply(start(first(run_id), on_db(run), QUIET), decision="approve")
 
     def send(_: int) -> str:
         try:
-            return run_status(answer(run_id, approval, on_db(run)))
+            return run_status(answer(run_id, approval, on_db(run), QUIET))
         except (FatalError, RetryableError) as error:
             return type(error).__name__
 
@@ -178,17 +187,17 @@ def test_repeated_answers_book_once(run_id: str) -> None:
     # 게시 확인을 기다릴 때 늦게 온 같은 답은 확인을 앞당기지 않는다
     assert send(0) == "FatalError"
     assert (run.calls.count("B01"), run.calls.count("V01")) == (1, 1)
-    proceed(run_id, on_db(run))
+    proceed(run_id, on_db(run), QUIET)
     assert (run.calls.count("B01"), run.calls.count("V01")) == (1, 2)
 
 
 def test_starting_again_runs_nothing(run_id: str) -> None:
     run = Run()
-    saved = start(first(run_id), on_db(run))
+    saved = start(first(run_id), on_db(run), QUIET)
     run.calls.clear()
-    assert start(first(run_id), on_db(run)).config == saved.config
+    assert start(first(run_id), on_db(run), QUIET).config == saved.config
     with pytest.raises(FatalError, match="다른 입력"):
-        start({**first(run_id), "topic_id": "other"}, on_db(run))
+        start({**first(run_id), "topic_id": "other"}, on_db(run), QUIET)
     assert run.calls == []
 
 
@@ -197,12 +206,12 @@ def test_starting_again_runs_nothing(run_id: str) -> None:
 )
 def test_finished_run_stays_finished(run_id: str, publication: str, status: str) -> None:
     run = Run(V01=lambda s: {"publication": publication})
-    approval = reply(start(first(run_id), on_db(run)), decision="approve")
-    answer(run_id, approval, on_db(run))
+    approval = reply(start(first(run_id), on_db(run), QUIET), decision="approve")
+    answer(run_id, approval, on_db(run), QUIET)
     run.calls.clear()
-    assert run_status(proceed(run_id, on_db(run))) == status
+    assert run_status(proceed(run_id, on_db(run), QUIET)) == status
     with pytest.raises(FatalError, match="기다리는 요청"):
-        answer(run_id, approval, on_db(run))
+        answer(run_id, approval, on_db(run), QUIET)
     assert run.calls == []
 
 
@@ -229,7 +238,7 @@ def test_run_stopped_by_other_errors_is_not_continued(
     before = when_free(saved)
     for _ in range(2):
         with pytest.raises(refused):
-            proceed(run_id, on_db(run))
+            proceed(run_id, on_db(run), QUIET)
     assert run.calls == []
     assert saved() == before
     assert run_status(before) == status
@@ -239,7 +248,7 @@ def test_run_stopped_by_other_errors_is_not_continued(
 def test_run_stopped_by_a_temporary_error_is_continued(run_id: str) -> None:
     in_another_process(run_id, (80, 59, 58), "M01", RetryableError("잠시 뒤"))
     run = Run()
-    snapshot = when_free(lambda: proceed(run_id, on_db(run)))
+    snapshot = when_free(lambda: proceed(run_id, on_db(run), QUIET))
     assert (run_status(snapshot), run.calls) == ("PENDING_APPROVAL", ["M01", "M02", "M03"])
 
 
@@ -254,7 +263,7 @@ def test_lost_db_connection_can_be_continued(run_id: str) -> None:
         return {"visual_refs": ["visual"]}
 
     with pytest.raises(RetryableError):
-        start(first(run_id), on_db(Run(M02=cut)))
+        start(first(run_id), on_db(Run(M02=cut)), QUIET)
     run = Run()
-    assert run_status(when_free(lambda: proceed(run_id, on_db(run)))) == "PENDING_APPROVAL"
+    assert run_status(when_free(lambda: proceed(run_id, on_db(run), QUIET))) == "PENDING_APPROVAL"
     assert run.calls == ["M02", "M03"]

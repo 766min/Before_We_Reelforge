@@ -86,7 +86,8 @@ Before-We-Reelforge/
 │       ├── reviewed/v{version:03}.md          # P02 수정·검수본 (미채택 포함)
 │       └── adopted/v{version:03}.md           # 최종 채택된 실제 파일 (이동 가능)
 ├── 04_storyboards/
-│   └── {run_id}/{candidate_id}/v{version:03}.md
+│   ├── {candidate_id}-v{version:03}.json      # 원본
+│   └── {run_id}/{candidate_id}/v{version:03}.md  # 사람이 읽을 사본 (아직 구현하지 않음)
 └── 05_media/
     ├── pending/{run_id}/video-v001.mp4
     ├── approved/{run_id}/video-v001.mp4
@@ -255,7 +256,7 @@ Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 
 
 ## 4. PostgreSQL 논리 스키마 (구현 제안)
 
-아래는 논리 모델이며 기존 마이그레이션 또는 실제 State 구현을 확인한 물리 스키마가 아니다. 이 중 `external_resources`는 [SQL 파일](../../src/adapters/migrations/0003_external_resources.sql)로 만들었고 컬럼은 [공통 스키마 1절](../schema.md#콘티-저장과-수정)을 따른다. `workflow_runs`가 없어 `run_id`의 FK는 아직 없다. 체크포인트 테이블은 `python -m adapters.migrate`가 함께 만든다. 나머지 네 테이블은 아직 없다. 문서 식별자 발급 원장은 4.2에 따로 적는다. PK/FK/UQ는 기본키/외래키/유일성 제약을 의미한다. 시각은 timestamptz(UTC), 외부 ID는 text를 권장한다.
+아래는 논리 모델이며 기존 마이그레이션 또는 실제 State 구현을 확인한 물리 스키마가 아니다. 이 중 `external_resources`는 [SQL 파일](../../src/adapters/migrations/0003_external_resources.sql)로 만들었고 컬럼은 [공통 스키마 1절](../schema.md#콘티-저장과-수정)을 따른다. `workflow_runs`와 `execution_events`는 [0007](../../src/adapters/migrations/0007_workflow_runs.sql)로 만들었다. 실제 컬럼은 이 SQL 파일을 따르며, 아래 표의 컬럼 중 일부는 만들지 않았다. 두 테이블의 형식은 성수의 확인 전이다. `external_resources.run_id`의 FK도 0007에서 추가했고, 실행에서 만든 것이 아니면 `run_id`를 비운다. 체크포인트 테이블은 `python -m adapters.migrate`가 함께 만든다. `run_manifests`와 `review_records`는 아직 없다. 문서 식별자 발급 원장은 4.2에 따로 적는다. PK/FK/UQ는 기본키/외래키/유일성 제약을 의미한다. 시각은 timestamptz(UTC), 외부 ID는 text를 권장한다.
 
 | 테이블 | 주요 컬럼 | 제약 및 책임 |
 |---|---|---|

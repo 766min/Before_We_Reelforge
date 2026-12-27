@@ -98,7 +98,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 
 ## 노드별 저장 계약
 
-노드 ID와 경로는 [그래프 설계](architecture/graph-design.md)를 따른다. S01부터 C01까지의 실제 노드는 아직 없다. "읽는 값"과 "돌려주는 값"은 그래프와 어댑터가 요구하는 것만 적었고, 노드 안의 처리 순서는 노드 담당자가 정한다. PostgreSQL 칸의 `external_resources`는 테이블과 [기록 코드](../src/adapters/resources.py)가 있지만 부르는 노드가 없고, `execution_events`는 테이블도 없다.
+노드 ID와 경로는 [그래프 설계](architecture/graph-design.md)를 따른다. S01부터 C01까지의 실제 노드는 아직 없다. "읽는 값"과 "돌려주는 값"은 그래프와 어댑터가 요구하는 것만 적었고, 노드 안의 처리 순서는 노드 담당자가 정한다. PostgreSQL 칸의 `external_resources`는 테이블과 [기록 코드](../src/adapters/resources.py)가 있지만 부르는 노드가 없다. `execution_events`에는 [`runs.py`](../src/reelforge/runs.py)가 단계의 시작과 결과, 사람의 결정을 남긴다. V01의 조회 결과와 X01의 확인 근거는 아직 남기지 않는다.
 
 ### 입력과 저장 대상
 
@@ -179,7 +179,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | 이동과 정리 | Drive에는 폴더 이동과 휴지통 기능이 있다([Drive 안내](drive.md#코드에서-쓰기)). 부르는 노드는 없고, Notion과 Buffer에는 지우는 기능이 없다 | 예약 뒤 이동과 폐기 뒤 이동을 부를 곳을 정한다. C01이 카드와 예약까지 정리할지도 정한다 |
 | 수동 확인 뒤 재개 | X01이 예약이나 게시를 확인해도 V01·F01로 이어지는 경로가 없다 | 관리 화면에서 처리할지 그래프에 경로를 둘지 정한다 |
 | 예약 직전에 시각이 지남 | S02 뒤에는 H02로 돌아가지만, B01에서 멈춘 사이에 시각이 지나면 재개해도 B01이 같은 오류로 실패한다 | 다시 승인받는 경로가 필요한지 정한다 |
-| State에 없는 이름 | [State 설계](architecture/state-design.md)의 `overlap`, `timings`, `timeline`은 `state.py`에 없다 | 다음 노드로 넘기는 방법을 P01, M01, M02의 담당자와 정한다 |
+| State에 없는 이름 | [State 설계](architecture/state-design.md)의 `overlap`, `timeline`은 `state.py`에 없다. M01의 시각은 [`timings_ref`](voice.md#결과)로 넘긴다 | 다음 노드로 넘기는 방법을 P01, M02의 담당자와 정한다 |
 
 ## 영상 파일의 생명주기
 
@@ -220,7 +220,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | 항목 | 지금까지 정해진 것 | 정할 것 |
 |---|---|---|
 | 영상 정보와 검수 기록의 원본 | 서인과 민지는 PostgreSQL에 두기로 했다 | 성수의 확인. 영상 테이블을 따로 둘지([공통 스키마 8절](schema.md#8-확인이-필요한-내용)), `external_resources`와 `review_records`로 충분한지, 이전 승인과 영상 버전을 잇는 컬럼. 공통 형식의 [`VideoRef`](../src/reelforge/contracts/publication.py)는 `drive_file_id`가 필수라 승인 전 영상에는 쓸 수 없다 |
-| `external_resources` | 서인이 [공통 스키마 1절](schema.md#콘티-저장과-수정)의 컬럼과 상태값으로 [구현했다](../src/adapters/resources.py). 작업 키는 `서비스:종류:대상 ID:v버전`이고, 맡은 작업은 10분 뒤 다른 쪽이 이어받을 수 있다. 문서 저장과 Notion 행 생성은 [연결 함수](../src/adapters/save_once.py) `save_document`, `create_row`로 이었고, 부르는 노드는 아직 없다. 끝난 작업(`DONE`)을 다시 부르면 읽기만 하고, 없거나 다르면 `UNKNOWN`으로 바꾸며, 조회가 실패하면 `DONE`으로 둔다. Notion 행의 주소에서 페이지 ID 하나를 알 수 없을 때도 `UNKNOWN`이다. `parent_id`에는 Drive 폴더 ID나 처음 등록할 때의 Notion 데이터 소스 ID를 적고, 설정이 다른 데이터 소스로 바뀌면 만들지 않고 멈춘다. Drive 문서의 종류는 `til_raw`, `til_normalized`, `storyboard_json`, `storyboard_markdown`이다. 영상 저장과 Buffer 예약은 잇지 않았다 | `workflow_runs`가 생기면 `run_id`에 외래키 추가. `UNKNOWN`을 사람이 확인한 뒤 푸는 방법 |
+| `external_resources` | 서인이 [공통 스키마 1절](schema.md#콘티-저장과-수정)의 컬럼과 상태값으로 [구현했다](../src/adapters/resources.py). 작업 키는 `서비스:종류:대상 ID:v버전`이고, 맡은 작업은 10분 뒤 다른 쪽이 이어받을 수 있다. 문서 저장과 Notion 행 생성은 [연결 함수](../src/adapters/save_once.py) `save_document`, `create_row`로 이었고, 콘티 JSON은 [콘티 저장 함수](drive.md#콘티-json-저장과-조회)가 이것으로 저장하고 다시 찾는다. 부르는 노드는 아직 없다. 끝난 작업(`DONE`)을 다시 부르면 읽기만 하고, 없거나 다르면 `UNKNOWN`으로 바꾸며, 조회가 실패하면 `DONE`으로 둔다. Notion 행의 주소에서 페이지 ID 하나를 알 수 없을 때도 `UNKNOWN`이다. `parent_id`에는 Drive 폴더 ID나 처음 등록할 때의 Notion 데이터 소스 ID를 적고, 설정이 다른 데이터 소스로 바뀌면 만들지 않고 멈춘다. Drive 문서의 종류는 `til_raw`, `til_normalized`, `storyboard_json`, `storyboard_markdown`이다. 영상 저장과 Buffer 예약은 잇지 않았다 | `UNKNOWN`을 사람이 확인한 뒤 푸는 방법 |
 | 재배포 뒤 복구 | 체크포인트는 `pgdata` 볼륨에, 영상은 `videos` 볼륨에 남긴다 | 영상이 없을 때의 처리. 지금은 S01이 `FatalError`로 멈추고 다시 렌더링하는 경로가 없다 |
 | 파일 정리 | 기간, 세기 시작하는 시점, 담당은 위와 같다 | 정리를 실행할 곳과 주기, DB 작업권과 외부 편집 제한을 보장하는 방법, 결정한 시각과 사람을 읽어 올 업무 기록. 지금은 체크포인트의 `answers`에만 있다 |
 | 이전 카드 연결 | 재제작하면 새 행을 만든다 | `Previous Version`으로 이전 카드를 이을지 여부 |
@@ -247,5 +247,5 @@ Drive는 폴더를 소유한 계정으로 영상 저장을 확인했고 다른 �
 | 콘티 판정 | 평가 코드, DB의 콘티 평가 테이블, Storyboards 검증용 스키마는 PASS, REVISE, EXCLUDE, HOLD 네 값으로 일치한다. [공통 스키마 4절](schema.md#4-v11에서-바꿀-내용)에 따라 REJECT와 INVALID는 추가하지 않는다. 기존 값이 있으면 이관 방식을 먼저 확인한다. |
 | 콘티 파일 | Drive File ID에는 JSON ID를, Drive URL에는 Markdown 링크를 넣기로 합의했다(공통 스키마 1절). 같은 후보·판본 경로에 두 파일을 저장하는 안은 제안이다. |
 | 업로드와 재시도 | 외부 쓰기 기록은 [작업 기록 코드](../src/adapters/resources.py)로 구현해 [문서 저장과 Notion 행 생성](../src/adapters/save_once.py)에 이었고, 실행 전에 만드는 파일은 `run_id`를 비워 같은 방식으로 적는다. 업로드 행은 [#101](https://github.com/766min/Before_We_Reelforge/issues/101)에서 만들며 담당은 미정이다. |
-| 승인과 재처리 | 재검수 회차는 영상 검수 답만 세고, 재처리는 새 상태값 없이 요청 기록만 남기기로 했다(공통 스키마 3절). TIL 채택을 확인하고 저장하는 순서는 그래프에 있고(BEF-52), 채택 결정 [테이블](../src/adapters/migrations/0005_til_adoptions.sql)과 [저장·조회 코드](../src/adapters/adoptions.py)도 있다. 그래프에 넣을 실제 `check_adoption`과 `save_adoption`, 원문 비교는 아직 없어 연결하지 않았다. 저장·동기화·게시 상태를 한 값으로 합치지 않는다. |
+| 승인과 재처리 | 재검수 회차는 영상 검수 답만 세고, 재처리는 새 상태값 없이 요청 기록만 남기기로 했다(공통 스키마 3절). TIL 채택을 확인하고 저장하는 순서는 그래프에 있고(BEF-52), 채택 결정 [테이블](../src/adapters/migrations/0005_til_adoptions.sql)과 [저장·조회 코드](../src/adapters/adoptions.py)도 있다. 그래프에 넣을 [`check_adoption`과 `save_adoption`](../src/reelforge/adoption_node.py)도 있다. 원문 비교와 TIL 평가 테이블이 없어 근거를 읽는 함수는 아직 잇지 않았다. 관리자의 반려도 `til_adoptions`에 저장한 뒤 실행을 끝낸다. 저장·동기화·게시 상태를 한 값으로 합치지 않는다. |
 | Notion 선택지 | Category, Keywords, Channel의 허용값과 작성자 계정 연결을 확인한다. 실제 행 변경 후 다시 읽는 검증은 별도 진행한다. |

@@ -46,6 +46,15 @@ class FileStore(Protocol):
         """
         ...
 
+    def read_document(
+        self, *, kind: DocumentKind, folder_id: str, name: str, file_id: str
+    ) -> bytes:
+        """저장이 끝난 문서를 file_id로 읽는다. 내용이 맞는지는 부르는 쪽이 확인한다.
+
+        오류의 뜻은 check_document와 같다.
+        """
+        ...
+
     def save_video(self, video: Path, sha256: str, run_id: str, version: int) -> str:
         """영상을 저장하고 파일 ID를 돌려준다. 같은 영상이 이미 있으면 그 ID를 돌려준다."""
         ...

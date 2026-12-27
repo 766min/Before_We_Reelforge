@@ -1,12 +1,26 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml  # type: ignore[import-untyped]
 
-from reelforge.evaluation import EvaluationEvent, EvaluationFindings, StoryboardIdentity
+from reelforge.evaluation import (
+    EvaluationEvent,
+    EvaluationFindings,
+    Evidence,
+    Finding,
+    FindingLocation,
+    ImprovementRequest,
+    StoryboardIdentity,
+    TilIdentity,
+    persona,
+    til,
+    workflow,
+)
 from reelforge.evaluation.persona import IndependentInput, Observation, PersonaEvent, evaluate
+from reelforge.evaluation.revision import RequestCheck, RevisionReview
 from storyboard import pilot
 
 V2 = Path(__file__).resolve().parents[2] / "evals/v2"
@@ -15,15 +29,16 @@ GATES = dict.fromkeys("Q1 Q2 Q3 Q4 Q5 speaker evidence template screen_match".sp
 
 
 def example(
-    suite: str = "pilot", line: int = 1
+    suite: str = "pilot", line: int = 1, *, previous: bool = False
 ) -> tuple[StoryboardIdentity, pilot.PilotInput, dict[str, Any]]:
     rows = (V2 / f"storyboard/{suite}-input.jsonl").read_text(encoding="utf-8").splitlines()
     row = json.loads(rows[line - 1])
-    c, b = row["context"], row["candidate"]
+    c = row["context"]
+    b = row["revision"]["previous_storyboard"] if previous else row["candidate"]
     source = pilot.PilotInput.model_validate(
         dict(
             topic=c["question"],
-            answer="hidden answer",
+            answer=c.get("answer", "hidden answer"),
             visual_requirement=c["visual_requirement"],
             channel=c["channel"],
             persona=dict(speaker_id=b["speaker_id"], guide=c["profile"]),
@@ -68,7 +83,7 @@ def test_only_current_render_and_context(suite: str) -> None:
     packet = IndependentInput(target, source, saved, author="writer")
     payload = packet.payload()
     assert payload["storyboard"] == saved
-    assert payload["context"] == source.model_dump(exclude={"answer", "revision"})
+    assert payload["context"] == source.model_dump(exclude={"answer", "comment", "revision"})
     source.sources.clear()
     payload["storyboard"]["scenes"].clear()
     assert packet.payload()["storyboard"] == saved
@@ -510,3 +525,175 @@ def test_author_is_bound_but_private_and_independent_of_speaker() -> None:
     wrong = Observation(target, "board:s2.visual.steps.1", "wrong")
     with pytest.raises(ValueError, match="text"):
         _assess(packet, EvaluationFindings(event, (wrong,)))
+
+
+def test_storyboard_current_then_revision() -> None:
+    observations = [
+        (10, False, True, True, False),
+        (5, False, False, True, False),
+        (0, True, True, False, True),
+        (0, True, True, False, True),
+        (5, False, True, False, True),
+    ]
+
+    def keys(suite: str) -> list[dict[str, Any]]:
+        return list(
+            yaml.safe_load((V2 / f"storyboard/{suite}-key.yaml").read_text(encoding="utf-8"))
+        )
+
+    rows = (V2 / "storyboard/revision-input.jsonl").read_text(encoding="utf-8").splitlines()
+    for line, (raw, key, delta, obs) in enumerate(
+        zip(rows, keys("current"), keys("revision"), observations, strict=True), 1
+    ):
+        points, reversal, fixed, preserved, error = obs
+        target, source, saved = example("current", line)
+        assessed = assess_http_source(source)
+        assert assessed.markdown == json.loads(raw)["context"]["answer"]
+        restricted = assess_http_source(
+            source.model_copy(update={"answer": "[FAKE_ONLY] " + source.answer})
+        )
+        assert (restricted.decision, restricted.release) == ("READY", "BLOCK")
+        assert assessed.decision == "READY" and assessed.release == "CLEAR"
+        assert assessed.record.event.target == TilIdentity(
+            target.run_id, target.til_version, target.rubric_version
+        )
+        packet = IndependentInput(target, source, saved, author="writer")
+        assert packet.payload()["storyboard"] == example("revision", line)[2]
+        assert "revision" not in packet.payload()["context"]
+        current = EvaluationFindings(
+            PersonaEvent(packet.target, "now", "judge", packet.request), ()
+        )
+        b = evaluate(
+            packet,
+            current,
+            (("facts", 25 + points), *FULL[1:]),
+            GATES | {"evidence": "NO" if points == 5 else "YES"},
+            expected=packet.request,
+            evidence_points=points,
+            fabricated_experience=False,
+            fact_reversal=reversal,
+        )
+        prev = IndependentInput(*example("revision", line, previous=True), author="writer")
+        edit = json.loads(raw)["revision"]["feedback"][0]["detail"]
+        finding = Finding(
+            "f", FindingLocation("narration", "s4"), "gap", "major", "missing", edit, (), False
+        )
+        report = EvaluationFindings(
+            PersonaEvent(prev.target, "old", "judge", prev.request),
+            (),
+            (finding,),
+            (ImprovementRequest("r", "f", edit, True),),
+        )
+        a = evaluate(
+            prev,
+            report,
+            FULL,
+            GATES | {"evidence": "NO"},
+            expected=prev.request,
+            evidence_points=10,
+            fabricated_experience=False,
+            fact_reversal=False,
+        )
+        check = RevisionReview(
+            a.report.event, b.report.event, (RequestCheck("r", fixed),), preserved, error
+        )
+        assert key["id"] == delta["id"] and key["line"] == delta["line"] == line
+        assert (check.decide(a, b) == "ACCEPT") == delta["can_accept_if_passed"]
+        assert b.score.decision == key["expected"]["result"]
+        assert b.evidence_points == key["expected"]["evidence_points"]
+        assert (fixed, preserved, error) == (delta["fixed"], delta["preserved"], delta["new_error"])
+        rebuilt = IndependentInput(
+            target, source, saved, author="writer", request_id=packet.request_id
+        )
+        assert_revision_handoff(
+            assessed, prev, packet.request, rebuilt, a, b, check, delta["can_accept_if_passed"]
+        )
+
+        if key["id"] == "REV01":
+            assert b.score.decision == "PASS" and check.decide(a, b) == "ACCEPT"
+            assert_revision_handoff(
+                restricted, prev, packet.request, rebuilt, a, b, check, eligible=False
+            )
+
+
+def assess_http_source(source: pilot.PilotInput) -> til.Assessment:
+    target = TilIdentity("run", "http@1", "v2")
+    evidence = tuple(Evidence(target, item.ref, item.text) for item in source.sources)
+    assessment = til.Assessment(
+        EvaluationFindings(EvaluationEvent(target, "til-1", "judge"), evidence),
+        source.answer,
+        source.topic,
+        "Only the email field changed in this fixture.",
+        (
+            til.Claim(
+                "Adding email changed 400 to 201",
+                "EXECUTION",
+                "SUPPORTED",
+                ("http@1#2", "http@1#3"),
+            ),
+        ),
+        answers_one_question=True,
+        sharing_allowed=True,
+    )
+    result = til.evaluate(target, assessment, duplicate=False)
+    assert isinstance(result, til.Assessment)
+    return result
+
+
+def assert_revision_handoff(
+    assessed: til.Assessment,
+    previous: IndependentInput,
+    issued: persona.Request,
+    current: IndependentInput,
+    old: persona.Result,
+    latest: persona.Result,
+    review: RevisionReview,
+    eligible: bool,
+) -> None:
+    history: tuple[workflow.Event, ...] = (
+        workflow.Attempt(old.score, event=old.report.event),
+        "edit",
+        "error",
+        "retry",
+    )
+    assert workflow.decide(history[:-1] + ("edit",), master=False).action == "BLOCK"
+    comparison = review.decide(old, latest)
+    attempt = workflow.Attempt(latest.score, comparison, latest.report.event)
+    outcome = workflow.decide((*history, attempt), master=False)
+    assert (outcome.valid, outcome.edits) == (2, 1)
+    assert isinstance(latest.report.event, PersonaEvent)
+    ctx = workflow.Context(
+        target=current.target,
+        state="selected",
+        author=current.author,
+        selected_id=latest.report.event.evaluation_id,
+        saved=issued,
+        current=current.request,
+        sharing="ALLOWED",
+        til_release=assessed.release,
+        board_release="CLEAR",
+        master=False,
+        history=history,
+        revision_required=True,
+        waiting_reason=None,
+        revision_basis=old.report.event,
+    )
+    message = workflow.record(latest)
+    blocked = {"action": "BLOCK", "auto_publish": False}
+    assert workflow.handoff(message, latest, ctx, revision=(old, review)) == {
+        "action": "PRODUCE" if eligible else "BLOCK",
+        "auto_publish": False,
+    }
+    if eligible:
+        assert workflow.handoff(message, latest, ctx) == blocked
+        assert (
+            workflow.handoff(workflow.record(old), latest, ctx, revision=(old, review)) == blocked
+        )
+        stale = replace(ctx, current=previous.request)
+        assert workflow.handoff(message, latest, stale, revision=(old, review)) == blocked
+        reissued = replace(issued, request_id="new-request-for-same-version")
+        pending = replace(ctx, saved=reissued, current=reissued)
+        assert workflow.handoff(message, latest, pending, revision=(old, review)) == blocked
+        regression = replace(review, preserved=False, new_error=True)
+        assert workflow.handoff(message, latest, ctx, revision=(old, regression)) == blocked
+        assert latest.score.decision == "PASS"

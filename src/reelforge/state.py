@@ -1,7 +1,7 @@
 """실행 하나가 노드 사이로 넘기는 값. 파일과 본문은 넣지 않고 참조만 둔다."""
 
 from operator import add
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 from common.exceptions import ManualRequiredError
 
@@ -14,6 +14,15 @@ class Result(TypedDict):
     evaluation_id: str
 
 
+class AdoptionBasis(TypedDict):
+    """확인할 때 본 원문과 비교 기록의 참조. 그 뒤에 근거가 바뀌어도 반려 기록에 그대로 쓴다."""
+
+    sources: list[dict[str, Any]]  # AdoptionSource의 값
+    comparison_id: str | None
+    rule_version: str | None
+    comparison_passed: bool | None
+
+
 class AdoptionCheck(TypedDict):
     """TIL 채택을 확인한 결과. 가장 최근 평가의 ID와 지금 파일의 해시를 함께 담는다."""
 
@@ -22,6 +31,7 @@ class AdoptionCheck(TypedDict):
     sha256: str
     # 판단할 때 읽은 비교, 원문, 공유 기록의 해시. 넣는 값은 graph-design.md에 있다
     basis_sha256: str
+    basis: AdoptionBasis | None
     # 관리자에게 묻거나 막은 이유. 원문은 넣지 않는다
     reason: str
 
@@ -67,6 +77,7 @@ class AdoptionTarget(TypedDict):
     evaluation_id: str
     sha256: str
     basis_sha256: str
+    basis: AdoptionBasis | None
     approval: HumanAnswer | None
 
 
@@ -93,6 +104,7 @@ class State(Input, total=False):
     til_evaluation_id: str
     # 관리자에게 물은 뒤 근거가 바뀌었는지 가리는 값
     til_basis_sha256: str
+    til_basis: AdoptionBasis | None
     til_adoption: Literal["ADOPTED", "ASK", "BLOCK", "REJECTED"]
     til_reason: str
 
@@ -154,7 +166,10 @@ class State(Input, total=False):
     closed_selections: list[Selection]
     production: Literal["PRODUCE", "BLOCK"]
 
+    # 장면 순서의 소리 파일과, 장면과 단어의 시각을 적은 JSON 파일. 소리 파일의 해시도 JSON에 있다
     audio_refs: list[str]
+    timings_ref: str
+    timings_sha256: str
     visual_refs: list[str]
     video_id: str
     video_version: int

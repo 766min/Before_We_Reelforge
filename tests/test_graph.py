@@ -59,6 +59,7 @@ def checked(
         "evaluation_id": evaluation_id,
         "sha256": sha256,
         "basis_sha256": basis_sha256,
+        "basis": None,
         "reason": reason,
     }
 
@@ -1477,6 +1478,7 @@ class Adoptions:
         self.latest = latest or checked("ASK", "비교 결과 없음")
         self.save_calls: list[AdoptionTarget] = []
         self.records: dict[str, AdoptionTarget] = {}
+        self.rejected: list[AdoptionTarget] = []
         # 확인한 뒤 저장하기 전에 바뀔 내용
         self.changed_before_save: AdoptionCheck | None = None
         self.fail_after_recording = False
@@ -1488,6 +1490,9 @@ class Adoptions:
 
     def save(self, target: AdoptionTarget) -> None:
         self.save_calls.append(target)
+        if target["approval"] and target["approval"]["decision"] == "reject":
+            self.rejected.append(target)
+            return
         if self.changed_before_save:
             self.latest, self.changed_before_save = self.changed_before_save, None
         now, approval = self.latest, target["approval"]
@@ -1517,6 +1522,7 @@ def test_normal_til_is_adopted_without_waiting() -> None:
             "evaluation_id": "til-ev-1",
             "sha256": TIL_SHA256,
             "basis_sha256": BASIS,
+            "basis": None,
             "approval": None,
         }
     ]
@@ -1570,8 +1576,10 @@ def test_rejected_til_keeps_the_reason_and_ends() -> None:
         "조건이 빠짐",
     )
     run.resume({**answer, "decision": "approve"})  # 끝난 뒤 온 답
-    assert run.calls == ["A01", "P01", "P02"] and store.save_calls == []
-    assert run.status == "DISCARDED"
+    assert run.calls == ["A01", "P01", "P02"] and store.records == {}
+    ((target,), status) = store.rejected, run.status
+    assert (target["approval"], status) == (record, "DISCARDED")
+    assert (target["evaluation_id"], target["basis_sha256"]) == ("til-ev-1", BASIS)
 
 
 def test_wrong_til_answer_is_asked_again() -> None:

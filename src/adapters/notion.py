@@ -4,9 +4,10 @@ import asyncio
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from fastmcp import Client
@@ -152,6 +153,20 @@ def connect(login: bool = False) -> Client[Any]:
     return Client(URL, auth=auth)
 
 
+# shortcut: 프로세스 하나 안에서만 막는다, Notion을 부르는 프로세스를 늘리면 DB 잠금으로 바꾼다
+_LOGIN_LOCK = Lock()
+
+
+def _run[T](work: Callable[[Client[Any]], Awaitable[T]]) -> T:
+    """Notion 연결은 한 번에 하나만 연다.
+
+    갱신 토큰은 쓸 때마다 바뀌고, 이미 바뀐 토큰을 다시 보내면 Notion이 로그인을 끊을 수 있다.
+    https://developers.notion.com/guides/mcp/build-mcp-client
+    """
+    with _LOGIN_LOCK:
+        return run(connect, work)
+
+
 # 행 하나가 판본 하나다. 상태는 이 두 컬럼으로 정확한 판본을 가리킬 때만 바꾼다
 _IDENTITY: dict[Database, tuple[str, str]] = {
     "Documents": ("Document ID", "Version"),
@@ -198,10 +213,15 @@ class NotionRecords:
     ) -> dict[str, Any] | None:
         query = _query(database, key)
         _check_source(database, query, source_id)
-        return run(connect, lambda client: _find(client, query, key))
+        return _run(lambda client: _find(client, query, key))
 
     def create(
-        self, database: Database, values: Values, *, source_id: str | None = None
+        self,
+        database: Database,
+        values: Values,
+        *,
+        source_id: str | None = None,
+        before_write: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         key = _identity(database, values)
         for column, value in values.items():
@@ -222,6 +242,8 @@ class NotionRecords:
         async def work(client: Client[Any]) -> dict[str, Any]:
             if row := await _find(client, query, key):
                 return _same_content(database, row, values)
+            if before_write:
+                before_write()  # 연결 순서를 기다리는 사이에 작업을 놓쳤으면 만들지 않는다
             page = {"parent": parent, "pages": [{"properties": dict(values)}]}
             # 뒤에서 바로 조회하므로 다 만든 뒤에 응답하게 한다
             answer = await call(
@@ -241,7 +263,7 @@ class NotionRecords:
             return _same_content(database, row, values)
 
         _check_source(database, query, source_id)
-        return run(connect, work)
+        return _run(work)
 
     def set_status(self, database: Database, key: Key, column: str, value: str) -> None:
         kind, *options = COLUMNS[_env_name(database)].get(column, "없음").split()
@@ -273,7 +295,7 @@ class NotionRecords:
                 pass  # 처리한 뒤의 응답이라 이미 바뀌었을 수 있어 아래에서 읽어 본다
             await _read_back(client, database, query, key, row["url"], {column: value})
 
-        run(connect, work)
+        _run(work)
 
     def set_publish_info(self, key: Key, values: Mapping[str, str | datetime | None]) -> None:
         database: Database = "Publications"
@@ -340,7 +362,7 @@ class NotionRecords:
             # 그사이 다른 실행이 바꿨을 수 있어 새로 적은 컬럼만 보지 않는다
             await _read_back(client, database, query, key, row["url"], wanted)
 
-        run(connect, work)
+        _run(work)
 
 
 def _env_name(database: Database) -> str:
@@ -433,6 +455,16 @@ def _page_ids(value: object) -> set[str]:
     return ids
 
 
+def _page_id(row: dict[str, Any], place: str) -> str:
+    """행의 주소에 있는 페이지 ID 하나. 하나로 알 수 없으면 ManualRequiredError다."""
+    url = row.get("url")
+    page_id, *others = _page_ids(url) or {""}
+    # _page_ids는 ID를 찾지 못하면 받은 글자를 그대로 돌려준다
+    if not isinstance(url, str) or others or not re.fullmatch(r"[0-9a-f]{32}", page_id):
+        raise ManualRequiredError(f"{place}의 행에서 페이지 ID를 알 수 없습니다. 확인하세요.")
+    return page_id
+
+
 def _query(database: Database, key: Key) -> dict[str, Any]:
     name = _env_name(database)
     if not key:
@@ -474,13 +506,9 @@ async def _find(client: Client[Any], query: dict[str, Any], key: Key) -> dict[st
     # 필터가 무시되면 엉뚱한 행을 고칠 수 있어 받은 값도 대조한다
     if any(str(row.get(name)) != str(value) for name, value in key.items()):
         raise FatalError("Notion이 돌려준 행이 찾는 행과 다릅니다.")
-    url = row.get("url")
-    page_id, *others = _page_ids(url) or {""}
-    # _page_ids는 ID를 찾지 못하면 받은 글자를 그대로 돌려준다
-    if not isinstance(url, str) or others or not re.fullmatch(r"[0-9a-f]{32}", page_id):
-        raise ManualRequiredError("Notion의 행에서 페이지 ID를 알 수 없습니다. 확인하세요.")
+    _page_id(row, "Notion")
     # 조회 결과에는 실제 부모가 없고 그 뒤에 바뀌었을 수도 있어, 직접 읽은 값으로만 판단하고 쓴다
-    return await _read_page(client, query, key, url)
+    return await _read_page(client, query, key, row["url"])
 
 
 async def _read_page(

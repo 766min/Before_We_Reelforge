@@ -39,6 +39,7 @@ class Service:
         self.before: list[BaseException] = []
         self.after: list[BaseException] = []
         self.finding: list[BaseException] = []
+        self.naming: list[BaseException] = []  # 파일 ID를 받다가 낼 오류
         self.checked: list[Callable[[], None]] = []  # 확인에 성공한 직후에 일어날 일
         self.sent = 0  # 만들어 달라고 한 횟수
         self.source = SOURCE  # 지금 설정된 데이터 소스
@@ -58,6 +59,8 @@ class Service:
         return found
 
     def new_file_id(self) -> str:
+        if self.naming:
+            raise self.naming.pop()
         return "file-" + os.urandom(4).hex()
 
     def save_document(self, content: bytes, sha256: str, **values: Any) -> None:
@@ -93,9 +96,15 @@ class Service:
         return rows[0] if rows else None
 
     def create(
-        self, database: str, values: dict[str, Any], *, source_id: str | None = None
+        self,
+        database: str,
+        values: dict[str, Any],
+        *,
+        source_id: str | None = None,
+        before_write: Callable[[], None],
     ) -> dict[str, Any]:
         assert source_id == self.source_id(database)
+        before_write()
         # Notion이 중복을 막아 준다는 근거가 없어, 부를 때마다 새 행이 생긴다고 본다
         return self._make(values | self.address, lambda row: False)
 
@@ -277,6 +286,34 @@ def test_clear_refusal_can_be_retried_at_once(service: Service, error: type[Exce
 
 
 @only_drive
+@pytest.mark.parametrize("error", [FatalError, RetryableError])
+def test_failed_file_id_can_be_retried_at_once(service: Service, error: type[Exception]) -> None:
+    service.naming = [error()]
+    with pytest.raises(error):
+        service.run()
+    assert service.saved() == ("PENDING", None)
+    service.run()
+    service.check("DONE", 1)
+
+
+@only_drive
+@pytest.mark.parametrize("status", ["DONE", "SENT"])
+def test_recorded_file_id_needs_no_new_one(service: Service, status: str) -> None:
+    if status == "SENT":
+        service.after = [RetryableError()]
+        with pytest.raises(RetryableError):
+            service.run()
+        service.expire()
+    else:
+        service.run()
+    assert service.saved()[0] == status
+    service.naming = [FatalError()]
+    assert service.run() == service.saved()[1]
+    service.check("DONE", 1)
+    assert service.naming  # 새 ID를 달라고 하지 않았다
+
+
+@only_drive
 def test_unclear_drive_result_is_left_to_a_person(service: Service) -> None:
     service.after = [ManualRequiredError()]
     for _ in range(2):
@@ -395,6 +432,65 @@ def test_lost_row_is_not_looked_up_in_another_data_source(
         save_once.create_row(notion.NotionRecords(), "Documents", values)
     assert asked == [SOURCE, SOURCE]  # 만들기 전 조회와 생성
     assert service.saved()[0] == "SENT"
+
+
+@only_notion
+@pytest.mark.parametrize("wait", ["짧음", "만료", "이어받음"])
+def test_row_is_not_made_after_losing_the_work_while_waiting(
+    service: Service, monkeypatch: pytest.MonkeyPatch, wait: str
+) -> None:
+    """실제 NotionRecords로, 연결 순서를 기다리는 사이에 맡은 시간이 지난 경우를 본다."""
+    made: list[str] = []
+    values: dict[str, Any] = {"Title": "제목", "Document ID": service.target, "Version": 1}
+    values |= {"Type": "RAW", "Drive File ID": "file-1", "Content Hash": "a"}
+
+    def remaining() -> float:
+        with connect() as conn:
+            row = conn.execute(
+                "select extract(epoch from claim_expires_at - clock_timestamp())"
+                " from external_resources where operation_key like %s",
+                (f"%:{service.target}:v1",),
+            ).fetchone()
+        assert row
+        return float(row[0])
+
+    async def call(client: Any, tool: str, arguments: dict[str, Any], **_: Any) -> dict[str, Any]:
+        if tool == "notion-create-pages":
+            assert remaining() > 590  # 쓰는 동안 다른 쪽이 이어받지 못하게 다시 늘렸다
+            made.append(tool)
+            raise FatalError("거절")
+        return {"results": [], "has_more": False}
+
+    monkeypatch.setenv("NOTION_DOCUMENTS_DATA_SOURCE_ID", SOURCE)
+    monkeypatch.setattr(notion, "call", call)
+    monkeypatch.setattr(notion, "connect", nullcontext)
+
+    def save() -> None:
+        save_once.create_row(notion.NotionRecords(), "Documents", values)
+
+    with ThreadPoolExecutor(1) as pool:
+        with notion._LOGIN_LOCK:
+            waiting = pool.submit(save)
+            deadline = time.monotonic() + 10
+            while service.saved()[0] != "SENT":
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            with connect() as conn:
+                conn.execute(
+                    "update external_resources set claim_expires_at = clock_timestamp()"
+                    " + make_interval(secs => %s), claimed_by = coalesce(%s, claimed_by)"
+                    " where operation_key like %s",
+                    (
+                        -1 if wait == "만료" else 60,
+                        "other" if wait == "이어받음" else None,
+                        f"%:{service.target}:v1",
+                    ),
+                )
+        with pytest.raises(FatalError if wait == "짧음" else RetryableError):
+            waiting.result(timeout=10)
+    assert len(made) == (wait == "짧음")
+    # 이어받은 쪽의 기록은 건드리지 않고, 만료됐으면 보내지 않은 상태로 되돌린다
+    assert service.saved()[0] == ("SENT" if wait == "이어받음" else "PENDING")
 
 
 @only_notion

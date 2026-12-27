@@ -5,7 +5,7 @@ from dataclasses import astuple, dataclass
 from typing import Literal
 
 from .application import bind_evaluation
-from .domain import EvaluationFindings, TilIdentity, _refs, _text
+from .domain import EvaluationEvent, EvaluationFindings, TilIdentity, _refs, _text
 
 
 @dataclass(frozen=True, repr=False)
@@ -86,6 +86,23 @@ def evaluate(
     return current
 
 
+def _validate_pair(before: EvaluationEvent, after: EvaluationEvent) -> None:
+    if not isinstance(before.target, TilIdentity) or not isinstance(after.target, TilIdentity):
+        raise ValueError("Expected two TIL events")
+    old = before.target
+    new = after.target
+    name, version = old.til_version.split("@")
+    revised_name, revision = new.til_version.split("@")
+    if (
+        before.evaluation_id == after.evaluation_id
+        or old.run_id != new.run_id
+        or old.rubric_version != new.rubric_version
+        or name != revised_name
+        or int(revision) <= int(version)
+    ):
+        raise ValueError("Expected a later evaluation of the same TIL")
+
+
 @dataclass(frozen=True)
 class Comparison:
     original: Assessment
@@ -100,20 +117,7 @@ class Comparison:
             raise ValueError("Explicit comparison required")
         if not isinstance(self.original, Assessment) or not isinstance(self.refined, Assessment):
             raise ValueError("Expected two assessments")
-        before = self.original.record.event
-        after = self.refined.record.event
-        old = before.target
-        new = after.target
-        name, version = old.til_version.split("@")
-        revised_name, revision = new.til_version.split("@")
-        if (
-            before.evaluation_id == after.evaluation_id
-            or old.run_id != new.run_id
-            or old.rubric_version != new.rubric_version
-            or name != revised_name
-            or int(revision) <= int(version)
-        ):
-            raise ValueError("Expected a later evaluation of the same TIL")
+        _validate_pair(self.original.record.event, self.refined.record.event)
 
     @property
     def adopted(self) -> bool:
