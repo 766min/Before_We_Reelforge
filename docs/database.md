@@ -115,7 +115,7 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
 아직 화면과 API, Drive 저장에는 연결하지 않았습니다. 고친 파일을 올리면 지금은 새 원문으로 등록합니다. 어느 원문을 고친 것인지 확인하는 방법이 정해지지 않아 `r2`는 발급하지 않습니다. 등록한 뒤 공유 여부만 따로 바꾸는 기능도 없습니다.
 
 ## 표를 추가하거나 바꾸기
-1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0010_videos.sql`
+1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0011_videos.sql`
 2. SQL을 적습니다. 컬럼과 규칙은 [공통 스키마](schema.md)에서 정한 것을 따릅니다.
 3. `src/adapters/migrate.py`의 `REQUIRED`에 파일 이름을 넣습니다. 배포에서 그 파일이 빠지면 DB에 연결하기 전에 멈춥니다. 넣지 않으면 테스트가 실패합니다.
 4. 표를 읽고 쓰는 코드의 테스트는 먼저 `migrate.run()`을 부릅니다.

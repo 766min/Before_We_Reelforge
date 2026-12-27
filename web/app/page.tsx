@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { type Account, api, ApiError, type Me, type Notice, ROLES } from "./api";
-import { Login } from "./login";
+import { AskName, Login } from "./login";
 import { Members } from "./members";
 
 // 구글 로그인에 실패하면 서버가 /?error=이름 으로 돌려보낸다 (auth.py)
@@ -99,7 +99,8 @@ export default function Page() {
           {notice?.error && notice.text}
         </p>
         {me === null && <Login run={run} enter={enter} />}
-        {me?.role === null && (
+        {me && !me.name && <AskName run={run} enter={enter} />}
+        {me?.name && me.role === null && (
           <Waiting
             code={me.verify_code}
             check={() =>
@@ -109,13 +110,15 @@ export default function Page() {
             }
           />
         )}
-        {me?.role === "USER" && (
+        {me?.name && me.role === "USER" && (
           <section className="panel narrow field center">
             <h1>로그인했어요</h1>
             <p>TIL 올리기와 영상 확인 화면은 준비하고 있어요.</p>
           </section>
         )}
-        {me?.role === "ADMIN" && <Members me={me} accounts={accounts} run={run} enter={enter} />}
+        {me?.name && me.role === "ADMIN" && (
+          <Members me={me} accounts={accounts} run={run} enter={enter} />
+        )}
       </main>
     </>
   );

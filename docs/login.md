@@ -11,6 +11,14 @@
 | `USER` | 팀원 | 팀원 기능 |
 | `ADMIN` | 팀장 | 팀원 기능, 관리자 기능, 가입 승인 |
 
+## 이름(별명)
+TIL 정제본의 작성자(`contributors`)에 쓸 이름입니다. `users.name`에 저장하고, 실명이 아니어도 됩니다.
+
+- 이메일로 가입할 때 함께 받습니다.
+- 구글로 처음 로그인했거나 전에 가입해 이름이 비어 있으면, 로그인한 뒤 화면이 묻습니다. 저장해야 다음 화면으로 넘어가고, 저장하면 다시 묻지 않습니다.
+- 1~30자이고, 앞뒤 빈칸은 지우고 이어진 빈칸은 하나로 줄입니다. 줄바꿈 말고 다른 보이지 않는 문자는 받지 않습니다.
+- 다른 사람과 같아도 저장됩니다. `contributors`는 같은 이름을 하나로 합치므로, 같은 별명을 쓰는 두 사람은 한 명으로 보입니다.
+
 ## 서버 켜기
 [화면](screens.md)과 로그인, 가입 승인 API를 [server.py](../src/reelforge/server.py)로 켭니다. 화면을 만들 때는 [Node.js](https://nodejs.org/) 20.9 이상이 필요합니다. 끌 때는 Ctrl+C를 누릅니다.
 
@@ -71,11 +79,12 @@ uv run python -m adapters.users 이메일 --password
 
 | 주소 | 하는 일 | 결과 |
 |---|---|---|
-| `POST /auth/signup` | `{"email": "...", "password": "..."}`로 가입. 비밀번호는 10~128자 | 204. 이미 있으면 409 |
-| `POST /auth/login` | 같은 형식으로 로그인 | 204와 쿠키. 틀리면 401 |
+| `POST /auth/signup` | `{"email": "...", "password": "...", "name": "..."}`으로 가입. 비밀번호는 10~128자, 이름은 [1~30자](#이름별명) | 204. 이미 있으면 409 |
+| `POST /auth/login` | `{"email": "...", "password": "..."}`로 로그인 | 204와 쿠키. 틀리면 401 |
 | `GET /auth/google` | 구글 로그인 화면으로 이동. 버튼에 이 주소를 연결합니다 | 끝나면 쿠키를 받고 `/`로 이동. 실패하면 쿠키 없이 `/?error=이유`로 이동하고 화면이 안내 |
 | `POST /auth/logout` | 로그아웃 | 204 |
-| `GET /auth/me` | 로그인한 사람 | `user_id`, `email`, `role`, `verify_code`. `role`이 `null`이면 승인 대기 |
+| `GET /auth/me` | 로그인한 사람 | `user_id`, `email`, `role`, `verify_code`, `name`. `role`이 `null`이면 승인 대기, `name`이 `null`이면 이름을 물어야 함 |
+| `PUT /auth/me/name` | `{"name": "..."}`으로 내 이름 저장. 승인 대기 중에도 가능 | 204. 쓸 수 없는 이름이면 422 |
 | `GET /admin/users` | 가입한 사람 목록 (관리자) | `user_id`, `email`, `role`, `verified` |
 | `PUT /admin/users/{user_id}` | `{"role": "USER", "code": "..."}`로 승인, `role`이 `null`이면 취소 (관리자) | 204. 코드가 없거나 틀리면 409. 자기 역할도 바꿀 수 없어 409 |
 
@@ -105,6 +114,8 @@ def select(admin_id: Annotated[str, Depends(current_admin)]) -> ...:  # 관리�
 - 실행 시각 변경 API(`/admin/schedule`)에는 권한 검사가 이미 붙어 있습니다. API 자체는 아직 서버에 붙이지 않았습니다.
 
 ## 아직 없는 것
+- 이름을 TIL 정제본의 `contributors`에 넣는 연결. 업로드한 원문을 정제 작업에 넘기는 코드를 만들 때 붙입니다.
+- 저장한 이름을 바꾸는 화면. API로는 바꿀 수 있습니다.
 - 실행 시각 API와 자동 실행. 시작할 TIL 정제 작업이 생기면 `server.py`에 `app.include_router(schedule_router(정제 함수))`로 붙입니다. 먼저 붙이면 작업 없이도 그 회차를 실행한 것으로 기록해, 나중에 다시 실행되지 않습니다.
 - `docker compose`로 서버 켜기. 지금은 위 명령으로 내 컴퓨터에서 켭니다. Docker 이미지에는 화면 파일도 아직 없습니다.
 - 가입과 로그인을 너무 많이 시도할 때 막는 기능, 이메일 주인인지 확인하는 메일. 인터넷에 공개하기 전에 추가합니다.

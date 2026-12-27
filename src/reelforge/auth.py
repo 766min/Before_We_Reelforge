@@ -9,7 +9,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Response
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 from adapters import google_login, users
 from adapters.users import Role, User
@@ -42,6 +42,7 @@ def current_admin(user: Annotated[User, Depends(current_user)]) -> str:
 
 
 Email = Annotated[str, Field(pattern=users.EMAIL, max_length=254)]
+Name = Annotated[str, AfterValidator(users.clean_name)]
 
 
 class Signup(BaseModel, extra="forbid"):
@@ -49,11 +50,16 @@ class Signup(BaseModel, extra="forbid"):
     password: Annotated[
         str, Field(min_length=users.MIN_PASSWORD, max_length=users.MAX_PASSWORD, repr=False)
     ]
+    name: Name
 
 
 class Login(BaseModel, extra="forbid"):
     email: Email
     password: Annotated[str, Field(max_length=users.MAX_PASSWORD, repr=False)]
+
+
+class NameChange(BaseModel, extra="forbid"):
+    name: Name
 
 
 class RoleChange(BaseModel, extra="forbid"):
@@ -71,7 +77,7 @@ def _remember(response: Response, name: str, value: str, seconds: int) -> None:
 
 @router.post("/auth/signup", status_code=204)
 def signup(body: Signup) -> None:
-    if not users.signup(body.email, body.password):
+    if not users.signup(body.email, body.password, body.name):
         raise HTTPException(409, "이미 가입한 이메일입니다.")
 
 
@@ -128,6 +134,11 @@ def logout(response: Response, token: Token = None) -> None:
 @router.get("/auth/me")
 def me(user: Annotated[User, Depends(logged_in)]) -> dict[str, Any]:
     return user._asdict()
+
+
+@router.put("/auth/me/name", status_code=204)
+def change_name(body: NameChange, user: Annotated[User, Depends(logged_in)]) -> None:
+    users.set_name(user.user_id, body.name)
 
 
 @router.get("/admin/users", dependencies=[Depends(current_admin)])

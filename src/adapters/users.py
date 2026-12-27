@@ -17,6 +17,7 @@ from .db import connect
 Role = Literal["USER", "ADMIN"]
 EMAIL = r"^[^@\s\x00]+@[^@\s\x00]+\.[^@\s\x00]+$"
 MIN_PASSWORD, MAX_PASSWORD = 10, 128
+MAX_NAME = 30
 SESSION_HOURS = 12
 
 
@@ -25,6 +26,7 @@ class User(NamedTuple):
     email: str
     role: Role | None  # None은 승인 대기
     verify_code: str | None  # 본인에게만 보여 준다. None은 확인을 마친 계정
+    name: str | None  # None이면 화면이 묻는다
 
 
 def _hash(password: str, salt: str) -> str:
@@ -48,16 +50,24 @@ def _token_hash(token: str) -> str:
     return sha256(token.encode()).hexdigest()
 
 
-def signup(email: str, password: str) -> bool:
+def clean_name(name: str) -> str:
+    """공백을 정리한 이름. TIL 문서에 그대로 들어가므로 보이지 않는 문자는 받지 않는다."""
+    name = " ".join(name.split())
+    if not 1 <= len(name) <= MAX_NAME or not name.isprintable():
+        raise ValueError("쓸 수 없는 이름입니다.")
+    return name
+
+
+def signup(email: str, password: str, name: str) -> bool:
     """승인을 기다리는 계정을 만든다. 이미 가입한 이메일이면 False."""
     if not re.fullmatch(EMAIL, email):
         raise FatalError("이메일 형식이 아닙니다.")
     hashed = _new_hash(password)
     with connect() as conn:
         added = conn.execute(
-            "insert into users (user_id, email, password_hash, verify_code)"
-            " values (%s, %s, %s, %s) on conflict (email) do nothing",
-            (_new_id(), email.lower(), hashed, secrets.token_hex(4)),
+            "insert into users (user_id, email, password_hash, verify_code, name)"
+            " values (%s, %s, %s, %s, %s) on conflict (email) do nothing",
+            (_new_id(), email.lower(), hashed, secrets.token_hex(4), name),
         )
         return added.rowcount == 1
 
@@ -120,12 +130,17 @@ def find(token: str) -> User | None:
     """로그인한 사람. 역할은 매번 새로 읽어 바꾸면 바로 적용된다."""
     with connect() as conn:
         row = conn.execute(
-            "select user_id, email, role, verify_code"
+            "select user_id, email, role, verify_code, name"
             " from login_sessions join users using (user_id)"
             " where token_hash = %s and expires_at > now()",
             (_token_hash(token),),
         ).fetchone()
     return User(*row) if row else None
+
+
+def set_name(user_id: str, name: str) -> None:
+    with connect() as conn:
+        conn.execute("update users set name = %s where user_id = %s", (name, user_id))
 
 
 def logout(token: str) -> None:

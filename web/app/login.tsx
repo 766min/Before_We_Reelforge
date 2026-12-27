@@ -1,19 +1,21 @@
 import { type FormEvent, useState } from "react";
 import { api, ApiError, type Run } from "./api";
 
-export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> }) {
+type Props = { run: Run; enter: () => Promise<unknown> };
+
+export function Login({ run, enter }: Props) {
   const [joining, setJoining] = useState(false);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const body = Object.fromEntries(new FormData(event.currentTarget));
+    const { name, ...account } = Object.fromEntries(new FormData(event.currentTarget));
     run(async () => {
       try {
-        if (joining) await api("POST", "/auth/signup", body);
-        await api("POST", "/auth/login", body);
+        if (joining) await api("POST", "/auth/signup", { ...account, name });
+        await api("POST", "/auth/login", account);
       } catch (error) {
         if (error instanceof ApiError && error.status === 422) {
-          throw new ApiError(422, "이메일과 비밀번호 형식을 확인해 주세요.");
+          throw new ApiError(422, "입력한 내용의 형식을 확인해 주세요.");
         }
         throw error;
       }
@@ -29,6 +31,7 @@ export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> 
         <p>오늘 배운 내용을 짧은 영상으로 만들어 보세요.</p>
       </div>
       <form className="stack" onSubmit={submit}>
+        {joining && <NameField />}
         <div className="field">
           <label htmlFor="email">이메일</label>
           <input
@@ -68,6 +71,54 @@ export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> 
         </button>
       </p>
     </section>
+  );
+}
+
+/** 구글로 처음 로그인했거나 전에 가입해 이름이 없는 사람에게 한 번 묻는다. */
+export function AskName({ run, enter }: Props) {
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const body = Object.fromEntries(new FormData(event.currentTarget));
+    run(async () => {
+      try {
+        await api("PUT", "/auth/me/name", body);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 422) {
+          throw new ApiError(422, "쓸 수 없는 이름이에요. 다른 이름을 적어 주세요.");
+        }
+        throw error;
+      }
+      await enter();
+    });
+  }
+
+  return (
+    <section className="panel narrow stack">
+      <h1 className="center">이름을 알려 주세요</h1>
+      <form className="stack" onSubmit={submit}>
+        <NameField />
+        <button className="primary">저장하고 계속하기</button>
+      </form>
+    </section>
+  );
+}
+
+function NameField() {
+  return (
+    <div className="field">
+      <label htmlFor="name">이름(별명)</label>
+      <input
+        id="name"
+        name="name"
+        required
+        maxLength={30}
+        pattern=".*\S.*"
+        title="빈칸이 아닌 글자를 적어 주세요."
+        autoComplete="nickname"
+        aria-describedby="name-rule"
+      />
+      <small id="name-rule">TIL 정리 문서에 작성자로 들어가요. 별명도 괜찮아요.</small>
+    </div>
   );
 }
 
