@@ -179,7 +179,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | 이동과 정리 | Drive에는 폴더 이동과 휴지통 기능이 있다([Drive 안내](drive.md#코드에서-쓰기)). 부르는 노드는 없고, Notion과 Buffer에는 지우는 기능이 없다 | 예약 뒤 이동과 폐기 뒤 이동을 부를 곳을 정한다. C01이 카드와 예약까지 정리할지도 정한다 |
 | 수동 확인 뒤 재개 | X01이 예약이나 게시를 확인해도 V01·F01로 이어지는 경로가 없다 | 관리 화면에서 처리할지 그래프에 경로를 둘지 정한다 |
 | 예약 직전에 시각이 지남 | S02 뒤에는 H02로 돌아가지만, B01에서 멈춘 사이에 시각이 지나면 재개해도 B01이 같은 오류로 실패한다 | 다시 승인받는 경로가 필요한지 정한다 |
-| State에 없는 이름 | [State 설계](architecture/state-design.md)의 `overlap`, `timings`, `timeline`은 `state.py`에 없다 | 다음 노드로 넘기는 방법을 P01, M01, M02의 담당자와 정한다 |
+| State에 없는 이름 | [State 설계](architecture/state-design.md)의 `overlap`, `timeline`은 `state.py`에 없다. M01의 시각은 [`timings_ref`](voice.md#결과)로 넘긴다 | 다음 노드로 넘기는 방법을 P01, M02의 담당자와 정한다 |
 
 ## 영상 파일의 생명주기
 
@@ -247,5 +247,5 @@ Drive는 폴더를 소유한 계정으로 영상 저장을 확인했고 다른 �
 | 콘티 판정 | 평가 코드, DB의 콘티 평가 테이블, Storyboards 검증용 스키마는 PASS, REVISE, EXCLUDE, HOLD 네 값으로 일치한다. [공통 스키마 4절](schema.md#4-v11에서-바꿀-내용)에 따라 REJECT와 INVALID는 추가하지 않는다. 기존 값이 있으면 이관 방식을 먼저 확인한다. |
 | 콘티 파일 | Drive File ID에는 JSON ID를, Drive URL에는 Markdown 링크를 넣기로 합의했다(공통 스키마 1절). 같은 후보·판본 경로에 두 파일을 저장하는 안은 제안이다. |
 | 업로드와 재시도 | 외부 쓰기 기록은 [작업 기록 코드](../src/adapters/resources.py)로 구현해 [문서 저장과 Notion 행 생성](../src/adapters/save_once.py)에 이었고, 실행 전에 만드는 파일은 `run_id`를 비워 같은 방식으로 적는다. 업로드 행은 [#101](https://github.com/766min/Before_We_Reelforge/issues/101)에서 만들며 담당은 미정이다. |
-| 승인과 재처리 | 재검수 회차는 영상 검수 답만 세고, 재처리는 새 상태값 없이 요청 기록만 남기기로 했다(공통 스키마 3절). TIL 채택을 확인하고 저장하는 순서는 그래프에 있고(BEF-52), 채택 결정 [테이블](../src/adapters/migrations/0005_til_adoptions.sql)과 [저장·조회 코드](../src/adapters/adoptions.py)도 있다. 그래프에 넣을 실제 `check_adoption`과 `save_adoption`, 원문 비교는 아직 없어 연결하지 않았다. 저장·동기화·게시 상태를 한 값으로 합치지 않는다. |
+| 승인과 재처리 | 재검수 회차는 영상 검수 답만 세고, 재처리는 새 상태값 없이 요청 기록만 남기기로 했다(공통 스키마 3절). TIL 채택을 확인하고 저장하는 순서는 그래프에 있고(BEF-52), 채택 결정 [테이블](../src/adapters/migrations/0005_til_adoptions.sql)과 [저장·조회 코드](../src/adapters/adoptions.py)도 있다. 그래프에 넣을 [`check_adoption`과 `save_adoption`](../src/reelforge/adoption_node.py)도 있다. 원문 비교와 TIL 평가 테이블이 없어 근거를 읽는 함수는 아직 잇지 않았다. 관리자의 반려도 `til_adoptions`에 저장한 뒤 실행을 끝낸다. 저장·동기화·게시 상태를 한 값으로 합치지 않는다. |
 | Notion 선택지 | Category, Keywords, Channel의 허용값과 작성자 계정 연결을 확인한다. 실제 행 변경 후 다시 읽는 검증은 별도 진행한다. |

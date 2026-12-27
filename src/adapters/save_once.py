@@ -5,11 +5,10 @@ RetryableError면 같은 인자로 다시 부른다. 결과를 모르는 채 끝
 
 import hashlib
 import json
-import re
 from typing import Any, get_args
 
 from adapters import resources
-from adapters.notion import _fixed, _identity, _page_ids, _same_content
+from adapters.notion import _fixed, _identity, _page_id, _same_content
 from adapters.resources import DocumentType
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.files import DocumentKind, FileStore
@@ -95,7 +94,12 @@ def create_row(
     if claim.status == "PENDING":
         sent = resources.mark_sent(claim)
         try:
-            row = records.create(database, values, source_id=source_id)
+            row = records.create(
+                database,
+                values,
+                source_id=source_id,
+                before_write=lambda: resources.extend(claim),
+            )
         except (RetryableError, FatalError):  # create에서는 둘 다 만들지 않았다는 뜻이다
             resources.rejected(sent)
             raise
@@ -107,17 +111,11 @@ def create_row(
         if row is None:
             raise ManualRequiredError(f"{database}에 보낸 행이 보이지 않습니다. 확인하세요.")
         _same_content(database, row, values)
-        url = row.get("url")
-        page_id, *others = _page_ids(url) or {""}
-        # _page_ids는 ID를 찾지 못하면 받은 글자를 그대로 돌려준다
-        if not isinstance(url, str) or others or not re.fullmatch(r"[0-9a-f]{32}", page_id):
-            raise ManualRequiredError(
-                f"{database}의 행에서 페이지 ID를 알 수 없습니다. 확인하세요."
-            )
+        page_id = _page_id(row, database)
         if claim.external_id not in (None, page_id):
             raise ManualRequiredError(f"{database}의 행이 기록한 행과 다릅니다. 확인하세요.")
     except ManualRequiredError:
         resources.unknown(claim)
         raise
-    resources.done(claim, page_id, url)
+    resources.done(claim, page_id, row["url"])
     return row
