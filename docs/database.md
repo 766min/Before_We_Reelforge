@@ -45,10 +45,10 @@ docker compose exec db psql -U postgres -d reelforge -c "select name, applied_at
 [`runs.py`](../src/reelforge/runs.py)로 실행을 시작하거나 이어 하면 두 표에 기록이 남습니다. 표의 형식은 아직 성수님 확인을 받지 않았습니다.
 
 - `workflow_runs`: 실행마다 한 줄. 지금 상태(`status`)가 있습니다.
-- `execution_events`: 있었던 일을 차례로 쌓습니다. 단계의 시작과 결과, 사람의 결정과 답한 사람의 ID, 보내려고 한 알림입니다.
+- `execution_events`: 있었던 일을 차례로 쌓습니다. 단계의 시작과 결과, 사람의 답, 보내려고 한 알림입니다.
 
 ```bash
-docker compose exec db psql -U postgres -d reelforge -c "select node, status, decision, actor, answered_at, error, created_at from execution_events where run_id = '실행 ID' order by event_log_id"
+docker compose exec db psql -U postgres -d reelforge -c "select node, status, answer_no, target, decision, actor, answered_at, error, created_at from execution_events where run_id = '실행 ID' order by event_log_id"
 ```
 
 | `status` | 뜻 |
@@ -60,7 +60,17 @@ docker compose exec db psql -U postgres -d reelforge -c "select node, status, de
 
 TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에는 `RetryableError`처럼 예외의 종류만 남기고 문구는 남기지 않습니다. `STARTED` 뒤에 결과가 없으면 단계 중간에 꺼졌거나 결과를 적지 못한 것입니다.
 
-사람의 결정을 적지 못했으면 `runs.py`가 멈출 때나 그 실행을 다시 열 때 체크포인트에 있는 답으로 채웁니다. 이미 한 예약은 다시 하지 않습니다. 나중에 채운 줄은 뒤에 쌓이므로, 답한 때는 `created_at`이 아니라 `answered_at`을 봅니다.
+사람의 답은 단계의 결과와 같은 줄에 남깁니다.
+
+| 컬럼 | 뜻 |
+|---|---|
+| `answer_no` | 그 실행에서 받아들인 몇 번째 답인지 |
+| `target` | 무엇에 답했는지. `H00`은 요청 번호, `H01`은 고르거나 다시 평가하게 한 콘티, `H02`는 영상과 게시 조건을 묶은 해시, `CONFIRM`은 확인한 노드 이름. `H01`에서 폐기하거나 다시 만들게 했으면 비어 있음 |
+| `decision`, `actor`, `answered_at` | 결정, 답한 사람의 ID, 답한 시각 |
+
+답을 적고 체크포인트에 저장하기 전에 꺼지면 다음 답이 같은 `answer_no`를 씁니다. 이때는 두 줄이 모두 남습니다. 실제로 쓴 답은 체크포인트의 `answers`에 있는 것입니다.
+
+사람의 답을 적지 못했으면 `runs.py`가 멈출 때나 그 실행을 다시 열 때 체크포인트에 있는 답으로 채웁니다. 이미 한 예약은 다시 하지 않습니다. 나중에 채운 줄은 뒤에 쌓이므로, 답한 때는 `created_at`이 아니라 `answered_at`을 봅니다.
 
 `external_resources`, `storyboard_candidates`, `til_adoptions`에 새로 넣는 행은 `run_id`가 `workflow_runs`에 있어야 합니다. `runs.py`로 돌리면 먼저 만들어집니다. 테스트에서 직접 넣을 때는 `run_records.set_status(run_id, "DRAFT")`를 먼저 부르고, `made_runs` 픽스처에 실행 ID를 넣어 끝난 뒤 지웁니다.
 
