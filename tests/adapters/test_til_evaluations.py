@@ -28,11 +28,28 @@ COMPARED: dict[str, Any] = {
 def run_id(made_runs: list[str]) -> Iterator[str]:
     migrate.run()
     run_id = "eval-" + os.urandom(4).hex()
-    made_runs.append(run_id)
-    run_records.set_status(run_id, "DRAFT")
+    runs = [run_id, f"{run_id}-other"]
+    made_runs += runs
+    for each in runs:
+        run_records.set_status(each, "DRAFT")
+    documents = [document(run_id), document(f"{run_id}-other")]
+    with connect() as conn:
+        for name in documents:
+            conn.execute("insert into document_registry values (%s, %s, 'T', 3)", (name, name))
+            for version in (1, 2, 3):
+                conn.execute(
+                    "insert into document_versions values (%s, %s, 'x', 'RESERVED')",
+                    (name, version),
+                )
     yield run_id
     with connect() as conn:
-        conn.execute("delete from til_evaluations where run_id = %s", (run_id,))
+        conn.execute("delete from til_evaluations where run_id = any(%s)", (runs,))
+        for table in ("document_versions", "document_registry"):
+            conn.execute(f"delete from {table} where document_id = any(%s)", (documents,))
+
+
+def document(run: str) -> str:
+    return f"TIL-{run.replace('-', '').upper()}-001"
 
 
 def record(run: str, name: str = "ev-1", **change: Any) -> TilEvaluation:
@@ -41,7 +58,7 @@ def record(run: str, name: str = "ev-1", **change: Any) -> TilEvaluation:
         "run_id": run,
         "rubric_version": "v2",
         "evaluator": "judge",
-        "document_id": f"TIL-{run[5:].upper()}-001",
+        "document_id": document(run),
         "version": 1,
         "sha256": "a" * 64,
         "decision": "READY",
@@ -123,12 +140,48 @@ def test_same_time_still_has_one_latest(run_id: str) -> None:
 
 
 @needs_db
-def test_run_and_compared_evaluation_must_exist(run_id: str) -> None:
+@pytest.mark.parametrize(
+    "change", [{"run_id": "no-such-run"}, {"document_id": "TIL-NONE-001"}, {"version": 4}]
+)
+def test_run_and_document_version_must_exist(run_id: str, change: dict[str, Any]) -> None:
     with pytest.raises(FatalError):
-        save(record(run_id, run_id="no-such-run"))
+        save(record(run_id, **change))
+    row = record(run_id).model_dump() | change
+    refused_by_db(row, psycopg.errors.ForeignKeyViolation)
+
+
+@needs_db
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"compared_evaluation_id": "none"},
+        {"compared_evaluation_id": "itself"},
+        {"run_id": "other"},
+        {"document_id": "other"},
+        {"rubric_version": "v3"},
+        {"version": 2},
+        {"version": 1},
+    ],
+)
+def test_only_an_earlier_version_can_be_compared(run_id: str, change: dict[str, Any]) -> None:
+    before = record(run_id, "before", version=2)
+    save(before)
+    other = f"{run_id}-other"
+    names = {
+        "none": "none",
+        "itself": f"{run_id}-after",
+        "run_id": other,
+        "document_id": document(other),
+    }
+    change = {k: names.get(k if v == "other" else v, v) for k, v in change.items()}
+    base = {"version": 3, "compared_evaluation_id": before.evaluation_id, **COMPARED}
     with pytest.raises(FatalError):
-        save(record(run_id, compared_evaluation_id="none", **COMPARED))
-    assert rows(run_id) == 0
+        save(record(run_id, "after", **(base | change)))
+    assert rows(run_id) == 1 and rows(other) == 0
+    after = record(run_id, "after", **base)
+    save(after)
+    save(after)  # 다시 저장해도 된다
+    assert rows(run_id) == 2
 
 
 def compared(

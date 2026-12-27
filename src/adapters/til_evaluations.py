@@ -56,6 +56,17 @@ def save(conn: Connection[tuple[Any, ...]], record: TilEvaluation) -> None:
     """같은 evaluation_id로 같은 내용이 있으면 그대로 두고, 내용이 다르면 거절한다."""
     values = record.model_dump()
     conn.execute(LOCK_TIMEOUT)
+    if record.compared_evaluation_id is not None:
+        before = read(conn, record.compared_evaluation_id)
+        if (
+            before is None
+            or (before.run_id, before.document_id, before.rubric_version)
+            != (record.run_id, record.document_id, record.rubric_version)
+            or before.version >= record.version
+        ):
+            raise FatalError(
+                f"비교한 평가가 같은 실행, 문서, 평가표의 이전 판이 아닙니다: {record.key}"
+            )
     conn.execute(
         f"insert into til_evaluations ({', '.join(COLUMNS)})"
         f" values ({', '.join(['%s'] * len(COLUMNS))}) on conflict (evaluation_id) do nothing",

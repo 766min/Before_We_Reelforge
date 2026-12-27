@@ -25,7 +25,8 @@ create table til_evaluations (
             adopted is null
         else adopted is not distinct from (decision = 'READY' and requests_resolved
             and facts_and_limits_preserved and not new_errors)
-    end)
+    end),
+    foreign key (document_id, version) references document_versions
 );
 
 create index til_evaluations_latest on til_evaluations (document_id, version, created_at);
