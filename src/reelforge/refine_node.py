@@ -243,6 +243,9 @@ class RefineNode:
         # 파일 이름이 된다. Windows와 macOS에서는 대소문자만 다르면 같은 파일이다
         if not re.fullmatch(r"[a-z0-9_-]+", s["run_id"]):
             raise FatalError("실행 ID를 파일 이름으로 쓸 수 없습니다.")
+        # 버전을 발급할 때도 보지만 그때는 이미 AI 비용을 쓴 뒤다
+        if not re.fullmatch(documents.TOPIC_ID, s["topic_id"]):
+            raise FatalError("주제 ID의 형식을 확인하세요.")
         make_private_folder(self.folder)
         # 토큰 폴더와 달리 목록을 보는 것도 막는다. Windows는 make_private_folder가 이미 막는다
         if sys.platform != "win32" and self.folder.stat().st_mode & 0o077:

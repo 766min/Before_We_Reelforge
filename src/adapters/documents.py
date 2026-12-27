@@ -12,6 +12,8 @@ from common.exceptions import FatalError, ManualRequiredError
 from .db import connect
 from .settings import LOCK_TIMEOUT
 
+TOPIC_ID = r"[a-z0-9]+(-[a-z0-9]+)*"
+
 
 @dataclass(frozen=True)
 class Issued:
@@ -31,7 +33,7 @@ def issue(topic_id: str, category_code: str, content_sha256: str, operation_key:
     이미 있는 주제면 대주제 코드가 달라도 처음 발급한 문서 ID를 그대로 쓴다.
     """
     if (
-        not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", topic_id)
+        not re.fullmatch(TOPIC_ID, topic_id)
         or not re.fullmatch(r"[A-Z0-9]+", category_code)
         or not re.fullmatch(r"[0-9a-f]{64}", content_sha256)
         or not re.fullmatch(r"\S+", operation_key)

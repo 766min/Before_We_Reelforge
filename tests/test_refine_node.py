@@ -331,6 +331,17 @@ def test_check_for_another_destination_is_refused(world: World, other: dict[str,
     refused(world)
 
 
+@pytest.mark.parametrize("topic_id", ["Docker_Volume", "", "docker-", "도커"])
+def test_bad_topic_stops_before_anything_is_read(world: World, topic_id: str) -> None:
+    def never(*args: Any, **values: Any) -> Any:
+        raise AssertionError("부르면 안 된다")
+
+    node = replace(world.node, load=never, check=never)
+    with pytest.raises(FatalError):
+        node({**state(world), "topic_id": topic_id})
+    assert not world.asked
+
+
 def test_run_id_must_be_a_file_name(world: World) -> None:
     refused(world, FatalError, run_id="../x")
 
