@@ -154,7 +154,9 @@ class State(Input, total=False):
     closed_selections: list[Selection]
     production: Literal["PRODUCE", "BLOCK"]
 
+    # 장면 순서의 소리 파일과, 장면과 단어의 시각을 적은 JSON 파일
     audio_refs: list[str]
+    timings_ref: str
     visual_refs: list[str]
     video_id: str
     video_version: int

@@ -1,0 +1,347 @@
+"""M01. 콘티 저장소, Drive, 음성 서비스는 가짜다."""
+
+import json
+import sys
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from test_graph import VIDEO, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from ports.speech import Speech
+from ports.storyboards import StoredStoryboard, StoryboardStore
+from reelforge.state import State
+from reelforge.storyboard_node import FoundBody
+from reelforge.voice_node import VoiceNode
+from storyboard.pilot import Storyboard, to_saved
+
+LINES = ("첫 장면  대사", "둘째 장면", "셋째")
+NAME = "run-1-ieum"
+
+
+def board(
+    lines: tuple[str, ...] = LINES, speaker: str = "ieum", run_id: str = "run-1", version: int = 1
+) -> dict[str, Any]:
+    scene = {
+        "subtitle": "강조",
+        "screen": "화면",
+        "evidence_refs": [],
+        "visual_type": "title_card",
+        "visual": {},
+    }
+    return to_saved(
+        Storyboard.model_validate(
+            {
+                "status": "OK",
+                "hook_type": "question",
+                "title": "제목",
+                "caption": "설명",
+                "scenes": [{**scene, "narration": line} for line in lines],
+            }
+        ),
+        candidate_id=f"{run_id}-{speaker}",
+        version=version,
+        speaker_id=speaker,
+        persona_version=f"{speaker}@1",
+    )
+
+
+class World:
+    """M01이 부르는 바깥. 음성은 글자마다 0.5초다."""
+
+    model = "model-1"
+
+    def __init__(self, folder: Path, storyboard: dict[str, Any] | None = None) -> None:
+        self.body = storyboard or board()
+        self.row: StoredStoryboard | None = StoredStoryboard(
+            self.body["candidate_id"],
+            1,
+            self.body["content_sha256"],
+            "STORED",
+            "file-1",
+            "TIL-DOC-001@1",
+            "CLEAR",
+        )
+        self.file_id = "file-1"
+        self.spoken: list[tuple[str, str]] = []
+        self.checked: list[tuple[str, str, int]] = []
+        self.allowed: Callable[[str], bool] = lambda text: True
+        self.fails: dict[str, Exception] = {}
+        self.node = VoiceNode(
+            store=cast(StoryboardStore, self),
+            find_body=lambda row: FoundBody(self.file_id, self.body),
+            voices={"ieum": "voiceA"},
+            speech=self,
+            may_send=self.may_send,
+            folder=folder,
+        )
+
+    def read(self, candidate_id: str, version: int) -> StoredStoryboard | None:
+        assert (candidate_id, version) == (NAME, 1)
+        return self.row
+
+    def may_send(self, text: str, *, target_id: str, version: int) -> bool:
+        self.checked.append((text, target_id, version))
+        return self.allowed(text)
+
+    def speak(self, text: str, voice_id: str) -> Speech:
+        assert self.checked[-1] == (text, NAME, 1)  # 보내기 직전에 확인한다
+        self.spoken.append((text, voice_id))
+        if error := self.fails.pop(text, None):
+            raise error
+        starts = [n / 2 for n in range(len(text))]
+        wav = f"소리 {len(self.spoken)}".encode()
+        return Speech(wav, len(text) / 2, list(text), starts, [t + 0.5 for t in starts])
+
+
+def state(**changed: Any) -> State:
+    key = f"{NAME}@1"
+    row = {
+        "candidate_id": NAME,
+        "revision": 1,
+        "score": 90,
+        "verdict": "SCORED",
+        "evaluation_id": "ev-1",
+    }
+    values = {
+        "run_id": "run-1",
+        "selected_id": key,
+        "results": {key: row},
+        "candidates": {key: "file-1"},
+        **changed,
+    }
+    return cast(State, values)
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> World:
+    return World(tmp_path / "videos")
+
+
+def test_scenes_are_spoken_in_order_and_put_on_one_timeline(world: World, tmp_path: Path) -> None:
+    done = world.node(state())
+    folder = tmp_path / "videos/run-1/voice-v001"
+    assert world.spoken == [(line, "voiceA") for line in LINES]
+    assert done == {
+        "audio_refs": [str(folder / f"00{n}.wav") for n in (1, 2, 3)],
+        "timings_ref": str(folder / "timings.json"),
+    }
+    assert [Path(ref).read_bytes().decode() for ref in done["audio_refs"]] == [
+        f"소리 {n}" for n in (1, 2, 3)
+    ]
+    timings = json.loads(Path(done["timings_ref"]).read_bytes())
+    assert (timings["candidate_id"], timings["version"]) == (NAME, 1)
+    assert timings["content_sha256"] == world.body["content_sha256"]
+    assert [(s["scene_id"], s["audio"], s["start"], s["end"]) for s in timings["scenes"]] == [
+        ("s1", "001.wav", 0, 4),
+        ("s2", "002.wav", 4, 6.5),
+        ("s3", "003.wav", 6.5, 7.5),
+    ]
+    assert timings["duration"] == 7.5
+    assert timings["scenes"][0]["words"] == [
+        {"text": "첫", "start": 0, "end": 0.5},
+        {"text": "장면", "start": 1, "end": 2},
+        {"text": "대사", "start": 3, "end": 4},
+    ]
+    assert timings["scenes"][1]["words"][1] == {"text": "장면", "start": 5.5, "end": 6.5}
+
+
+def test_failed_scene_gives_nothing_and_is_the_first_to_continue(world: World) -> None:
+    world.fails[LINES[1]] = RetryableError("HTTP 503")
+    with pytest.raises(RetryableError):
+        world.node(state())
+    assert [text for text, _ in world.spoken] == list(LINES[:2])
+    assert not list(world.node.folder.rglob("timings.json"))
+    world.node(state())
+    assert [text for text, _ in world.spoken] == [*LINES[:2], *LINES[1:]]
+
+
+def test_finished_voice_is_not_paid_for_twice(world: World) -> None:
+    assert world.node(state()) == world.node(state())
+    assert len(world.spoken) == 3
+
+
+@pytest.mark.parametrize("name", ["002.wav", "002.json"])
+@pytest.mark.parametrize("content", [b"changed", b"{}", None])
+def test_changed_file_is_made_again(world: World, name: str, content: bytes | None) -> None:
+    path = Path(world.node(state())["audio_refs"][0]).with_name(name)
+    path.unlink() if content is None else path.write_bytes(content)
+    world.node(state())
+    assert world.spoken[3:] == [(LINES[1], "voiceA")]
+
+
+def test_other_voice_or_model_is_made_again(world: World) -> None:
+    world.node(state())
+    replace(world.node, voices={"ieum": "voiceB"})(state())
+    assert world.spoken[3:] == [(line, "voiceB") for line in LINES]
+    world.model = "model-2"
+    replace(world.node, voices={"ieum": "voiceB"})(state())
+    assert len(world.spoken) == 9
+
+
+def test_video_made_again_gets_a_new_voice(world: World) -> None:
+    first = world.node(state())
+    again = world.node(state(video_retry=1))
+    assert len(world.spoken) == 6 and "voice-v002" in again["timings_ref"]
+    assert all(Path(ref).exists() for ref in first["audio_refs"])
+
+
+@pytest.mark.parametrize("line", ["…", " ?! ", "\u200b"])
+def test_line_without_words_is_refused_before_speaking(tmp_path: Path, line: str) -> None:
+    world = World(tmp_path / "videos", board(("첫 장면", line)))
+    with pytest.raises(ManualRequiredError, match=r"\[2\]"):
+        world.node(state())
+    assert world.spoken == []
+
+
+def test_one_refused_line_stops_every_line(world: World) -> None:
+    world.allowed = lambda text: text != LINES[2]
+    with pytest.raises(ManualRequiredError, match="보낼 수 없는") as error:
+        world.node(state())
+    assert world.spoken == [] and LINES[2] not in str(error.value)
+
+
+def test_sharing_stopped_midway_stops_the_rest(world: World) -> None:
+    world.allowed = lambda text: not world.spoken
+    with pytest.raises(ManualRequiredError, match="보낼 수 없는"):
+        world.node(state())
+    assert len(world.spoken) == 1
+
+
+@pytest.mark.parametrize("release", ["UNKNOWN", "BLOCK"])
+def test_board_not_cleared_is_refused_even_after_it_was_spoken(world: World, release: str) -> None:
+    world.node(state())
+    assert world.row
+    world.row = replace(world.row, release=cast(Any, release))
+    with pytest.raises(ManualRequiredError, match="확인되지 않은"):
+        world.node(state())
+    assert len(world.spoken) == 3
+
+
+def test_speaker_without_a_voice_is_refused(world: World) -> None:
+    with pytest.raises(FatalError, match="ieum"):
+        replace(world.node, voices={"doldori": "voiceA"})(state())
+    assert world.checked == [] and world.spoken == []
+
+
+def _no_row(world: World) -> None:
+    world.row = None
+
+
+def _change_row(**changed: Any) -> Callable[[World], None]:
+    def change(world: World) -> None:
+        assert world.row
+        world.row = replace(world.row, **changed)
+
+    return change
+
+
+def _other_file(world: World) -> None:
+    world.file_id = "file-2"
+
+
+def _edited(world: World) -> None:
+    world.body = {**world.body, "title": "비밀"}
+
+
+def _other_board(**changed: Any) -> Callable[[World], None]:
+    """해시는 DB와 맞지만 다른 콘티의 원문."""
+
+    def change(world: World) -> None:
+        world.body = board(**changed)
+        _change_row(content_sha256=world.body["content_sha256"])(world)
+
+    return change
+
+
+def _no_body(world: World) -> None:
+    world.node = replace(world.node, find_body=lambda row: None)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _no_row,
+        _change_row(status="RESERVED"),
+        _change_row(content_sha256="0" * 64),
+        _change_row(drive_file_id="file-2"),
+        _other_file,
+        _edited,
+        _other_board(speaker="doldori"),
+        _other_board(run_id="run-2"),
+        _other_board(version=2),
+        _no_body,
+    ],
+    ids=(
+        "행 없음,저장 전,해시 다름,DB 파일 다름,찾은 파일 다름,내용 바뀜,"
+        "다른 화자,다른 실행,다른 버전,원문 없음"
+    ).split(","),
+)
+def test_other_board_is_refused(world: World, change: Callable[[World], None]) -> None:
+    change(world)
+    with pytest.raises(ManualRequiredError) as error:
+        world.node(state())
+    assert world.spoken == [] and "비밀" not in str(error.value)
+
+
+def test_state_pointing_at_another_file_or_run_is_refused(world: World) -> None:
+    wrong: list[dict[str, Any]] = [
+        {"candidates": {f"{NAME}@1": "file-2"}},
+        {"candidates": {}},
+        {"run_id": "r"},
+    ]
+    for changed in wrong:
+        with pytest.raises(ManualRequiredError):
+            world.node(state(**changed))
+    assert world.spoken == []
+
+
+@pytest.mark.parametrize("run_id", ["..", "a/b", "../x", ""])
+def test_run_id_cannot_leave_the_folder(world: World, run_id: str) -> None:
+    with pytest.raises(FatalError, match="폴더 이름"):
+        world.node(state(run_id=run_id))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS와 Linux 권한 전용")
+def test_files_are_private(world: World) -> None:
+    done = world.node(state())
+    folder = Path(done["timings_ref"]).parent
+    assert folder.stat().st_mode & 0o777 == 0o700
+    assert {path.stat().st_mode & 0o777 for path in folder.iterdir()} == {0o600}
+    assert len(list(folder.iterdir())) == 7  # 임시 파일이 남지 않는다
+
+
+def test_graph_goes_from_voice_to_video_review(world: World) -> None:
+    """실제 그래프의 M01 자리에 넣는다. 영상을 다시 만들면 음성도 다시 만든다."""
+    key = f"{NAME}@1"
+    row = state()["results"][key]
+
+    def evaluate(s: State) -> Any:
+        return {
+            "results": {
+                **{k: {**row, "candidate_id": k[:-2], "score": 50} for k in s["expected"]},
+                key: row,
+            }
+        }
+
+    def render(s: State) -> Any:
+        assert Path(s["timings_ref"]).exists() and len(s["audio_refs"]) == 3
+        return VIDEO
+
+    run = Run(
+        P04=lambda s: {
+            "phase": "GENERAL",
+            "expected": [key, "b@1", "c@1"],
+            "candidates": {key: "file-1"},
+        },
+        E01=evaluate,
+        M01=world.node,
+        M03=render,
+    ).start()
+    assert run.waiting["stage"] == "H02" and len(world.spoken) == 3
+    run.resume(run.answer(decision="redo_video", feedback="다시"))
+    assert run.waiting["stage"] == "H02" and len(world.spoken) == 6
+    assert "voice-v002" in run.state["timings_ref"]
