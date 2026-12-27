@@ -418,6 +418,7 @@ def test_sharing_withdrawn_while_writing_stops_the_save(world: World) -> None:
         with pytest.raises(ManualRequiredError):
             world.node(state(world))
     assert len(world.asked) == 1 and not world.drive
+    assert not world.inspected  # 문서 버전을 발급하거나 글을 검사로 넘기기 전에 멈춘다
 
 
 # ---- 저장과 재개 ----
