@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from adapters.video import make_video
+from adapters.video import make_timeline, make_video
 from common.exceptions import FatalError
 from storyboard.pilot import Storyboard, to_saved
 
@@ -46,17 +46,43 @@ def board(screens: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
     )
 
 
+def timings(board: dict[str, Any]) -> dict[str, Any]:
+    """음성(M01)이 남기는 시간표. 장면은 0.5초이고 단어마다 같은 시간씩 말한다."""
+    scenes = []
+    for n, scene in enumerate(board["scenes"]):
+        words = scene["narration"].split()
+        step = 0.5 / len(words)
+        times = [round(n * 0.5 + i * step, 3) for i in range(len(words) + 1)]
+        spoken = [
+            {"text": word, "start": times[i], "end": times[i + 1]} for i, word in enumerate(words)
+        ]
+        scenes.append(
+            {
+                "scene_id": scene["scene_id"],
+                "start": times[0],
+                "end": times[-1],
+                "words": spoken,
+            }
+        )
+    same = {name: board[name] for name in ("candidate_id", "version", "content_sha256")}
+    return {**same, "scenes": scenes}
+
+
 def main() -> None:
     with TemporaryDirectory() as name:
         folder = Path(name)
         sound = folder / "voice.wav"
-        tone = ["-f", "lavfi", "-i", "sine=duration=0.5", str(sound)]
+        # M01이 만드는 것과 같은 24kHz 모노
+        tone = ["-f", "lavfi", "-i", "sine=duration=0.5:sample_rate=24000", "-ac", "1", str(sound)]
         subprocess.run(["ffmpeg", "-v", "error", *tone], check=True)
 
-        made = make_video(board(SCREENS), [sound] * len(SCREENS), "check", 1, folder)
+        good, long = board(SCREENS), board([("code", TOO_LONG)])
+        made = make_video(
+            make_timeline(good, timings(good)), [sound] * len(SCREENS), "check", 1, folder
+        )
         print(f"영상을 만들고 규격을 확인했습니다: {made.path.stat().st_size}바이트")
         try:
-            make_video(board([("code", TOO_LONG)]), [sound], "check", 2, folder)
+            make_video(make_timeline(long, timings(long)), [sound], "check", 2, folder)
         except FatalError as error:
             print(f"화면보다 긴 콘티는 멈췄습니다: {error}")
         else:

@@ -1,4 +1,7 @@
-"""콘티와 장면별 음성으로 세로 영상을 만든다. 화면은 Remotion이 그리고 소리는 ffmpeg가 합친다."""
+"""콘티와 장면별 음성으로 세로 영상을 만든다. 화면은 Remotion이 그리고 소리는 ffmpeg가 합친다.
+
+M02가 make_timeline으로 장면과 자막의 시간표를 만들고, M03이 make_video로 영상을 만든다.
+"""
 
 import hashlib
 import json
@@ -8,10 +11,12 @@ import re
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import accumulate
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+
+from pydantic import BaseModel, FiniteFloat
 
 from common.exceptions import FatalError, RetryableError
 from storyboard.pilot import validate_saved
@@ -35,8 +40,107 @@ class Video:
     sha256: str
 
 
+class _Word(BaseModel, strict=True):
+    text: str
+    start: FiniteFloat
+    end: FiniteFloat
+
+
+class _VoiceScene(BaseModel, strict=True):
+    scene_id: str
+    start: FiniteFloat
+    end: FiniteFloat
+    words: list[_Word]
+
+
+class _Timings(BaseModel, strict=True):
+    """음성(M01)이 남기는 timings.json에서 쓰는 칸. 시각은 음성을 빈틈없이 이은 위치(초)다."""
+
+    candidate_id: str
+    version: int
+    content_sha256: str
+    scenes: list[_VoiceScene]
+
+
+def make_timeline(storyboard: dict[str, Any], timings: dict[str, Any]) -> dict[str, Any]:
+    """장면마다 무엇을 몇 프레임 동안 보여 줄지 정한다. 그대로 make_video와 Remotion에 넘긴다."""
+    try:
+        board = validate_saved(storyboard)
+    except ValueError:
+        raise FatalError("저장한 콘티의 형식이나 내용이 다릅니다.") from None
+    try:
+        voice = _Timings.model_validate(timings)
+    except ValueError:  # 원래 오류에는 대사가 들어 있을 수 있다
+        raise FatalError("음성 시간표의 형식이 다릅니다.") from None
+    same_board = all(
+        getattr(voice, name) == getattr(board, name)
+        for name in ("candidate_id", "version", "content_sha256")
+    )
+    if not same_board or [s.scene_id for s in voice.scenes] != [s.scene_id for s in board.scenes]:
+        raise FatalError("음성 시간표가 이 콘티로 만든 것이 아닙니다.")
+
+    scenes = []
+    for n, (scene, spoken) in enumerate(zip(board.scenes, voice.scenes, strict=True), start=1):
+        seconds = spoken.end - spoken.start
+        if not _fits(spoken, scene.narration) or round(seconds * FPS) < 1:
+            raise FatalError(f"{n}번째 장면의 대사와 음성 시각이 맞지 않습니다.")
+        scenes.append(
+            {
+                "subtitle": scene.subtitle,
+                "visual": scene.visual.model_dump(),
+                # 뺄셈에서 생긴 아주 작은 차이로 한 프레임이 늘지 않게 한다
+                "frames": math.ceil(round((seconds + PAUSE) * FPS, 3)),
+                "captions": _captions(spoken, round(seconds * FPS)),
+            }
+        )
+    return {
+        "speaker": board.speaker_id,
+        "width": WIDTH,
+        "height": HEIGHT,
+        "fps": FPS,
+        "scenes": scenes,
+    }
+
+
+def _fits(spoken: _VoiceScene, narration: str) -> bool:
+    """단어가 대사와 같고 시각이 장면 안에서 앞으로 가는가."""
+    words = spoken.words
+    return (
+        [word.text for word in words] == narration.split()
+        and all(spoken.start <= word.start <= word.end <= spoken.end for word in words)
+        and all(a.start <= b.start for a, b in pairwise(words))
+    )
+
+
+def _captions(spoken: _VoiceScene, frames: int) -> list[dict[str, Any]]:
+    """단어를 말풍선에 들어갈 만큼 묶는다. 첫 단어를 말할 때 나와서 다음 말풍선까지 보인다."""
+    parts: list[tuple[str, int]] = []  # 글, 나오는 프레임
+    for word in spoken.words:
+        if parts and parts[-1][0][-1] not in ".?!":
+            text, start = parts[-1]
+            if len(text) + 1 + len(word.text) <= CAPTION_LENGTH:
+                parts[-1] = (f"{text} {word.text}", start)
+                continue
+        for i in range(0, len(word.text), CAPTION_LENGTH):
+            piece = word.text[i : i + CAPTION_LENGTH]
+            # 긴 단어를 나누면 뒤 조각의 시각은 글자 수로 짐작한다
+            seconds = word.start - spoken.start + (word.end - word.start) * i / len(word.text)
+            start = round(seconds * FPS)
+            if not parts:
+                parts.append((piece, 0))
+            elif parts[-1][1] < start < frames:
+                parts.append((piece, start))
+            else:  # 보일 틈이 없으면 앞 말풍선에 붙인다. 문장부호만 있는 단어는 길이가 0일 수 있다
+                parts[-1] = (f"{parts[-1][0]}{'' if i else ' '}{piece}", parts[-1][1])
+    ends = [*(start for _, start in parts[1:]), frames]
+    return [
+        {"text": text, "from": start, "to": end}
+        for (text, start), end in zip(parts, ends, strict=True)
+    ]
+
+
 def make_video(
-    storyboard: dict[str, Any],
+    timeline: dict[str, Any],
     audio: Sequence[Path],
     run_id: str,
     version: int,
@@ -44,36 +148,20 @@ def make_video(
 ) -> Video:
     """{folder}/{run_id}/video-vNNN.mp4를 만든다. audio는 장면 순서대로 하나씩이다.
 
-    같은 콘티와 음성으로 다시 부르면 이미 만든 영상을 확인하고 돌려준다. 같은 버전에 다른 영상은
+    같은 시간표와 음성으로 다시 부르면 이미 만든 영상을 확인하고 돌려준다. 같은 버전에 다른 영상은
     만들지 않는다. 오류가 나면 완성된 이름의 파일은 남지 않는다.
     """
     if not re.fullmatch(r"\w[\w.-]*", run_id) or version < 1:
         raise FatalError("실행 ID나 영상 버전이 파일 이름으로 쓸 수 없는 값입니다.")
-    try:
-        board = validate_saved(storyboard)
-    except ValueError:
-        raise FatalError("저장한 콘티의 형식이나 내용이 다릅니다.") from None
-    if len(audio) != len(board.scenes):
-        raise FatalError(f"장면은 {len(board.scenes)}개인데 음성은 {len(audio)}개입니다.")
-
-    lengths = [_audio_seconds(path, n) for n, path in enumerate(audio, start=1)]
-    frames = [math.ceil((seconds + PAUSE) * FPS) for seconds in lengths]
-    props = {
-        "speaker": board.speaker_id,
-        "width": WIDTH,
-        "height": HEIGHT,
-        "fps": FPS,
-        "scenes": [
-            {
-                "subtitle": scene.subtitle,
-                "visual": scene.visual.model_dump(),
-                "frames": count,
-                "captions": captions(scene.narration, round(seconds * FPS)),
-            }
-            for scene, seconds, count in zip(board.scenes, lengths, frames, strict=True)
-        ],
-    }
-    source = _source(props, audio)
+    scenes = timeline["scenes"]
+    if len(audio) != len(scenes):
+        raise FatalError(f"장면은 {len(scenes)}개인데 음성은 {len(audio)}개입니다.")
+    for n, (scene, path) in enumerate(zip(scenes, audio, strict=True), start=1):
+        # 음성이 더 길면 뒤가 잘리고, 다르면 자막이 어긋난다
+        if abs(_audio_seconds(path, n) * FPS - scene["captions"][-1]["to"]) > 1:
+            raise FatalError(f"{n}번째 장면의 음성 길이가 시간표와 다릅니다.")
+    frames = [scene["frames"] for scene in scenes]
+    source = _source(timeline, audio)
     target = folder / run_id / f"video-v{version:03}.mp4"
     if target.exists():
         return _made_before(target, sum(frames), source)
@@ -82,7 +170,7 @@ def make_video(
     with TemporaryDirectory(dir=target.parent, prefix=".making-") as name:
         work = Path(name)
         silent, done = work / "silent.mp4", work / "done.mp4"
-        _render(props, work / "props.json", silent)
+        _render(timeline, work / "timeline.json", silent)
         _add_sound(silent, audio, frames, source, done)
         _check(done, sum(frames), source)
         try:
@@ -92,35 +180,17 @@ def make_video(
     return _video(target)
 
 
-def captions(narration: str, frames: int) -> list[dict[str, Any]]:
-    """대사를 말풍선에 들어갈 만큼 나누고, 글자 수에 맞춰 시간을 나눈다."""
-    # shortcut: 장면 안에서의 시간은 짐작이다. 음성(M01)이 문장별 시간을 주면 그 값으로 바꾼다
-    parts: list[str] = []
-    for word in narration.split():
-        same_sentence = parts and parts[-1][-1] not in ".?!"
-        if same_sentence and len(parts[-1]) + 1 + len(word) <= CAPTION_LENGTH:
-            parts[-1] += f" {word}"
-        else:
-            parts += [word[i : i + CAPTION_LENGTH] for i in range(0, len(word), CAPTION_LENGTH)]
-    total = sum(map(len, parts))
-    ends = [round(frames * spoken / total) for spoken in accumulate(map(len, parts))]
-    return [
-        {"text": text, "from": start, "to": end}
-        for text, start, end in zip(parts, [0, *ends[:-1]], ends, strict=True)
-    ]
-
-
-def _source(props: dict[str, Any], audio: Sequence[Path]) -> str:
+def _source(timeline: dict[str, Any], audio: Sequence[Path]) -> str:
     """무엇으로 만든 영상인지. 파일 안에 적어 두고 다시 실행할 때 비교한다."""
-    digest = hashlib.sha256(json.dumps(props, sort_keys=True).encode())
+    digest = hashlib.sha256(json.dumps(timeline, sort_keys=True).encode())
     for path in audio:
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
 
-def _render(props: dict[str, Any], props_file: Path, output: Path) -> None:
-    props_file.write_text(json.dumps(props), encoding="utf-8")
-    args = ["node", "render.mjs", str(props_file.resolve()), str(output.resolve())]
+def _render(timeline: dict[str, Any], file: Path, output: Path) -> None:
+    file.write_text(json.dumps(timeline), encoding="utf-8")
+    args = ["node", "render.mjs", str(file.resolve()), str(output.resolve())]
     # 시간이 지나면 render.mjs가 브라우저까지 닫고 스스로 끝난다. 여기서는 그것도 안 될 때 멈춘다
     done = _run([*args, str(RENDER_SECONDS)], RENDER_SECONDS + 30, cwd=_REMOTION)
     if done.returncode == _DOES_NOT_FIT:
