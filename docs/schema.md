@@ -469,7 +469,9 @@ TIL 정제·평가, 콘티 생성·평가·수정, Langfuse 기록은 매번 따
 | 1개 | 자동으로 선정하고 제작 조건을 확인한 뒤 제작한다 | `SINGLE_PASS` |
 | 0개 | 마스터가 새 콘티를 쓴다 | 이때는 선정 기록을 만들지 않는다 |
 
-최초 선정에서 고정된 추가 점수 기준은 없다. 실제 점수는 `evaluation_id`로 조회한다. [그래프](../src/reelforge/graph.py)의 `selected_id`는 평가 결과 키다. 해당 평가에서 콘티 ID와 판본을 확인하고, 사유가 없으면 빈 문자열을 저장 전에 비운다.
+최초 선정에서 고정된 추가 점수 기준은 없다. 실제 점수는 `evaluation_id`로 조회한다. [그래프](../src/reelforge/graph.py)의 `selected_id`는 평가 결과 키다. 사유가 없으면 빈 문자열을 저장 전에 비운다.
+
+[`SelectionRecord.matches()`](../src/reelforge/contracts/selection.py)는 선정 기록과 콘티 평가의 평가 ID, 실행 ID, 콘티 ID, 판본(`candidate_version`과 `StoryboardIdentity.version`), 평가표 버전, 선정 정책 버전이 모두 일치하는지 확인한다. 평가 ID가 같아도 TIL 평가는 콘티 선정 근거로 쓸 수 없다.
 
 **수정 후 재평가** · 영상 검수에서 관리자가 일반 콘티 수정을 요청한 경우 [#82](https://github.com/766min/Before_We_Reelforge/pull/82)의 규칙을 적용한다. 이전 선정은 닫고 새 판본을 평가한다. 허용된 자동 수정까지 마친 뒤 다음과 같이 처리한다.
 
