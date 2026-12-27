@@ -111,13 +111,13 @@ function NameField() {
         id="name"
         name="name"
         required
-        maxLength={30}
-        pattern=".*\S.*"
-        title="빈칸이 아닌 글자를 적어 주세요."
+        maxLength={20}
+        pattern=".*\S.*\S.*"
+        title="빈칸을 빼고 2자 이상 적어 주세요."
         autoComplete="nickname"
         aria-describedby="name-rule"
       />
-      <small id="name-rule">TIL 정리 문서에 작성자로 들어가요. 별명도 괜찮아요.</small>
+      <small id="name-rule">2~20자. TIL 정리 문서에 작성자로 들어가요. 별명도 괜찮아요.</small>
     </div>
   );
 }

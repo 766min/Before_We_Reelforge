@@ -16,6 +16,7 @@ from adapters.users import Role, User
 
 COOKIE = "reelforge_session"
 STATE_COOKIE = "reelforge_google_state"
+NAME_TAKEN = "다른 사람이 쓰는 이름입니다. 다른 이름을 적어 주세요."
 Token = Annotated[str | None, Cookie(alias=COOKIE)]
 
 
@@ -77,7 +78,11 @@ def _remember(response: Response, name: str, value: str, seconds: int) -> None:
 
 @router.post("/auth/signup", status_code=204)
 def signup(body: Signup) -> None:
-    if not users.signup(body.email, body.password, body.name):
+    try:
+        added = users.signup(body.email, body.password, body.name)
+    except users.NameTaken:
+        raise HTTPException(409, NAME_TAKEN) from None
+    if not added:
         raise HTTPException(409, "이미 가입한 이메일입니다.")
 
 
@@ -138,7 +143,10 @@ def me(user: Annotated[User, Depends(logged_in)]) -> dict[str, Any]:
 
 @router.put("/auth/me/name", status_code=204)
 def change_name(body: NameChange, user: Annotated[User, Depends(logged_in)]) -> None:
-    users.set_name(user.user_id, body.name)
+    try:
+        users.set_name(user.user_id, body.name)
+    except users.NameTaken:
+        raise HTTPException(409, NAME_TAKEN) from None
 
 
 @router.get("/admin/users", dependencies=[Depends(current_admin)])

@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic, sleep
 from typing import Any
+from unicodedata import normalize
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -65,7 +66,7 @@ def _login(client: TestClient, email: str, password: str = PASSWORD) -> int:
 
 def _join(email: str, role: users.Role | None = None) -> str:
     """가입하고 역할을 정한 계정의 ID."""
-    assert users.signup(email, PASSWORD, NAME)
+    assert users.signup(email, PASSWORD, "별명" + os.urandom(4).hex())
     user_id: str = next(u["user_id"] for u in users.everyone() if u["email"] == email)
     if role:
         with connect() as conn:
@@ -83,6 +84,8 @@ def test_new_account_waits_until_an_admin_approves(email: str) -> None:
         body = {"email": email.upper(), "password": PASSWORD, "name": NAME}
         assert member.post("/auth/signup", json=body).status_code == 204
         assert member.post("/auth/signup", json=body | {"email": email}).status_code == 409
+        same_name = body | {"email": "other-" + email}
+        assert member.post("/auth/signup", json=same_name).json()["detail"] == auth.NAME_TAKEN
         assert _login(member, email) == 204
         me = member.get("/auth/me").json()
         assert (me["email"], me["role"], me.pop("name")) == (email, None, NAME)
@@ -284,11 +287,18 @@ def test_missing_name_is_asked_and_saved(email: str, monkeypatch: pytest.MonkeyP
         assert client.put("/auth/me/name", json={"name": NAME}).status_code == 401
         _google(client, monkeypatch, GoogleUser("sub-" + email, email))
         assert client.get("/auth/me").json()["name"] is None
-        for wrong in ("", " \n", "가" * 31, "돌돌\u200b이", "돌\0이"):
+        for wrong in ("", " 가 \n", "가" * 21, "돌돌\u200b이", "돌\0이"):
             assert client.put("/auth/me/name", json={"name": wrong}).status_code == 422
         # 승인을 기다리는 동안에도 정할 수 있다
         assert client.put("/auth/me/name", json={"name": "  돌돌이   kim "}).status_code == 204
         assert client.get("/auth/me").json()["name"] == "돌돌이 kim"
+
+        # 대소문자만 다르거나 한글을 나눠 적어도 같은 이름이다
+        users.google_login("sub2-" + email, "other-" + email)
+        _google(client, monkeypatch, GoogleUser("sub2-" + email, "other-" + email))
+        same = normalize("NFD", "돌돌이 KIM")
+        assert client.put("/auth/me/name", json={"name": same}).status_code == 409
+        assert client.get("/auth/me").json()["name"] is None
 
 
 @needs_db

@@ -9,6 +9,9 @@ import secrets
 from getpass import getpass
 from hashlib import scrypt, sha256
 from typing import Any, Literal, NamedTuple
+from unicodedata import normalize
+
+from psycopg.errors import UniqueViolation
 
 from common.exceptions import FatalError
 
@@ -17,7 +20,7 @@ from .db import connect
 Role = Literal["USER", "ADMIN"]
 EMAIL = r"^[^@\s\x00]+@[^@\s\x00]+\.[^@\s\x00]+$"
 MIN_PASSWORD, MAX_PASSWORD = 10, 128
-MAX_NAME = 30
+MIN_NAME, MAX_NAME = 2, 20
 SESSION_HOURS = 12
 
 
@@ -52,10 +55,15 @@ def _token_hash(token: str) -> str:
 
 def clean_name(name: str) -> str:
     """공백을 정리한 이름. TIL 문서에 그대로 들어가므로 보이지 않는 문자는 받지 않는다."""
-    name = " ".join(name.split())
-    if not 1 <= len(name) <= MAX_NAME or not name.isprintable():
+    # 맥에서는 같은 한글이 자음과 모음으로 나뉘어 올 수 있어, 합쳐야 중복을 찾는다
+    name = normalize("NFC", " ".join(name.split()))
+    if not MIN_NAME <= len(name) <= MAX_NAME or not name.isprintable():
         raise ValueError("쓸 수 없는 이름입니다.")
     return name
+
+
+class NameTaken(Exception):
+    """다른 사람이 쓰는 이름이다."""
 
 
 def signup(email: str, password: str, name: str) -> bool:
@@ -64,11 +72,14 @@ def signup(email: str, password: str, name: str) -> bool:
         raise FatalError("이메일 형식이 아닙니다.")
     hashed = _new_hash(password)
     with connect() as conn:
-        added = conn.execute(
-            "insert into users (user_id, email, password_hash, verify_code, name)"
-            " values (%s, %s, %s, %s, %s) on conflict (email) do nothing",
-            (_new_id(), email.lower(), hashed, secrets.token_hex(4), name),
-        )
+        try:
+            added = conn.execute(
+                "insert into users (user_id, email, password_hash, verify_code, name)"
+                " values (%s, %s, %s, %s, %s) on conflict (email) do nothing",
+                (_new_id(), email.lower(), hashed, secrets.token_hex(4), name),
+            )
+        except UniqueViolation:
+            raise NameTaken from None
         return added.rowcount == 1
 
 
@@ -140,7 +151,10 @@ def find(token: str) -> User | None:
 
 def set_name(user_id: str, name: str) -> None:
     with connect() as conn:
-        conn.execute("update users set name = %s where user_id = %s", (name, user_id))
+        try:
+            conn.execute("update users set name = %s where user_id = %s", (name, user_id))
+        except UniqueViolation:
+            raise NameTaken from None
 
 
 def logout(token: str) -> None:
