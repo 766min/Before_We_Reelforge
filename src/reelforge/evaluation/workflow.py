@@ -3,7 +3,7 @@
 import json
 import re
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
 from . import persona
@@ -16,6 +16,7 @@ from .scoring import StoryboardScore
 class Attempt:
     score: StoryboardScore
     comparison: Literal["ACCEPT", "REJECT", "HOLD"] | None = None
+    event: EvaluationEvent | None = None
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class Regenerate:
     previous_version: int
     version: int
     group_action: str
+    basis: EvaluationEvent | None = None
 
 
 type Event = (
@@ -66,6 +68,80 @@ def _action(attempt: Attempt, master: bool, valid: int, revision_due: bool) -> s
     return "EXCLUDE" if valid == 2 or decision == "EXCLUDE" else "REVISE"
 
 
+def _generation_history_matches(events: Sequence[Event]) -> bool:
+    """Bind each H01 snapshot to the last assessment and its newly written successor."""
+    target: StoryboardIdentity | None = None
+    last: persona.PersonaEvent | None = None
+    evaluations: set[str] = set()
+    requests: set[str] = set()
+    content: dict[int, str] = {}
+    new_generation = False
+    for item in events:
+        if isinstance(item, Attempt):
+            event = item.event
+            if (
+                not isinstance(event, persona.PersonaEvent)
+                or not isinstance(event.target, StoryboardIdentity)
+                or not isinstance(event.request, persona.Request)
+                or not isinstance(event.request.request_id, str)
+                or not event.request.request_id.strip()
+                or event.evaluation_id in evaluations
+                or event.request.request_id in requests
+                or not isinstance(event.request.content_sha256, str)
+                or not re.fullmatch("[0-9a-f]{64}", event.request.content_sha256)
+            ):
+                return False
+            # A new request may change the judging rules, never the stored board.
+            board = event.target
+            if target is not None:
+                if (target.run_id, target.candidate_id, target.version, target.til_version) != (
+                    board.run_id,
+                    board.candidate_id,
+                    board.version,
+                    board.til_version,
+                ):
+                    return False
+                # H01 writes fresh content using the current guides. Edits and
+                # rescores keep the guides of the board they operate on.
+                if not new_generation and (
+                    target.persona_version != board.persona_version
+                    or target.template_version != board.template_version
+                ):
+                    return False
+            new_generation = False
+            digest = event.request.content_sha256
+            if content.setdefault(board.version, digest) != digest:
+                return False
+            evaluations.add(event.evaluation_id)
+            requests.add(event.request.request_id)
+            target = event.target
+            last = event
+        elif isinstance(item, Regenerate | AdminEdit):
+            if (
+                target is None
+                or item.previous_version != target.version
+                or type(item.version) is not int
+                or item.version <= target.version
+            ):
+                return False
+            if isinstance(item, Regenerate) and (
+                last is None or item.basis != last or item.version != target.version + 1
+            ):
+                return False
+            new_generation = isinstance(item, Regenerate)
+            target = replace(target, version=item.version)
+            last = None
+        elif item == "edit":
+            if target is None:
+                return False
+            target = replace(target, version=target.version + 1)
+            last = None
+        elif item == "hold":
+            # A bare hold has no evaluation ID to pin for the next H01 decision.
+            last = None
+    return True
+
+
 def decide(events: Sequence[Event], *, master: bool) -> Outcome:
     """Replay trusted, chronological events for a single lane, including explicit edits."""
     limit = 3 if master else 2
@@ -80,6 +156,10 @@ def decide(events: Sequence[Event], *, master: bool) -> Outcome:
     comparison_pending = False
     valid = edits = 0
     action = "EVALUATE"
+    if any(isinstance(item, Regenerate) for item in events) and not _generation_history_matches(
+        events
+    ):
+        return Outcome("BLOCK", 0, 0)
     if type(master) is not bool:
         return Outcome("BLOCK", 0, 0)
     for event in events:
@@ -330,7 +410,9 @@ def handoff(
                 return block
         elif ctx.revision_required or ctx.revision_basis is not None:
             return block
-        outcome = decide((*ctx.history, Attempt(latest.score, comparison)), master=ctx.master)
+        outcome = decide(
+            (*ctx.history, Attempt(latest.score, comparison, event)), master=ctx.master
+        )
         edit = outcome.version_change
         if isinstance(edit, Regenerate) and not outcome.automatic_since_change:
             if ctx.target.version != edit.version or revision is not None:

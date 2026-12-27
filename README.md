@@ -180,9 +180,27 @@ count at its cap. Its first score is exempt and a further score can exceed
 the cap again. Supply the new version's selection, not the old H01 decision.
 
 For H01 **regenerate**, verify the administrator and current group request,
-the regenerate decision and `can_regenerate`. Append
-`Regenerate(previous_version, version, group_action=request["reason"])` to
-each ordinary candidate history. Only `HUMAN_SELECT` permits regeneration.
+the regenerate decision and `can_regenerate`. Only `HUMAN_SELECT` permits
+regeneration. For each ordinary candidate, pin its current evaluation event
+when issuing H01. Retrieve that snapshot independently of the replayed
+history and append `Regenerate(previous_version, version,
+group_action=request["reason"], basis=pinned_event)`.
+
+For histories containing regeneration, supply the stored `PersonaEvent` on
+every `Attempt` via `event=result.report.event`. Use an `Attempt` with
+decision `HOLD` and its event for a held result immediately before H01.
+A bare `"hold"` cannot identify that result. Each assessment must have its
+own evaluation and request IDs. The last event must match the H01 snapshot,
+including candidate, version, evaluation ID, request and both hashes.
+A rescore may change the rubric or selection policy while keeping the same
+board identity and content checksum. Re-select using the new evaluation
+before handoff. The graph writes the next version for each automatic edit
+and regeneration. H01 may use updated persona and template versions for
+fresh content. Subsequent edits and rescores keep those versions.
+For example, after an automatic edit from v1 to v2, regenerate from v2 to
+v3. Reusing v2 or supplying the v1 snapshot blocks handoff. The caller
+still owns the integrity and completeness of the stored history.
+
 Selecting another candidate can resolve the group's wait while this
 candidate's history still ends in `OVER_LIMIT` or `EDIT_ON_HOLD`.
 Use the verified group reason even in that case. Regeneration creates
