@@ -179,7 +179,7 @@ PostgreSQL 칸은 [공통 스키마](schema.md)와 [저장 설계](architecture/
 | 이동과 정리 | Drive에는 폴더 이동과 휴지통 기능이 있다([Drive 안내](drive.md#코드에서-쓰기)). 부르는 노드는 없고, Notion과 Buffer에는 지우는 기능이 없다 | 예약 뒤 이동과 폐기 뒤 이동을 부를 곳을 정한다. C01이 카드와 예약까지 정리할지도 정한다 |
 | 수동 확인 뒤 재개 | X01이 예약이나 게시를 확인해도 V01·F01로 이어지는 경로가 없다 | 관리 화면에서 처리할지 그래프에 경로를 둘지 정한다 |
 | 예약 직전에 시각이 지남 | S02 뒤에는 H02로 돌아가지만, B01에서 멈춘 사이에 시각이 지나면 재개해도 B01이 같은 오류로 실패한다 | 다시 승인받는 경로가 필요한지 정한다 |
-| State에 없는 이름 | [State 설계](architecture/state-design.md)의 `overlap`, `timings`, `timeline`은 `state.py`에 없다 | 다음 노드로 넘기는 방법을 P01, M01, M02의 담당자와 정한다 |
+| State에 없는 이름 | [State 설계](architecture/state-design.md)의 `overlap`, `timeline`은 `state.py`에 없다. M01의 시각은 [`timings_ref`](voice.md#결과)로 넘긴다 | 다음 노드로 넘기는 방법을 P01, M02의 담당자와 정한다 |
 
 ## 영상 파일의 생명주기
 

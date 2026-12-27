@@ -17,6 +17,7 @@ DB를 켜고 표를 만들거나 바꾸는 방법은 [DB 표 만들기와 바꾸
 회원가입, 구글 로그인을 설정하고 API에 권한을 붙이는 방법은 [회원가입, 로그인과 권한](docs/login.md)에 있습니다.
 Slack 알림을 켜고 보내는 방법은 [Slack 알림](docs/slack.md)에 있습니다.
 프롬프트를 고치고 Langfuse에 등록하는 방법은 [프롬프트 관리](docs/prompts.md)에 있습니다. AI 호출의 토큰과 시간을 Langfuse에 기록하는 방법은 [AI 호출 기록](docs/tracing.md)에 있습니다.
+콘티 대사로 음성을 만드는 설정과 결과의 모양은 [음성 합성](docs/voice.md)에 있습니다.
 
 ### Independent persona evaluation
 

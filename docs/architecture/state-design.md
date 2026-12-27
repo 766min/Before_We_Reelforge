@@ -40,8 +40,8 @@
 | E02 집계 | 최신 평가, 예상 후보 목록, 마스터 실행 여부 | eligible_ids, next_action. 단독 통과나 최고점으로 자동 선정하면 selected_id |
 | P05 마스터 | 채택본, 근거, 마스터 설정 | 새 후보와 마스터 시도 이력. E01에서 다시 평가 |
 | H01 콘티 선택 | 후보·점수·근거, 선택 허용 범위, 묻는 이유 | selected_id와 결정 기록. 보류된 콘티를 다시 평가하면 새 키를 담은 expected와 candidates. 관리자만 허용 |
-| M01 음성 | 선택 대본, 화자 | audio_refs, timings |
-| M02 시각 자료 | 장면, timings | visual_refs, timeline |
+| M01 음성 | 선택 대본, 화자 | audio_refs(장면별 소리 파일), timings_ref(장면과 단어의 시각). 모양은 [음성 합성](../voice.md#결과) |
+| M02 시각 자료 | 장면, timings_ref | visual_refs, timeline |
 | M03 렌더링 | 음성, 화면, 타임라인 | video_id, video_version, preview_ref, preview_sha256, qc와 게시안(caption, channel_id, publish_at) |
 | H02 영상 확인 | 검수본, 자막·음성, 캡션, 대상, 예약안 | 승인 기록 또는 반려 사유. 미승인 시 예약 금지 |
 | S01 영상 저장 | 승인 기록, 검수본 참조와 해시, 영상 버전 | drive_file_id |
@@ -52,7 +52,7 @@
 | C01 정리 | 생성 자원 목록, 미게시 및 예약 부재 증거 | 정리 내역과 남은 자원 |
 | X01 수동 복구 | 중단 단계, 오류, 외부 ID | 조사 결과와 재개 가능한 지점 |
 
-`overlap`, `timings`, `timeline`은 `state.py`에 없다. V01이 확인한 실제 게시 시각을 담을 값도 아직 없다. 다음 노드로 넘기는 방법은 노드를 만들 때 정한다. S01부터 C01까지의 저장 계약은 [저장 항목 대조표](../BEF-34-storage-mapping.md#노드별-저장-계약)에 있다.
+`overlap`, `timeline`은 `state.py`에 없다. V01이 확인한 실제 게시 시각을 담을 값도 아직 없다. 다음 노드로 넘기는 방법은 노드를 만들 때 정한다. S01부터 C01까지의 저장 계약은 [저장 항목 대조표](../BEF-34-storage-mapping.md#노드별-저장-계약)에 있다.
 
 ## P02에서 P04·P05로 전달하는 값
 
