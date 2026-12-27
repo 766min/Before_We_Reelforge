@@ -1,6 +1,6 @@
-# Before We ReelForge | 데이터 저장 구조 및 DB 스키마 V1.2
+# Before We Reelforge | 데이터 저장 구조 및 DB 스키마 V1.2
 
-2026-12-24 · 파일럿 V1 · 저장 설계 개정안
+2026-12-24 · 파일럿 V1 · 저장 설계 개정안 · [설계 안내](README.md) · [저장 항목 대조표](../BEF-34-storage-mapping.md)
 
 원문은 2026-12-23 작성한 `reelforge-data-storage-schema-v1.1.md`다. 문서·버전 식별 규칙과 평가 이력 구조를 유지하고, `2026-12-24-meeting.md` 1~4절과 서인의 80점 포함 확인을 반영했다. V1.2는 이 문서의 개정 번호다.
 

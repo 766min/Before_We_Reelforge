@@ -1,6 +1,6 @@
 # Slack 알림
 
-우리 코드가 MCP 서버에 메시지를 넘기면, MCP 서버가 팀 Slack 채널로 보냅니다.
+실행기가 알림을 요청하면 MCP 서버가 팀 채널로 전송합니다. [알림 조건](#상황별-알림-보내기)과 [전송 실패 처리](#전송에-실패하면)를 구분해서 확인하세요. 실행 이력의 [NOTIFIED](database.md#실행-기록-보기)는 전송 시도를 뜻하며 수신을 보장하지 않습니다.
 
 ```text
 우리 코드 (SlackNotifier) → MCP 서버 (send_slack_message) → Slack

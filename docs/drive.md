@@ -1,6 +1,6 @@
 # Google Drive 연결
 
-Google Drive에 각자 로그인해서 연결합니다. 검색과 TIL 읽기는 Google의 Drive MCP 서버를, 영상 저장과 확인은 일반 Drive API를 씁니다. 로그인과 권한은 같습니다.
+Google Drive에 각자 로그인해서 연결합니다. 검색과 TIL 읽기는 Google의 Drive MCP 서버를, 영상 저장과 확인은 일반 Drive API를 씁니다. 두 방식에 같은 로그인과 [권한 설정](#권한)을 사용합니다. [연결 확인](#연결-확인)은 폴더를 읽기만 합니다. 파일을 저장할 때는 [코드 예시](#코드에서-쓰기)를 확인하세요.
 
 ## 준비
 1. 담당자에게 데스크톱 OAuth 클라이언트 파일을 비공개로 받아 `secrets/google.json`에 둡니다. `secrets/`는 커밋되지 않습니다.

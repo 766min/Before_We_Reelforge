@@ -1,6 +1,6 @@
-# Before We ReelForge | 실행 그래프와 복구
+# Before We Reelforge | 실행 그래프와 복구
 
-2026-12-24 · 파일럿 V1 · 통합 설계 `project-architecture.md` · 상태 계약 `state-design.md`
+2026-12-24 · 파일럿 V1 · [통합 설계](project-architecture.md) · [상태 계약](state-design.md)
 
 ## 정상 경로와 사람의 결정
 

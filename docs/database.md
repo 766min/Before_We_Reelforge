@@ -2,6 +2,12 @@
 
 모든 표는 `src/adapters/migrations/`의 SQL 파일로 만들고, 명령 하나로 적용합니다. 파일은 번호 순서대로 한 번씩만 실행됩니다.
 
+## 무엇을 확인하려고 하나요?
+
+- 처음 DB를 만들 때는 [준비](#준비)와 [적용하기](#적용하기)를 순서대로 진행합니다. 표 구조를 바꾸려면 [새 SQL 파일을 추가하는 절차](#표를-추가하거나-바꾸기)를 따릅니다.
+- 실행이 멈추면 [중단 시점](#저장-중에-실행이-멈췄을-때)을 확인하고 [실행 기록](#실행-기록-보기)에서 현재 상태와 단계별 이력을 구분합니다. `workflow_runs.status`는 현재 상태이고 `execution_events`의 행은 각 시점에 남긴 기록입니다.
+- 실제로 반영된 사용자 결정은 체크포인트의 `answers`에서 확인합니다. 응답 시각은 `answered_at`, 기록을 저장한 시각은 `created_at`입니다. [응답 복구 기준](schema.md#실행-이력과-응답-복구)에서 저장 중 중단된 경우와 이력만 누락된 경우를 구분해 확인하세요.
+
 ## 준비
 1. 저장소 루트에서 DB를 켭니다. PostgreSQL 16이고 데이터는 Docker 볼륨 `pgdata`에 남습니다.
 
@@ -19,6 +25,8 @@
 컨테이너 안의 앱은 `compose.yml`에 적힌 주소를 쓰고, CI는 시험용 DB를 따로 켭니다. 시험용이 아닌 DB의 비밀번호는 `.env`에만 적습니다. 오류 메시지에는 주소, 비밀번호, 저장하려던 값이 나오지 않습니다.
 
 ## 적용하기
+최신 `dev`를 받은 뒤 실행하세요. 기존 DB에 [응답 순번 제약](#응답-순번-중복-확인)을 처음 적용한다면 중복 여부를 먼저 확인하세요. 빈 DB는 바로 아래 명령으로 시작합니다.
+
 처음 만들 때, `dev`를 새로 받았을 때, 배포할 때 실행합니다. 이미 적용한 파일은 건너뛰므로 여러 번 실행해도 됩니다.
 
 ```bash
@@ -40,6 +48,18 @@ docker compose run --rm --build app python -m adapters.migrate
 ```bash
 docker compose exec db psql -U postgres -d reelforge -c "select name, applied_at from schema_migrations order by name"
 ```
+
+## 저장 중에 실행이 멈췄을 때
+
+[실행 기록](#실행-기록-보기)에 응답이 없어도 먼저 저장된 단계 결과가 있는지 확인합니다. 같은 결정을 다시 제출하기 전에 [실행기](../src/reelforge/runs.py)의 `proceed()`가 이어서 처리할 수 있는 상태인지 구분하세요.
+
+| 중단 시점 | 재개 시 동작 |
+|---|---|
+| 단계 결과와 체크포인트 모두 저장되지 않음 | 그 응답은 이력에 남지 않습니다. 다음에 저장되는 결정이 해당 순번을 사용합니다. |
+| 단계 결과만 저장됨 | 다음 단계가 비어 있어도 남아 있는 작업을 확인합니다. 재개 후 체크포인트에 반영되면 해당 결정을 기록합니다. |
+| 체크포인트에 저장됐지만 응답 이력이 빠짐 | 저장된 응답을 순서대로 대조해 빠진 행을 채웁니다. 이미 완료한 예약을 다시 요청하지 않습니다. |
+
+[실행 기록 테스트](../tests/test_run_records.py)에서 세 경우와 기존 기록이 체크포인트와 다른 경우를 확인할 수 있습니다.
 
 ## 실행 기록 보기
 [`runs.py`](../src/reelforge/runs.py)로 실행을 시작하거나 이어 하면 두 표에 기록이 남습니다. `execution_events`의 컬럼은 [공통 스키마](schema.md#실행-이력과-응답-복구)에 있습니다.
@@ -94,6 +114,7 @@ TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에
 | 메시지 | 할 일 |
 |---|---|
 | `…sql을 적용하지 못했습니다` | 뒤에 나온 오류 종류를 보고 그 파일을 고칩니다. 이미 머지된 파일이면 데이터가 새 규칙에 맞는지 봅니다. |
+| `0008_saved_answers.sql`에서 `UniqueViolation` | [실행별 응답 순번 중복](#응답-순번-중복-확인)을 확인합니다. 기존 기록을 임의로 삭제하지 마세요. |
 | `0002_documents.sql`에서 `UniqueViolation` | 한 Drive 파일을 여러 버전에 적은 데이터가 있습니다. 아래 명령으로 찾아 어느 버전의 파일인지 확인하고 바로잡습니다. |
 | `DB에 적용한 파일과 지금 파일이 다릅니다` | 적용한 뒤 파일을 고쳤거나, 지웠거나, 번호를 바꿨거나, DB보다 오래된 코드로 실행한 것입니다. 파일을 되돌리거나 최신 `dev`를 받습니다. |
 | `FeatureNotSupported` | 파일에서 `commit`, `rollback` 같은 문장을 지웁니다. |
@@ -107,6 +128,20 @@ TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에
 ```bash
 docker compose exec db psql -U postgres -d reelforge -c "select drive_file_id, array_agg(document_id || '@' || version) from document_versions group by 1 having count(*) > 1 and drive_file_id is not null"
 ```
+
+### 응답 순번 중복 확인
+
+`0007`까지 적용한 DB에서 [0008_saved_answers.sql](https://github.com/766min/Before_We_Reelforge/blob/1c00ca548eff9dea1b6a76eec08a7761f18b933c/src/adapters/migrations/0008_saved_answers.sql)을 적용하기 전에 아래 조회로 중복을 찾을 수 있습니다. 순번이 없는 일반 이벤트는 제외합니다.
+
+```sql
+SELECT run_id, answer_no, COUNT(*) AS records
+FROM execution_events
+WHERE answer_no IS NOT NULL
+GROUP BY run_id, answer_no
+HAVING COUNT(*) > 1;
+```
+
+결과가 없으면 [적용하기](#적용하기)로 돌아갑니다. 결과가 있으면 해당 실행의 체크포인트와 이력을 대조하고 [백업](#백업)한 뒤 담당자와 정리 방법을 결정하세요. 같은 순번에서 마지막 행만 남기면 실제로 반영된 결정을 잃을 수 있습니다. 중복이 남아 있으면 `0008` 적용이 취소되고 기존 행과 제약은 그대로 유지됩니다. [마이그레이션 테스트](../tests/adapters/test_migrate.py)에서 이 동작을 확인할 수 있습니다.
 
 ### 백업
 컨테이너 안에 저장한 뒤 꺼냅니다. `backup.dump`에는 실제 데이터가 있으니 커밋하지 않습니다.
