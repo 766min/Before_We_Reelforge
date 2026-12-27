@@ -364,6 +364,18 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return data
 
 
+def _edit_source(history: tuple[Event, ...]) -> Attempt | None:
+    """Find the assessment that triggered the current edit, even after retries."""
+    for index in range(len(history) - 1, 0, -1):
+        item = history[index]
+        if isinstance(item, Regenerate):
+            break
+        if item == "edit" or isinstance(item, AdminEdit):
+            source = history[index - 1]
+            return source if isinstance(source, Attempt) else None
+    return None
+
+
 def handoff(
     payload: str,
     latest: persona.Result | None,
@@ -403,6 +415,13 @@ def handoff(
             previous, review = revision
             if not isinstance(ctx.revision_basis, persona.PersonaEvent) or (
                 ctx.revision_basis != review.previous
+            ):
+                return block
+            source = _edit_source(ctx.history)
+            if (
+                source is not None
+                and source.event is not None
+                and (source.event != review.previous or source.score != previous.score)
             ):
                 return block
             comparison = review.decide(previous, latest)

@@ -226,7 +226,11 @@ Pass the complete trusted history **before** this evaluation.
 For revisions pin the exact prior `PersonaEvent` when requesting the edit.
 Retrieve it separately as `Context.revision_basis`, including its evaluation
 ID, target, request ID and hashes. Never infer the basis from the comparison
-submitted for approval. Set `revision_required=True` and supply
+submitted for approval. When the history includes the assessment event
+before `"edit"` or `AdminEdit`, its event and score must also match the
+comparison source. This event is required for histories with regeneration.
+Later holds and retries do not change the source of the edit.
+Set `revision_required=True` and supply
 `revision=(previous_result, review)` to `handoff`. For earlier attempts use
 `Attempt(score, comparison)` with the corresponding `RevisionReview.decide`
 result. The caller owns provenance, history, selection and fresh lookups.

@@ -668,6 +668,25 @@ def test_automatic_edit_after_regeneration_requires_new_comparison() -> None:
     pinned = replace(ctx, revision_basis=old.report.event)
     assert handoff(record(current), current, pinned, revision=(old, review))["action"] == "PRODUCE"
 
+    for other in (
+        replace(
+            old, report=replace(old.report, event=replace(old.report.event, evaluation_id="e2-old"))
+        ),
+        assessment(request=replace(REQUEST, request_id="old"), gate="NO"),
+        assessment(request=replace(REQUEST, input_sha256="c" * 64), gate="NO"),
+        assessment(request=replace(REQUEST, content_sha256="c" * 64), gate="NO"),
+    ):
+        wrong = replace(review, previous=other.report.event)
+        assert wrong.decide(other, current) == "ACCEPT"
+        stale = replace(ctx, revision_basis=other.report.event)
+        assert (
+            handoff(record(current), current, stale, revision=(other, wrong))["action"] == "BLOCK"
+        )
+
+    # A hold and attachment on the edited board do not move the original edit basis.
+    resumed = replace(pinned, history=(*history, "hold", "attach"))
+    assert handoff(record(current), current, resumed, revision=(old, review))["action"] == "PRODUCE"
+
 
 def test_group_regeneration_after_another_candidate_resolves_over_limit() -> None:
     passed = Attempt(LATEST.score, event=_event(2))
