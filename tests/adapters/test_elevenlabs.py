@@ -71,8 +71,10 @@ def test_line_becomes_wav_with_times(monkeypatch: pytest.MonkeyPatch) -> None:
     assert speech.starts[1] == 0.2 and speech.ends[-1] == 1
 
 
-def test_rounded_time_is_cut_to_the_sound(monkeypatch: pytest.MonkeyPatch) -> None:
-    ends = [0.2, 0.4, 0.6, 0.8, 1.04]
+@pytest.mark.parametrize("end", [1.08, 1.19])
+def test_time_after_the_sound_is_cut(monkeypatch: pytest.MonkeyPatch, end: float) -> None:
+    """실제로 받은 음성은 마지막 시각이 소리보다 0.08초 길었다."""
+    ends = [0.2, 0.4, 0.6, 0.8, end]
     serve(
         monkeypatch,
         lambda _: httpx.Response(200, json=body(character_end_times_seconds=ends)),
@@ -101,6 +103,11 @@ def test_sign_and_single_character_may_have_no_length(monkeypatch: pytest.Monkey
         body(b"", character_start_times_seconds=[0] * 5, character_end_times_seconds=[0] * 5),
         body(PCM + b"\x01"),
         body(PCM[: len(PCM) // 2]),  # 소리가 시각보다 짧다
+        body(character_end_times_seconds=[0.2, 0.4, 0.6, 0.8, 1.21]),
+        body(
+            character_start_times_seconds=[0.0, 0.2, 0.4, 1.0, 1.1],
+            character_end_times_seconds=[0.2, 0.4, 1.0, 1.1, 1.19],
+        ),
         body(characters=list("다른 대사")),
         body(characters=list(LINE)[:-1]),
         body(character_start_times_seconds=[0.0, 0.2, 0.4, 0.6]),
@@ -130,7 +137,7 @@ def test_sign_and_single_character_may_have_no_length(monkeypatch: pytest.Monkey
         [],
     ],
     ids=(
-        "빈 소리,잘린 소리,소리보다 긴 시각,다른 글,글자 부족,시작 부족,끝 부족,시각 부족,"
+        "빈 소리,잘린 소리,소리보다 긴 시각,허용 범위를 넘은 시각,마지막 단어가 소리 밖,다른 글,글자 부족,시작 부족,끝 부족,시각 부족,"
         "시작 역전,끝 역전,끝보다 늦은 시작,음수,숫자 아님,모두 0초,모든 단어가 같은 구간,"
         "길이 없는 단어,함께 끝나는 단어,단어로 나눌 수 없음,시각 없음,base64 아님,모양 다름"
     ).split(","),
