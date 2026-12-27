@@ -1,0 +1,226 @@
+"""업로드한 파일의 저장 결과, 공유 여부, 원문 번호를 DB에 남긴다. 본문은 저장하지 않는다.
+
+add → Drive 저장 → saved나 failed 순서로 부른다. 규칙은 docs/schema.md의 "업로드한 파일"에 있다.
+"""
+
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import sha256
+from typing import Any, Literal
+
+from psycopg import Connection
+from psycopg.errors import UniqueViolation
+
+from common.exceptions import FatalError
+from ports.files import Sharing
+
+from .db import connect
+from .settings import LOCK_TIMEOUT
+
+Status = Literal["PENDING", "SAVED", "FAILED"]
+NAMESPACE = "upload"
+NOT_MARKDOWN = ".md 파일만 올릴 수 있습니다."
+
+
+@dataclass(frozen=True)
+class NewFile:
+    name: str
+    content: bytes
+    sharing: Sharing  # 올린 사람이 직접 확인한 값. 확인하지 않았으면 UNKNOWN
+
+    @property
+    def sha256(self) -> str | None:
+        """받지 않는 파일이면 None."""
+        return sha256(self.content).hexdigest() if self.name.lower().endswith(".md") else None
+
+
+@dataclass(frozen=True)
+class Source:
+    """원문 하나. 같은 원문을 여러 번 올려도 처음 올린 행 하나다."""
+
+    source_namespace: str
+    source_id: str
+    revision: str
+    upload_id: str
+    file_number: int
+    sha256: str
+    status: Status
+    drive_file_id: str | None
+    sharing: Sharing  # 지금의 공유 결정
+    sharing_decided_at: datetime | None
+    uploaded_by: str
+
+
+@dataclass(frozen=True)
+class Result:
+    """올린 사람에게 보여 줄 파일 하나의 결과."""
+
+    file_number: int
+    file_name: str
+    status: Status
+    failure_reason: str | None
+
+
+def add(upload_id: str, user_id: str, files: list[NewFile]) -> list[Source | None]:
+    """한 번에 올린 파일을 모두 등록하고 파일마다 원문을 돌려준다. .md가 아니면 None이다.
+
+    같은 인자로 다시 불러도 행이 늘지 않는다. 돌려준 원문의 drive_file_id가 비어 있으면 Drive에
+    저장한다. 이미 등록한 원문이면 처음 행을 돌려주므로, 처음 저장이 실패했어도 이어서 하면 된다.
+    """
+    if not files or not re.fullmatch(r"\S+", upload_id):
+        raise FatalError("업로드 ID와 파일을 확인하세요.")
+    with connect() as conn:
+        conn.execute(LOCK_TIMEOUT)
+        # 아직 없는 원문은 행으로 잠글 수 없다. 한 번에 하나씩만 등록해 번호가 겹치지 않게 한다
+        conn.execute("lock table uploaded_files in share row exclusive mode")
+        earlier = conn.execute(
+            "select uploaded_by, file_name, sha256 from uploaded_files"
+            " where upload_id = %s order by file_number",
+            (upload_id,),
+        ).fetchall()
+        if earlier and earlier != [(user_id, file.name, file.sha256) for file in files]:
+            raise FatalError("같은 업로드 ID를 다른 사람이나 파일에 썼습니다.")
+        if not earlier:
+            for number, file in enumerate(files, start=1):
+                _insert(conn, upload_id, number, user_id, file)
+        return [_share(conn, user_id, file) for file in files]
+
+
+def saved(source: Source, drive_file_id: str) -> None:
+    """Drive에 저장한 것을 확인한 뒤 적는다. 같은 파일 ID로 다시 불러도 된다."""
+    if not re.fullmatch(r"\S+", drive_file_id):
+        raise FatalError("Drive 파일 ID를 확인하세요.")
+    if not _finish(source, "SAVED", drive_file_id, None):
+        raise FatalError(f"다른 파일로 저장했거나 등록하지 않은 원문입니다: {source.source_id}")
+
+
+def failed(source: Source, reason: str) -> None:
+    """저장하지 못한 이유를 적는다. 그사이 저장이 끝났으면 바꾸지 않는다.
+
+    reason은 올린 사람에게 그대로 보인다. 예외 문구나 본문을 넣지 않는다.
+    """
+    _finish(source, "FAILED", None, reason)
+
+
+def find(source_namespace: str, source_id: str, revision: str) -> Source | None:
+    """원문과 지금의 공유 결정. 없으면 None이고, 공유 여부를 모르는 것으로 다뤄야 한다."""
+    with connect() as conn:
+        return _source(
+            conn,
+            "source_namespace = %s and source_id = %s and revision = %s",
+            source_namespace,
+            source_id,
+            revision,
+        )
+
+
+def results(upload_id: str, user_id: str) -> list[Result]:
+    """본인이 올린 결과만 돌려준다. 남의 것이면 없는 업로드처럼 비어 있다."""
+    with connect() as conn:
+        rows = conn.execute(
+            "select file_number, file_name, status, failure_reason from uploaded_files"
+            " where upload_id = %s and uploaded_by = %s order by file_number",
+            (upload_id, user_id),
+        ).fetchall()
+    return [Result(*row) for row in rows]
+
+
+def _insert(
+    conn: Connection[tuple[Any, ...]], upload_id: str, number: int, user_id: str, file: NewFile
+) -> None:
+    status: Status = "PENDING"
+    first = _same(conn, file)
+    source: tuple[str | None, ...] = (None, None, None)
+    if file.sha256 is None:
+        status = "FAILED"
+    elif first:
+        status = "SAVED" if first.status == "SAVED" else "PENDING"
+    else:
+        source = (NAMESPACE, _new_id(conn), "r1")
+    decided_by = None if file.sharing == "UNKNOWN" else user_id
+    conn.execute(
+        "insert into uploaded_files (upload_id, file_number, file_name, status, failure_reason,"
+        " sharing, sharing_decided_by, sharing_decided_at,"
+        " source_namespace, source_id, revision,"
+        " original_upload_id, original_file_number, sha256, drive_file_id, uploaded_by)"
+        " values (%s, %s, %s, %s, %s, %s, %s, case when %s then now() end,"
+        " %s, %s, %s, %s, %s, %s, %s, %s)",
+        (
+            upload_id,
+            number,
+            file.name,
+            status,
+            NOT_MARKDOWN if status == "FAILED" else None,
+            file.sharing,
+            decided_by,
+            decided_by is not None,
+            *source,
+            first and first.upload_id,
+            first and first.file_number,
+            file.sha256,
+            first and first.drive_file_id,
+            user_id,
+        ),
+    )
+
+
+def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> Source | None:
+    """직접 확인한 값만 처음 행에 반영한다. 금지는 다시 올려서 풀 수 없다."""
+    conn.execute(
+        "update uploaded_files set sharing = %s, sharing_decided_by = %s,"
+        " sharing_decided_at = now()"
+        " where source_namespace = %s and sha256 = %s and sharing = any(%s)",
+        (
+            file.sharing,
+            user_id,
+            NAMESPACE,
+            file.sha256,
+            {"UNKNOWN": [], "ALLOWED": ["UNKNOWN"], "FORBIDDEN": ["UNKNOWN", "ALLOWED"]}[
+                file.sharing
+            ],
+        ),
+    )
+    return _same(conn, file)
+
+
+def _finish(source: Source, status: Status, drive_file_id: str | None, reason: str | None) -> int:
+    """처음 행과 다시 올린 행을 함께 바꾼다. 이미 저장한 파일은 다른 결과로 바꾸지 않는다."""
+    key = (source.upload_id, source.file_number)
+    with connect() as conn:
+        conn.execute(LOCK_TIMEOUT)
+        try:
+            return conn.execute(
+                "update uploaded_files set status = %s, drive_file_id = %s, failure_reason = %s"
+                " where ((upload_id, file_number) = (%s, %s)"
+                " or (original_upload_id, original_file_number) = (%s, %s))"
+                " and (status <> 'SAVED' or drive_file_id = %s)",
+                (status, drive_file_id, reason, *key, *key, drive_file_id),
+            ).rowcount
+        except UniqueViolation:
+            raise FatalError(f"다른 원문에 이미 쓴 Drive 파일입니다: {source.source_id}") from None
+
+
+def _same(conn: Connection[tuple[Any, ...]], file: NewFile) -> Source | None:
+    return _source(conn, "source_namespace = %s and sha256 = %s", NAMESPACE, file.sha256)
+
+
+def _source(conn: Connection[tuple[Any, ...]], where: str, *values: str | None) -> Source | None:
+    row = conn.execute(
+        "select source_namespace, source_id, revision, upload_id, file_number, sha256, status,"
+        " drive_file_id, sharing, sharing_decided_at, uploaded_by"
+        f" from uploaded_files where {where}",
+        values,
+    ).fetchone()
+    return Source(*row) if row else None
+
+
+def _new_id(conn: Connection[tuple[Any, ...]]) -> str:
+    # 행은 지우지 않으므로 가장 큰 번호 다음은 다른 원문의 번호와 겹치지 않는다
+    row = conn.execute(
+        "select coalesce(max(substr(source_id, 2)::integer), 0) + 1 from uploaded_files"
+        " where source_namespace = %s",
+        (NAMESPACE,),
+    ).fetchone()
+    assert row
+    return f"S{row[0]:02d}"
