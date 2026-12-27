@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import re
 import wave
 from collections.abc import Callable
 from typing import Any
@@ -214,6 +215,17 @@ def test_every_speaker_has_its_own_voice(monkeypatch: pytest.MonkeyPatch) -> Non
     for speaker, name in names.items():
         monkeypatch.setenv(f"TTS_VOICE_ID_{name}", f"voice{speaker}")
     assert speaker_voices() == {speaker: f"voice{speaker}" for speaker in PERSONAS}
-    monkeypatch.setenv("TTS_VOICE_ID_B", "")
-    with pytest.raises(FatalError, match="TTS_VOICE_ID_B"):
+
+
+@pytest.mark.parametrize("value", ["", " ", "bad/id"])
+@pytest.mark.parametrize("wrong", ["A", "B", "C", "MS"])
+def test_wrong_voice_setting_is_named(
+    monkeypatch: pytest.MonkeyPatch, wrong: str, value: str
+) -> None:
+    for name in ("A", "B", "C", "MS"):
+        monkeypatch.setenv(f"TTS_VOICE_ID_{name}", "voice")
+    monkeypatch.setenv(f"TTS_VOICE_ID_{wrong}", value)
+    with pytest.raises(FatalError) as caught:
         speaker_voices()
+    assert re.findall(r"TTS_VOICE_ID_\w+", str(caught.value)) == [f"TTS_VOICE_ID_{wrong}"]
+    assert "bad/id" not in str(caught.value)

@@ -29,8 +29,15 @@ _VOICES = {
 
 
 def speaker_voices() -> dict[str, str]:
-    """화자 ID마다 쓸 음성 ID. VoiceNode의 voices에 넣는다. 하나라도 비었으면 FatalError다."""
-    return {speaker: require(name) for speaker, name in _VOICES.items()}
+    """화자 ID마다 쓸 음성 ID. VoiceNode의 voices에 넣는다. 비었거나 형식이 다르면 FatalError다."""
+    voices = {speaker: require(name) for speaker, name in _VOICES.items()}
+    if wrong := [_VOICES[speaker] for speaker, voice in voices.items() if not _is_voice_id(voice)]:
+        raise FatalError(f"음성 ID의 형식이 다릅니다: {', '.join(wrong)}")
+    return voices
+
+
+def _is_voice_id(value: str) -> bool:
+    return re.fullmatch(r"[A-Za-z0-9]+", value) is not None  # 주소에 들어가는 값이다
 
 
 class _Alignment(BaseModel):
@@ -52,7 +59,7 @@ class ElevenLabs:
         self.model = require("TTS_MODEL_ID")
 
     def speak(self, text: str, voice_id: str) -> Speech:
-        if not re.fullmatch(r"[A-Za-z0-9]+", voice_id):  # 주소에 들어가는 값이다
+        if not _is_voice_id(voice_id):
             raise FatalError("음성 ID의 형식이 다릅니다.")
         # 원래 오류와 응답에는 키나 대사가 섞일 수 있어 종류와 상태만 남긴다
         try:
