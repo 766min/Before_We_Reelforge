@@ -1,6 +1,4 @@
-"""웹 서버. 로그인, 가입 승인, 실행 시각 API를 한 앱으로 켠다."""
-
-import logging
+"""웹 서버. 로그인과 가입 승인 API를 켠다."""
 
 import uvicorn
 from fastapi import FastAPI
@@ -9,20 +7,11 @@ from common.exception_handlers import register_exception_handlers
 from common.logger import setup_logging
 
 from . import auth
-from .schedule import schedule_router
-
-logger = logging.getLogger(__name__)
-
-
-def _refine() -> None:
-    # shortcut: 정제 작업이 아직 없어 경고만 남긴다. 그래프를 연결할 때 이 함수를 바꾼다
-    logger.warning("정제 작업이 아직 연결되지 않아 이번 회차는 아무것도 하지 않았습니다.")
-
 
 app = FastAPI()
 register_exception_handlers(app)
 app.include_router(auth.router)
-app.include_router(schedule_router(_refine))
+# schedule_router는 정제 작업이 생기면 붙인다. 먼저 붙이면 작업 없이도 그 회차를 실행한 것으로 기록한다
 
 
 def main() -> None:

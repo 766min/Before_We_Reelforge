@@ -12,7 +12,7 @@
 | `ADMIN` | 팀장 | 팀원 기능, 관리자 기능, 가입 승인 |
 
 ## 서버 켜기
-로그인, 가입 승인과 [실행 시각](#다른-api에-붙이기) API를 [server.py](../src/reelforge/server.py) 하나로 켭니다. 끌 때는 Ctrl+C를 누릅니다.
+로그인과 가입 승인 API를 [server.py](../src/reelforge/server.py)로 켭니다. 끌 때는 Ctrl+C를 누릅니다.
 
 ```bash
 docker compose up -d --wait db
@@ -22,8 +22,7 @@ uv run python -m reelforge.server
 
 - 브라우저에서 `http://localhost:8080/auth/google`을 열어 로그인하고, `http://localhost:8080/auth/me`에서 결과를 확인합니다. `127.0.0.1`로 열면 구글 로그인이 400으로 끝납니다.
 - 아직 화면이 없어서 구글 로그인이 끝나면 `Not Found`가 보입니다. 로그인은 된 상태입니다.
-- DB가 꺼져 있으면 서버가 켜지지 않고 `DB 작업 실패`가 나옵니다.
-- 정해진 시각이 되어도 TIL 정제는 아직 시작하지 않고 로그에 경고만 남깁니다.
+- DB가 꺼져 있어도 서버는 켜지지만 가입과 로그인은 503이 나옵니다.
 
 ## 첫 관리자 만들기
 처음에는 승인해 줄 사람이 없어서 명령으로 정합니다. DB를 켜고 표를 만드는 방법은 [DB 표 만들기와 바꾸기](database.md)에 있습니다.
@@ -101,10 +100,10 @@ def select(admin_id: Annotated[str, Depends(current_admin)]) -> ...:  # 관리�
 
 - `reviewer_id`와 `role`은 이 값으로만 채웁니다. 요청 본문에서 받지 않습니다. `user_id`는 자동으로 만든 값이라 승인 기록에 이메일이 남지 않습니다.
 - 로그인하지 않으면 401, 승인받지 않았거나 권한이 없으면 403이 나옵니다.
-- 실행 시각 변경 API(`/admin/schedule`)에는 이미 붙어 있습니다.
+- 실행 시각 변경 API(`/admin/schedule`)에는 권한 검사가 이미 붙어 있습니다. API 자체는 아직 서버에 붙이지 않았습니다.
 
 ## 아직 없는 것
 - 가입·로그인 화면(#45, #46).
-- 정해진 시각에 시작할 TIL 정제 작업. `server.py`의 `_refine`을 실제 작업으로 바꿉니다.
+- 실행 시각 API와 자동 실행. 시작할 TIL 정제 작업이 생기면 `server.py`에 `app.include_router(schedule_router(정제 함수))`로 붙입니다. 먼저 붙이면 작업 없이도 그 회차를 실행한 것으로 기록해, 나중에 다시 실행되지 않습니다.
 - `docker compose`로 서버 켜기. 지금은 위 명령으로 내 컴퓨터에서 켭니다.
 - 가입과 로그인을 너무 많이 시도할 때 막는 기능, 이메일 주인인지 확인하는 메일. 인터넷에 공개하기 전에 추가합니다.

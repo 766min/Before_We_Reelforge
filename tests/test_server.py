@@ -6,10 +6,10 @@ from fastapi.testclient import TestClient
 from reelforge.server import app
 
 
-def test_app_connects_login_schedule_and_error_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_app_connects_login_and_error_answers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GOOGLE_LOGIN_CLIENT_ID", "")
-    client = TestClient(app)  # with 없이 써서 스케줄러와 DB를 켜지 않는다
-    for url in ("/auth/me", "/admin/users", "/admin/schedule"):
+    client = TestClient(app)
+    for url in ("/auth/me", "/admin/users"):
         assert client.get(url).status_code == 401
     response = client.get("/auth/google", follow_redirects=False)
     assert (response.status_code, response.json()["code"]) == (500, "FATAL")
