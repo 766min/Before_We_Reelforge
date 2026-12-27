@@ -1,0 +1,104 @@
+"""ElevenLabs 음성 합성. 설정과 오류의 뜻은 docs/voice.md에 있다."""
+
+import base64
+import io
+import re
+import wave
+from itertools import pairwise
+
+import httpx
+from pydantic import BaseModel, Field, FiniteFloat
+
+from common.config import require
+from common.exceptions import FatalError, RetryableError
+from ports.speech import Speech
+
+# 키를 함께 보내므로 설정으로 바꿀 수 없게 고정한다
+URL = "https://api.elevenlabs.io/v1/text-to-speech"
+RATE = 24000  # output_format의 pcm_24000. 16비트 모노라 ffprobe 없이 길이를 정확히 안다
+_ROUNDING = 0.05  # 시각은 반올림돼 오므로 음성 길이를 이만큼은 넘어도 받는다
+
+
+class _Alignment(BaseModel):
+    characters: list[str]
+    starts: list[FiniteFloat] = Field(alias="character_start_times_seconds")
+    ends: list[FiniteFloat] = Field(alias="character_end_times_seconds")
+
+
+class _Answer(BaseModel):
+    audio_base64: str
+    alignment: _Alignment
+
+
+class ElevenLabs:
+    """ports.speech.SpeechMaker를 ElevenLabs로 채운다."""
+
+    def __init__(self) -> None:
+        self._key = require("TTS_API_KEY")
+        self.model = require("TTS_MODEL_ID")
+
+    def speak(self, text: str, voice_id: str) -> Speech:
+        if not re.fullmatch(r"[A-Za-z0-9]+", voice_id):  # 주소에 들어가는 값이다
+            raise FatalError("음성 ID의 형식이 다릅니다.")
+        # 원래 오류와 응답에는 키나 대사가 섞일 수 있어 종류와 상태만 남긴다
+        try:
+            with _client() as client:
+                answer = client.post(
+                    f"{URL}/{voice_id}/with-timestamps",
+                    params={"output_format": f"pcm_{RATE}"},
+                    headers={"xi-api-key": self._key},
+                    json={"text": text, "model_id": self.model},
+                )
+        except httpx.HTTPError as error:
+            raise RetryableError(f"음성 합성 연결 실패: {type(error).__name__}") from None
+        status = answer.status_code
+        if status == 429 or status >= 500:
+            failure = RetryableError(f"음성 합성 일시 오류: HTTP {status}")
+            wait = answer.headers.get("Retry-After", "")
+            if re.fullmatch(r"[0-9]{1,5}", wait):
+                failure.retry_after = int(wait)
+            raise failure
+        if status != 200:
+            raise FatalError(f"음성 합성 거절. TTS 설정과 남은 사용량을 확인하세요: HTTP {status}")
+        try:
+            return _speech(answer.content, text)
+        except ValueError:
+            raise RetryableError("음성 합성 응답의 소리나 시각이 올바르지 않습니다.") from None
+
+
+def _speech(body: bytes, text: str) -> Speech:
+    answer = _Answer.model_validate_json(body)
+    pcm = base64.b64decode(answer.audio_base64, validate=True)
+    if not pcm or len(pcm) % 2:
+        raise ValueError("소리가 비었거나 잘렸다")
+    duration = len(pcm) / 2 / RATE
+    found = answer.alignment
+    if not len(found.characters) == len(found.starts) == len(found.ends):
+        raise ValueError("글자와 시각의 수가 다르다")
+    if not text or "".join(found.characters) != text:
+        raise ValueError("보낸 글과 다르다")
+    if (
+        found.starts[0] < 0
+        or found.ends[-1] > duration + _ROUNDING
+        or any(start > end for start, end in zip(found.starts, found.ends, strict=True))
+        or any(a > b for times in (found.starts, found.ends) for a, b in pairwise(times))
+    ):
+        raise ValueError("시각이 거꾸로 가거나 소리보다 길다")
+    file = io.BytesIO()
+    with wave.open(file, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(RATE)
+        wav.writeframes(pcm)
+    return Speech(
+        file.getvalue(),
+        duration,
+        found.characters,
+        [min(time, duration) for time in found.starts],
+        [min(time, duration) for time in found.ends],
+    )
+
+
+def _client() -> httpx.Client:
+    # 다른 주소로 넘기는 답을 따라가면 키가 나갈 수 있다. httpx는 기본으로 따라가지 않지만 적어 둔다
+    return httpx.Client(timeout=httpx.Timeout(120, connect=10), follow_redirects=False)
