@@ -365,18 +365,47 @@ def test_production_is_checked_again_whatever_was_made(
 
 
 @pytest.mark.parametrize("stop", [_not_producible, _reevaluated])
-def test_production_stopped_while_speaking_gives_nothing(
-    world: World, stop: Callable[[World], None]
+@pytest.mark.parametrize(
+    ("moment", "spoken"),
+    [("셋째 전송 확인", 2), ("둘째 합성", 2), ("셋째 합성", 3)],
+)
+def test_production_stopped_midway_pays_for_no_more(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    stop: Callable[[World], None],
+    moment: str,
+    spoken: int,
 ) -> None:
+    speak = world.speak
+
     def allowed(text: str) -> bool:
-        if len(world.spoken) == 2:  # 마지막 장면을 보내기 직전
+        if moment == "셋째 전송 확인" and len(world.spoken) == 2:
             stop(world)
         return True
 
+    def speak_and_stop(text: str, voice_id: str) -> Speech:
+        if moment == f"{text[:2]} 합성":
+            stop(world)
+        return speak(text, voice_id)
+
     world.allowed = allowed
+    monkeypatch.setattr(world, "speak", speak_and_stop)
     with pytest.raises(ManualRequiredError, match="제작 조건"):
         world.node(state())
-    assert not list(world.node.folder.rglob("timings.json"))
+    assert [text for text, _ in world.spoken] == list(LINES[:spoken])
+    made = {path.name: path.read_bytes() for path in world.node.folder.rglob("*.*")}
+    assert made.keys() == {
+        f"00{n}.{kind}" for n in range(1, spoken + 1) for kind in ("wav", "json")
+    }
+
+    # 조건이 다시 맞으면 남은 장면만 만든다
+    monkeypatch.undo()
+    world.allowed = lambda text: True
+    world.producible, world.newer = True, {}
+    done = world.node(state())
+    assert [text for text, _ in world.spoken] == list(LINES)
+    folder = Path(done["timings_ref"]).parent
+    assert all((folder / name).read_bytes() == content for name, content in made.items())
 
 
 def test_video_made_again_keeps_the_selection_after_reevaluation(world: World) -> None:
