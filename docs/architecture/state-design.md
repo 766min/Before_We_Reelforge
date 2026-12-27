@@ -1,6 +1,6 @@
-# Before We ReelForge | 노드별 상태 계약
+# Before We Reelforge | 노드별 상태 계약
 
-2026-12-24 · 파일럿 V1 · 통합 설계 `project-architecture.md` · 실행 그래프 `graph-design.md`
+2026-12-24 · 파일럿 V1 · [통합 설계](project-architecture.md) · [실행 그래프](graph-design.md)
 
 기존 V1의 노드 번호를 유지한다. 필드명은 `src/reelforge/state.py`를 따르고, 저장 방식은 제안이다. 실제 저장소의 공통 스키마와 맞출 때 의미와 전이 조건을 보존한다.
 
@@ -74,7 +74,7 @@
 
 E01은 생성 기록에서 확인한 작성자 ID를 `author`로 받아 입력 해시에 포함한다. 응답의 `evaluator`가 작성자와 같으면 채점 전에 거부한다. 화자 ID는 페르소나를 가리킨다. 제작 인계 시 작성자와 평가자를 다시 대조하는 H09 검사는 별도 인계 단계의 책임이다.
 
-[실행 예제](../../README.md#independent-persona-evaluation)는 메모리에서 대조한다. 평가 요청과 결과를 DB에 저장하고 대조하는 코드는 [`src/adapters/storyboards.py`](../../src/adapters/storyboards.py)에 있다. 그래프와는 아직 연결하지 않았고, 연결 방식은 별도 합의 대상이다.
+[실행 예제](../evaluation-examples.md#independent-persona-evaluation)는 메모리에서 대조한다. 평가 요청과 결과를 DB에 저장하고 대조하는 코드는 [`src/adapters/storyboards.py`](../../src/adapters/storyboards.py)에 있다. 그래프와는 아직 연결하지 않았고, 연결 방식은 별도 합의 대상이다.
 
 ## E02 평가 결과 해석
 

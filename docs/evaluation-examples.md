@@ -2,6 +2,8 @@
 
 [작업별 문서 찾기](../docs.md) · [평가 기준 v2](../evals/README.md)
 
+[Offline checks](#offline-evaluation-contracts) · [Independent evaluation](#independent-persona-evaluation) · [Production checks](#evaluation-records-and-production-checks) · [Comparing revisions](#reviewing-a-revision-after-independent-evaluation) · [TIL assessment](#assessing-a-til-before-and-after-editing)
+
 Run the examples from the repository root. The examples cover evaluation and production handoff. Publishing requires separate human approval.
 
 ## 평가 기준 v2

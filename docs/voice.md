@@ -1,6 +1,6 @@
 # 음성 합성
 
-고른 콘티의 대사를 ElevenLabs로 읽어 장면별 소리 파일과 시각을 만듭니다. 그래프의 `M01`이고 코드는 [`voice_node.py`](../src/reelforge/voice_node.py)와 [`elevenlabs.py`](../src/adapters/elevenlabs.py)에 있습니다. 실제 실행에는 아직 연결하지 않았습니다.
+선정된 콘티의 대사를 ElevenLabs로 합성해 [장면별 음성 파일과 시간표](#결과)를 만듭니다. 재시도하기 전에 [중단 원인](#멈추는-경우)과 [비용 및 보관 기준](#비용과-보관)을 확인하세요. 그래프의 `M01`이고 코드는 [`voice_node.py`](../src/reelforge/voice_node.py)와 [`elevenlabs.py`](../src/adapters/elevenlabs.py)에 있습니다. 실제 실행에는 아직 연결하지 않았습니다.
 
 ## 설정
 

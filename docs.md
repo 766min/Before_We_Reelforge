@@ -18,9 +18,23 @@
 
 시스템 경계는 [아키텍처](docs/architecture/README.md), 작업 순서와 필수 검사는 [기여 규칙](CONTRIBUTING.md)을 따르세요. 다른 담당자의 문서는 변경이 필요한 부분을 담당자에게 알리세요.
 
+## 작성과 인계
+
+| 작업 | 시작할 문서 | 다음에 확인할 내용 |
+|---|---|---|
+| TIL 작성 | [작성 순서](docs/til/README.md#작성-순서) · [양식](docs/til/til-template-v2.2.md) | [승인된 판본과 전달 값 대조](docs/til/til-template-v2.2-handoff.md#전달-전-대조) |
+| 콘티 작성 | [콘티 템플릿](docs/storyboard/파일럿_콘티_템플릿.md) · [작성 예시](docs/storyboard/파일럿_콘티_입출력예시.md) | [아직 정하지 않은 예외](docs/storyboard/flow-nodes-state.md#아직-안-정한-것) |
+| 평가 사례 검증 | [팀 평가 기준](evals/TEAM-EVALUATION.md) · [검증 명령](evals/v2/VALIDATION.md#재현-명령) | [기대 판정의 근거](evals/v2/INSIGHTS.md) · [실제 검증 결과](evals/v2/VALIDATION.md#통합-시-확인한-결과) |
+| 변경 제안 | [기여 규칙](CONTRIBUTING.md#작업-순서) · [이슈 작성 절차](docs/issue-workflow.md#이슈-만들기) | [PR 작성 기준](CONTRIBUTING.md#pr) · [병합 후 확인](docs/issue-workflow.md#머지한-뒤-확인) |
+
 ## 설계와 운영 자료
 
 - [프로젝트의 목표](docs/problem.md)와 [전체 설계](docs/architecture/project-architecture.md#전체-아키텍처)에서 각 단계의 책임을 확인하세요. [실행 순서](docs/architecture/graph-design.md), [단계별 상태](docs/architecture/state-design.md), [저장소별 책임](docs/architecture/data-storage-schema.md#1-저장소별-책임)은 필요한 부분만 찾아보세요. 설계의 제안과 미결정 항목은 구현 여부를 따로 확인하세요.
 - 평가 규칙은 [팀 평가 기준과 사례](evals/README.md), [v2 정책과 데이터 목록](evals/v2/evaluation.yaml), [검증 절차](evals/v2/VALIDATION.md)를 참고하세요. [실행 예시](docs/evaluation-examples.md)에는 평가 요청부터 수정 전후 비교와 제작 인계까지의 코드가 있습니다.
 - 처음 설정할 때는 [DB 준비](docs/database.md#준비), [Google 로그인 설정](docs/login.md#구글-로그인-설정), [알림 설정](docs/slack.md#준비), [AI 호출 기록](docs/tracing.md#켜는-방법), [음성 합성](docs/voice.md#설정) 중 필요한 항목을 선택하세요.
-- 소개가 바뀌면 [한국어](README.md)와 [영어](README.en.md)를 함께 고치세요. 예시와 구현 세부 사항은 해당 주제 문서에 두세요.
+
+## 문서를 고칠 때
+
+- 동작·설정·사용법을 바꾼 PR에서 해당 설명과 예시를 갱신하세요. 문서 경로나 제목이 달라지면 이 표와 그 절을 가리키는 링크도 확인하세요.
+- 설계 제안이나 당시 검증 결과를 현재 동작으로 단정하지 마세요. 합의가 필요한 내용은 해당 문서의 미결 항목에 남기고, 구현 여부는 코드와 테스트에서 확인하세요.
+- 소개가 바뀌면 [영어 소개](README.md)와 [한국어 소개](README.ko.md)를 함께 고치세요. 예시와 구현 세부 사항은 해당 주제 문서에 두세요.
