@@ -252,8 +252,7 @@ class RefineNode:
         if local is None:
             local = self._ask(s, topic)
             # AI가 쓰는 사이에 공유가 금지되거나 원문이 바뀌었을 수 있다
-            if _basis(s, self._load(s)) != local.basis:
-                raise ManualRequiredError("정제하는 사이에 원문이 바뀌었습니다.")
+            self._recheck(s, local)
         if not local.written.facts:
             raise ManualRequiredError("원문에서 확인된 사실을 찾지 못했습니다.")
         ref = self._save(s, topic, local)
@@ -283,6 +282,10 @@ class RefineNode:
             if raw.sharing != "ALLOWED" or _restricted(raw.body):
                 raise ManualRequiredError(f"공유가 허용되지 않은 원문입니다: {name}")
         return topic
+
+    def _recheck(self, s: State, local: _Local) -> None:
+        if _basis(s, self._load(s)) != local.basis:
+            raise ManualRequiredError("정제하는 사이에 원문이 바뀌었습니다.")
 
     def _ask(self, s: State, topic: RawTopic) -> _Local:
         data = {
@@ -386,12 +389,12 @@ class RefineNode:
             )
             if sha256(stored).hexdigest() != work.content_hash:
                 raise ManualRequiredError(f"저장한 초안의 내용이 바뀌었습니다: {ref.key}")
-            self._inspect(ref, stored)
+            self._inspect(s, local, ref, stored)
             return ref
         if work and work.content_hash != sha256(content).hexdigest():
             # 내용은 같고 날짜만 다른 초안이다. 그쪽이 끝나면 위에서 그 버전을 쓴다
             raise RetryableError(f"다른 실행이 같은 초안을 저장하고 있습니다: {ref.key}")
-        self._inspect(ref, content)  # 파일 ID를 받거나 작업을 기록하기 전에 막는다
+        self._inspect(s, local, ref, content)  # 파일 ID를 받거나 작업을 기록하기 전에 막는다
         file_id = save_document(
             self.files,
             content,
@@ -406,9 +409,12 @@ class RefineNode:
         documents.mark_stored(ref.document_id, ref.version, file_id)
         return ref
 
-    def _inspect(self, ref: DocumentRef, content: bytes) -> None:
+    def _inspect(self, s: State, local: _Local, ref: DocumentRef, content: bytes) -> None:
+        """저장하거나 돌려주기 바로 앞에서 부른다."""
         if self.may_save(content.decode()) is not True:
             raise ManualRequiredError(f"저장해도 되는지 확인되지 않은 초안입니다: {ref.key}")
+        # 버전을 발급하고 글을 검사하는 사이에도 공유가 금지되거나 원문이 바뀔 수 있다
+        self._recheck(s, local)
 
 
 def _basis(s: State, topic: RawTopic) -> str:

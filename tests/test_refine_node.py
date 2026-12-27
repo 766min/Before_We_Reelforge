@@ -386,13 +386,16 @@ def test_unused_source_is_refused(world: World) -> None:
         world.node(state(world))
 
 
-def test_no_confirmed_fact_needs_a_person(world: World) -> None:
+def test_no_confirmed_fact_needs_a_person(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    issued: list[Any] = []
+    monkeypatch.setattr(documents, "issue", lambda *args: issued.append(args))
     guess = evidence(confirmation_types=["unverified"])
     world.answer = written(evidence=[guess], facts=[])
     for _ in range(2):
         with pytest.raises(ManualRequiredError):
             world.node(state(world))
     assert len(world.asked) == 1  # 다시 실행해도 비용을 두 번 쓰지 않는다
+    assert not issued and not world.named and not world.drive
 
 
 def test_originals_are_sent_as_data(world: World) -> None:
@@ -641,6 +644,60 @@ def test_inspected_text_is_exactly_what_is_stored(
         with pytest.raises(ManualRequiredError):
             saved.node(state(saved, run_id))
     assert len(saved.asked) == 2 and saved.inspected == [saved.text] * 4
+
+
+CHANGED = [raw(sharing="FORBIDDEN"), raw(body=BODY + "더 쓴 줄")]
+
+
+@needs_db
+@pytest.mark.parametrize("resumed", [False, True])
+@pytest.mark.parametrize("during", ["issue", "may_save"])
+@pytest.mark.parametrize("changed", CHANGED, ids=["sharing", "body"])
+def test_sources_changed_just_before_the_save_stop_it(
+    saved: World,
+    made_runs: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    changed: RawSource,
+    during: str,
+    resumed: bool,
+) -> None:
+    s = state(saved, made_runs[0])
+    if resumed:
+        with monkeypatch.context() as patch:
+            patch.setattr(documents, "issue", lambda *a: (_ for _ in ()).throw(Killed))
+            with pytest.raises(Killed):
+                saved.node(s)
+    real = documents.issue
+
+    def change(*args: Any) -> Any:
+        saved.sources = [changed]
+        return real(*args) if during == "issue" else True
+
+    if during == "issue":
+        monkeypatch.setattr(documents, "issue", change)
+    else:
+        saved.safe = change
+    with pytest.raises(ManualRequiredError):
+        saved.node(s)
+    not_written(saved, made_runs[0])
+    assert len(saved.asked) == 1
+
+
+@needs_db
+@pytest.mark.parametrize("changed", CHANGED, ids=["sharing", "body"])
+def test_stored_draft_is_not_returned_after_its_sources_change(
+    saved: World, made_runs: list[str], changed: RawSource
+) -> None:
+    s = state(saved, made_runs[0])
+    saved.node(s)
+
+    def change(text: str) -> bool:
+        saved.sources = [changed]
+        return True
+
+    saved.safe = change
+    with pytest.raises(ManualRequiredError):
+        saved.node(s)
 
 
 @needs_db
