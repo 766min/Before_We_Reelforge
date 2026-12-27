@@ -42,7 +42,7 @@ V1에서는 다음 흐름을 목표로 한다. 정상 흐름에서는 정제된 
 | Drive 파일이나 Notion 행의 중복 저장 조사 | [Drive 호출](docs/drive.md#코드에서-쓰기) 또는 [Notion 호출](docs/notion.md#코드에서-쓰기) | [저장 처리](src/adapters/save_once.py) · [저장 테스트](tests/adapters/test_save_once.py) | 저장소 간 필드가 다르면 [저장 항목 대조표](docs/BEF-34-storage-mapping.md) | 재시도 시 기존 항목을 찾는 기준과 저장 위치 |
 | 게시 예약 결과 확인 | [Buffer 호출](docs/buffer.md#코드에서-쓰기) | [어댑터](src/adapters/buffer.py) · [예약 테스트](tests/adapters/test_buffer.py) | 결과가 불명확하면 [실행 기록](docs/database.md#실행-기록-보기) | 예약·게시 시각 구분과 확인이 필요한 상태 |
 | 음성 생성이 멈춘 원인 확인 | [멈추는 경우](docs/voice.md#멈추는-경우) | [음성 단계](src/reelforge/voice_node.py) · [음성 테스트](tests/test_voice_node.py) | 재시도 전 [비용과 보관](docs/voice.md#비용과-보관) | 시간표 허용 조건과 재시도 기준 |
-| 콘티와 음성으로 영상을 만들거나 멈춘 원인 확인 | [영상 만들기](docs/video.md) | [영상 어댑터](src/adapters/video.py) · [영상 테스트](tests/adapters/test_video.py) | 자막 시각이 맞지 않으면 [음성 단계](docs/voice.md) | 화면 한계, 규격과 아직 정하지 않은 항목 |
+| 콘티와 음성으로 영상을 만들거나 멈춘 원인 확인 | [영상 만들기](docs/video.md) | [영상 단계](src/reelforge/video_node.py) · [영상 어댑터](src/adapters/video.py) · [단계 테스트](tests/test_video_node.py) · [영상 테스트](tests/adapters/test_video.py) | 자막 시각이 맞지 않으면 [음성 단계](docs/voice.md) | 화면 한계, 규격과 아직 정하지 않은 항목 |
 | 프롬프트 버전 변경 | [고치고 시험하기](docs/prompts.md#고치고-시험하기) | [프롬프트](src/adapters/prompts.py) · [버전 테스트](tests/adapters/test_prompts.py) | 추적 항목도 바뀌면 [보내는 것](docs/tracing.md#보내는-것) | 승인한 버전과 추적 항목 |
 
 시스템 경계는 [아키텍처](docs/architecture/README.md), 작업 순서와 필수 검사는 [기여 규칙](CONTRIBUTING.md)을 따르세요. 다른 담당자의 문서는 변경이 필요한 부분을 담당자에게 알리세요.
