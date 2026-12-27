@@ -48,7 +48,7 @@ docker compose exec db psql -U postgres -d reelforge -c "select name, applied_at
 - `execution_events`: 있었던 일을 차례로 쌓습니다. 단계의 시작과 결과, 사람의 결정과 답한 사람의 ID, 보내려고 한 알림입니다.
 
 ```bash
-docker compose exec db psql -U postgres -d reelforge -c "select node, status, decision, actor, error, created_at from execution_events where run_id = '실행 ID' order by event_log_id"
+docker compose exec db psql -U postgres -d reelforge -c "select node, status, decision, actor, answered_at, error, created_at from execution_events where run_id = '실행 ID' order by event_log_id"
 ```
 
 | `status` | 뜻 |
@@ -58,9 +58,11 @@ docker compose exec db psql -U postgres -d reelforge -c "select node, status, de
 | `UNKNOWN` | 저장이나 게시가 됐는지 몰라 사람이 확인해야 함 |
 | `NOTIFIED` | Slack 알림을 보내려고 함. 실제로 갔는지는 모름 |
 
-TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에는 우리 코드가 낸 예외의 문구만 키와 이메일을 가려 남기고, 다른 예외는 종류만 남깁니다. 그래서 우리 예외의 문구에 본문을 넣으면 안 됩니다. `STARTED` 뒤에 결과가 없으면 단계 중간에 꺼졌거나 결과를 적지 못한 것입니다.
+TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에는 `RetryableError`처럼 예외의 종류만 남기고 문구는 남기지 않습니다. `STARTED` 뒤에 결과가 없으면 단계 중간에 꺼졌거나 결과를 적지 못한 것입니다.
 
-`external_resources`, `storyboard_candidates`, `til_adoptions`에 새로 넣는 행은 `run_id`가 `workflow_runs`에 있어야 합니다. `runs.py`로 돌리면 먼저 만들어집니다. 테스트에서 직접 넣을 때는 `run_records.set_status(run_id, "DRAFT")`를 먼저 부릅니다.
+사람의 결정을 적지 못했으면 `runs.py`가 멈출 때나 그 실행을 다시 열 때 체크포인트에 있는 답으로 채웁니다. 이미 한 예약은 다시 하지 않습니다. 나중에 채운 줄은 뒤에 쌓이므로, 답한 때는 `created_at`이 아니라 `answered_at`을 봅니다.
+
+`external_resources`, `storyboard_candidates`, `til_adoptions`에 새로 넣는 행은 `run_id`가 `workflow_runs`에 있어야 합니다. `runs.py`로 돌리면 먼저 만들어집니다. 테스트에서 직접 넣을 때는 `run_records.set_status(run_id, "DRAFT")`를 먼저 부르고, `made_runs` 픽스처에 실행 ID를 넣어 끝난 뒤 지웁니다.
 
 ## 표를 추가하거나 바꾸기
 1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0008_videos.sql`
