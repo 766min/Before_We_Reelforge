@@ -110,6 +110,7 @@ class World:
         self.bodies: dict[str, dict[str, Any]] = {}
         self.til = TIL
         self.loads = 0
+        self.prompt_loads = 0
         self.meet: Callable[[], object] = lambda: None
         self.node = StoryboardNode(
             speakers=SPEAKERS,
@@ -118,7 +119,7 @@ class World:
             folder=self.folder,
             save_body=self.save_body,
             find_body=self.find_body,
-            prompt=Prompt("storyboard-pilot", "local-test", "지침", "bundled"),
+            load_prompt=self.load_prompt,
             llm=self,
             may_send=self.may_send,
         )
@@ -126,6 +127,10 @@ class World:
     def load_til(self, s: State) -> AdoptedTil:
         self.loads += 1
         return self.til
+
+    def load_prompt(self, s: State) -> Prompt:
+        self.prompt_loads += 1
+        return Prompt("storyboard-pilot", "local-test", "지침", "bundled")
 
     def may_send(self, text: str, *, purpose: str, target_id: str, version: int) -> bool:
         assert text.startswith("지침")
@@ -647,11 +652,25 @@ def test_stopped_storyboard_continues_without_the_ai(
         again(run)
     assert again(run).state["selected_id"] == f"{name}@2"
     assert [len(world.asked(speaker)) for speaker in SPEAKERS] == [1, 2, 1]
+    assert world.prompt_loads == 2  # 새로 쓸 때와 고칠 때만. 써 둔 콘티를 저장할 때는 안 읽는다
     assert world.bodies.keys() == set(run.state["candidates"].values())
     row = storyboards.read(name, 2)
     assert row and (row.status, row.drive_file_id) == ("STORED", f"file-{name}@2")
     assert row.content_sha256 == world.bodies[f"file-{name}@2"]["content_sha256"]
     assert counts(run_id) == [0, 1, 0]
+
+
+@needs_db
+def test_no_ai_call_without_the_prompt(run_id: str) -> None:
+    world = World()
+
+    def refuse(s: State) -> Prompt:
+        raise RetryableError("연결 실패")
+
+    world.node = replace(world.node, load_prompt=refuse)
+    start(world, run_id, (95,), (84,), (59,), error=RetryableError)
+    assert (world.inputs, list(world.folder.iterdir())) == ([], [])
+    assert storyboards.last_version(f"{run_id}-doldori") == 0
 
 
 @needs_db
