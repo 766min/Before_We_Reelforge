@@ -18,7 +18,7 @@ from storyboard.generate import make_candidate_id
 from storyboard.pilot import SavedStoryboard, validate_saved
 
 from .graph import Update
-from .state import State
+from .state import Result, State
 from .storyboard_node import FoundBody
 
 
@@ -33,6 +33,8 @@ class VoiceNode:
     find_body: StoryboardNode에 넣는 것과 같다.
     voices: 화자 ID마다 쓸 음성 ID.
     may_send: 이 콘티의 대사를 지금 음성 서비스에 보내도 되는가. 보내기 직전마다 부른다.
+    can_produce, reevaluated: build_graph에 넣는 것과 같다. 멈췄다 이어 가면 CHECK를 거치지 않으므로,
+        앞서 만든 음성이 있어도 시작할 때와 결과를 돌려주기 직전에 다시 확인한다.
     folder: 영상과 같은 폴더(/app/videos). 서버를 다시 켜도 남아 있어야 한다.
     """
 
@@ -41,11 +43,14 @@ class VoiceNode:
     voices: Mapping[str, str]
     speech: SpeechMaker
     may_send: MaySpeak
+    can_produce: Callable[[State], bool]
+    reevaluated: Callable[[State], Mapping[str, Result]]
     folder: Path
 
     def __call__(self, s: State) -> Update:
         if not re.fullmatch(r"\w[\w.-]*", s["run_id"]):  # 폴더 이름이 된다
             raise FatalError("실행 ID를 폴더 이름으로 쓸 수 없습니다.")
+        self._check_production(s)
         board = self._board(s)
         key = f"{board.candidate_id}@{board.version}"
         voice = self.voices.get(board.speaker_id)
@@ -91,6 +96,7 @@ class VoiceNode:
                 }
             )
             start += old["duration"]
+        self._check_production(s)  # 음성을 만드는 사이에 금지됐을 수 있다
         timings = {
             "candidate_id": board.candidate_id,
             "version": board.version,
@@ -103,6 +109,12 @@ class VoiceNode:
             "audio_refs": [str(folder / _name(n)) for n in range(1, len(lines) + 1)],
             "timings_ref": str(folder / "timings.json"),
         }
+
+    def _check_production(self, s: State) -> None:
+        # 그래프의 CHECK처럼, 영상만 다시 만들 때는 이미 제작을 시작한 선정을 그대로 쓴다
+        newer = s.get("decision") != "redo_video" and self.reevaluated(s)
+        if newer or self.can_produce(s) is not True:
+            raise ManualRequiredError(f"제작 조건이 더는 맞지 않는 콘티입니다: {s['selected_id']}")
 
     def _board(self, s: State) -> SavedStoryboard:
         """고른 콘티의 원문. 그래프, DB, Drive가 모두 같은 콘티를 가리킬 때만 돌려준다."""

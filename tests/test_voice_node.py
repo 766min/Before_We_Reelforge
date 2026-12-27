@@ -13,7 +13,7 @@ from test_graph import VIDEO, Run  # type: ignore[import-not-found]  # tests는 
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.speech import Speech
 from ports.storyboards import StoredStoryboard, StoryboardStore
-from reelforge.state import State
+from reelforge.state import Result, State
 from reelforge.storyboard_node import FoundBody
 from reelforge.voice_node import VoiceNode
 from storyboard.pilot import Storyboard, to_saved
@@ -70,12 +70,16 @@ class World:
         self.checked: list[tuple[str, str, int]] = []
         self.allowed: Callable[[str], bool] = lambda text: True
         self.fails: dict[str, Exception] = {}
+        self.producible = True
+        self.newer: dict[str, Result] = {}
         self.node = VoiceNode(
             store=cast(StoryboardStore, self),
             find_body=lambda row: FoundBody(self.file_id, self.body),
             voices={"ieum": "voiceA"},
             speech=self,
             may_send=self.may_send,
+            can_produce=lambda s: self.producible,
+            reevaluated=lambda s: self.newer,
             folder=folder,
         )
 
@@ -219,6 +223,54 @@ def test_board_not_cleared_is_refused_even_after_it_was_spoken(world: World, rel
     with pytest.raises(ManualRequiredError, match="확인되지 않은"):
         world.node(state())
     assert len(world.spoken) == 3
+
+
+def _not_producible(world: World) -> None:
+    world.producible = False
+
+
+def _reevaluated(world: World) -> None:
+    world.newer = {f"{NAME}@1#2": state()["results"][f"{NAME}@1"]}
+
+
+@pytest.mark.parametrize("stop", [_not_producible, _reevaluated])
+@pytest.mark.parametrize("made", [0, 1, 3])
+def test_production_is_checked_again_whatever_was_made(
+    world: World, stop: Callable[[World], None], made: int
+) -> None:
+    """콘티는 그대로 CLEAR인데 원문 공유가 철회됐거나 다시 평가한 경우."""
+    if made < 3:
+        world.fails[LINES[made]] = RetryableError("HTTP 503")
+        with pytest.raises(RetryableError):
+            world.node(state())
+    else:
+        world.node(state())
+    spoken, checked = len(world.spoken), len(world.checked)
+    stop(world)
+    with pytest.raises(ManualRequiredError, match="제작 조건"):
+        world.node(state())
+    assert (len(world.spoken), len(world.checked)) == (spoken, checked)
+
+
+@pytest.mark.parametrize("stop", [_not_producible, _reevaluated])
+def test_production_stopped_while_speaking_gives_nothing(
+    world: World, stop: Callable[[World], None]
+) -> None:
+    def allowed(text: str) -> bool:
+        if len(world.spoken) == 2:  # 마지막 장면을 보내기 직전
+            stop(world)
+        return True
+
+    world.allowed = allowed
+    with pytest.raises(ManualRequiredError, match="제작 조건"):
+        world.node(state())
+    assert not list(world.node.folder.rglob("timings.json"))
+
+
+def test_video_made_again_keeps_the_selection_after_reevaluation(world: World) -> None:
+    """그래프의 CHECK와 같다."""
+    _reevaluated(world)
+    assert world.node(state(decision="redo_video", video_retry=1))["audio_refs"]
 
 
 def test_speaker_without_a_voice_is_refused(world: World) -> None:
