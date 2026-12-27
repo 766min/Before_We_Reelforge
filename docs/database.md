@@ -42,7 +42,7 @@ docker compose exec db psql -U postgres -d reelforge -c "select name, applied_at
 ```
 
 ## 실행 기록 보기
-[`runs.py`](../src/reelforge/runs.py)로 실행을 시작하거나 이어 하면 두 표에 기록이 남습니다. 표의 형식은 아직 성수님 확인을 받지 않았습니다.
+[`runs.py`](../src/reelforge/runs.py)로 실행을 시작하거나 이어 하면 두 표에 기록이 남습니다. `execution_events`의 컬럼은 [공통 스키마](schema.md#실행-이력과-응답-복구)에 있습니다.
 
 - `workflow_runs`: 실행마다 한 줄. 지금 상태(`status`)가 있습니다.
 - `execution_events`: 있었던 일을 차례로 쌓습니다. 단계의 시작과 결과, 사람의 답, 보내려고 한 알림입니다.
