@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import re
 import wave
 from collections.abc import Callable
 from typing import Any
@@ -10,9 +11,10 @@ from typing import Any
 import httpx
 import pytest
 
-from adapters.elevenlabs import RATE, ElevenLabs
+from adapters.elevenlabs import RATE, ElevenLabs, speaker_voices
 from common.exceptions import FatalError, RetryableError
 from ports.speech import Word
+from storyboard.generate import PERSONAS
 
 KEY = "fake-tts-key"
 LINE = "비밀 대사"
@@ -206,3 +208,24 @@ def test_missing_setting_is_named(monkeypatch: pytest.MonkeyPatch, name: str) ->
     monkeypatch.setenv(name, "")
     with pytest.raises(FatalError, match=name):
         ElevenLabs()
+
+
+def test_every_speaker_has_its_own_voice(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = {"suseong": "A", "ieum": "B", "doldori": "C", "master": "MS"}
+    for speaker, name in names.items():
+        monkeypatch.setenv(f"TTS_VOICE_ID_{name}", f"voice{speaker}")
+    assert speaker_voices() == {speaker: f"voice{speaker}" for speaker in PERSONAS}
+
+
+@pytest.mark.parametrize("value", ["", " ", "bad/id"])
+@pytest.mark.parametrize("wrong", ["A", "B", "C", "MS"])
+def test_wrong_voice_setting_is_named(
+    monkeypatch: pytest.MonkeyPatch, wrong: str, value: str
+) -> None:
+    for name in ("A", "B", "C", "MS"):
+        monkeypatch.setenv(f"TTS_VOICE_ID_{name}", "voice")
+    monkeypatch.setenv(f"TTS_VOICE_ID_{wrong}", value)
+    with pytest.raises(FatalError) as caught:
+        speaker_voices()
+    assert re.findall(r"TTS_VOICE_ID_\w+", str(caught.value)) == [f"TTS_VOICE_ID_{wrong}"]
+    assert "bad/id" not in str(caught.value)
