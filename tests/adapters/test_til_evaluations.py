@@ -182,6 +182,8 @@ def test_only_an_earlier_version_can_be_compared(run_id: str, change: dict[str, 
     save(after)
     save(after)  # 다시 저장해도 된다
     assert rows(run_id) == 2
+    missing = after.model_dump() | {"evaluation_id": "x", "compared_evaluation_id": "none"}
+    refused_by_db(missing, psycopg.errors.ForeignKeyViolation)
 
 
 def compared(
