@@ -166,6 +166,13 @@ def test_document_becomes_storyboard_input(document: tuple[dict[str, Any], str])
     assert item(body, "한 줄 답").startswith(f"{data.answer} [EV-")
 
 
+def test_refined_facts_are_all_handed_over() -> None:
+    assert read_facts(*split(refined())) == [
+        ("TIL-DOC-002@1#1", "볼륨에 쓴 파일은 남는다."),
+        ("TIL-DOC-002@1#2", "컨테이너에 쓴 파일은 없어진다."),
+    ]
+
+
 def test_every_fact_row_is_read() -> None:
     head, body = split(SAMPLE)
     facts = read_facts(head, body)
