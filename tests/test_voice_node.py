@@ -243,14 +243,18 @@ RIGHT = (0, 1, 1.5, 2.5)
 )
 def test_wrong_times_are_not_used_again(world: World, changed: dict[str, Any]) -> None:
     """소리 파일과 요청은 그대로이고 기록한 시각이나 단어만 다르다."""
-    right = Path(world.node(state())["timings_ref"]).read_bytes()
+    right = json.loads(Path(world.node(state())["timings_ref"]).read_bytes())
     path = next(world.node.folder.rglob("002.json"))
     saved = json.loads(path.read_bytes())
     assert saved["words"] == _words(*RIGHT)["words"]
     path.write_text(json.dumps({**saved, **changed}), encoding="utf-8")
     done = world.node(state())
     assert world.spoken[3:] == [(LINES[1], "voiceA")]
-    assert Path(done["timings_ref"]).read_bytes() == right
+    # 다시 만든 소리의 해시만 바뀌고 시각은 처음과 같다
+    remade = sha256(path.with_suffix(".wav").read_bytes()).hexdigest()
+    assert remade != right["scenes"][1]["audio_sha256"]
+    right["scenes"][1]["audio_sha256"] = remade
+    assert json.loads(Path(done["timings_ref"]).read_bytes()) == right
 
 
 @pytest.mark.parametrize(
