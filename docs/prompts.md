@@ -61,7 +61,7 @@ REELFORGE_PROMPT_LABEL=production uv run python -m reelforge.prompts
 `production` 라벨로 새 실행을 시작할 때는 Langfuse의 글이 실행 중인 코드에 든 저장소 파일과 똑같은지 확인합니다. 공백이나 줄바꿈 하나만 달라도 `승인된 저장소의 글과 다릅니다`를 내고 멈춥니다. 저장소 파일은 PR로 확인한 글이기 때문입니다. 누가 화면에서 `production` 라벨을 다른 버전으로 옮겨도 그 글로 새 실행이 시작되지 않습니다.
 
 - `dev`와 `dev-이름` 라벨은 시험용이라 비교하지 않습니다. **실제 실행 환경에는 반드시 `production`을 넣습니다.**
-- 이미 시작한 실행을 이어 할 때는 저장소 파일이 아니라 시작할 때 읽은 글과 비교합니다. 그 뒤에 프롬프트를 바꿔도 이어 할 수 있습니다.
+- 이미 시작한 실행을 이어 할 때는 저장소 파일이 아니라 시작할 때 읽은 글과 비교합니다. 라벨이 이동해도 고정한 버전을 다시 읽을 수 있고 콘티 템플릿 버전이 같으면 이어 할 수 있습니다.
 - 라벨을 옮기는 것 자체를 막지는 않습니다. 화면에서 프롬프트를 고칠 수 있는 사람은 `production` 라벨도 옮길 수 있습니다.
 
 ### 승인된 글과 다르다고 나올 때
@@ -78,22 +78,25 @@ REELFORGE_PROMPT_LABEL=production uv run python -m reelforge.prompts
 - **실제 실행 되돌리기:** 저장소 파일을 PR로 되돌려 배포하고, 화면에서 `production` 라벨을 이전에 쓰던 버전으로 옮깁니다. 둘 중 하나만 하면 글이 서로 달라 새 실행이 멈춥니다.
 
 ## 코드에서 쓰기
+[콘티 생성기](../src/storyboard/generate.py)는 전달받은 프롬프트로 글을 쓰고 현재 코드의 템플릿 버전을 콘티에 적습니다. 첫 콘티를 쓰기 전에 멈추면 비교할 콘티가 없습니다. 그래서 [시작·재개 함수](../src/reelforge/prompts.py)는 처음 읽은 프롬프트와 당시의 템플릿 버전을 함께 확인할 수 있게 합니다.
+
 ```python
 from dataclasses import asdict
-from ports.prompt import PromptRef
-from reelforge.prompts import get_prompt_source
+from reelforge.prompts import resume_pilot_prompt, start_pilot_prompt
 
-name = "storyboard-pilot"
-prompt = get_prompt_source().get(name)
-prompt_refs = {name: asdict(prompt.ref)}
+# 새 실행에서 한 번만 읽고 첫 생성 전에 두 값을 함께 보관합니다.
+prompt, template_version = start_pilot_prompt()
+prompt_refs = {prompt.name: asdict(prompt.ref)}
 
-# 재개할 때는 해당 실행 기록에서 읽은 prompt_refs를 사용한다.
-saved = PromptRef(**prompt_refs[name])
-resumed = get_prompt_source().get(name, saved)
+# 재개할 때는 이 실행에 저장해 둔 두 값을 읽어 사용합니다.
+resumed = resume_pilot_prompt(prompt_refs.get("storyboard-pilot"), template_version)
 assert resumed.ref == prompt.ref
 ```
 
-- 최초 실행은 라벨로 읽고 `run_manifests.prompt_refs`에 이름별로 `name`, `version`, `source_id`, `content_sha256`을 함께 보관합니다. 예제는 메모리에서 사용하며 DB 저장과 그래프 연결은 후속 작업입니다.
+예제는 메모리에서 동작합니다. `prompt_refs`는 기존 설계의 `run_manifests.prompt_refs`에 맞춰 이름별로 `name`, `version`, `source_id`, `content_sha256`을 보관합니다. DB 저장과 그래프 연결은 아직 구현되지 않았습니다. 호출자는 확인을 통과한 `Prompt`를 생성기에 전달합니다.
+
+시작할 때의 `template_version`이 없거나 현재와 다르면 프롬프트를 조회하기 전에 멈춥니다. 저장한 참조가 없거나 불완전할 때도 재개를 중단합니다. 이때 새 실행 함수를 호출하면 현재 라벨을 읽게 되므로 재개에 사용하지 마세요. [가짜 서버를 쓰는 테스트](../tests/adapters/test_prompts.py)에서 라벨을 옮긴 뒤 첫 콘티를 생성하는 경우를 확인할 수 있습니다.
+
 - Langfuse의 `source_id`는 끝의 슬래시를 뺀 기본 URL과 공개 키를 NUL 문자로 구분해 SHA-256으로 계산하고 `langfuse-`를 붙입니다. 같은 프로젝트도 공개 키나 주소가 바뀌면 재개를 중단합니다. 저장소 파일은 `bundled`입니다. 참조에는 주소, 키, 본문을 넣지 않습니다.
 - `content_sha256`은 줄바꿈과 공백까지 포함한 UTF-8 본문의 SHA-256 전체입니다. 원격 버전은 숫자 문자열이며 저장소 파일은 `local-`과 해시 앞 12자리를 씁니다. 두 경우 모두 전체 해시를 다시 대조합니다.
 - 재개 시 이름과 저장소를 먼저 확인하고 고정한 버전을 읽습니다. 라벨이 이동해도 최신 버전으로 바꾸지 않습니다. 버전 번호만 있던 과거 기록은 자동 재개하지 않습니다. 이어 할 실행의 참조가 없거나 불완전하면, 호출하는 코드가 `get(name)`으로 새로 읽지 말고 멈춰야 합니다.
