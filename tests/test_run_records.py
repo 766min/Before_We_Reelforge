@@ -256,6 +256,36 @@ def test_run_goes_on_when_only_the_checkpoint_was_not_saved(
     assert run.calls.count("B01") == 1 and run_row(run_id) == (run_id, "PUBLISHED")
 
 
+def test_reservation_is_not_repeated_when_its_checkpoint_was_not_saved(
+    run_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """예약한 결과만 저장하고 꺼지면, 이어 갈 때 다시 예약하지 않고 그 예약을 확인한다."""
+    checked: list[str] = []
+
+    def check(s: Any) -> Any:
+        checked.append(s["buffer_post_id"])
+        return {"publication": "PUBLISHED", "permalink": "https://example.com/p"}
+
+    run, slack = Run(V01=check), Slack()
+    waiting = runs.start(first(run_id), on_db(run), slack)
+    put = PostgresSaver.put
+
+    def broken_after_reservation(*args: Any, **values: Any) -> Any:
+        return (broken_put if "B01" in run.calls else put)(*args, **values)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresSaver, "put", broken_after_reservation)
+        with pytest.raises(RuntimeError):
+            runs.answer(run_id, reply(waiting, decision="approve"), on_db(run), slack)
+    assert run.calls.count("B01") == 1 and not checked
+    for _ in range(2):
+        runs.proceed(run_id, on_db(run), slack)
+    assert run.calls.count("B01") == 1 and checked == ["post"]
+    assert [(e.answer_no, e.decision) for e in decided(run_id)] == [(1, "approve")]
+    assert run_row(run_id) == (run_id, "PUBLISHED")
+
+
 def test_record_that_differs_from_the_saved_answer_is_kept_and_reported(
     run_id: str,
     caplog: pytest.LogCaptureFixture,
