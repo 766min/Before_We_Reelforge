@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from langgraph.checkpoint.postgres import PostgresSaver
 from pydantic import TypeAdapter, ValidationError
 from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 from test_runs import first, on_db, reply  # type: ignore[import-not-found]
@@ -194,7 +195,7 @@ def test_lost_approval_record_is_filled_in_from_the_checkpoint(
     def broken(*args: Any, **values: Any) -> None:
         raise RetryableError("DB 작업 실패")
 
-    monkeypatch.setattr(run_records, "finished", broken)
+    monkeypatch.setattr(run_records, "answered", broken)
     done = runs.answer(run_id, reply(waiting, decision="approve"), on_db(run), slack)
     assert [event.decision for event in decided(run_id)] == ["redo_video"]
     assert slack.titles[-1] == "인스타그램에 올라갔어요"
@@ -212,21 +213,62 @@ def test_lost_approval_record_is_filled_in_from_the_checkpoint(
     assert slack.titles.count("인스타그램에 올라갔어요") == 1
 
 
-def test_answer_lost_before_it_was_saved_does_not_hide_the_next_one(
-    run_id: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """저장하기 전에 꺼지면 다음 답이 같은 번호를 쓴다. 시각까지 같아도 둘 다 남는다."""
+def broken_put(*args: Any, **values: Any) -> None:
+    raise RuntimeError("체크포인트 저장 실패")
+
+
+def test_unsaved_answer_is_not_recorded(run_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """폐기를 저장하지 못하고 멈춘 뒤 같은 번호와 시각으로 승인하면 승인만 남는다."""
     run, slack = Run(), Slack()
     now = datetime.now(UTC).isoformat()
     monkeypatch.setattr(graph, "_now", lambda: now)
     waiting = runs.start(first(run_id), on_db(run), slack)
-    unsaved = {"target": "x", "decision": "discard", "actor": "u1"}
-    run_records.finished(run_id, "H02", "SUCCEEDED", answer_no=1, answered_at=now, **unsaved)
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresSaver, "put", broken_put)
+        # 뒤에서 저장하는 단계의 결과도 저장되기 전에 꺼졌다
+        patch.setattr(PostgresSaver, "put_writes", lambda *args, **values: None)
+        with pytest.raises(RuntimeError):
+            discard = reply(waiting, decision="discard", feedback=BODY)
+            runs.answer(run_id, discard, on_db(run), slack)
+    assert not decided(run_id)
     runs.answer(run_id, reply(waiting, decision="approve"), on_db(run), slack)
     for _ in range(2):
         runs.proceed(run_id, on_db(run), slack)
-    assert [(e.answer_no, e.decision) for e in decided(run_id)] == [(1, "discard"), (1, "approve")]
+    assert [(e.answer_no, e.decision) for e in decided(run_id)] == [(1, "approve")]
+    assert run.calls.count("B01") == 1
+
+
+def test_run_goes_on_when_only_the_checkpoint_was_not_saved(
+    run_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """단계의 결과만 저장하고 꺼지면 답은 아직 남기지 않고, 이어 가면 그 답으로 진행한다."""
+    run, slack = Run(), Slack()
+    waiting = runs.start(first(run_id), on_db(run), slack)
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresSaver, "put", broken_put)
+        with pytest.raises(RuntimeError):
+            runs.answer(run_id, reply(waiting, decision="approve"), on_db(run), slack)
+    assert not decided(run_id)
+    assert run_row(run_id) == (run_id, "PENDING_APPROVAL")
+    runs.proceed(run_id, on_db(run), slack)
+    assert [(e.answer_no, e.decision) for e in decided(run_id)] == [(1, "approve")]
+    assert run.calls.count("B01") == 1 and run_row(run_id) == (run_id, "PUBLISHED")
+
+
+def test_record_that_differs_from_the_saved_answer_is_kept_and_reported(
+    run_id: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    run, slack = Run(), Slack()
+    waiting = runs.start(first(run_id), on_db(run), slack)
+    now = datetime.now(UTC).isoformat()
+    run_records.answered(
+        run_id, "H02", 1, target="x", decision="discard", actor="u1", answered_at=now
+    )
+    runs.answer(run_id, reply(waiting, decision="approve"), on_db(run), slack)
+    assert [(e.answer_no, e.decision) for e in decided(run_id)] == [(1, "discard")]
+    assert "이미 적힌 기록이 저장된 답과 다릅니다" in caplog.text
     assert run.calls.count("B01") == 1
 
 
