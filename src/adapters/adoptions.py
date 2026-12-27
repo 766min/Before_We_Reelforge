@@ -73,7 +73,11 @@ def history(conn: Connection[tuple[Any, ...]], til: DocumentRef) -> list[TilAdop
 
 def latest(conn: Connection[tuple[Any, ...]], til: DocumentRef) -> TilAdoption | None:
     """이 판본의 최신 결정. 지금 평가, 파일, 근거와 맞는지는 matches()와 basis_of()로 확인한다."""
-    found = history(conn, til)
+    return newest(history(conn, til))
+
+
+def newest(found: list[TilAdoption]) -> TilAdoption | None:
+    """history()로 읽은 결정 중 최신."""
     if _rejected(found):
         # 자동 채택은 반려 뒤에 저장될 수 없다. 서버 시계가 달라 더 늦게 적혔어도 반려보다 앞선다
         found = [record for record in found if record.actor == "ADMIN"]
