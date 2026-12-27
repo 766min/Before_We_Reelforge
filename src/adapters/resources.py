@@ -184,6 +184,24 @@ def mark_sent(claim: Claim) -> Sent:
     return Sent(claim, sent[0], first=row["sent_at"] is None)
 
 
+def extend(claim: Claim) -> None:
+    """mark_sent 뒤에 순서를 기다렸으면 쓰기 직전에 부른다. 아직 맡고 있을 때만 시간을 늘린다.
+
+    오류가 나면 요청을 보내지 않는다.
+    """
+    with connect() as conn:
+        conn.execute(LOCK_TIMEOUT)
+        kept = conn.execute(
+            "update external_resources set updated_at = now(),"
+            " claim_expires_at = clock_timestamp() + make_interval(mins => %s)"
+            " where operation_key = %s and claimed_by = %s"
+            " and claim_expires_at > clock_timestamp()",
+            (CLAIM_MINUTES, claim.operation_key, claim.owner),
+        )
+        if not kept.rowcount:
+            raise _lost(claim)
+
+
 def release(claim: Claim) -> None:
     """맡은 뒤 아무것도 보내지 않았을 때 내려놓는다. 상태와 ID는 그대로다."""
     with connect() as conn:

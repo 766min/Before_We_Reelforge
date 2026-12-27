@@ -216,7 +216,12 @@ class NotionRecords:
         return _run(lambda client: _find(client, query, key))
 
     def create(
-        self, database: Database, values: Values, *, source_id: str | None = None
+        self,
+        database: Database,
+        values: Values,
+        *,
+        source_id: str | None = None,
+        before_write: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         key = _identity(database, values)
         for column, value in values.items():
@@ -237,6 +242,8 @@ class NotionRecords:
         async def work(client: Client[Any]) -> dict[str, Any]:
             if row := await _find(client, query, key):
                 return _same_content(database, row, values)
+            if before_write:
+                before_write()  # 연결 순서를 기다리는 사이에 작업을 놓쳤으면 만들지 않는다
             page = {"parent": parent, "pages": [{"properties": dict(values)}]}
             # 뒤에서 바로 조회하므로 다 만든 뒤에 응답하게 한다
             answer = await call(
