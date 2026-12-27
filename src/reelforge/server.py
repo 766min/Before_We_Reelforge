@@ -1,4 +1,6 @@
-"""웹 서버. 로그인과 가입 승인 API를 켠다."""
+"""웹 서버. 화면과 로그인, 가입 승인 API를 켠다."""
+
+from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI
@@ -12,6 +14,8 @@ app = FastAPI()
 register_exception_handlers(app)
 app.include_router(auth.router)
 # schedule_router는 정제 작업이 생기면 붙인다. 먼저 붙이면 하지 않은 회차도 실행한 것으로 남는다
+# API 주소를 먼저 찾고, 없을 때만 화면 파일을 찾는다
+app.frontend("/", directory=Path(__file__).parent / "web", fallback=None)
 
 
 def main() -> None:

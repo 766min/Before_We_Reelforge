@@ -284,7 +284,7 @@ def test_google_does_not_open_a_password_account(
     _join(email, "ADMIN")
     with _client() as client:
         answer = _google(client, monkeypatch, GoogleUser("sub-" + email, email))
-        assert answer.status_code == 409
+        assert answer.headers["location"] == "/?error=password"
         assert auth.COOKIE not in client.cookies
 
 
@@ -294,13 +294,16 @@ def test_google_callback_needs_the_browser_that_started(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(google_login, "identify", never)
     client = TestClient(_client().app, base_url="https://testserver", follow_redirects=False)
-    url = "/auth/google/callback"
-    assert client.get(url, params={"code": "c"}).status_code == 400
-    assert client.get(url, params={"code": "c", "state": "다른 값"}).status_code == 400
+
+    def back(**params: str) -> str:
+        return client.get("/auth/google/callback", params=params).headers["location"]
+
+    assert back(code="c") == "/?error=retry"
+    assert back(code="c", state="다른 값") == "/?error=retry"
     client.get("/auth/google")
-    assert client.get(url, params={"code": "c", "state": "다른 값"}).status_code == 400
+    assert back(code="c", state="다른 값") == "/?error=retry"
     state = client.cookies[auth.STATE_COOKIE]
-    assert client.get(url, params={"error": "access_denied", "state": state}).status_code == 401
+    assert back(error="access_denied", state=state) == "/?error=google"
 
 
 def _answer(token: httpx.Response, user: httpx.Response) -> Callable[[], httpx.Client]:

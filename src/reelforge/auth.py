@@ -92,6 +92,11 @@ def google() -> RedirectResponse:
     return response
 
 
+def _failed(reason: str) -> RedirectResponse:
+    """로그인 화면으로 돌려보낸다. 안내 문구는 화면(web/app.js)이 이름을 보고 고른다."""
+    return RedirectResponse(f"/?error={reason}", 303)
+
+
 @router.get("/auth/google/callback")
 def google_callback(
     code: str = "",
@@ -100,13 +105,13 @@ def google_callback(
 ) -> RedirectResponse:
     """구글에서 돌아오는 주소. 이 브라우저에서 시작한 로그인만 받는다."""
     if not saved or not secrets.compare_digest(state.encode(), saved.encode()):
-        raise HTTPException(400, "로그인을 처음부터 다시 해 주세요.")
+        return _failed("retry")
     found = google_login.identify(code) if code else None  # 취소하면 code가 없다
     if found is None:
-        raise HTTPException(401, "구글 로그인을 하지 못했습니다.")
+        return _failed("google")
     token = users.google_login(found.sub, found.email)
     if token is None:
-        raise HTTPException(409, "비밀번호로 가입한 이메일입니다. 비밀번호로 로그인해 주세요.")
+        return _failed("password")
     response = RedirectResponse("/", 303)
     _remember(response, COOKIE, token, users.SESSION_HOURS * 3600)
     response.delete_cookie(STATE_COOKIE, httponly=True, secure=True, samesite="lax")
