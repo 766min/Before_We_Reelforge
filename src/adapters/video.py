@@ -26,6 +26,13 @@ WIDTH, HEIGHT, FPS = 1080, 1920, 30
 PAUSE = 0.4  # 장면이 바뀌기 전에 쉬는 시간(초)
 CAPTION_LENGTH = 15  # 자막 하나에 넣는 최대 글자 수
 BACKGROUNDS = ("room", "office", "warehouse", "cafe")  # remotion/src/Stage.tsx에 있는 배경
+# TIL의 질문에 이 말이 있으면 고르는 배경. 위에 적은 것부터 본다
+_TOPICS = {
+    "warehouse": r"docker|container|volume|db|database|sql|mysql|postgres|postgresql|redis"
+    r"|도커|컨테이너|볼륨|데이터베이스|저장|백업",
+    "office": r"error|bug|debug|test|deploy|git|github|ci|cd|api|server"
+    r"|에러|오류|버그|디버깅|테스트|배포|협업|리뷰|서버|코드",
+}
 
 RENDER_SECONDS = 900
 FFMPEG_SECONDS = 300
@@ -64,6 +71,15 @@ class _Timings(BaseModel, strict=True):
     version: int
     content_sha256: str
     scenes: list[_VoiceScene]
+
+
+def choose_background(question: str) -> str:
+    """TIL의 질문에 어울리는 배경을 고른다. 맞는 말이 없으면 방이다."""
+    for background, words in _TOPICS.items():
+        # 영어는 낱말 전체가 같아야 한다. feedback에 들어 있는 db를 데이터베이스로 보지 않는다
+        if re.search(rf"(?<![a-z])(?:{words})(?![a-z])", question.lower()):
+            return background
+    return "room"
 
 
 def make_timeline(

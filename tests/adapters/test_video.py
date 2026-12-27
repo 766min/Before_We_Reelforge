@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from adapters import video
-from adapters.video import BACKGROUNDS, Video, make_timeline, make_video
+from adapters.video import BACKGROUNDS, Video, choose_background, make_timeline, make_video
 from common.exceptions import FatalError, ReelforgeError, RetryableError
 from storyboard.pilot import Storyboard, to_saved
 
@@ -498,6 +498,22 @@ def test_only_drawn_backgrounds_can_be_chosen() -> None:
         assert make_timeline(board, content, sha256(content), name)["background"] == name
     with pytest.raises(FatalError, match="고를 수 있는 배경: room, office, warehouse, cafe"):
         make_timeline(board, content, sha256(content), "beach")
+
+
+@pytest.mark.parametrize(
+    ("question", "background"),
+    [
+        ("컨테이너를 지우면 파일은 어디로 가나?", "warehouse"),
+        ("Docker volume은 왜 쓰나?", "warehouse"),
+        ("DB는 왜 느려지나?", "warehouse"),
+        ("DB 에러는 어떻게 찾나?", "warehouse"),  # 둘 다 맞으면 창고가 먼저다
+        ("배포는 왜 실패하나?", "office"),
+        ("feedback은 왜 필요한가?", "room"),  # 낱말 속의 db는 데이터베이스가 아니다
+        ("청킹은 왜 하나?", "room"),
+    ],
+)
+def test_background_follows_the_question(question: str, background: str) -> None:
+    assert choose_background(question) == background
 
 
 def test_times_changed_after_the_voice_was_made_are_rejected() -> None:
