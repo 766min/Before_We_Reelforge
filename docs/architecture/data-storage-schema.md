@@ -1,6 +1,6 @@
-# Before We ReelForge | 데이터 저장 구조 및 DB 스키마 V1.2
+# Before We Reelforge | 데이터 저장 구조 및 DB 스키마 V1.2
 
-2026-12-24 · 파일럿 V1 · 저장 설계 개정안
+2026-12-24 · 파일럿 V1 · 저장 설계 개정안 · [설계 안내](README.md) · [저장 항목 대조표](../BEF-34-storage-mapping.md)
 
 원문은 2026-12-23 작성한 `reelforge-data-storage-schema-v1.1.md`다. 문서·버전 식별 규칙과 평가 이력 구조를 유지하고, `2026-12-24-meeting.md` 1~4절과 서인의 80점 포함 확인을 반영했다. V1.2는 이 문서의 개정 번호다.
 
@@ -256,7 +256,7 @@ Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 
 
 ## 4. PostgreSQL 논리 스키마 (구현 제안)
 
-아래는 논리 모델이며 기존 마이그레이션 또는 실제 State 구현을 확인한 물리 스키마가 아니다. 이 중 `external_resources`는 [SQL 파일](../../src/adapters/migrations/0003_external_resources.sql)로 만들었고 컬럼은 [공통 스키마 1절](../schema.md#콘티-저장과-수정)을 따른다. `workflow_runs`가 없어 `run_id`의 FK는 아직 없다. 체크포인트 테이블은 `python -m adapters.migrate`가 함께 만든다. 나머지 네 테이블은 아직 없다. 문서 식별자 발급 원장은 4.2에 따로 적는다. PK/FK/UQ는 기본키/외래키/유일성 제약을 의미한다. 시각은 timestamptz(UTC), 외부 ID는 text를 권장한다.
+아래는 논리 모델이며 기존 마이그레이션 또는 실제 State 구현을 확인한 물리 스키마가 아니다. 이 중 `external_resources`는 [SQL 파일](../../src/adapters/migrations/0003_external_resources.sql)로 만들었고 컬럼은 [공통 스키마 1절](../schema.md#콘티-저장과-수정)을 따른다. `workflow_runs`와 `execution_events`는 [0007](../../src/adapters/migrations/0007_workflow_runs.sql)로 만들었다. 실제 컬럼은 이 SQL 파일을 따르며, 아래 표의 컬럼 중 일부는 만들지 않았다. 두 테이블의 형식은 성수의 확인 전이다. `external_resources.run_id`의 FK도 0007에서 추가했고, 실행에서 만든 것이 아니면 `run_id`를 비운다. 체크포인트 테이블은 `python -m adapters.migrate`가 함께 만든다. `run_manifests`와 `review_records`는 아직 없다. 문서 식별자 발급 원장은 4.2에 따로 적는다. PK/FK/UQ는 기본키/외래키/유일성 제약을 의미한다. 시각은 timestamptz(UTC), 외부 ID는 text를 권장한다.
 
 | 테이블 | 주요 컬럼 | 제약 및 책임 |
 |---|---|---|

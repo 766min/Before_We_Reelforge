@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from adapters import migrate, storyboards
+from adapters import migrate, run_records, storyboards
 from adapters.db import connect
 from common.exceptions import FatalError
 from ports.storyboards import StoredStoryboard, StoryboardStore
@@ -50,10 +50,12 @@ AREAS = {"facts": 35, "flow": 25, "visual": 20, "persona": 10, "common": 10}
 
 
 @pytest.fixture
-def run() -> Iterator[str]:
+def run(made_runs: list[str]) -> Iterator[str]:
     """시험마다 다른 실행 ID. 콘티, 파일, 평가 ID의 앞에도 붙인다."""
     migrate.run()
     name = "run-" + os.urandom(4).hex()
+    made_runs.append(name)
+    run_records.set_status(name, "DRAFT")
     yield name
     with connect() as conn:
         for table in ("evaluations", "evaluation_requests", "versions", "candidates"):

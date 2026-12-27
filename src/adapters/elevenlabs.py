@@ -16,7 +16,9 @@ from ports.speech import Speech, words_match
 # 키를 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://api.elevenlabs.io/v1/text-to-speech"
 RATE = 24000  # output_format의 pcm_24000. 16비트 모노라 ffprobe 없이 길이를 정확히 안다
-_ROUNDING = 0.05  # 시각은 반올림돼 오므로 음성 길이를 이만큼은 넘어도 받는다
+# 마지막 시각이 소리보다 이만큼 길어도 받는다. MP3 16개와 PCM 5개가 모두 0.08초 길었다
+# 더 넓히면 끝 음절이 잘린 소리도 받는다
+_OVERRUN = 0.1
 
 
 class _Alignment(BaseModel):
@@ -79,7 +81,7 @@ def _speech(body: bytes, text: str) -> Speech:
         raise ValueError("보낸 글과 다르다")
     if (
         found.starts[0] < 0
-        or found.ends[-1] > duration + _ROUNDING
+        or found.ends[-1] > duration + _OVERRUN
         or any(start > end for start, end in zip(found.starts, found.ends, strict=True))
         or any(a > b for times in (found.starts, found.ends) for a, b in pairwise(times))
     ):

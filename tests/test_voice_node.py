@@ -288,7 +288,7 @@ def test_what_elevenlabs_accepts_is_not_paid_for_twice(
             "character_start_times_seconds": [0.0, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.35],
             "character_end_times_seconds": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.35, 0.37],
         }
-        pcm = base64.b64encode(b"\x01\x00" * 8111).decode()  # 0.33796초. 시각이 조금 넘는다
+        pcm = base64.b64encode(b"\x01\x00" * 6961).decode()  # 0.29004초. 시각이 0.08초쯤 넘는다
         return httpx.Response(200, json={"audio_base64": pcm, "alignment": alignment})
 
     monkeypatch.setattr(
