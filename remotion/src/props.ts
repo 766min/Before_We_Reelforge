@@ -22,6 +22,7 @@ export type Scene = {
 
 export type VideoProps = {
   speaker: string;
+  background: "cafe" | "office";
   width: number;
   height: number;
   fps: number;

@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from adapters import video
-from adapters.video import CAPTION_LENGTH, Video, make_timeline, make_video
+from adapters.video import BACKGROUNDS, CAPTION_LENGTH, Video, make_timeline, make_video
 from common.exceptions import FatalError, ReelforgeError, RetryableError
 from storyboard.pilot import Storyboard, to_saved
 
@@ -54,7 +54,7 @@ def sha256(content: bytes) -> str:
 
 def make(board: dict[str, Any], timings: dict[str, Any]) -> dict[str, Any]:
     content = json.dumps(timings).encode()
-    return make_timeline(board, content, sha256(content))
+    return make_timeline(board, content, sha256(content), "cafe")
 
 
 def voice(board: dict[str, Any], *seconds: float) -> dict[str, Any]:
@@ -199,7 +199,7 @@ def test_each_scene_lasts_as_long_as_its_voice(
 def test_screen_gets_only_what_viewers_see(tools: Tools, audio: list[Path], tmp_path: Path) -> None:
     make_video(timeline(), audio, "run-1", 1, tmp_path)
 
-    assert tools.props["speaker"] == "doldori"
+    assert (tools.props["speaker"], tools.props["background"]) == ("doldori", "cafe")
     assert [scene["visual"] for scene in tools.props["scenes"]] == [s["visual"] for s in SCENES]
     assert tools.props["scenes"][0].keys() == {
         *("subtitle", "visual", "frames", "captions", "audio_sha256")
@@ -479,11 +479,20 @@ def test_no_word_disappears_when_there_is_no_time_to_show_it(
     assert captions(narration, *words, end=2.0) == shown
 
 
+def test_only_drawn_backgrounds_can_be_chosen() -> None:
+    board = storyboard()
+    content = json.dumps(voice(board, 2.0, 3.01, 1.5)).encode()
+    for name in BACKGROUNDS:
+        assert make_timeline(board, content, sha256(content), name)["background"] == name
+    with pytest.raises(FatalError, match="고를 수 있는 배경: cafe, office"):
+        make_timeline(board, content, sha256(content), "beach")
+
+
 def test_times_changed_after_the_voice_was_made_are_rejected() -> None:
     board = storyboard()
     content = json.dumps(voice(board, 2.0, 3.01, 1.5)).encode()
     with pytest.raises(FatalError, match="시간표가 만든 뒤에 바뀌었습니다"):
-        make_timeline(board, content + b" ", sha256(content))
+        make_timeline(board, content + b" ", sha256(content), "cafe")
 
 
 def test_keys_are_not_given_to_other_programs(monkeypatch: pytest.MonkeyPatch) -> None:

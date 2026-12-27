@@ -4,6 +4,7 @@ import { Video } from "./Video";
 
 const example: VideoProps = {
   speaker: "doldori",
+  background: "cafe",
   width: 1080,
   height: 1920,
   fps: 30,

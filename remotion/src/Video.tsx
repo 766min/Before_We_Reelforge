@@ -1,76 +1,123 @@
-import { AbsoluteFill, Series, useCurrentFrame } from "remotion";
-import { Doldori } from "./Doldori";
+import { AbsoluteFill, interpolate, Sequence, useCurrentFrame, useVideoConfig } from "remotion";
+import { Card, hasCard } from "./Card";
 import { Fit } from "./Fit";
 import type { Scene, VideoProps } from "./props";
-import { box, INK, PAPER } from "./style";
-import { VisualView } from "./Visual";
+import { Stage } from "./Stage";
 
-const SceneView = ({ scene, speaker }: { scene: Scene; speaker: string }) => {
+const SHORTEST_SHOT = 2; // 카메라를 이보다 자주(초) 바꾸면 어지럽다
+
+// 밝은 배경 위에서도 읽히게 글자에 두꺼운 테두리를 두른다
+const outlined = { WebkitTextStroke: "12px #0b0d14", paintOrder: "stroke fill" } as const;
+
+const captionAt = (scene: Scene, frame: number) =>
+  scene.captions.find(({ from, to }) => from <= frame && frame < to);
+
+/** 자막이 바뀔 때 카메라도 바꾼다. 장면의 첫 카메라는 0에서 시작한다. */
+const cutsOf = ({ captions, frames }: Scene, shortest: number) => {
+  const cuts = [0];
+  for (const { from } of captions) {
+    if (from - cuts[cuts.length - 1] >= shortest && frames - from >= shortest) cuts.push(from);
+  }
+  return cuts;
+};
+
+const Words = ({ scene }: { scene: Scene }) => {
   const frame = useCurrentFrame();
-  const caption = scene.captions.find(({ from, to }) => from <= frame && frame < to);
-  const drawn = speaker === "doldori"; // 다른 화자는 아직 그림이 없다
-  const titleOnly = Object.keys(scene.visual).length === 0;
+  const caption = captionAt(scene, frame);
+  const card = hasCard(scene);
+  const pop = interpolate(frame, [0, 9], [0, 1], { extrapolateRight: "clamp" });
   return (
     <AbsoluteFill>
-      {!titleOnly && (
-        <div style={{ position: "absolute", left: 80, top: 190, fontSize: 84, lineHeight: 1.25 }}>
-          <Fit width={920} height={230}>
-            {scene.subtitle}
-          </Fit>
-        </div>
-      )}
-      <div style={{ position: "absolute", left: 80, top: titleOnly ? 260 : 430 }}>
-        <Fit width={920} height={titleOnly ? 850 : 730}>
-          <VisualView scene={scene} />
+      <div
+        style={{
+          ...outlined,
+          position: "absolute",
+          left: 80,
+          top: 190,
+          fontSize: card ? 82 : 116,
+          lineHeight: 1.25,
+          textAlign: "center",
+          opacity: pop,
+          transform: `scale(${0.94 + 0.06 * pop})`,
+        }}
+      >
+        <Fit width={920} height={card ? 220 : 440}>
+          {scene.subtitle}
         </Fit>
       </div>
-      <svg width="1080" height="20" style={{ position: "absolute", top: 1476 }}>
-        <path d="M0 10 Q180 5 360 10 T720 9 T1080 11" fill="none" stroke={INK} strokeWidth="6" />
-      </svg>
-      {drawn && (
-        <div style={{ position: "absolute", left: 60, top: 1217 }}>
-          <Doldori talking={caption !== undefined} />
-        </div>
-      )}
-      {caption && (
-        <div
-          style={{
-            ...box(false),
-            position: "absolute",
-            left: drawn ? 330 : 80,
-            padding: "10px 30px",
-            top: 1190,
-            fontSize: 46,
-            lineHeight: 1.4,
-            textAlign: "center",
-          }}
-        >
-          <Fit key={caption.from} width={drawn ? 598 : 848} height={208}>
-            {caption.text}
+      {/* 아래 320은 인스타그램 버튼과 글에 가려진다 */}
+      <div
+        style={{
+          position: "absolute",
+          left: 80,
+          bottom: card ? 320 : 460,
+          display: "flex",
+          flexDirection: "column",
+          gap: 30,
+        }}
+      >
+        {caption && (
+          <div style={{ ...outlined, fontSize: 58, lineHeight: 1.35, textAlign: "center", color: "#ffe3b8" }}>
+            <Fit key={caption.from} width={920} height={160}>
+              {caption.text}
+            </Fit>
+          </div>
+        )}
+        {card && (
+          <Fit width={920} height={640}>
+            <Card scene={scene} />
           </Fit>
-        </div>
-      )}
+        )}
+      </div>
     </AbsoluteFill>
   );
 };
 
-export const Video = ({ scenes, speaker }: VideoProps) => (
-  <AbsoluteFill
-    style={{
-      background: PAPER,
-      color: INK,
-      fontFamily: "'Noto Sans CJK KR', 'Malgun Gothic', sans-serif",
-      fontWeight: 700,
-      wordBreak: "keep-all",
-      overflowWrap: "anywhere",
-    }}
-  >
-    <Series>
-      {scenes.map((scene, index) => (
-        <Series.Sequence key={index} durationInFrames={scene.frames}>
-          <SceneView scene={scene} speaker={speaker} />
-        </Series.Sequence>
+export const Video = ({ scenes, speaker, background }: VideoProps) => {
+  const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  const starts = scenes.map((_, n) =>
+    scenes.slice(0, n).reduce((sum, scene) => sum + scene.frames, 0),
+  );
+  const now = starts.findLastIndex((start) => start <= frame);
+  const scene = scenes[now];
+  const inside = frame - starts[now];
+  const cuts = cutsOf(scene, SHORTEST_SHOT * fps);
+  const cut = cuts.findLastIndex((start) => start <= inside);
+  const end = cuts[cut + 1] ?? scene.frames;
+  const caption = captionAt(scene, inside);
+  return (
+    <AbsoluteFill
+      style={{
+        color: "white",
+        fontFamily: "'Noto Sans CJK KR', 'Malgun Gothic', sans-serif",
+        fontWeight: 700,
+        wordBreak: "keep-all",
+        overflowWrap: "anywhere",
+      }}
+    >
+      <Stage
+        background={background}
+        speaker={speaker}
+        time={frame / fps}
+        scene={now}
+        cut={cut}
+        progress={(inside - cuts[cut]) / (end - cuts[cut])}
+        lift={hasCard(scene) ? 290 : -20}
+        talking={caption !== undefined}
+        asking={caption?.text.endsWith("?") ?? false}
+      />
+      <AbsoluteFill
+        style={{
+          background:
+            "radial-gradient(ellipse at 50% 42%, transparent 50%, rgba(3,5,14,.6) 100%), linear-gradient(rgba(5,8,20,.4), transparent 24%, transparent 58%, rgba(5,8,20,.5))",
+        }}
+      />
+      {scenes.map((words, n) => (
+        <Sequence key={n} from={starts[n]} durationInFrames={words.frames}>
+          <Words scene={words} />
+        </Sequence>
       ))}
-    </Series>
-  </AbsoluteFill>
-);
+    </AbsoluteFill>
+  );
+};

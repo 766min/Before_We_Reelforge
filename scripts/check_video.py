@@ -1,4 +1,4 @@
-"""화면 종류마다 한 장면씩 실제로 영상을 만들어 본다. AI와 외부 서비스는 부르지 않는다.
+"""배경마다 화면 종류를 한 장면씩 넣어 실제로 영상을 만들어 본다. AI와 외부 서비스는 부르지 않는다.
 
 도커 이미지 안에서 돌린다.
 docker run --rm -i --network none <이미지> python - < scripts/check_video.py
@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from adapters.video import make_timeline, make_video
+from adapters.video import BACKGROUNDS, make_timeline, make_video
 from common.exceptions import FatalError
 from storyboard.pilot import Storyboard, to_saved
 
@@ -30,7 +30,7 @@ SCREENS: list[tuple[str, dict[str, Any]]] = [
         },
     ),
 ]
-# 글씨를 줄여야 돌돌이 말풍선에 들어가는 대사
+# 긴 낱말이 이어져 줄이 자주 바뀌는 대사
 NARRATION = "컨테이너에서도 데이터베이스는 애플리케이션은 쿠버네티스에서"
 TOO_LONG = {"language": "text", "code": "긴 줄\n" * 100, "highlight_lines": [1]}
 
@@ -48,7 +48,7 @@ def board(screens: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
     )
 
 
-def timeline(board: dict[str, Any], sound: Path) -> dict[str, Any]:
+def timeline(board: dict[str, Any], sound: Path, background: str) -> dict[str, Any]:
     """음성(M01)이 남기는 시간표로 만든다. 장면은 0.5초이고 단어마다 같은 시간씩 말한다."""
     audio_sha256 = sha256(sound.read_bytes()).hexdigest()
     scenes = []
@@ -70,7 +70,7 @@ def timeline(board: dict[str, Any], sound: Path) -> dict[str, Any]:
         )
     same = {name: board[name] for name in ("candidate_id", "version", "content_sha256")}
     timings = json.dumps({**same, "scenes": scenes}).encode()
-    return make_timeline(board, timings, sha256(timings).hexdigest())
+    return make_timeline(board, timings, sha256(timings).hexdigest(), background)
 
 
 def main() -> None:
@@ -82,10 +82,13 @@ def main() -> None:
         subprocess.run(["ffmpeg", "-v", "error", *tone], check=True)
 
         good, long = board(SCREENS), board([("code", TOO_LONG)])
-        made = make_video(timeline(good, sound), [sound] * len(SCREENS), "check", 1, folder)
-        print(f"영상을 만들고 규격을 확인했습니다: {made.path.stat().st_size}바이트")
+        for version, background in enumerate(BACKGROUNDS, start=1):
+            sounds = [sound] * len(SCREENS)
+            made = make_video(timeline(good, sound, background), sounds, "check", version, folder)
+            size = made.path.stat().st_size
+            print(f"{background} 배경으로 영상을 만들고 규격을 확인했습니다: {size}바이트")
         try:
-            make_video(timeline(long, sound), [sound], "check", 2, folder)
+            make_video(timeline(long, sound, BACKGROUNDS[0]), [sound], "long", 1, folder)
         except FatalError as error:
             print(f"화면보다 긴 콘티는 멈췄습니다: {error}")
         else:

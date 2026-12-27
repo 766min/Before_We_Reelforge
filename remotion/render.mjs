@@ -17,6 +17,7 @@ try {
     serveUrl: fileURLToPath(new URL("build", import.meta.url)),
     inputProps,
     logLevel: "error",
+    chromiumOptions: { gl: "swangle" }, // 그래픽 카드 없이 3D를 그린다
     onBrowserLog: () => {},
   };
   const composition = await selectComposition({ ...options, id: "Video" });

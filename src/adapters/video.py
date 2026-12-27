@@ -24,7 +24,8 @@ from storyboard.pilot import validate_saved
 # 임시값. 영상 규격은 팀에서 아직 정하지 않았다 (BEF-5)
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
 PAUSE = 0.4  # 장면이 바뀌기 전에 쉬는 시간(초)
-CAPTION_LENGTH = 32  # 말풍선 하나에 넣는 최대 글자 수
+CAPTION_LENGTH = 32  # 자막 하나에 넣는 최대 글자 수
+BACKGROUNDS = ("cafe", "office")  # remotion/src/Stage.tsx에 있는 배경
 
 RENDER_SECONDS = 900
 FFMPEG_SECONDS = 300
@@ -64,12 +65,14 @@ class _Timings(BaseModel, strict=True):
 
 
 def make_timeline(
-    storyboard: dict[str, Any], timings: bytes, timings_sha256: str
+    storyboard: dict[str, Any], timings: bytes, timings_sha256: str, background: str
 ) -> dict[str, Any]:
     """장면마다 무엇을 몇 프레임 동안 보여 줄지 정한다. 그대로 make_video와 Remotion에 넘긴다.
 
     timings는 M01이 만든 timings.json의 내용, timings_sha256은 M01이 State로 넘긴 해시다.
     """
+    if background not in BACKGROUNDS:
+        raise FatalError(f"없는 배경입니다. 고를 수 있는 배경: {', '.join(BACKGROUNDS)}")
     try:
         board = validate_saved(storyboard)
     except ValueError:
@@ -104,6 +107,7 @@ def make_timeline(
         )
     return {
         "speaker": board.speaker_id,
+        "background": background,
         "width": WIDTH,
         "height": HEIGHT,
         "fps": FPS,
@@ -122,7 +126,7 @@ def _fits(spoken: _VoiceScene, narration: str) -> bool:
 
 
 def _captions(spoken: _VoiceScene, frames: int) -> list[dict[str, Any]]:
-    """단어를 말풍선에 들어갈 만큼 묶는다. 첫 단어를 말할 때 나와서 다음 말풍선까지 보인다."""
+    """단어를 자막 하나에 들어갈 만큼 묶는다. 첫 단어를 말할 때 나와서 다음 자막까지 보인다."""
     parts: list[tuple[str, int]] = []  # 글, 나오는 프레임
     for word in spoken.words:
         if parts and parts[-1][0][-1] not in ".?!":
@@ -139,7 +143,7 @@ def _captions(spoken: _VoiceScene, frames: int) -> list[dict[str, Any]]:
                 parts.append((piece, 0))
             elif parts[-1][1] < start < frames:
                 parts.append((piece, start))
-            else:  # 보일 틈이 없으면 앞 말풍선에 붙인다. 문장부호만 있는 단어는 길이가 0일 수 있다
+            else:  # 보일 틈이 없으면 앞 자막에 붙인다. 문장부호만 있는 단어는 길이가 0일 수 있다
                 parts[-1] = (f"{parts[-1][0]}{'' if i else ' '}{piece}", parts[-1][1])
     ends = [*(start for _, start in parts[1:]), frames]
     return [
