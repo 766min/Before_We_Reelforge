@@ -1,15 +1,20 @@
 """M01. 콘티 저장소, Drive, 음성 서비스는 가짜다."""
 
+import base64
+import io
 import json
 import sys
+import wave
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
+import httpx
 import pytest
 from test_graph import VIDEO, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 
+from adapters import elevenlabs
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.speech import Speech
 from ports.storyboards import StoredStoryboard, StoryboardStore
@@ -47,6 +52,16 @@ def board(
         speaker_id=speaker,
         persona_version=f"{speaker}@1",
     )
+
+
+def sound(level: int, seconds: float) -> bytes:
+    file = io.BytesIO()
+    with wave.open(file, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(100)
+        wav.writeframes(bytes([level, 0]) * int(seconds * 100))
+    return file.getvalue()
 
 
 class World:
@@ -97,8 +112,13 @@ class World:
         if error := self.fails.pop(text, None):
             raise error
         starts = [n / 2 for n in range(len(text))]
-        wav = f"소리 {len(self.spoken)}".encode()
-        return Speech(wav, len(text) / 2, list(text), starts, [t + 0.5 for t in starts])
+        return Speech(
+            sound(len(self.spoken), len(text) / 2),
+            len(text) / 2,
+            list(text),
+            starts,
+            [t + 0.5 for t in starts],
+        )
 
 
 def state(**changed: Any) -> State:
@@ -133,8 +153,8 @@ def test_scenes_are_spoken_in_order_and_put_on_one_timeline(world: World, tmp_pa
         "audio_refs": [str(folder / f"00{n}.wav") for n in (1, 2, 3)],
         "timings_ref": str(folder / "timings.json"),
     }
-    assert [Path(ref).read_bytes().decode() for ref in done["audio_refs"]] == [
-        f"소리 {n}" for n in (1, 2, 3)
+    assert [Path(ref).read_bytes() for ref in done["audio_refs"]] == [
+        sound(n, len(line) / 2) for n, line in enumerate(LINES, start=1)
     ]
     timings = json.loads(Path(done["timings_ref"]).read_bytes())
     assert (timings["candidate_id"], timings["version"]) == (NAME, 1)
@@ -175,6 +195,83 @@ def test_changed_file_is_made_again(world: World, name: str, content: bytes | No
     path.unlink() if content is None else path.write_bytes(content)
     world.node(state())
     assert world.spoken[3:] == [(LINES[1], "voiceA")]
+
+
+def _words(*times: float, texts: tuple[str, str] = ("둘째", "장면")) -> dict[str, Any]:
+    """둘째 장면(2.5초)의 단어 기록."""
+    first, second = texts
+    a, b, c, d = times
+    return {
+        "words": [
+            {"text": first, "start": a, "end": b},
+            {"text": second, "start": c, "end": d},
+        ]
+    }
+
+
+RIGHT = (0, 1, 1.5, 2.5)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"duration": 25},
+        {"duration": 2.4},
+        {"duration": "2.5"},
+        {"duration": float("nan")},
+        {"words": []},
+        {"words": None},
+        {"words": _words(*RIGHT)["words"][:1]},
+        _words(*RIGHT, texts=("둘째", "장명")),
+        _words(*RIGHT, texts=("장면", "둘째")),
+        _words(-0.1, 1, 1.5, 2.5),
+        _words(0, 1, 1.5, 2.6),
+        _words(0, 1, 1.5, float("nan")),
+        _words(0, 1, 1.5, float("inf")),
+        _words(0, True, 1.5, 2.5),
+        _words(1, 0, 1.5, 2.5),
+        _words(1.5, 2.5, 0, 1),
+        _words(0, 2.5, 0, 2.5),
+        _words(0, 0, 0, 0),
+    ],
+)
+def test_wrong_times_are_not_used_again(world: World, changed: dict[str, Any]) -> None:
+    """소리 파일과 요청은 그대로이고 기록한 시각이나 단어만 다르다."""
+    right = Path(world.node(state())["timings_ref"]).read_bytes()
+    path = next(world.node.folder.rglob("002.json"))
+    saved = json.loads(path.read_bytes())
+    assert saved["words"] == _words(*RIGHT)["words"]
+    path.write_text(json.dumps({**saved, **changed}))
+    done = world.node(state())
+    assert world.spoken[3:] == [(LINES[1], "voiceA")]
+    assert Path(done["timings_ref"]).read_bytes() == right
+
+
+def test_what_elevenlabs_accepts_is_not_paid_for_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """어댑터가 받은 시각을 여기서 거절하면 이어서 할 때마다 비용이 든다."""
+    monkeypatch.setenv("TTS_API_KEY", "fake")
+    monkeypatch.setenv("TTS_MODEL_ID", "model-1")
+    text = "자, - 3번!"
+    asked: list[httpx.Request] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        alignment = {
+            "characters": list(text),
+            "character_start_times_seconds": [0.0, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.35],
+            "character_end_times_seconds": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.35, 0.37],
+        }
+        pcm = base64.b64encode(b"\x01\x00" * 8111).decode()  # 0.33796초. 시각이 조금 넘는다
+        return httpx.Response(200, json={"audio_base64": pcm, "alignment": alignment})
+
+    monkeypatch.setattr(
+        elevenlabs, "_client", lambda: httpx.Client(transport=httpx.MockTransport(reply))
+    )
+    world = World(tmp_path / "videos", board((text,)))
+    node = replace(world.node, speech=elevenlabs.ElevenLabs())
+    assert node(state()) == node(state()) and len(asked) == 1
 
 
 def test_other_voice_or_model_is_made_again(world: World) -> None:
