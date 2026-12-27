@@ -11,7 +11,7 @@ from . import auth
 app = FastAPI()
 register_exception_handlers(app)
 app.include_router(auth.router)
-# schedule_router는 정제 작업이 생기면 붙인다. 먼저 붙이면 작업 없이도 그 회차를 실행한 것으로 기록한다
+# schedule_router는 정제 작업이 생기면 붙인다. 먼저 붙이면 하지 않은 회차도 실행한 것으로 남는다
 
 
 def main() -> None:
