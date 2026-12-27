@@ -596,6 +596,26 @@ V1.1의 `workflow_runs`를 바탕으로 한다. 여기서는 다른 데이터가
 
 화면의 "재처리"는 새 상태값으로 만들지 않는다. 누가 언제 요청했는지 V1.1의 `execution_events`에 남기고, 지금 상태와 체크포인트에 맞는 단계부터 다시 한다. 외부 작업의 결과를 모르면 사람이 먼저 확인한다. 서인님 동의 (2026-12-25).
 
+#### 실행 이력과 응답 복구
+
+[실행 기록 PR #139](https://github.com/766min/Before_We_Reelforge/pull/139)의 0783676 기준 제안이다. `workflow_runs`에는 실행별 현재 상태를, `execution_events`에는 발생한 일을 한 행씩 남긴다. 실행 이력의 어느 필드에도 키·토큰 등 비밀값, 이름·연락처 등 개인정보, TIL·콘티 본문, 사람이 쓴 의견이나 반려 사유를 넣지 않는다. 체크포인트를 저장하기 전에 실행이 끊길 수 있으므로 이력의 마지막 답만 보고 승인 여부를 정하지 않는다.
+
+| 이름 | 형식 | 필수 | 의미 |
+|---|---|---|---|
+| `event_log_id` | 큰 정수 | 예 | DB가 발급한 행 번호 |
+| `run_id`, `node` | 문자열 | 예 | 실행 ID와 단계 |
+| `status` | 문자열 | 예 | `STARTED`, `SUCCEEDED`, `FAILED`, `UNKNOWN`, `WAITING`, `NOTIFIED` 중 하나 |
+| `created_at` | 시각 | 예 | 행을 저장한 시각 |
+| `answer_no` | 정수 | 응답 시 | 실행에서 받아들인 답의 순번 |
+| `target`, `decision`, `actor` | 문자열 | 응답 시 | 대상 식별자 또는 해시, 결정 종류(승인·거절 등), 응답자 내부 ID. 선택 대상이 없으면 `target`은 빈 문자열이다 |
+| `answered_at` | 시각 | 응답 시 | 복구 시에도 보존하는 원래 응답 시각 |
+| `error` | 문자열 | 아니요 | 본문이나 예외 메시지를 제외한 오류 종류 |
+| `notice_key` | 문자열 | `NOTIFIED`일 때만 필수 | 실행별 알림 중복을 막는 키. 전송 시도를 기록하며 수신을 보장하지 않는다 |
+
+**추가 제안** · 현재 PR은 `(run_id, answer_no, answered_at)`이 같으면 기록을 생략한다. 응답을 수락할 때마다 고유한 `decision_id`(문자열)를 발급해 체크포인트와 응답 행에 함께 보존하고, 복구할 때는 기존 값을 사용한다. 응답에만 이 값을 요구하고 기존 중복 기준을 `(run_id, decision_id)`로 바꾼다. 알림의 `(run_id, notice_key)`는 별도로 유지한다.
+
+예를 들어 폐기 기록을 남긴 직후 체크포인트 저장 전에 중단되면 다음 승인이 같은 순번과 시각을 가질 수 있다. 이때 두 결정을 모두 남기고, 두 번 복구해도 승인 기록과 게시 예약 호출은 각각 한 번이어야 한다.
+
 ### 앱 설정
 
 실행 시각은 실행마다 달라지는 값이 아니라 앱 전체 설정이다. LangGraph State에 넣지 않고 `app_settings`에 둔다. [0001_app_settings.sql](../src/adapters/migrations/0001_app_settings.sql)에서 테이블을 만들고 [설정 코드](../src/adapters/settings.py)는 값을 읽고 갱신한다.
@@ -655,7 +675,7 @@ BEF-23의 테이블은 0004에서 만든다. 이슈의 완료 기준은 다음�
 1. **ID 발급 테이블** · 0002에 구현했다. 발급과 재시도는 6절을 따른다.
 2. **원문의 `revision` 복원:** 지금은 복원할 데이터가 없다. 원문 참조에 문자열로 보존하고, 3절의 "업로드한 파일"에서 Drive 파일과 연결한다. Notion `Source Revision` 추가 여부는 BEF-26과 BEF-34에서 정한다.
 3. **원본 위치 추적** · `external_resources`는 0003에서 만든다. `run_manifests`는 미구현이다. 문서 ID, 버전, Drive 파일 ID, 해시를 함께 남긴다.
-4. **수정 전후 평가 비교** · [BEF-15 전후 비교](../src/reelforge/evaluation/revision.py)는 TIL과 콘티의 독립 평가 결과를 그대로 두고 3절의 기준으로 비교한다. `review_records`와 `execution_events`는 아직 없다. 평가 기록 전달과 제작 인계는 BEF-16에서 다룬다.
+4. **수정 전후 평가 비교** · [BEF-15 전후 비교](../src/reelforge/evaluation/revision.py)는 TIL과 콘티의 독립 평가 결과를 그대로 두고 3절의 기준으로 비교한다. `review_records`는 아직 없다. `execution_events`는 [실행 이력과 응답 복구](#실행-이력과-응답-복구)를 참고한다. 평가 기록 전달과 제작 인계는 BEF-16에서 다룬다.
 5. **정책 충돌:** 흐름 문서는 BEF-29에서 고친다. 평가 기준(`evals/README.md`)과 다른 점은 평가 담당인 성수가 정리한다.
 6. **`Source Revision`과 `document_registry`** · 문서 발급은 구현했다. Notion `Source Revision`은 제안으로 둔다.
 
