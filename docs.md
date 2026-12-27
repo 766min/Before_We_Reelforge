@@ -1,5 +1,33 @@
 # 작업별 문서 찾기
 
+## V1 작업 범위와 담당 (2026-12-27)
+
+V1에서는 다음 흐름을 목표로 한다. 정상 흐름에서는 정제된 TIL을 사람이 매번 검수하지 않는다. 원문 근거와 공유 조건을 자동으로 확인한 뒤 채택된 정제본에 페르소나를 적용해 화자별 콘티를 만든다. 각 콘티를 평가하고, 개선이 필요한 콘티는 평가 결과에 따라 수정·재평가한다. 선정된 콘티로 영상을 만든 뒤 사람이 완성 영상을 확인한다.
+
+| 단계 | 작업 범위와 담당 | 확인할 곳 |
+|---|---|---|
+| TIL 수집·정제 | [#104]는 주제별로 원문을 정제하고 평가 근거를 채택 단계에 전달한다. [#99]의 원문과 첫 정제본 자동 비교는 kssk3님이 맡는다. [#86]은 비교 결과를 받아 정상 건을 자동 채택한다. 누락이 의심되거나 근거가 충돌하면 관리자가 확인한다. 자동 비교가 연결되기 전에도 결과가 없으므로 관리자 확인을 기다린다. | [채택 결정](docs/schema.md#til-채택-결정) · [채택 단계](src/reelforge/adoption_node.py) |
+| 콘티 생성·개선·선정 | [#105]에서 정제본을 화자별 콘티로 만들고 [#18]에서 평가 이력과 제작 인계 조건을 확인한다. 최초 통과작 중 단독 최고점은 자동 선정하고 최고점 동점은 팀장이 고른다. 일반 후보가 탈락해 통과작이 없으면 [#122]의 마스터 경로로 넘어간다. | [평가와 개선](evals/README.md) · [분기 예시](docs/architecture/graph-design.md#판정-예시) |
+| 이용자·관리자 화면 | 766min님이 [이용자 화면 #45](https://github.com/766min/Before_We_Reelforge/issues/45)과 [관리자 화면 #46](https://github.com/766min/Before_We_Reelforge/issues/46)을 모두 맡는다. | [로그인과 권한](docs/login.md) |
+| 완성 영상 확인·예약·게시 | [#103]은 판본별 결정과 게시 결과 저장, [#47]은 승인한 영상의 예약과 게시 결과 확인을 다룬다. 영상 승인과 예약 운영은 팀장 역할(ADMIN)을 가진 사용자가 담당한다. 현행 권한상 팀원(USER)도 품질 검사를 통과한 영상을 승인하고 게시 시각을 정할 수 있다. 재제작·콘티 수정 요청·폐기는 팀장만 가능하다. | [역할별 처리](src/reelforge/graph.py) · [권한 표](docs/schema.md) |
+
+### 콘티 선정과 제작의 경계
+
+- **최초 선정** — 현재 그래프는 통과작 없이 탈락한 후보가 한 편 이상이면 마스터를 호출한다. 일부 보류와 탈락이 섞인 경우의 정책은 논의 중이다. 모든 후보가 근거 부족으로 보류된 경우에는 [입력 자료부터 확인한다](docs/storyboard/flow-nodes-state.md).
+- **팀장이 수정을 요청한 일반 콘티** — 수정본이 통과하면 다른 후보와 점수를 다시 비교하지 않고 그 수정본으로 제작한다. 최종 탈락하고 다른 통과작이 있으면 팀장이 그중에서 고를 수 있다. 공유 금지와 필수 조건 위반은 팀장도 우회할 수 없다.
+- **마스터도 미달한 경우** — [12월 24일 회의 결정을 옮긴 #35](https://github.com/766min/Before_We_Reelforge/issues/35)에는 관리자가 한 편을 골라 제작한다고 적혀 있다. [현재 그래프 테스트](tests/test_graph.py#L318-L331)는 팀장의 선택과 사유를 기록한 뒤에도 제작을 차단한다(`BLOCK`, `HELD`). [점수만 미달한 경우의 예외 범위](docs/storyboard/flow-nodes-state.md#아직-안-정한-것)는 아직 미정이다.
+
+[#104]: https://github.com/766min/Before_We_Reelforge/issues/104
+[#99]: https://github.com/766min/Before_We_Reelforge/issues/99
+[#86]: https://github.com/766min/Before_We_Reelforge/issues/86
+[#105]: https://github.com/766min/Before_We_Reelforge/issues/105
+[#18]: https://github.com/766min/Before_We_Reelforge/issues/18
+[#122]: https://github.com/766min/Before_We_Reelforge/issues/122
+[#103]: https://github.com/766min/Before_We_Reelforge/issues/103
+[#47]: https://github.com/766min/Before_We_Reelforge/issues/47
+
+## 작업별 참고 자료
+
 질문과 가장 가까운 행의 첫 문서에서 시작하세요. 현재 동작은 같은 행의 구현과 테스트에서 확인하세요. 변경이 다른 단계에 영향을 주거나 근거가 서로 다를 때만 관련 문서를 더 읽으세요.
 
 | 하려는 일 | 먼저 읽을 곳 | 구현과 테스트 | 더 읽을 때 | 변경 시 갱신할 내용 |
