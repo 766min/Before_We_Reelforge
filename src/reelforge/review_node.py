@@ -10,9 +10,11 @@ from pathlib import Path
 from typing import Annotated, Literal, Protocol
 from uuid import uuid4
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-from adapters import documents, resources
+from adapters import documents, resources, til_evaluations
+from adapters.db import connect
+from adapters.til_evaluations import TilEvaluation
 from common.exceptions import FatalError, ManualRequiredError
 from ports.files import FileStore
 
@@ -62,22 +64,6 @@ LABELS = {
 }
 
 
-@dataclass(frozen=True)
-class TilReview:
-    """평가 기록 한 건. docs/schema.md의 "TIL 평가 기록"에서 이전 판과 비교한 값을 뺀 것이다."""
-
-    evaluation_id: str
-    run_id: str
-    rubric_version: str
-    evaluator: str
-    document_id: str
-    version: int
-    sha256: str
-    decision: Literal["READY", "REJECT", "HOLD"]
-    release: Literal["CLEAR", "BLOCK"]
-    created_at: datetime
-
-
 class MayReview(Protocol):
     def __call__(
         self,
@@ -121,11 +107,10 @@ class _Verdict(_Json):
 
 
 class _Local(_Json):
-    """서버 폴더에 남기는 파일. 다시 실행해도 같은 평가 기록이 나오게 ID와 시각도 고정한다."""
+    """서버 폴더에 남기는 파일. 다시 실행해도 평가 기록이 한 건이게 ID도 고정한다."""
 
     basis: str
     evaluation_id: str
-    created_at: AwareDatetime
     verdict: _Verdict
 
 
@@ -204,8 +189,6 @@ class ReviewNode:
         comparison_id에는 받은 evaluation_id를 넣는다.
     author, evaluator: 초안을 쓴 모델과 판정할 모델의 이름. 같으면 부르지 않는다. 이름이 실제
         모델과 맞는지는 노드가 알 수 없다. 모델을 만드는 쪽이 같은 설정에서 함께 채운다.
-    save: 평가 기록을 저장한다. 멈췄다 다시 돌면 같은 값으로 또 부르므로, evaluation_id가 같으면
-        한 건만 남기고, 저장하지 못했으면 예외를 내야 한다.
     folder: AI의 판정을 먼저 남기는 폴더. P01의 folder와 같아도 된다 (0700).
     """
 
@@ -214,7 +197,6 @@ class ReviewNode:
     model: RefineModel
     author: str
     evaluator: str
-    save: Callable[[TilReview], None]
     files: FileStore
     folder: Path
 
@@ -244,20 +226,18 @@ class ReviewNode:
         target = TilIdentity(s["run_id"], ref.key, RUBRIC)
         event = EvaluationEvent(target, local.evaluation_id, self.evaluator)
         found = _assess(event, content.decode(), draft, topic, local.verdict)
-        self.save(
-            TilReview(
-                evaluation_id=local.evaluation_id,
-                run_id=s["run_id"],
-                rubric_version=RUBRIC,
-                evaluator=self.evaluator,
-                document_id=ref.document_id,
-                version=ref.version,
-                sha256=stored.sha256,
-                decision=found.decision,
-                release=found.release,
-                created_at=local.created_at,
-            )
+        record = TilEvaluation(
+            **ref.model_dump(),
+            evaluation_id=local.evaluation_id,
+            run_id=s["run_id"],
+            rubric_version=RUBRIC,
+            evaluator=self.evaluator,
+            sha256=stored.sha256,
+            decision=found.decision,
+            release=found.release,
         )
+        with connect() as conn:
+            til_evaluations.save(conn, record)
         log = _log(local.verdict)
         if found.decision != "READY":
             return {"til_status": found.decision, "review_log": log}
@@ -313,12 +293,7 @@ class ReviewNode:
         verdict = parse_answer(
             _Verdict, model.llm.generate(text), lambda v: _check(v, draft, topic), "판정"
         )
-        return _Local(
-            basis=basis,
-            evaluation_id=evaluation_id,
-            created_at=datetime.now(UTC),
-            verdict=verdict,
-        )
+        return _Local(basis=basis, evaluation_id=evaluation_id, verdict=verdict)
 
 
 def _cleared(

@@ -1,9 +1,9 @@
-"""P01이 실제로 만든 초안을 판정한다. AI와 Drive, 업로드 기록, 평가 저장만 가짜다."""
+"""P01이 실제로 만든 초안을 판정한다. AI와 Drive, 업로드 기록만 가짜다."""
 
 import json
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -25,15 +25,16 @@ from test_refine_node import (  # type: ignore[import-not-found]
     written,
 )
 
-from adapters import resources
+from adapters import resources, til_evaluations
 from adapters.db import connect
+from adapters.til_evaluations import TilEvaluation
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
-from reelforge import refine_node
+from reelforge import refine_node, review_node
 from reelforge.contracts.documents import DocumentRef
 from reelforge.evaluation import til
 from reelforge.original_comparison import Clearance, ComparisonCheck
 from reelforge.refine_node import RawTopic, RefineModel
-from reelforge.review_node import ReviewNode, TilReview, _parse
+from reelforge.review_node import ReviewNode, _parse
 from reelforge.state import State
 
 __all__ = ["saved", "world"]  # fixture
@@ -87,10 +88,8 @@ class Review:
     s: State
     answer: Callable[[str], Any] = judged
     asked: list[str] = field(default_factory=list)
-    kept: list[TilReview] = field(default_factory=list)
     check: Callable[..., Clearance] = clear
     after_ask: Callable[[], None] = lambda: None
-    fail_save: Callable[[], None] = lambda: None
 
     @property
     def node(self) -> ReviewNode:
@@ -102,7 +101,6 @@ class Review:
             model=RefineModel(self, "ai", "p"),
             author="writer",
             evaluator="judge",
-            save=self.save,
             files=self.world,
             folder=self.world.folder,
         )
@@ -113,9 +111,14 @@ class Review:
         self.after_ask()
         return found if isinstance(found, str) else json.dumps(found)
 
-    def save(self, review: TilReview) -> None:
-        self.kept.append(review)
-        self.fail_save()
+    @property
+    def kept(self) -> list[TilEvaluation]:
+        with connect() as conn:
+            ids = conn.execute(
+                "select evaluation_id from til_evaluations where run_id = %s", (self.s["run_id"],)
+            ).fetchall()
+            found = [til_evaluations.read(conn, evaluation_id) for (evaluation_id,) in ids]
+        return [each for each in found if each]
 
     @property
     def ref(self) -> DocumentRef:
@@ -160,6 +163,13 @@ class Review:
         return str(caught.value)
 
 
+@pytest.fixture
+def stored(saved: World, made_runs: list[str]) -> Iterator[World]:
+    yield saved
+    with connect() as conn:
+        conn.execute("delete from til_evaluations where run_id = any(%s)", (made_runs,))
+
+
 def drafted(world: World, run_id: str) -> Review:
     """P01까지 끝난 실행."""
     s: State = state(world, run_id)
@@ -168,8 +178,8 @@ def drafted(world: World, run_id: str) -> Review:
 
 
 @pytest.fixture
-def review(saved: World, made_runs: list[str]) -> Review:
-    return drafted(saved, made_runs[0])
+def review(stored: World, made_runs: list[str]) -> Review:
+    return drafted(stored, made_runs[0])
 
 
 # ---- 초안 읽기 ----
@@ -286,7 +296,7 @@ def test_supported_draft_is_ready(review: Review) -> None:
     assert (kept.document_id, kept.version, kept.sha256) == (review.ref.document_id, 1, digest)
     assert (kept.run_id, kept.rubric_version, kept.evaluator) == (review.s["run_id"], "v2", "judge")
     assert (kept.decision, kept.release) == ("READY", "CLEAR")
-    assert kept.created_at.tzinfo and kept.evaluation_id
+    assert kept.compared_evaluation_id is None and kept.adopted is None
     (prompt,) = review.asked
     assert "3: 컨테이너를 지우면 비밀문장" in prompt and "| EV-01 |" in prompt
     assert "작성자1" not in prompt
@@ -587,38 +597,46 @@ def test_check_sees_exactly_what_is_sent(review: Review) -> None:
 
 
 @needs_db
-def test_resume_asks_once_and_keeps_the_id(review: Review) -> None:
-    def killed() -> None:
+@pytest.mark.parametrize(
+    ("module", "name", "rows"), [(til_evaluations, "save", 0), (review_node, "_log", 1)]
+)
+def test_resume_asks_once_and_keeps_one_record(
+    review: Review, monkeypatch: pytest.MonkeyPatch, module: Any, name: str, rows: int
+) -> None:
+    """저장하기 전에 죽어도, 저장한 뒤 결과를 돌려주기 전에 죽어도 같다."""
+
+    def killed(*args: Any) -> None:
         raise Killed
 
-    review.fail_save = killed
-    with pytest.raises(Killed):
-        review.node(review.s)
-    review.fail_save = lambda: None
+    with monkeypatch.context() as patch:
+        patch.setattr(module, name, killed)
+        with pytest.raises(Killed):
+            review.node(review.s)
+    assert len(review.kept) == rows
+    (path,) = review.world.folder.glob("*.review.json")
+    evaluation_id = json.loads(path.read_text(encoding="utf-8"))["evaluation_id"]
     found = review.node(review.s)
     assert review.node(review.s) == found and found["til_status"] == "READY"
-    # 저장하는 쪽은 evaluation_id로 한 건만 남긴다. 그러려면 넘기는 값이 모두 같아야 한다
-    assert len(review.asked) == 1 and len(review.kept) == 3 and len(set(review.kept)) == 1
+    assert len(review.asked) == 1 and [r.evaluation_id for r in review.kept] == [evaluation_id]
 
 
 @needs_db
-def test_source_order_does_not_matter(saved: World, made_runs: list[str]) -> None:
-    saved.sources = [raw(), raw(2, body="첫 줄\n둘째 줄\n셋째\n넷째\n")]
-    saved.answer = written(evidence=[evidence(), evidence(2, 2)])
-    review = drafted(saved, made_runs[0])
+def test_source_order_does_not_matter(stored: World, made_runs: list[str]) -> None:
+    stored.sources = [raw(), raw(2, body="첫 줄\n둘째 줄\n셋째\n넷째\n")]
+    stored.answer = written(evidence=[evidence(), evidence(2, 2)])
+    review = drafted(stored, made_runs[0])
     first = review.node(review.s)
-    saved.sources.reverse()
+    stored.sources.reverse()
     assert review.node(review.s) == first and len(review.asked) == 1
 
 
 @needs_db
-def test_failed_save_returns_nothing(review: Review) -> None:
-    def down() -> None:
+def test_failed_save_returns_nothing(review: Review, monkeypatch: pytest.MonkeyPatch) -> None:
+    def down(conn: Any, record: TilEvaluation) -> None:
         raise RetryableError("DB")
 
-    review.fail_save = down
-    with pytest.raises(RetryableError):
-        review.node(review.s)
+    monkeypatch.setattr(til_evaluations, "save", down)
+    review.refused(RetryableError, asked=1)
 
 
 @needs_db
