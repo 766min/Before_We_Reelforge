@@ -700,6 +700,85 @@ def test_stored_draft_is_not_returned_after_its_sources_change(
         saved.node(s)
 
 
+def recorded(run_id: str) -> str:
+    with connect() as conn:
+        row = conn.execute(
+            "select status from external_resources where run_id = %s", (run_id,)
+        ).fetchone()
+    assert row
+    return str(row[0])
+
+
+@needs_db
+@pytest.mark.parametrize("broken", ["deleted", "changed"])
+def test_lost_or_changed_file_is_left_for_a_person(
+    saved: World, made_runs: list[str], broken: str
+) -> None:
+    s = state(saved, made_runs[0])
+    saved.node(s)
+    kept = {file_id: dict(file) for file_id, file in saved.drive.items()}
+    if broken == "deleted":
+        saved.drive.clear()
+    else:
+        next(iter(saved.drive.values()))["content"] += b"x"
+    with pytest.raises(ManualRequiredError):
+        saved.node(s)
+    assert recorded(made_runs[0]) == "UNKNOWN"
+    # 파일이 돌아와도 사람이 확인하기 전에는 이어 가지 않는다
+    saved.drive = kept
+    with pytest.raises(ManualRequiredError):
+        saved.node(s)
+    assert recorded(made_runs[0]) == "UNKNOWN" and len(saved.asked) == 1
+
+
+@needs_db
+@pytest.mark.parametrize("error", [RetryableError, FatalError])
+def test_failed_reading_does_not_mark_the_file_lost(
+    saved: World, made_runs: list[str], monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    s = state(saved, made_runs[0])
+    first = saved.node(s)
+    with monkeypatch.context() as patch:
+        patch.setattr(saved, "read_document", lambda **k: (_ for _ in ()).throw(error("못 읽음")))
+        with pytest.raises(error):
+            saved.node(s)
+    assert recorded(made_runs[0]) == "DONE" and saved.node(s) == first
+
+
+@needs_db
+def test_refused_text_does_not_mark_the_file_lost(saved: World, made_runs: list[str]) -> None:
+    s = state(saved, made_runs[0])
+    first = saved.node(s)
+    saved.safe = lambda text: False
+    with pytest.raises(ManualRequiredError):
+        saved.node(s)
+    assert recorded(made_runs[0]) == "DONE"
+    saved.safe = lambda text: True
+    assert saved.node(s) == first
+
+
+@needs_db
+def test_file_marked_lost_by_another_run_is_not_returned(
+    saved: World, made_runs: list[str]
+) -> None:
+    s = state(saved, made_runs[0])
+    saved.node(s)
+
+    def lost(text: str) -> bool:
+        with connect() as conn:
+            conn.execute(
+                "update external_resources set status = 'UNKNOWN' where run_id = %s",
+                (made_runs[0],),
+            )
+        return True
+
+    saved.safe = lost
+    with pytest.raises(RetryableError):
+        saved.node(s)
+    with pytest.raises(ManualRequiredError):
+        saved.node(s)
+
+
 @needs_db
 def test_changed_content_gets_the_next_version(saved: World, made_runs: list[str]) -> None:
     saved.node(state(saved, made_runs[0]))

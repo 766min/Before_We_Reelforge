@@ -380,16 +380,30 @@ class RefineNode:
                 work.external_id,
             ) != ("DONE", issued.drive_file_id):
                 raise ManualRequiredError(f"저장한 초안의 기록이 맞지 않습니다: {ref.key}")
-            # 날짜는 이번에 만든 글과 다를 수 있어 저장된 글을 읽어 확인한다
-            stored = self.files.read_document(
-                kind="text/markdown",
-                folder_id=work.parent_id,
-                name=name,
-                file_id=work.external_id or "",
+            claim = resources.claim(
+                "drive",
+                "til_normalized",
+                ref.document_id,
+                ref.version,
+                content_hash=work.content_hash,
+                parent_id=work.parent_id,
             )
-            if sha256(stored).hexdigest() != work.content_hash:
-                raise ManualRequiredError(f"저장한 초안의 내용이 바뀌었습니다: {ref.key}")
+            # 날짜는 이번에 만든 글과 다를 수 있어 저장된 글을 읽어 확인한다
+            try:
+                stored = self.files.read_document(
+                    kind="text/markdown",
+                    folder_id=work.parent_id,
+                    name=name,
+                    file_id=issued.drive_file_id or "",
+                )
+                if sha256(stored).hexdigest() != work.content_hash:
+                    raise ManualRequiredError(f"저장한 초안의 내용이 바뀌었습니다: {ref.key}")
+            except ManualRequiredError:  # 없거나 다르다. 읽지 못했을 뿐이면 다른 오류다
+                resources.unknown(claim)
+                raise
             self._inspect(s, local, ref, stored)
+            # 확인하는 사이 다른 쪽이 UNKNOWN으로 바꿨으면 실패한다
+            resources.done(claim, issued.drive_file_id or "")
             return ref
         if work and work.content_hash != sha256(content).hexdigest():
             # 내용은 같고 날짜만 다른 초안이다. 그쪽이 끝나면 위에서 그 버전을 쓴다
