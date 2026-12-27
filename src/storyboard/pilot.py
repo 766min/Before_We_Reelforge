@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 from common.exceptions import RetryableError
 
 # 입력 칸, 출력 형식, 공통 프롬프트를 바꾸면 올린다. 저장한 콘티가 무엇으로 쓰였는지 이 번호로 안다
-TEMPLATE_VERSION = "pilot@0.9.8"
+TEMPLATE_VERSION = "pilot@0.9.9"
 _HERE = Path(__file__).parent
 PROMPT = (_HERE / "pilot_prompt.md").read_text(encoding="utf-8")
 

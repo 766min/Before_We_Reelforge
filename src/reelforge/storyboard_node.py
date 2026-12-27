@@ -26,6 +26,7 @@ from storyboard.generate import (
     same_guides,
 )
 from storyboard.pilot import (
+    TEMPLATE_VERSION,
     Feedback,
     PilotInput,
     Revision,
@@ -72,6 +73,7 @@ class FoundBody(NamedTuple):
 class _Saved(NamedTuple):
     key: str
     drive_file_id: str
+    template_version: str
 
 
 @dataclass(frozen=True)
@@ -89,6 +91,13 @@ class _Job(NamedTuple):
     basis: str
     write: PilotInput | _Local  # 새로 쓸 입력, 또는 앞서 써 둔 콘티
     after_evaluation: bool
+
+
+def _written_with(plan: _Job | _Saved) -> str | None:
+    """앞서 써 둔 콘티의 템플릿 버전. 새로 쓸 콘티면 None."""
+    if isinstance(plan, _Saved):
+        return plan.template_version
+    return plan.write.storyboard["template_version"] if isinstance(plan.write, _Local) else None
 
 
 @dataclass(frozen=True)
@@ -146,6 +155,11 @@ class StoryboardNode:
         plans = {
             id_: self._plan(s, til, id_, speakers[id_], old.get(id_)) for id_ in old or speakers
         }
+        # 멈춘 사이에 템플릿이 바뀌면, 나머지를 새로 써도 조건이 달라 서로 비교할 수 없다
+        written = {id_: _written_with(plan) for id_, plan in plans.items()}
+        other = sorted(id_ for id_, v in written.items() if v not in (None, TEMPLATE_VERSION))
+        if other and None in written.values():
+            raise ManualRequiredError(f"다른 템플릿으로 쓴 콘티와 섞이게 됩니다: {other}")
         with ThreadPoolExecutor(len(plans)) as pool:
             writing = {
                 id_: pool.submit(self._write, s["run_id"], til, plan)
@@ -165,7 +179,10 @@ class StoryboardNode:
             "expected": [new_keys.get(key, key) for key in s["expected"]]
             if old
             else [row.key for row in saved.values()],
-            "candidates": {**s.get("candidates", {}), **dict(saved.values())},
+            "candidates": {
+                **s.get("candidates", {}),
+                **{row.key: row.drive_file_id for row in saved.values()},
+            },
         }
 
     def _plan(
@@ -203,7 +220,7 @@ class StoryboardNode:
                 raise ManualRequiredError(f"어떤 평가나 의견으로 쓴 콘티인지 알 수 없습니다: {key}")
             found = self._find(row)
             self.store.mark_stored(candidate_id, version, found.file_id)
-            return _Saved(key, found.file_id)
+            return _Saved(key, found.file_id, found.storyboard["template_version"])
 
         try:
             data = PilotInput(
@@ -344,7 +361,9 @@ class StoryboardNode:
         )
         file_id = self.save_body(local.storyboard)
         self.store.mark_stored(row.candidate_id, row.version, file_id)
-        return _Saved(f"{row.candidate_id}@{row.version}", file_id)
+        return _Saved(
+            f"{row.candidate_id}@{row.version}", file_id, local.storyboard["template_version"]
+        )
 
     def _ask(
         self, run_id: str, til: AdoptedTil, version: int, basis: str, data: PilotInput
