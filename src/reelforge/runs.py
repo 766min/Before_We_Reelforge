@@ -111,8 +111,11 @@ def _stopped(graph: Graph, config: RunnableConfig, run_id: str) -> Notice | None
             return None
         run_records.set_status(run_id, run_status(snapshot))
         # 답을 받은 단계의 결과를 남기지 못했으면 체크포인트에 있는 답으로 채운다
-        for said in snapshot.values.get("answers", []):
-            run_records.finished(run_id, said["stage"], "SUCCEEDED", **_decided(said))
+        try:
+            for said in snapshot.values.get("answers", []):
+                run_records.finished(run_id, said["stage"], "SUCCEEDED", **_decided(said))
+        except Exception:  # 기록은 다음에 열 때 채우면 되지만 알림은 지금 가야 한다
+            logger.warning("빠진 답을 채우지 못함: 실행 ID %s", run_id, exc_info=True)
         notice = notice_for(snapshot)
         node = snapshot.next[0] if snapshot.next else "END"
         if notice and run_records.claim_notice(run_id, node, notice.key):

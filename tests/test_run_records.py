@@ -187,6 +187,7 @@ def test_lost_approval_record_is_filled_in_from_the_checkpoint(
     monkeypatch.setattr(run_records, "finished", broken)
     done = runs.answer(run_id, reply(waiting, decision="approve"), on_db(run), slack)
     assert not [event for event in run_records.read(run_id) if event.decision]
+    assert slack.titles[-1] == "인스타그램에 올라갔어요"
     monkeypatch.undo()
     for _ in range(2):  # 다시 열 때마다 채우지만 한 번만 남는다
         runs.proceed(run_id, on_db(run), slack)
@@ -194,6 +195,7 @@ def test_lost_approval_record_is_filled_in_from_the_checkpoint(
     assert (found.node, found.decision, found.actor) == ("H02", "approve", "u1")
     assert found.answered_at == datetime.fromisoformat(done.values["reviewed_at"])
     assert run.calls.count("B01") == 1
+    assert slack.titles.count("인스타그램에 올라갔어요") == 1
 
 
 def test_unrecorded_notice_does_not_stop_production(
