@@ -683,14 +683,19 @@ def test_sources_changed_just_before_the_save_stop_it(
         saved.sources = [changed]
         return real(*args) if during == "issue" else True
 
-    if during == "issue":
-        monkeypatch.setattr(documents, "issue", change)
-    else:
-        saved.safe = change
-    with pytest.raises(ManualRequiredError):
-        saved.node(s)
-    not_written(saved, made_runs[0])
-    assert len(saved.asked) == 1
+    with monkeypatch.context() as patch:
+        if during == "issue":
+            patch.setattr(documents, "issue", change)
+        else:
+            saved.safe = change
+        for _ in range(2):  # 바뀐 채로 다시 실행해도 같다
+            with pytest.raises(ManualRequiredError):
+                saved.node(s)
+            not_written(saved, made_runs[0])
+    # 처음 상태로 돌아오면 써 둔 초안으로 이어 간다
+    saved.sources, saved.safe = [raw()], lambda text: True
+    saved.node(s)
+    assert len(saved.asked) == len(saved.drive) == 1
 
 
 @needs_db
