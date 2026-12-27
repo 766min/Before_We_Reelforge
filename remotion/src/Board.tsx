@@ -81,7 +81,8 @@ const Code = ({ code, on, from, theme }: { code: string; on: number[]; from: num
   const lit = useCurrentFrame() >= from;
   return (
     <div style={{ borderRadius: 28, background: theme.panel, padding: "34px 0", textShadow: "none" }}>
-      <Fit width={940} height={420}>
+      {/* 긴 코드는 화자를 가리더라도 다 보여 준다 */}
+      <Fit width={940} height={760}>
         {code.split(/\r\n|\r|\n/).map((line, n) => (
           <div
             key={n}

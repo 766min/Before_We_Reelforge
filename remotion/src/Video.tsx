@@ -20,7 +20,7 @@ const Words = ({ scene, shots, first, background }: { scene: Scene; shots: Shot[
   const empty = Object.keys(scene.visual).length === 0;
   const shot = shots.findLast(({ from }) => from <= frame) ?? shots[0];
   // 첫 화면은 멈춰 있어도 무슨 영상인지 보이게 처음부터 다 나와 있다
-  const title = empty || (first && frame < Math.min(TITLE_SECONDS * fps, shots[0].to));
+  const title = empty || (first && frame < Math.min(TITLE_SECONDS * fps, shots[0].to, scene.frames / 2));
   return (
     <AbsoluteFill style={{ color: theme.ink, textShadow: `0 0 26px rgba(${theme.shade},0.75), 0 2px 8px rgba(${theme.shade},0.6)` }}>
       {shot.kind === "word" && "left" in scene.visual && (

@@ -4,6 +4,8 @@ import type { Scene } from "./props";
 export const beatsOf = (scene: Scene): number[] => {
   const { visual, captions } = scene;
   const count = "steps" in visual ? visual.steps.length : "left" in visual ? 2 : "code" in visual ? 2 : 1;
+  // 자막보다 단계가 많으면 시간을 똑같이 나눈다. 그러지 않으면 화면에 나오지 않는 단계가 생긴다
+  if (count > captions.length) return Array.from({ length: count }, (_, n) => Math.floor((n * scene.frames) / count));
   return Array.from({ length: count }, (_, n) => captions[Math.floor((n * captions.length) / count)].from);
 };
 
@@ -12,7 +14,7 @@ export const resultOf = (scene: Scene, step: number): number => {
   const beats = beatsOf(scene);
   const end = beats[step + 1] ?? scene.frames;
   const last = scene.captions.findLast(({ from }) => from < end)?.from ?? 0;
-  return Math.max(last, beats[step] + 12);
+  return Math.max(last, beats[step] + Math.min(12, (end - beats[step]) / 2));
 };
 
 /** 콘티가 강조하라고 한 일이 벌어지는 때. 카메라와 화자가 여기에 반응한다. */
@@ -41,7 +43,7 @@ export const shotsOf = (scene: Scene): Shot[] => {
     const talk = /[?,]$/.test(text) || (from <= punch && punch < (captions[n + 1]?.from ?? frames)); // 묻거나 말을 끌거나 놀랄 때는 얼굴을 본다
     if (n === 0) {
       // 비교는 무엇을 한 뒤인지 글자만 먼저 보여 준다
-      if ("left" in visual) starts.push({ from: 0, kind: "word" }, { from: SHORT, kind: "wide" });
+      if ("left" in visual) starts.push({ from: 0, kind: "word" }, { from: Math.min(SHORT, Math.floor(frames / 2)), kind: "wide" });
       else starts.push({ from: 0, kind: talk ? "face" : "wide" });
       return;
     }
