@@ -671,6 +671,36 @@ def test_retry_count_survives_a_stop(run_id: str, monkeypatch: pytest.MonkeyPatc
 
 
 @needs_db
+@pytest.mark.parametrize("registered", [True, False])
+def test_new_template_is_not_mixed_into_a_stopped_run(
+    run_id: str, registered: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """돌돌이만 예전 템플릿으로 쓰고 멈춘 사이에 템플릿이 바뀐다."""
+    world, name = World(), f"{run_id}-doldori"
+    failed = RetryableError("AI 호출 실패")
+    world.replies = {"ieum": [failed] * MAX_CALLS, "suseong": [failed] * MAX_CALLS}
+
+    def refuse(*args: Any, **options: Any) -> Any:
+        raise RetryableError("연결 실패")
+
+    with monkeypatch.context() as before:
+        before.setattr("storyboard.pilot.TEMPLATE_VERSION", "pilot@0.9.8")
+        if not registered:  # 서버 폴더에만 남는다
+            before.setattr(storyboards, "reserve", refuse)
+        run = start(world, run_id, (95,), (84,), (59,), error=RetryableError)
+    files = {path.name: path.read_bytes() for path in world.folder.iterdir()}
+    saved, row = dict(world.bodies), storyboards.read(name, 1)
+    calls = len(world.inputs)
+    with pytest.raises(ManualRequiredError, match=f"템플릿.*{name}"):
+        again(run)
+    assert len(world.inputs) == calls
+    assert {path.name: path.read_bytes() for path in world.folder.iterdir()} == files
+    assert (world.bodies, storyboards.read(name, 1)) == (saved, row)
+    assert bool(row) == registered
+    assert run.status == "MANUAL_REQUIRED"
+
+
+@needs_db
 def test_storyboards_are_written_at_the_same_time(run_id: str) -> None:
     world = World()
     world.meet = Barrier(3, timeout=5).wait  # 셋이 함께 부르지 않으면 실패한다
