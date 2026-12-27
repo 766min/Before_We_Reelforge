@@ -12,15 +12,18 @@
 | `ADMIN` | 팀장 | 팀원 기능, 관리자 기능, 가입 승인 |
 
 ## 서버 켜기
-[화면](screens.md)과 로그인, 가입 승인 API를 [server.py](../src/reelforge/server.py)로 켭니다. 끌 때는 Ctrl+C를 누릅니다.
+[화면](screens.md)과 로그인, 가입 승인 API를 [server.py](../src/reelforge/server.py)로 켭니다. 화면을 만들 때는 [Node.js](https://nodejs.org/) 20.9 이상이 필요합니다. 끌 때는 Ctrl+C를 누릅니다.
 
 ```bash
+npm --prefix web ci
+npm --prefix web run build
 docker compose up -d --wait db
 uv run python -m adapters.migrate
 uv run python -m reelforge.server
 ```
 
 - 브라우저에서 `http://localhost:8080/`을 열어 가입하거나 로그인합니다. `127.0.0.1`로 열면 구글 로그인이 되지 않습니다.
+- `npm` 두 줄은 처음과 화면이 바뀌었을 때만 실행합니다. 하지 않아도 서버와 API는 켜지지만 화면은 404가 나옵니다.
 - DB가 꺼져 있어도 서버는 켜지지만 가입과 로그인은 503이 나옵니다.
 
 ## 첫 관리자 만들기
@@ -103,5 +106,5 @@ def select(admin_id: Annotated[str, Depends(current_admin)]) -> ...:  # 관리�
 
 ## 아직 없는 것
 - 실행 시각 API와 자동 실행. 시작할 TIL 정제 작업이 생기면 `server.py`에 `app.include_router(schedule_router(정제 함수))`로 붙입니다. 먼저 붙이면 작업 없이도 그 회차를 실행한 것으로 기록해, 나중에 다시 실행되지 않습니다.
-- `docker compose`로 서버 켜기. 지금은 위 명령으로 내 컴퓨터에서 켭니다.
+- `docker compose`로 서버 켜기. 지금은 위 명령으로 내 컴퓨터에서 켭니다. Docker 이미지에는 화면 파일도 아직 없습니다.
 - 가입과 로그인을 너무 많이 시도할 때 막는 기능, 이메일 주인인지 확인하는 메일. 인터넷에 공개하기 전에 추가합니다.

@@ -30,15 +30,26 @@
 - 수동 시작 버튼을 둘지 (#46)
 
 ## 고치기
-화면 파일은 [web 폴더](../src/reelforge/web/)에 있습니다. 빌드 없이 파일을 고치고 새로고침하면 바로 보입니다.
+화면은 [web 폴더](../web/)의 Next.js 프로젝트입니다. `npm run build`로 화면을 파일로 뽑으면(`web/out/`) 파이썬 서버가 그 파일을 보여 줍니다. Node 서버는 따로 켜지 않습니다.
 
-| 파일 | 내용 |
+```bash
+cd web
+npm ci
+npm run build
+```
+
+`npm ci`는 처음과 `package-lock.json`이 바뀌었을 때만 합니다. 고친 뒤에는 `npm run build`를 다시 하고 새로고침합니다. `web/out/`을 처음 만들었으면 서버도 다시 켭니다. `next dev`에는 로그인 API가 없어서 이 방법으로 확인합니다.
+
+| 파일 (`web/app/`) | 내용 |
 |---|---|
-| `index.html` | 모든 화면의 구조와 문구 |
-| `style.css` | 색, 카드, 버튼 |
-| `app.js` | API 호출과 화면 전환 |
+| `page.tsx` | 로그인한 사람에게 맞는 화면 고르기, 안내 문구, 승인 대기 화면 |
+| `login.tsx` | 로그인과 가입 |
+| `members.tsx` | 팀원 관리 |
+| `api.ts` | API 호출과 오류 처리 |
+| `layout.tsx`, `globals.css` | 배경, 색, 카드, 버튼 |
 
-- 화면을 추가할 때는 `index.html`에 `section`을 만들고, `app.js`의 `SCREENS`와 `enter()`에 언제 보일지 적습니다.
 - 버튼을 감추는 것은 안내일 뿐입니다. 권한은 [API에서 확인합니다](login.md#다른-api에-붙이기).
-- 이메일이나 제목처럼 사람이 쓴 값은 `textContent`로만 넣습니다. `innerHTML`로 넣으면 그 안의 코드가 실행될 수 있습니다.
+- 이메일이나 제목처럼 사람이 쓴 값은 `{값}`으로 넣습니다. `dangerouslySetInnerHTML`로 넣으면 그 안의 코드가 실행될 수 있습니다.
+- 파일로 뽑아 쓰므로 쿠키 읽기, 서버 액션처럼 [Node 서버가 필요한 기능](https://nextjs.org/docs/app/guides/static-exports#unsupported-features)은 쓸 수 없습니다. 필요한 값은 파이썬 API로 받습니다.
+- `/auth`, `/admin`으로 시작하는 주소에는 화면을 만들지 않습니다. API가 쓰는 주소입니다.
 - 색과 배경은 성수님의 [FakeReelforge](https://github.com/kssk3/FakeReelforge) 초안을 따랐습니다.

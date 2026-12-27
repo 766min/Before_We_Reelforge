@@ -93,7 +93,7 @@ def google() -> RedirectResponse:
 
 
 def _failed(reason: str) -> RedirectResponse:
-    """로그인 화면으로 돌려보낸다. 안내 문구는 화면(web/app.js)이 이름을 보고 고른다."""
+    """로그인 화면으로 돌려보낸다. 안내 문구는 화면(web/app/page.tsx)이 이름을 보고 고른다."""
     return RedirectResponse(f"/?error={reason}", 303)
 
 

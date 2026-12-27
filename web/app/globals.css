@@ -35,9 +35,6 @@ body {
   z-index: -1;
   pointer-events: none;
 }
-[hidden] {
-  display: none !important;
-}
 h1,
 h2,
 p,
@@ -163,7 +160,7 @@ button:disabled {
   background: #104cae;
 }
 .link,
-#logout {
+.quiet {
   background: transparent;
 }
 .link {
@@ -190,7 +187,7 @@ button:disabled {
   background: #fff0ef;
   color: #9b251d;
 }
-#code {
+.code {
   padding: 16px;
   border-radius: 15px;
   background: var(--soft);
@@ -205,10 +202,6 @@ button:disabled {
 ul {
   padding: 0;
   list-style: none;
-}
-ul:empty::before {
-  content: attr(data-empty);
-  color: var(--muted);
 }
 li {
   padding-block: 14px;
