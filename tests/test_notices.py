@@ -11,7 +11,6 @@ from reelforge.graph import Update
 from reelforge.notices import Notice, notice_for
 
 SECRET = "TIL 본문과 비밀"
-REEL = "https://www.instagram.com/reel/fake/"
 
 
 def fails(error: Exception) -> Callable[[Any], Update]:
@@ -83,7 +82,7 @@ CASES: dict[str, tuple[Callable[[], Any], str, dict[str, str]]] = {
         "SCHEDULED",
         {"예약": "12월 25일 (금) 09:00"},
     ),
-    "게시": (lambda: stopped(answers=1), "PUBLISHED", {"릴스": REEL}),
+    "게시": (lambda: stopped(answers=1), "PUBLISHED", {}),
     "링크 없는 게시": (
         lambda: stopped(answers=1, V01=gives(publication="PUBLISHED")),
         "PUBLISHED",
@@ -133,7 +132,7 @@ CASES: dict[str, tuple[Callable[[], Any], str, dict[str, str]]] = {
     "게시 뒤 노션 기록 실패": (
         lambda: stopped(answers=1, F01=fails(RetryableError(SECRET))),
         "RECORD_FAILED",
-        {"릴스": REEL, "이유": "잠시 안 된 거라 이어서 실행하면 돼요"},
+        {"이유": "잠시 안 된 거라 이어서 실행하면 돼요"},
     ),
     "Drive 결과 모름": (
         lambda: stopped(answers=1, S01=fails(UNKNOWN)),
@@ -155,7 +154,7 @@ CASES: dict[str, tuple[Callable[[], Any], str, dict[str, str]]] = {
     "게시 기록 모름": (
         lambda: stopped(answers=1, F01=fails(UNKNOWN)),
         "CHECK_RECORD",
-        {"릴스": REEL},
+        {},
     ),
     "예약 결과 모름": (lambda: stopped(answers=1, B01=fails(UNKNOWN)), "CHECK_POST", {}),
     "게시 결과 모름": (lambda: stopped(answers=1, V01=fails(UNKNOWN)), "CHECK_POST", {}),
@@ -173,21 +172,7 @@ def test_each_stop_has_its_notice(
 ) -> None:
     found = notice(make())
     assert found and (found.alert.name, found.details) == (alert, details)
-    assert SECRET not in repr(found)
-
-
-@pytest.mark.parametrize(
-    "link",
-    [
-        "https://example.com/reel/fake/",
-        "http://www.instagram.com/reel/fake/",
-        "https://www.instagram.com.example.com/reel/",
-        f"{REEL}\n{SECRET}",
-    ],
-)
-def test_only_an_instagram_link_is_sent(link: str) -> None:
-    found = notice(stopped(answers=1, V01=gives(publication="PUBLISHED", permalink=link)))
-    assert found and found.details == {"릴스": "링크 확인 필요"}
+    assert SECRET not in repr(found) and "://" not in repr(found)
 
 
 def test_discarded_run_is_not_announced() -> None:

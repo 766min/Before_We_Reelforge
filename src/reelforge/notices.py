@@ -1,9 +1,8 @@
 """그래프가 멈춘 뒤 어떤 알림을 보낼지 정한다. 규칙은 docs/slack.md의 "그래프가 멈췄을 때"에 있다.
 
-공유해도 되는 자료인지 여기서는 알 수 없어 제목과 본문, 오류 문구는 넣지 않는다.
+공유해도 되는 자료인지 여기서는 알 수 없어 제목과 본문, 링크, 오류 문구는 넣지 않는다.
 """
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -67,7 +66,7 @@ def notice_for(snapshot: StateSnapshot) -> Notice | None:
         # 게시를 다시 조회할 때마다 체크포인트가 바뀌어 처음 한 번만 보내려면 key가 고정이어야 한다
         return Notice(Alert.SCHEDULED, "SCHEDULED", {"예약": _korean_time(s["publish_at"])})
     if status == "PUBLISHED":
-        return notice(Alert.PUBLISHED, 릴스=_reel(s))
+        return notice(Alert.PUBLISHED, **_reel(s))
     if status == "HELD":
         if s.get("production") == "BLOCK":
             return notice(Alert.FAILED, 이유="제작 전 확인을 통과하지 못했어요")
@@ -78,7 +77,7 @@ def notice_for(snapshot: StateSnapshot) -> Notice | None:
     if status in ("MANUAL_REQUIRED", "COMPENSATED"):
         if waiting:
             if waiting["node"] == "F01":
-                return notice(Alert.CHECK_RECORD, 릴스=_reel(s))
+                return notice(Alert.CHECK_RECORD, **_reel(s))
             return notice(Alert.CHECK_RESULT, **{"확인할 것": CHECKS[waiting["node"]]})
         if publication == "UNKNOWN" or (s.get("approval_digest") and not publication):
             return notice(Alert.CHECK_POST)
@@ -97,7 +96,7 @@ def _failed(task: PregelTask, s: Mapping[str, Any], where: str) -> Notice:
     reason = ERRORS.get(kind, "원인을 고쳐야 이어서 할 수 있어요")
     alert, details = Alert.FAILED, {"멈춘 단계": task.name, "이유": reason}
     if task.name == "F01":  # 게시를 확인한 뒤에만 온다
-        alert, details = Alert.RECORD_FAILED, {"릴스": _reel(s), "이유": reason}
+        alert, details = Alert.RECORD_FAILED, {**_reel(s), "이유": reason}
     elif task.name in ("V01", "X01") or (
         # 예약하지 않은 것이 분명한 오류가 아니면 예약됐을 수 있다
         task.name == "B01" and kind not in ("RetryableError", "FatalError")
@@ -107,11 +106,9 @@ def _failed(task: PregelTask, s: Mapping[str, Any], where: str) -> Notice:
     return Notice(alert, f"{alert.name}:{where}:{kind}", details)
 
 
-def _reel(s: Mapping[str, Any]) -> str:
-    """인스타그램 주소일 때만 보낸다. 누구나 볼 수 있는 게시물인지는 여기서 알 수 없다."""
-    link = s.get("permalink") or ""
-    known = re.fullmatch(r"https://(www\.)?instagram\.com/[\w./?=&%-]+", link, re.ASCII)
-    return link if known else "링크 확인 필요"
+def _reel(s: Mapping[str, Any]) -> dict[str, str]:
+    """링크는 공유해도 되는지 알 수 없어 보내지 않는다. 받지 못했을 때만 확인하라고 알린다."""
+    return {} if s.get("permalink") else {"릴스": "링크 확인 필요"}
 
 
 def _korean_time(value: str) -> str:
