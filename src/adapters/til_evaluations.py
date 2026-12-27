@@ -1,0 +1,84 @@
+"""TIL 평가 기록을 DB에 쌓는다. 저장한 기록은 고치거나 지우지 않는다.
+
+with connect() as conn: 안에서 부른다. 저장됐는지 모르면 connect()가 ManualRequiredError를 낸다.
+같은 기록으로 다시 불러도 한 건만 남는다.
+"""
+
+from typing import Any, Literal, Self
+
+from psycopg import Connection
+from pydantic import model_validator
+
+from common.exceptions import FatalError
+from reelforge.contracts.base import Identifier, Sha256
+from reelforge.contracts.documents import DocumentRef
+
+from .settings import LOCK_TIMEOUT
+
+
+class TilEvaluation(DocumentRef):
+    """docs/schema.md의 "TIL 평가 기록". 저장한 시각(created_at)은 DB가 적는다."""
+
+    evaluation_id: Identifier
+    run_id: Identifier
+    rubric_version: Identifier
+    evaluator: Identifier
+    sha256: Sha256  # 평가한 파일
+    decision: Literal["READY", "REJECT", "HOLD"]
+    release: Literal["CLEAR", "BLOCK"]
+    # 아래 다섯은 이전 판과 비교했을 때만 함께 넣는다
+    compared_evaluation_id: Identifier | None = None
+    requests_resolved: bool | None = None
+    facts_and_limits_preserved: bool | None = None
+    new_errors: bool | None = None
+    adopted: bool | None = None
+
+    @model_validator(mode="after")
+    def check_comparison(self) -> Self:
+        compared = (
+            self.compared_evaluation_id,
+            self.requests_resolved,
+            self.facts_and_limits_preserved,
+            self.new_errors,
+            self.adopted,
+        )
+        if compared.count(None) not in (0, len(compared)):
+            raise ValueError("이전 판과 비교한 값은 모두 있거나 모두 없어야 합니다")
+        return self
+
+
+COLUMNS = tuple(TilEvaluation.model_fields)
+
+
+def save(conn: Connection[tuple[Any, ...]], record: TilEvaluation) -> None:
+    """같은 evaluation_id로 같은 내용이 있으면 그대로 두고, 내용이 다르면 거절한다."""
+    values = record.model_dump()
+    conn.execute(LOCK_TIMEOUT)
+    conn.execute(
+        f"insert into til_evaluations ({', '.join(COLUMNS)})"
+        f" values ({', '.join(['%s'] * len(COLUMNS))}) on conflict (evaluation_id) do nothing",
+        [values[name] for name in COLUMNS],
+    )
+    if read(conn, record.evaluation_id) != record:
+        raise FatalError(f"같은 평가 ID가 다른 내용으로 저장돼 있습니다: {record.key}")
+
+
+def read(conn: Connection[tuple[Any, ...]], evaluation_id: str) -> TilEvaluation | None:
+    return _first(conn, "evaluation_id = %s", evaluation_id)
+
+
+def latest(conn: Connection[tuple[Any, ...]], til: DocumentRef) -> TilEvaluation | None:
+    """이 판의 가장 최근 평가. 다른 실행에서 한 평가일 수도 있다."""
+    # shortcut: 저장한 시각이 같으면 evaluation_id가 큰 쪽이다. 실제 순서가 필요하면 순번을 둔다
+    return _first(conn, "document_id = %s and version = %s", til.document_id, til.version)
+
+
+def _first(
+    conn: Connection[tuple[Any, ...]], where: str, *params: str | int
+) -> TilEvaluation | None:
+    row = conn.execute(
+        f"select {', '.join(COLUMNS)} from til_evaluations where {where}"
+        " order by created_at desc, evaluation_id desc limit 1",
+        params,
+    ).fetchone()
+    return TilEvaluation(**dict(zip(COLUMNS, row, strict=True))) if row else None
