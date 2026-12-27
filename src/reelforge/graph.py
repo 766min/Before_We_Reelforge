@@ -232,16 +232,7 @@ def adopt(
     answers = s.get("answers", [])
     if answers and answers[-1]["decision"] == "reject":
         # 답이 체크포인트에 남은 뒤라, 저장하다 끊겨도 같은 사유와 시각으로 다시 저장한다
-        save(
-            {
-                "run_id": s["run_id"],
-                "normalized_ref": s["normalized_ref"],
-                "evaluation_id": s["til_evaluation_id"],
-                "sha256": s["til_sha256"],
-                "basis_sha256": s["til_basis_sha256"],
-                "approval": answers[-1],
-            }
-        )
+        save(_adoption_target(s, s["til_evaluation_id"], s["til_basis_sha256"]))
         return {"til_adoption": "REJECTED"}
     if not _is_sha256(s.get("til_sha256")):
         reason = "P02가 남긴 파일 해시가 없거나 형식이 다릅니다."
@@ -261,22 +252,25 @@ def adopt(
             result, reason = "ASK", "관리자에게 물은 뒤 평가나 비교 근거가 바뀌었습니다."
     if result == "ADOPTED":
         # 대조하기 전에 저장하면 P04를 막아도 잘못된 채택 기록이 남는다
-        save(
-            {
-                "run_id": s["run_id"],
-                "normalized_ref": s["normalized_ref"],
-                "evaluation_id": evaluation_id,
-                "sha256": s["til_sha256"],
-                "basis_sha256": basis,
-                # 반려는 위에서 끝났으므로 마지막 답은 H00 승인이다
-                "approval": answers[-1] if answers else None,
-            }
-        )
+        save(_adoption_target(s, evaluation_id, basis))
     return {
         "til_adoption": result,
         "til_evaluation_id": evaluation_id,
         "til_basis_sha256": basis,
         "til_reason": reason,
+    }
+
+
+def _adoption_target(s: State, evaluation_id: str, basis: str) -> AdoptionTarget:
+    answers = s.get("answers", [])
+    return {
+        "run_id": s["run_id"],
+        "normalized_ref": s["normalized_ref"],
+        "evaluation_id": evaluation_id,
+        "sha256": s["til_sha256"],
+        "basis_sha256": basis,
+        # ADOPT까지는 H00에서만 답을 받으므로 마지막 답이 이 대상의 승인이나 반려다
+        "approval": answers[-1] if answers else None,
     }
 
 

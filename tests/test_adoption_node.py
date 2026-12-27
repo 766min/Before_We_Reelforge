@@ -21,7 +21,7 @@ from reelforge.contracts.adoption import AdoptionSource, OriginalComparison, Til
 from reelforge.contracts.documents import DocumentRef, StoredTil
 from reelforge.evaluation import EvaluationEvent, EvaluationFindings, TilIdentity, til
 from reelforge.evaluation import Evidence as Proof
-from reelforge.state import AdoptionTarget, State
+from reelforge.state import AdoptionTarget, HumanAnswer, State
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 FILE = "a" * 64
@@ -497,6 +497,38 @@ def test_rejected_til_is_asked_in_the_next_run_even_if_the_comparison_passes(doc
     assert run.state["til_adoption"] == "ADOPTED" and run.calls.count("P04") == 1
 
 
+def answered(target: AdoptionTarget, decision: str) -> HumanAnswer:
+    """이 대상을 보고 H00에서 한 답."""
+    asked = request_id(
+        run_id=target["run_id"],
+        normalized_ref=target["normalized_ref"],
+        evaluation_id=target["evaluation_id"],
+        sha256=target["sha256"],
+        basis_sha256=target["basis_sha256"],
+        review_round=0,
+    )
+    return {
+        "stage": "H00",
+        "target": asked,
+        "decision": decision,
+        "answered_by": "u1",
+        "role": "ADMIN",
+        "answered_at": "2026-12-27T00:00:00+00:00",
+        "feedback": "이유",
+    }
+
+
+def test_approval_of_another_basis_is_not_saved(monkeypatch: pytest.MonkeyPatch) -> None:
+    """지금 근거와 대상이 맞아도, 승인할 때 본 근거가 다르면 저장하지 않는다."""
+    monkeypatch.setattr(adoption_node, "connect", lambda: pytest.fail("저장하면 안 된다"))
+    evidence = normal()
+    seen = adoption_node._target("run-1", evidence.current, replace(evidence, comparison=None))
+    target = adoption_node._target("run-1", evidence.current, evidence)
+    target["approval"] = answered(seen, "approve")
+    with pytest.raises(RetryableError):
+        AdoptionNode(lambda run_id, ref: evidence).save(target)
+
+
 @pytest.mark.parametrize("decision", [None, "approve", "reject"])
 def test_unknown_commit_can_be_retried(
     decision: str | None, monkeypatch: pytest.MonkeyPatch
@@ -507,23 +539,7 @@ def test_unknown_commit_can_be_retried(
     evidence = normal()
     target = adoption_node._target("run-1", evidence.current, evidence)
     if decision:
-        asked = request_id(
-            run_id="run-1",
-            normalized_ref=target["normalized_ref"],
-            evaluation_id=target["evaluation_id"],
-            sha256=target["sha256"],
-            basis_sha256=target["basis_sha256"],
-            review_round=0,
-        )
-        target["approval"] = {
-            "stage": "H00",
-            "target": asked,
-            "decision": decision,
-            "answered_by": "u1",
-            "role": "ADMIN",
-            "answered_at": "2026-12-27T00:00:00+00:00",
-            "feedback": "이유",
-        }
+        target["approval"] = answered(target, decision)
     monkeypatch.setattr(adoption_node, "connect", lost)
     with pytest.raises(RetryableError):
         AdoptionNode(lambda run_id, ref: evidence).save(target)

@@ -67,13 +67,12 @@ class AdoptionNode:
         run_id, ref = s["run_id"], _ref(s["normalized_ref"])
         evidence = self.read(run_id, ref)
         if evidence is None:
-            reason = "이 정제본의 평가 기록이 없습니다."
             return {
                 "result": "BLOCK",
                 "evaluation_id": "",
                 "sha256": "",
                 "basis_sha256": "",
-                "reason": reason,
+                "reason": "이 정제본의 평가 기록이 없습니다.",
             }
         target = _target(run_id, ref, evidence)
         result: Literal["ADOPTED", "ASK", "BLOCK"] = "BLOCK"
@@ -220,7 +219,8 @@ def _blocked(run_id: str, ref: DocumentRef, evidence: Evidence) -> str:
 def _question(target: AdoptionTarget, ref: DocumentRef, evidence: Evidence) -> str:
     """관리자에게 물어야 하는 이유. 승인을 받았거나 자동 채택할 수 있으면 빈 문자열이다."""
     with _db() as conn:
-        history, latest = adoptions.history(conn, ref), adoptions.latest(conn, ref)
+        history = adoptions.history(conn, ref)
+    latest = adoptions.newest(history)
     approval, own = target["approval"], _adoption_id(target, ref)
     if not approval:
         if evidence.comparison is None:
