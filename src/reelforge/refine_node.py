@@ -283,7 +283,9 @@ class RefineNode:
                 raise ManualRequiredError(f"원문이 비었거나 등록한 내용과 다릅니다: {name}")
             if raw.sharing != "ALLOWED" or _restricted(raw.body):
                 raise ManualRequiredError(f"공유가 허용되지 않은 원문입니다: {name}")
-        return topic
+        # 읽은 순서가 달라져도 근거의 원문 번호와 초안의 해시가 같아야 한다
+        by_request = {raw.requested: raw for raw in sources}
+        return topic.model_copy(update={"sources": tuple(by_request[key] for key in requested)})
 
     def _recheck(self, s: State, local: _Local) -> None:
         if _basis(s, self._load(s)) != local.basis:

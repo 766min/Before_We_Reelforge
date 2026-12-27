@@ -525,6 +525,28 @@ def test_restart_keeps_one_answer_version_and_file(
 
 
 @needs_db
+@pytest.mark.parametrize("when", ["resume", "writing"])
+def test_order_of_the_read_sources_does_not_matter(
+    saved: World, made_runs: list[str], monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    saved.sources = [raw(), raw(2, body="둘째 원문\n")]
+    second = evidence(2, source=2, first_line=1, last_line=1)
+    saved.answer = written(evidence=[evidence(), second])
+    s = state(saved, made_runs[0])
+    if when == "writing":
+        saved.after_ask = lambda: saved.sources.reverse()
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(documents, "mark_stored", lambda *a: (_ for _ in ()).throw(Killed))
+            with pytest.raises(Killed):
+                saved.node(s)
+        saved.sources.reverse()
+    saved.node(s)  # 앞서 저장한 바이트와 다르면 여기서 멈춘다
+    assert len(saved.asked) == len(saved.drive) == 1
+    assert "| EV-02 | S02@r1 1~1행 |" in saved.text
+
+
+@needs_db
 def test_finished_draft_is_checked_again(saved: World, made_runs: list[str]) -> None:
     s = state(saved, made_runs[0])
     saved.node(s)
