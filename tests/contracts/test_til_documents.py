@@ -42,6 +42,21 @@ def item(body: str, name: str) -> str:
     return str(value)
 
 
+def read_facts(head: dict[str, Any], body: str) -> list[tuple[str, str]]:
+    """콘티에 넘길 (ref, text). 표의 모든 행을 읽고 하나라도 양식과 다르면 실패한다."""
+    ref = DocumentRef(document_id=head["document_id"], version=head["version"])
+    known = {e["evidence_id"] for e in head["evidence_refs"]}
+    table = body.split("\n| ref | text | 원문 근거 ID |\n", 1)[1].split("\n## ", 1)[0]
+    rows = [line for line in table.splitlines()[1:] if line]  # 첫 줄은 구분선
+    facts = []
+    for n, line in enumerate(rows, start=1):
+        number, text, evidence = line.removeprefix("| ").removesuffix(" |").split(" | ")
+        assert number == ref.fact(n)
+        assert set(evidence.split(", ")) <= known
+        facts.append((number, text))
+    return facts
+
+
 def test_template_has_exactly_the_fields_of_the_schema() -> None:
     head, _ = split(TIL / "til-template-v2.2.md")
     assert head.keys() == FRONTMATTER["properties"].keys() == set(FRONTMATTER["required"])
@@ -75,18 +90,41 @@ def test_sample_follows_the_template() -> None:
 def test_sample_becomes_storyboard_input() -> None:
     head, body = split(SAMPLE)
     ref = DocumentRef(document_id=head["document_id"], version=head["version"])
-    facts = re.findall(r"^\| (\S+@\d+#\d+) \| (.+) \| EV-\d+ \|$", body, re.MULTILINE)
-    assert [number for number, _ in facts] == [ref.fact(n) for n in range(1, len(facts) + 1)]
     data = PilotInput(
         topic=item(body, "topic"),
         answer=item(body, "answer"),
         visual_requirement=item(body, "visual_requirement"),
         persona=Persona(speaker_id="doldori", guide="지침"),
-        sources=[Source(ref=number, text=text) for number, text in facts],
+        sources=[Source(ref=number, text=text) for number, text in read_facts(head, body)],
     )
     assert data.missing() == []
     assert (data.topic, item(body, "til_version")) == (head["question"], ref.key)
     assert item(body, "한 줄 답").startswith(f"{data.answer} (EV-")
+
+
+def test_every_fact_row_is_read() -> None:
+    head, body = split(SAMPLE)
+    facts = read_facts(head, body)
+    # 마지막 행에 근거가 두 개여도 빠뜨리지 않는다
+    two = body.replace(f"{facts[-1][1]} | EV-02 |", f"{facts[-1][1]} | EV-01, EV-02 |")
+    assert two != body
+    assert read_facts(head, two) == facts
+
+
+@pytest.mark.parametrize(
+    ("row", "changed"),
+    [
+        (r"(\| \S+#5 \| .+ \|) EV-02 \|", r"\1 EV-02, EV-99 |"),  # 등록하지 않은 근거
+        (r"(\| \S+#5 \| .+ \|) EV-02 \|", r"\1 없음 |"),
+        (r"\| \S+#3 \| .+\n", ""),  # 빠진 행
+    ],
+)
+def test_wrong_fact_row_is_refused(row: str, changed: str) -> None:
+    head, body = split(SAMPLE)
+    body, count = re.subn(row, changed, body)
+    assert count == 1
+    with pytest.raises(AssertionError):
+        read_facts(head, body)
 
 
 def manifest() -> dict[str, Any]:
