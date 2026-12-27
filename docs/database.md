@@ -42,7 +42,7 @@ docker compose exec db psql -U postgres -d reelforge -c "select name, applied_at
 ```
 
 ## 실행 기록 보기
-[`runs.py`](../src/reelforge/runs.py)로 실행을 시작하거나 이어 하면 두 표에 기록이 남습니다. 표의 형식은 아직 성수님 확인을 받지 않았습니다.
+[`runs.py`](../src/reelforge/runs.py)로 실행을 시작하거나 이어 하면 두 표에 기록이 남습니다. `execution_events`의 컬럼은 [공통 스키마](schema.md#실행-이력과-응답-복구)에 있습니다.
 
 - `workflow_runs`: 실행마다 한 줄. 지금 상태(`status`)가 있습니다.
 - `execution_events`: 있었던 일을 차례로 쌓습니다. 단계의 시작과 결과, 사람의 답, 보내려고 한 알림입니다.
@@ -68,14 +68,14 @@ TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에
 | `target` | 무엇에 답했는지. `H00`은 요청 번호, `H01`은 고르거나 다시 평가하게 한 콘티, `H02`는 영상과 게시 조건을 묶은 해시, `CONFIRM`은 확인한 노드 이름. `H01`에서 폐기하거나 다시 만들게 했으면 비어 있음 |
 | `decision`, `actor`, `answered_at` | 결정, 답한 사람의 ID, 답한 시각 |
 
-답을 적고 체크포인트에 저장하기 전에 꺼지면 다음 답이 같은 `answer_no`를 씁니다. 이때는 두 줄이 모두 남습니다. 실제로 쓴 답은 체크포인트의 `answers`에 있는 것입니다.
+답은 체크포인트에 저장된 뒤에만 적습니다. 저장하기 전에 꺼진 답은 남지 않고, 다음 답이 그 번호를 씁니다. 번호 하나에는 한 줄만 있습니다.
 
-사람의 답을 적지 못했으면 `runs.py`가 멈출 때나 그 실행을 다시 열 때 체크포인트에 있는 답으로 채웁니다. 이미 한 예약은 다시 하지 않습니다. 나중에 채운 줄은 뒤에 쌓이므로, 답한 때는 `created_at`이 아니라 `answered_at`을 봅니다.
+답을 적지 못했으면 `runs.py`가 멈출 때나 그 실행을 다시 열 때 체크포인트에 있는 답으로 채웁니다. 같은 번호에 이미 적힌 내용이 체크포인트의 답과 다르면 고치지 않습니다. 그 실행의 답은 더 채우지 않고 로그에 이유를 남기며, 제작과 게시는 계속합니다. 이미 한 예약은 다시 하지 않습니다. 나중에 채운 줄은 뒤에 쌓이므로, 답한 때는 `created_at`이 아니라 `answered_at`을 봅니다.
 
 `external_resources`, `storyboard_candidates`, `til_adoptions`에 새로 넣는 행은 `run_id`가 `workflow_runs`에 있어야 합니다. `runs.py`로 돌리면 먼저 만들어집니다. 테스트에서 직접 넣을 때는 `run_records.set_status(run_id, "DRAFT")`를 먼저 부르고, `made_runs` 픽스처에 실행 ID를 넣어 끝난 뒤 지웁니다.
 
 ## 표를 추가하거나 바꾸기
-1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0008_videos.sql`
+1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0009_videos.sql`
 2. SQL을 적습니다. 컬럼과 규칙은 [공통 스키마](schema.md)에서 정한 것을 따릅니다.
 3. `src/adapters/migrate.py`의 `REQUIRED`에 파일 이름을 넣습니다. 배포에서 그 파일이 빠지면 DB에 연결하기 전에 멈춥니다. 넣지 않으면 테스트가 실패합니다.
 4. 표를 읽고 쓰는 코드의 테스트는 먼저 `migrate.run()`을 부릅니다.

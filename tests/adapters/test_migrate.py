@@ -140,6 +140,47 @@ def test_old_tables_of_another_shape_are_refused(
 
 
 @needs_db
+@pytest.mark.parametrize("decisions", [["approve"], ["discard", "approve"]])
+def test_answers_with_the_same_number_stop_0008(
+    empty_db: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decisions: list[str]
+) -> None:
+    """0007까지 적용한 DB. 번호가 같은 답이 두 건이면 어느 것도 지우지 않고 멈춘다."""
+    new = "0008_saved_answers.sql"
+    with monkeypatch.context() as patch:
+        for name in REQUIRED[: REQUIRED.index(new)]:
+            shutil.copy(migrate.FOLDER / name, tmp_path)
+        patch.setattr(migrate, "FOLDER", tmp_path)
+        patch.setattr(migrate, "REQUIRED", set())
+        migrate.run()
+    with connect() as conn:
+        conn.execute("insert into workflow_runs values ('r', 'r', 'PUBLISHED')")
+        for decision in decisions:
+            conn.execute(
+                "insert into execution_events"
+                " (run_id, node, status, answer_no, target, decision, actor, answered_at)"
+                " values ('r', 'H02', 'SUCCEEDED', 1, 't', %s, 'u1', '2026-12-27T00:00:00Z')",
+                (decision,),
+            )
+    unique = (
+        "select pg_get_constraintdef(oid) from pg_constraint"
+        " where conrelid = 'execution_events'::regclass and contype = 'u' order by 1"
+    )
+    applied = "select name from schema_migrations order by name"
+    events = "select * from execution_events order by event_log_id"
+    old_rules, old_events = rows(unique), rows(events)
+    if len(decisions) == 1:
+        assert migrate.run()[0] == new
+        assert ("UNIQUE (run_id, answer_no)",) in rows(unique)
+        assert migrate.run() == []
+    else:
+        with pytest.raises(FatalError, match=f"{new}.*UniqueViolation"):
+            migrate.run()
+        assert rows(unique) == old_rules
+        assert (new,) not in rows(applied)
+    assert rows(events) == old_events
+
+
+@needs_db
 def test_failed_file_is_undone_and_can_be_run_again(empty_db: None, folder: Path) -> None:
     add(folder, "0002_b.sql", "create table b (id int); insert into b values ('비밀값');")
     with pytest.raises(FatalError, match="0002_b.sql") as caught:
