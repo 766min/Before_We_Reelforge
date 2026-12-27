@@ -16,7 +16,7 @@ from test_graph import VIDEO, Run  # type: ignore[import-not-found]  # tests는 
 
 from adapters import elevenlabs
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
-from ports.speech import Speech
+from ports.speech import Speech, Word, words_match
 from ports.storyboards import StoredStoryboard, StoryboardStore
 from reelforge.state import Result, State
 from reelforge.storyboard_node import FoundBody
@@ -189,7 +189,7 @@ def test_finished_voice_is_not_paid_for_twice(world: World) -> None:
 
 
 @pytest.mark.parametrize("name", ["002.wav", "002.json"])
-@pytest.mark.parametrize("content", [b"changed", b"{}", None])
+@pytest.mark.parametrize("content", [b"changed", b"{}", sound(9, 2.5), None])
 def test_changed_file_is_made_again(world: World, name: str, content: bytes | None) -> None:
     path = Path(world.node(state())["audio_refs"][0]).with_name(name)
     path.unlink() if content is None else path.write_bytes(content)
@@ -245,6 +245,21 @@ def test_wrong_times_are_not_used_again(world: World, changed: dict[str, Any]) -
     done = world.node(state())
     assert world.spoken[3:] == [(LINES[1], "voiceA")]
     assert Path(done["timings_ref"]).read_bytes() == right
+
+
+@pytest.mark.parametrize(
+    ("words", "right"),
+    [
+        ([("가", 0, 0.5), ("-", 0.5, 0.5), ("나", 0.5, 1)], True),
+        ([("가", 0, 0.5), ("-", 0.6, 0.55), ("나", 0.6, 1)], False),
+        ([("가", 0, 0.5), ("-", 0.2, 0.3), ("나", 0.6, 1)], False),
+        ([("가", 0, 0.5), ("-", 0.5, 0.5), ("나", 0, 1)], False),
+        ([("가", 0, 0.5), ("나", 0, 1)], False),
+    ],
+)
+def test_words_go_forward(words: list[tuple[str, float, float]], right: bool) -> None:
+    text = " ".join(word[0] for word in words)
+    assert words_match([Word(*word) for word in words], text, 1) is right
 
 
 def test_what_elevenlabs_accepts_is_not_paid_for_twice(
