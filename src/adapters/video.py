@@ -24,7 +24,7 @@ from storyboard.pilot import validate_saved
 # 임시값. 영상 규격은 팀에서 아직 정하지 않았다 (BEF-5)
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
 PAUSE = 0.4  # 장면이 바뀌기 전에 쉬는 시간(초)
-CAPTION_LENGTH = 32  # 자막 하나에 넣는 최대 글자 수
+CAPTION_LENGTH = 15  # 자막 하나에 넣는 최대 글자 수
 BACKGROUNDS = ("room", "office", "warehouse", "cafe")  # remotion/src/Stage.tsx에 있는 배경
 
 RENDER_SECONDS = 900
@@ -33,6 +33,8 @@ _REMOTION = Path(__file__).parents[2] / "remotion"
 _DOES_NOT_FIT = 2  # render.mjs의 종료 코드
 # 앱의 키가 다른 프로그램으로 넘어가지 않게 필요한 것만 넘긴다
 _ENV = ("PATH", "HOME", "SYSTEMROOT", "USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP")
+
+type _Piece = tuple[str, int]  # 글, 나오는 프레임
 
 
 @dataclass(frozen=True)
@@ -126,30 +128,58 @@ def _fits(spoken: _VoiceScene, narration: str) -> bool:
 
 
 def _captions(spoken: _VoiceScene, frames: int) -> list[dict[str, Any]]:
-    """단어를 자막 하나에 들어갈 만큼 묶는다. 첫 단어를 말할 때 나와서 다음 자막까지 보인다."""
-    parts: list[tuple[str, int]] = []  # 글, 나오는 프레임
+    """단어를 짧은 자막으로 묶는다. 첫 단어를 말할 때 나와서 다음 자막까지 보인다."""
+    words: list[_Piece] = []
     for word in spoken.words:
-        if parts and parts[-1][0][-1] not in ".?!":
-            text, start = parts[-1]
-            if len(text) + 1 + len(word.text) <= CAPTION_LENGTH:
-                parts[-1] = (f"{text} {word.text}", start)
-                continue
         for i in range(0, len(word.text), CAPTION_LENGTH):
             piece = word.text[i : i + CAPTION_LENGTH]
             # 긴 단어를 나누면 뒤 조각의 시각은 글자 수로 짐작한다
             seconds = word.start - spoken.start + (word.end - word.start) * i / len(word.text)
             start = round(seconds * FPS)
-            if not parts:
-                parts.append((piece, 0))
-            elif parts[-1][1] < start < frames:
-                parts.append((piece, start))
-            else:  # 보일 틈이 없으면 앞 자막에 붙인다. 문장부호만 있는 단어는 길이가 0일 수 있다
-                parts[-1] = (f"{parts[-1][0]}{'' if i else ' '}{piece}", parts[-1][1])
+            if not words:
+                words.append((piece, 0))
+            elif words[-1][1] < start < frames:
+                words.append((piece, start))
+            else:  # 보일 틈이 없으면 앞 단어에 붙인다. 문장부호만 있는 단어는 길이가 0일 수 있다
+                words[-1] = (f"{words[-1][0]}{'' if i else ' '}{piece}", words[-1][1])
+    # 쉬는 곳에서 나누고, 한 토막 안에서는 길이를 고르게 한 뒤, 너무 짧은 것은 이웃과 합친다
+    clauses: list[list[_Piece]] = [[]]
+    for one in words:
+        clauses[-1].append(one)
+        if one[0][-1] in ".?!,":
+            clauses.append([])
+    parts = _join([part for clause in clauses for part in _even(clause)])
     ends = [*(start for _, start in parts[1:]), frames]
     return [
         {"text": text, "from": start, "to": end}
         for (text, start), end in zip(parts, ends, strict=True)
     ]
+
+
+def _join(pieces: list[_Piece]) -> list[_Piece]:
+    """자막 하나에 들어가면 이웃과 잇는다. 문장이 끝나면 잇지 않는다."""
+    done: list[_Piece] = []
+    for text, start in pieces:
+        longer = f"{done[-1][0]} {text}" if done else ""
+        if done and done[-1][0][-1] not in ".?!" and len(longer) <= CAPTION_LENGTH:
+            done[-1] = (longer, done[-1][1])
+        else:
+            done.append((text, start))
+    return done
+
+
+def _even(clause: list[_Piece]) -> list[_Piece]:
+    """자막 수가 가장 적은 것 중에서 길이가 가장 고르게 나눈다."""
+    best: list[tuple[int, int, list[_Piece]]] = [(0, 0, [])]  # 자막 수, 길이 제곱의 합, 자막
+    for end in range(1, len(clause) + 1):
+        options = []
+        for begin, (count, squares, parts) in enumerate(best):
+            text = " ".join(text for text, _ in clause[begin:end])
+            if len(text) <= CAPTION_LENGTH or begin == end - 1:
+                part = (text, clause[begin][1])
+                options.append((count + 1, squares + len(text) ** 2, [*parts, part]))
+        best.append(min(options))
+    return best[-1][2]
 
 
 def make_video(

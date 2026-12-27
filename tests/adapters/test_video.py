@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from adapters import video
-from adapters.video import BACKGROUNDS, CAPTION_LENGTH, Video, make_timeline, make_video
+from adapters.video import BACKGROUNDS, Video, make_timeline, make_video
 from common.exceptions import FatalError, ReelforgeError, RetryableError
 from storyboard.pilot import Storyboard, to_saved
 
@@ -443,25 +443,37 @@ def test_caption_appears_when_its_first_word_is_spoken() -> None:
     # 첫 자막은 장면과 함께 나오고, 말이 쉬는 동안에는 앞 자막이 남는다
     assert made == [
         ("맞제?", 0, 30),
-        ("상자는 바꿔도 창고는 그대로다.", 30, 105),
+        ("상자는 바꿔도", 30, 60),
+        ("창고는 그대로다.", 60, 105),
         ("즉, 볼륨이다.", 105, 135),
     ]
 
 
-def test_long_line_is_split_between_words() -> None:
-    words = [f"단어{n:02}" for n in range(8)]
-    times = [(n * 0.5, n * 0.5 + 0.4) for n in range(8)]
+def even_times(count: int) -> list[tuple[float, float]]:
+    return [(n * 0.5, n * 0.5 + 0.4) for n in range(count)]
 
-    made = captions(" ".join(words), *times, end=4.0)
 
-    assert made == [(" ".join(words[:6]), 0, 90), (" ".join(words[6:]), 90, 120)]
-    assert len(made[0][0]) <= CAPTION_LENGTH < len(" ".join(words[:7]))
+@pytest.mark.parametrize(
+    ("narration", "shown"),
+    [
+        # 앞에서부터 꽉 채우면 "다시"가 앞에 붙고 뒤가 짧아진다
+        ("거기 쓴 데이터를 다시 읽을 수 있다.", ["거기 쓴 데이터를", "다시 읽을 수 있다."]),
+        ("열다섯글자까지는 한줄에들어.", ["열다섯글자까지는 한줄에들어."]),
+        ("쉼표가 있으면, 거기서 먼저 나눈다.", ["쉼표가 있으면,", "거기서 먼저 나눈다."]),
+        ("네, 짧으면 합친다.", ["네, 짧으면 합친다."]),
+        ("맞다. 문장은 안 합친다.", ["맞다.", "문장은 안 합친다."]),
+    ],
+)
+def test_captions_are_short_and_even(narration: str, shown: list[str]) -> None:
+    count = len(narration.split())
+    made = captions(narration, *even_times(count), end=count * 0.5)
+    assert [text for text, _, _ in made] == shown
 
 
 def test_word_longer_than_a_caption_is_split_by_letters() -> None:
-    made = captions("앞 " + "가" * 80, (0, 1), (1, 3), end=3.0)
+    made = captions("앞 " + "가" * 40, (0, 1), (1, 3), end=3.0)
 
-    assert made == [("앞", 0, 30), ("가" * 32, 30, 54), ("가" * 32, 54, 78), ("가" * 16, 78, 90)]
+    assert made == [("앞", 0, 30), ("가" * 15, 30, 52), ("가" * 15, 52, 75), ("가" * 10, 75, 90)]
 
 
 @pytest.mark.parametrize(
