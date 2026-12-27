@@ -26,24 +26,26 @@ class TilEvaluation(DocumentRef):
     sha256: Sha256  # 평가한 파일
     decision: Literal["READY", "REJECT", "HOLD"]
     release: Literal["CLEAR", "BLOCK"]
-    # 아래 다섯은 이전 판과 비교했을 때만 함께 넣는다
+    # 아래 다섯은 이전 판과 비교했을 때만 넣는다. 비교했지만 확인하지 못한 값은 None이다
     compared_evaluation_id: Identifier | None = None
     requests_resolved: bool | None = None
     facts_and_limits_preserved: bool | None = None
     new_errors: bool | None = None
-    adopted: bool | None = None
+    adopted: bool | None = None  # 비교 결과의 ACCEPT는 True, REJECT는 False, HOLD는 None
 
     @model_validator(mode="after")
     def check_comparison(self) -> Self:
-        compared = (
-            self.compared_evaluation_id,
-            self.requests_resolved,
-            self.facts_and_limits_preserved,
-            self.new_errors,
-            self.adopted,
-        )
-        if compared.count(None) not in (0, len(compared)):
-            raise ValueError("이전 판과 비교한 값은 모두 있거나 모두 없어야 합니다")
+        """evaluation/revision.py의 RevisionReview.decide와 같은 규칙이다. DB도 같은 것을 본다."""
+        seen = (self.requests_resolved, self.facts_and_limits_preserved, self.new_errors)
+        if self.compared_evaluation_id is None:
+            if (*seen, self.adopted) != (None,) * 4:
+                raise ValueError("비교한 이전 판이 없으면 비교한 값도 없어야 합니다")
+            return self
+        adopted = None
+        if self.decision != "HOLD" and None not in seen:
+            adopted = self.decision == "READY" and seen == (True, True, False)
+        if self.adopted is not adopted:
+            raise ValueError("adopted가 판정과 비교한 값에 맞지 않습니다")
         return self
 
 

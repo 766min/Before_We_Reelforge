@@ -131,13 +131,75 @@ def test_run_and_compared_evaluation_must_exist(run_id: str) -> None:
     assert rows(run_id) == 0
 
 
-@pytest.mark.parametrize("missing", ["compared_evaluation_id", *COMPARED])
-def test_comparison_is_all_or_nothing(missing: str) -> None:
-    values: dict[str, Any] = {"compared_evaluation_id": "ev-0", **COMPARED}
-    assert record("eval-1", **values)
-    del values[missing]
+def compared(
+    resolved: bool | None, preserved: bool | None, new_errors: bool | None
+) -> dict[str, Any]:
+    return {
+        "requests_resolved": resolved,
+        "facts_and_limits_preserved": preserved,
+        "new_errors": new_errors,
+    }
+
+
+# 판정, 비교한 세 값, 그때만 맞는 adopted. 참은 ACCEPT, 거짓은 REJECT, null은 HOLD다
+ADOPTIONS: list[tuple[str, dict[str, Any], bool | None]] = [
+    ("READY", compared(True, True, False), True),
+    ("READY", compared(False, True, False), False),
+    ("READY", compared(True, False, False), False),
+    ("READY", compared(True, True, True), False),
+    ("REJECT", compared(True, True, False), False),
+    ("HOLD", compared(True, True, False), None),
+    ("HOLD", compared(False, False, True), None),
+    ("READY", compared(None, True, False), None),
+    ("READY", compared(True, None, False), None),
+    ("READY", compared(True, True, None), None),
+    ("READY", compared(None, False, True), None),
+    ("REJECT", compared(None, None, None), None),
+]
+ALONE = [{name: value} for name in COMPARED for value in (True, False)]
+
+
+@needs_db
+@pytest.mark.parametrize(("decision", "values", "adopted"), ADOPTIONS)
+def test_unknown_comparison_is_kept_as_unknown(
+    run_id: str, decision: str, values: dict[str, Any], adopted: bool | None
+) -> None:
+    first = record(run_id, "before")
+    save(first)
+    base: dict[str, Any] = {
+        "version": 2,
+        "decision": decision,
+        "compared_evaluation_id": first.evaluation_id,
+    }
+    second = record(run_id, **base, **values, adopted=adopted)
+    save(second)
+    with connect() as conn:
+        assert til_evaluations.read(conn, second.evaluation_id) == second
+    for wrong in {True, False, None} - {adopted}:
+        with pytest.raises(ValidationError):
+            record(run_id, **base, **values, adopted=wrong)
+        refused_by_db(second.model_dump() | {"evaluation_id": "other", "adopted": wrong})
+
+
+@needs_db
+@pytest.mark.parametrize("change", ALONE)
+def test_nothing_is_compared_without_the_previous_one(run_id: str, change: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
-        record("eval-1", **values)
+        record(run_id, **change)
+    refused_by_db(record(run_id).model_dump() | change)
+
+
+def refused_by_db(
+    row: dict[str, Any], error: type[psycopg.Error] = psycopg.errors.CheckViolation
+) -> None:
+    """코드의 검사를 거치지 않고 바로 넣어도 DB가 막는다."""
+    query = (
+        f"insert into til_evaluations ({', '.join(row)}) values ({', '.join(['%s'] * len(row))})"
+    )
+    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+        with pytest.raises(error):
+            conn.execute(query, list(row.values()))
+        conn.rollback()
 
 
 @needs_db
@@ -151,18 +213,9 @@ def test_comparison_is_all_or_nothing(missing: str) -> None:
         {"release": "OK"},
         {"evaluator": None},
         {"rubric_version": None},
-        {"adopted": True},
-        COMPARED,
     ],
 )
 def test_db_refuses_it_without_the_code(run_id: str, change: dict[str, Any]) -> None:
-    good = record(run_id).model_dump()
-    row = good | change
-    query = (
-        f"insert into til_evaluations ({', '.join(row)}) values ({', '.join(['%s'] * len(row))})"
-    )
-    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
-        with pytest.raises(psycopg.errors.IntegrityError), conn.transaction():
-            conn.execute(query, list(row.values()))
-        conn.execute(query, list(good.values()))
-        conn.rollback()
+    save(record(run_id))
+    row = record(run_id, "ev-2").model_dump() | change
+    refused_by_db(row, psycopg.errors.IntegrityError)
