@@ -28,8 +28,8 @@ create table execution_events (
     notice_key text,
     created_at timestamptz not null default clock_timestamp(),
     unique (run_id, notice_key),
-    -- 답을 적고 체크포인트에 저장하기 전에 꺼지면 같은 번호로 다시 답한다. 둘 다 남기려고 시각도 본다
-    unique (run_id, answer_no, answered_at),
+    -- 답을 적고 체크포인트에 저장하기 전에 꺼지면 같은 번호로 다시 답한다. 둘 다 남기려고 답 전체를 본다
+    unique (run_id, answer_no, answered_at, decision, target, actor),
     check ((status = 'NOTIFIED') = (notice_key is not null)),
     check (num_nulls(answer_no, target, decision, actor, answered_at) in (0, 5))
 );

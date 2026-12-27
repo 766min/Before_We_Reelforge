@@ -58,7 +58,7 @@ def finished(
             "insert into execution_events"
             " (run_id, node, status, answer_no, target, decision, actor, answered_at, error)"
             " values (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
-            " on conflict (run_id, answer_no, answered_at) do nothing",
+            " on conflict (run_id, answer_no, answered_at, decision, target, actor) do nothing",
             (run_id, node, status, answer_no, target, decision, actor, answered_at, error),
         )
 

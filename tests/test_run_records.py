@@ -212,15 +212,22 @@ def test_lost_approval_record_is_filled_in_from_the_checkpoint(
     assert slack.titles.count("인스타그램에 올라갔어요") == 1
 
 
-def test_answer_lost_before_it_was_saved_does_not_hide_the_next_one(run_id: str) -> None:
-    """답을 적고 체크포인트에 저장하기 전에 꺼지면 다음 답이 같은 번호를 쓴다."""
-    slack, build = Slack(), on_db(Run())
-    waiting = runs.start(first(run_id), build, slack)
-    unsaved = {"target": "x", "decision": "discard", "actor": "u1"}
+def test_answer_lost_before_it_was_saved_does_not_hide_the_next_one(
+    run_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """저장하기 전에 꺼지면 다음 답이 같은 번호를 쓴다. 시각까지 같아도 둘 다 남는다."""
+    run, slack = Run(), Slack()
     now = datetime.now(UTC).isoformat()
+    monkeypatch.setattr(graph, "_now", lambda: now)
+    waiting = runs.start(first(run_id), on_db(run), slack)
+    unsaved = {"target": "x", "decision": "discard", "actor": "u1"}
     run_records.finished(run_id, "H02", "SUCCEEDED", answer_no=1, answered_at=now, **unsaved)
-    runs.answer(run_id, reply(waiting, decision="approve"), build, slack)
+    runs.answer(run_id, reply(waiting, decision="approve"), on_db(run), slack)
+    for _ in range(2):
+        runs.proceed(run_id, on_db(run), slack)
     assert [(e.answer_no, e.decision) for e in decided(run_id)] == [(1, "discard"), (1, "approve")]
+    assert run.calls.count("B01") == 1
 
 
 def test_unchecked_choice_is_not_recorded(run_id: str) -> None:
