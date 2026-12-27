@@ -21,5 +21,6 @@ def test_wheel_includes_evaluation(tmp_path: Path) -> None:
             "scoring",
             "til",
             "wire",
+            "workflow",
         ):
             assert f"reelforge/evaluation/{module}.py" in archive.namelist()
