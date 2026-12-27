@@ -460,7 +460,9 @@ def _line(text: str) -> str:
 def _prose(text: str) -> str:
     """줄마다 문단으로 쓴다. 제목이나 표로 읽혀 뒤의 양식을 깨뜨릴 줄은 글자로 바꾼다."""
     lines = [_line(line) for line in text.splitlines() if line.strip()]
-    return "\n\n".join(re.sub(r"^(#|```|~~~|<|\||---|===)", r"\\\1", line) for line in lines)
+    # 목록이나 인용 기호 뒤의 제목도 제목으로 읽힌다
+    marks = r"^((?:(?:[-*+>]|\d+[.)])\s*)*)(#|```|~~~|<|\||---|===)"
+    return "\n\n".join(re.sub(marks, r"\1\\\2", line) for line in lines)
 
 
 def _table(header: tuple[str, ...], rows: Iterable[tuple[str, ...]]) -> str:
@@ -582,7 +584,7 @@ def _markdown(ref: DocumentRef, topic_id: str, topic: RawTopic, local: _Local) -
     parts = [
         f"---\n{frontmatter}\n---",
         f"# 팀 통합 TIL · {topic.category} / {_line(w.title)}",
-        f"## {question}",
+        f"## 질문 · {question}",  # 질문이 아래의 고정 제목과 같아도 겹치지 않는다
         "\n".join(
             [
                 f"- 주제 ID(topic_id) · {topic_id}",

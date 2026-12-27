@@ -459,6 +459,24 @@ def test_draft_follows_the_template(saved: World, made_runs: list[str]) -> None:
     assert "대괄호" not in body and "공유 금지" not in body
 
 
+HANDOFF = "콘티 인계용 공통 학습 자료"
+
+
+@needs_db
+@pytest.mark.parametrize("text", [HANDOFF, f"{HANDOFF} ##", f"## {HANDOFF}", f"- ## {HANDOFF}"])
+def test_written_text_never_becomes_a_heading(
+    saved: World, made_runs: list[str], text: str
+) -> None:
+    prose = dict.fromkeys(("title", "question", "situation", "synthesis", "mechanism"), text)
+    saved.answer = written(**prose, conditions=text, answer=text)
+    saved.node(state(saved, made_runs[0]))
+    # 목록이나 인용 안의 제목도 Markdown에서는 제목이다
+    headings = re.findall(r"^(?:[-*+>]\s*|\d+[.)]\s*)*(#+ .*)$", saved.text, re.M)
+    found = [re.sub(r"^#+\s*|\s*#*$", "", each) for each in headings]
+    assert found.count(HANDOFF) == 1
+    assert len(headings) == 14  # 양식이 정한 제목뿐이다
+
+
 @needs_db
 @pytest.mark.parametrize("stop", ["issue", "save_document", "mark_stored", "after"])
 def test_restart_keeps_one_answer_version_and_file(
