@@ -1277,6 +1277,20 @@ def test_judged_draft_changed_before_the_rewriting_stops_it(
 
 
 @needs_db
+def test_original_changed_while_clearing_the_rewriting_is_not_sent(weak: Review) -> None:
+    check = weak.world.node.check
+
+    def late(*args: Any, **to: Any) -> Any:
+        weak.world.sources = [raw(body=BODY + "더\n")]
+        return check(*args, **to)
+
+    weak.world.check = late
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 1 and len(weak.kept) == 1
+
+
+@needs_db
 def test_draft_changed_while_rewriting_is_not_followed(weak: Review) -> None:
     weak.world.after_ask = lambda: spoil_file(weak)
     with pytest.raises(ManualRequiredError):
