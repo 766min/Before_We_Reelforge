@@ -281,6 +281,29 @@ def test_run_stops_when_the_approved_video_file_differs(run_id: str) -> None:
     assert review.run.calls == []
 
 
+def test_run_stops_when_only_the_saved_approval_digest_differs(run_id: str) -> None:
+    review = stopped_after_approval(run_id)
+    with connect() as conn:
+        conn.execute(
+            "update review_records set approval_digest = %s where run_id = %s and review_round = 2",
+            ("a" * 64, run_id),
+        )
+    with pytest.raises(ManualRequiredError, match="저장된 답과 다릅니다"):
+        review.proceed()
+    assert review.run.calls == []
+
+
+def test_booked_approval_still_counts_as_recorded(run_id: str) -> None:
+    """예약을 시도한 뒤에는 can_book이 거짓이어도 기록이 다른 것이 아니다."""
+    review = stopped_after_approval(run_id)
+    request = videos.reviews(run_id)[-1].request
+    assert request
+    videos.save_publication(request, "UNKNOWN")
+    assert not videos.can_book(request)
+    review.proceed()
+    assert review.run.calls[0] == "S01" and review.recorded() is True
+
+
 @pytest.mark.parametrize(
     "change",
     [

@@ -220,6 +220,10 @@ def review_recorded(s: State) -> bool:
     if len(said) - len(saved) not in (0, 1) or not _same_reviews(s, saved, said):
         raise ManualRequiredError(f"영상 검수의 기록이 저장된 답과 다릅니다: {s['run_id']}")
     if len(saved) == len(said):
+        approved = saved[-1].request if saved else None
+        # 저장한 승인 해시만 바뀌었는지 본다. 예약을 시도한 뒤에는 publications의 외래키가 막는다
+        if approved and not videos.publication(s["run_id"]) and not videos.can_book(approved):
+            raise ManualRequiredError(f"영상 검수의 기록이 저장된 답과 다릅니다: {s['run_id']}")
         return True
     # 어느 영상인지는 State에만 있어, 영상이 바뀐 뒤에는 채울 수 없다
     if approval_digest(s) != said[-1]["target"]:
