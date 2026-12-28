@@ -24,7 +24,7 @@ def get_llm(
             raise FatalError("프로젝트를 지정할 수 없는 AI 제공자입니다.")
         options["default_headers"] = {"OpenAI-Project": project}
     try:
-        return init_chat_model(
+        llm: BaseChatModel = init_chat_model(
             model=model,
             model_provider=provider,
             api_key=api_key,
@@ -32,6 +32,7 @@ def get_llm(
             max_retries=0,  # 재시도는 워크플로우에서만 한다. 여기서도 하면 횟수가 곱해진다
             **options,
         )
+        return llm
     except Exception as error:
         kind = type(error).__name__
         raise FatalError(f"AI 모델을 만들 수 없습니다. LLM 설정을 확인하세요: {kind}") from None
