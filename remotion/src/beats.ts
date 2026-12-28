@@ -1,11 +1,17 @@
 import type { Scene } from "./props";
 
+export const STEP = 15; // 한 단계를 보여 주는 가장 짧은 시간. 이만큼도 안 되는 장면은 video.py가 먼저 막는다
+
 /** 장면의 내용을 몇 단계로 나눠 언제 보여 줄지. 말이 바뀌는 때에 맞춘다. */
 export const beatsOf = (scene: Scene): number[] => {
-  const { visual, captions } = scene;
+  const beats = beatsInSpeech(scene);
+  const missed = beats.length > scene.captions.length || beats.some((at, n) => (beats[n + 1] ?? scene.frames) - at < STEP);
+  // 말에 맞추면 못 보고 지나가는 단계가 생길 때는 시간을 똑같이 나눈다
+  return missed ? beats.map((_, n) => Math.floor((n * scene.frames) / beats.length)) : beats;
+};
+
+const beatsInSpeech = ({ visual, captions }: Scene): number[] => {
   const count = "steps" in visual ? visual.steps.length : "left" in visual ? 2 : "code" in visual ? 2 : 1;
-  // 자막보다 단계가 많으면 시간을 똑같이 나눈다. 그러지 않으면 화면에 나오지 않는 단계가 생긴다
-  if (count > captions.length) return Array.from({ length: count }, (_, n) => Math.floor((n * scene.frames) / count));
   const even = Array.from({ length: count }, (_, n) => captions[Math.floor((n * captions.length) / count)].from);
   // 단계는 말이 끊긴 곳에서 바꾼다. 그러지 않으면 앞말이 끝나기 전에 다음 단계가 나온다
   const pauses = captions.filter((_, n) => n > 0 && /[.?!,]$/.test(captions[n - 1].text)).map(({ from }) => from);

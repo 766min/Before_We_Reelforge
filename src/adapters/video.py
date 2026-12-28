@@ -26,6 +26,7 @@ from storyboard.pilot import validate_saved
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
 PAUSE = 0.4  # 장면이 바뀌기 전에 쉬는 시간(초)
 CAPTION_LENGTH = 15  # 자막 하나에 넣는 최대 글자 수
+STEP_FRAMES = 15  # 흐름도 한 단계를 보여 주는 가장 짧은 시간. remotion/src/beats.ts의 STEP과 같다
 BACKGROUNDS = ("room", "office", "warehouse", "cafe")  # remotion/src/Stage.tsx에 있는 배경
 # TIL의 질문에 이 말이 있으면 고르는 배경. 위에 적은 것부터 본다
 _TOPICS = {
@@ -118,6 +119,11 @@ def make_timeline(
         visual = scene.visual.model_dump()
         # 뺄셈에서 생긴 아주 작은 차이로 한 프레임이 늘지 않게 한다
         frames = math.ceil(round((seconds + PAUSE) * FPS, 3))
+        steps = len(visual.get("steps", []))
+        if steps * STEP_FRAMES > frames:
+            raise FatalError(
+                f"{n}번째 장면이 짧아 {steps}단계를 다 보여 줄 수 없습니다. 콘티를 고쳐야 합니다."
+            )
         scenes.append(
             {
                 "subtitle": scene.subtitle,

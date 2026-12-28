@@ -49,13 +49,13 @@ def board(screens: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
 
 
 def timeline(board: dict[str, Any], sound: Path, background: str) -> dict[str, Any]:
-    """음성(M01)이 남기는 시간표로 만든다. 장면은 0.5초이고 단어마다 같은 시간씩 말한다."""
+    """음성(M01)이 남기는 시간표로 만든다. 장면은 0.6초이고 단어마다 같은 시간씩 말한다."""
     audio_sha256 = sha256(sound.read_bytes()).hexdigest()
     scenes = []
     for n, scene in enumerate(board["scenes"]):
         words = scene["narration"].split()
-        step = 0.5 / len(words)
-        times = [round(n * 0.5 + i * step, 3) for i in range(len(words) + 1)]
+        step = 0.6 / len(words)
+        times = [round(n * 0.6 + i * step, 3) for i in range(len(words) + 1)]
         spoken = [
             {"text": word, "start": times[i], "end": times[i + 1]} for i, word in enumerate(words)
         ]
@@ -78,7 +78,7 @@ def main() -> None:
         folder = Path(name)
         sound = folder / "voice.wav"
         # M01이 만드는 것과 같은 24kHz 모노
-        tone = ["-f", "lavfi", "-i", "sine=duration=0.5:sample_rate=24000", "-ac", "1", str(sound)]
+        tone = ["-f", "lavfi", "-i", "sine=duration=0.6:sample_rate=24000", "-ac", "1", str(sound)]
         subprocess.run(["ffmpeg", "-v", "error", *tone], check=True)
 
         long = board([("code", TOO_LONG)])

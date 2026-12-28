@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc --noEmit && remotion bundle src/index.ts --out-dir build",
+    "build": "tsc --noEmit && npm test && remotion bundle src/index.ts --out-dir build",
+    "test": "node --test test/*.test.mjs",
     "studio": "remotion studio src/index.ts"
   },
   "dependencies": {

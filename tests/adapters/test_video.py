@@ -482,6 +482,19 @@ def test_scene_too_short_to_show_is_rejected() -> None:
         make(board, voice(board, 2.0, 0.01, 1.5))
 
 
+def test_flow_needs_half_a_second_for_each_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1.1초에 쉬는 시간을 더하면 45장이라 세 단계까지 보여 줄 수 있다
+    for steps, fits in ((3, True), (4, False)):
+        visual = {"kind": "flow", "steps": ["단계"] * steps, "highlight_steps": [1]}
+        monkeypatch.setitem(SCENES[1], "visual", visual)
+        board = storyboard()
+        if fits:
+            assert make(board, voice(board, 2.0, 1.1, 1.5))["scenes"][1]["frames"] == 45
+            continue
+        with pytest.raises(FatalError, match="2번째 장면이 짧아 4단계를"):
+            make(board, voice(board, 2.0, 1.1, 1.5))
+
+
 def test_time_lost_in_subtraction_does_not_add_a_frame() -> None:
     board = storyboard()
     # 앞 장면의 시각을 빼면 1.0이 1.0000000000000002가 된다
