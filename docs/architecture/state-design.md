@@ -8,7 +8,7 @@
 
 > **원문** · `2026-12-24-meeting.md` 1절 「콘티 선정과 사람 검토」와 4절. 회의록 3절에 남았던 경계값은 12/24 서인의 후속 답변 “80점 포함이야”로 확정했다.
 
-80점은 통과 하한에 포함한다. 기존 평가의 최종 PASS와 필수 조건 충족을 함께 확인한다. 한 편은 자동 선정하고 여러 편이면 최고점을 자동 선정한다. 최고점이 같으면 그중에서 관리자가 고른다. 관리자가 고치게 한 콘티는 통과하면 점수를 비교하지 않고 쓴다. 최종 통과작이 없으면 마스터를 평가한다. 관리자 지정은 평가 판정이나 영상 승인을 대체하지 않는다.
+80점은 통과 하한에 포함한다. 기존 평가의 최종 PASS와 필수 조건 충족을 함께 확인한다. 최초 선정에서는 한 편이면 자동 선정(`SINGLE_PASS`)하고 여러 편이면 최고점을 자동 선정(`TOP_SCORE`)한다. 최고점이 같으면 그중에서 관리자가 고른다(`HUMAN_CHOICE`). 관리자가 수정을 요청한 일반 콘티는 통과하면 다른 통과작과 점수 순위를 다시 비교하지 않고 제작한다([PR #82](https://github.com/766min/Before_We_Reelforge/pull/82)). 다른 통과작이 있으면 수정을 요청한 관리자의 선택(`HUMAN_CHOICE`)으로 기록한다. 최종 통과작이 없으면 마스터를 평가한다. 마스터 최종 미달 시 관리자 지정(`ADMIN_OVERRIDE`)은 기록하지만 현행 `graph.py`는 제작을 차단(`BLOCK`/`HELD`)하며 평가 판정이나 영상 승인을 대체하지 않는다.
 
 ## 상태의 소유 범위 제안
 
@@ -31,9 +31,9 @@
 | 노드 | 읽는 값 | 남기는 값과 조건 |
 |---|---|---|
 | A01 실행 등록 | 회차, 주제, 입력 참조, 설정 | run_id(소문자 UUID. 폴더 이름으로 쓰므로 대소문자로 구별하지 않음), dedup_key. 중복 실행은 사유를 기록하고 종료 |
-| P01 수집·통합 | source_refs, topic_id | draft_ref, evidence_refs, overlap. 부분 중복은 근거를 유지해 통합 |
+| P01 수집·통합 | source_refs, topic_id | draft_ref, evidence_refs, overlap. 부분 중복은 근거를 유지해 통합. 외부 전송 전 `RefinementBatch`([`preflight.py`](../../src/reelforge/contracts/preflight.py))로 실제 입력 원문과 `TransmissionCheck`의 1:1 일치와 전원 `ALLOWED`를 확인 |
 | P02 원문 대조 | 초안, 근거, 중복 정보 | review_log, 판정. READY면 normalized_ref, 평가한 파일의 til_sha256, 저장한 평가의 til_evaluation_id. 부족한 입력도 한 번 개선 |
-| ADOPT 채택 확인 | normalized_ref, til_sha256, til_evaluation_id, 관리자의 답. 평가·공유·비교 기록은 `check_adoption`이 읽음 | til_adoption, til_evaluation_id, til_basis_sha256, til_basis, til_reason. 대조를 마친 대상만 `save_adoption`으로 저장한 뒤 P04로 보냄. 반려는 저장한 뒤 끝냄 |
+| ADOPT 채택 확인 | normalized_ref, til_sha256, til_evaluation_id, 관리자의 답. 평가·공유·비교 기록은 `check_adoption`이 읽음 | til_adoption, til_evaluation_id, til_basis_sha256, til_basis, til_reason. `TilAdoption`([`adoption.py`](../../src/reelforge/contracts/adoption.py))이 평가 파일·채택 기록·현재 파일 3자 해시를 대조하며, 마친 대상만 `save_adoption`으로 저장한 뒤 P04로 보냄. 원문 자동 비교([#99](https://github.com/766min/Before_We_Reelforge/issues/99))는 아직 미구현이라 현재는 정상 TIL도 H00을 기다림. 반려는 저장한 뒤 끝냄 |
 | H00 TIL 확인 | normalized_ref, til_evaluation_id, til_sha256, til_basis_sha256, til_reason | answers. 승인과 반려 모두 ADOPT로 돌아가 처리함. 관리자만 허용 |
 | P04 일반 콘티 | 채택본, 세 화자, 수정 시 평가 의견 | 화자별 후보 버전. 수정은 해당 후보만 갱신 |
 | E01 독립 평가 | 후보 버전, 근거, 평가 기준 | 대상 버전별 점수·판정·사유. 호출 실패는 0점으로 처리하지 않음 |
@@ -86,7 +86,7 @@ E01은 생성 기록에서 확인한 작성자 ID를 `author`로 받아 입력 �
 
 > **원문** · `v1-workflow.md` 2절 H01·H02와 5절 시연 검증 · `flow-nodes-state.md` (팀 초안 v16, 커밋 `53a081b`) 「지킬 것」. 늦은 응답과 알림 중복 처리 방식은 이 문서의 제안이다.
 
-- P02의 READY·HOLD·REJECT·SKIP은 자료 판정이다. READY와 정제본 참조가 모두 있어야 ADOPT로 가고, til_adoption이 ADOPTED여야 P04로 간다. ASK면 H00에서 관리자의 답을 기다린다. 자세한 규칙은 `graph-design.md`의 「TIL 채택과 관리자 확인」을 따른다. 유효 입력이 없는 경우와 한 건이 부족한 경우를 구분한다.
+- P02의 READY·HOLD·REJECT·SKIP은 자료 판정이다. READY와 정제본 참조가 모두 있어야 ADOPT로 가고, til_adoption이 ADOPTED여야 P04로 간다. ASK면 H00에서 관리자의 답을 기다린다. 원문과 최초 정제본의 자동 비교([#99](https://github.com/766min/Before_We_Reelforge/issues/99))가 아직 미구현이므로, 현재는 비교 기록이 없어 정상 TIL도 H00을 기다린다. 자세한 규칙은 `graph-design.md`의 「TIL 채택과 관리자 확인」을 따른다. 유효 입력이 없는 경우와 한 건이 부족한 경우를 구분한다.
 - 관리자가 고치게 한 콘티가 보류되거나 상한을 넘은 재평가가 오면 H01에서 답을 기다린다(12/25 팀 합의). 자세한 규칙은 `graph-design.md`의 「답을 기다리는 경우」를 따른다.
 - E02는 진행 중인 평가가 끝날 때까지 기다린다. 이전 버전의 늦은 응답은 이력으로만 남긴다. 마스터 평가 결과는 일반 후보 수에 다시 합산하지 않는다.
 - H00·H01·H02는 실행 ID, 결정 단계, 대상 버전을 저장하고 대기한다. 다른 버전의 승인이나 중복 응답으로 다음 단계를 두 번 실행하지 않는다.
@@ -110,7 +110,7 @@ E01은 생성 기록에서 확인한 작성자 ID를 `author`로 받아 입력 �
 | decision, feedback, answer_error | 사람이 고른 것과 의견, 응답을 받아들이지 않은 이유 |
 | reselect_count, video_retry, review_round | H01에서 다시 생성한 횟수, H02에서 반려해 다시 만든 횟수, H00·H02·CONFIRM에서 답을 받은 횟수 |
 | override_ids | 관리자가 예외로 고를 수 있는 마스터 콘티 |
-| basis, selected_by, role, selected_at, override_reason | 콘티 선정 기록. 이름과 값은 `schema.md` 3절을 따른다 |
+| basis, selected_by, role, selected_at, override_reason | 콘티 선정 기록. 이름과 값은 `schema.md` 3절과 [`SelectionRecord`](../../src/reelforge/contracts/selection.py)를 따른다. 실행 중 `Selection`은 평가 키 `selected_id`를, 영속 `SelectionRecord`는 `candidate_id`·`candidate_version`·`evaluation_id`·정책 버전을 고정한다 |
 | answers | H00·H01·H02·CONFIRM에서 사람이 답한 이력. reviewer_id와 reviewed_at은 H02 승인에만 쓴다 |
 | closed_selections | 콘티 수정이나 재평가로 끝난 이전 선정 |
 | unconfirmed, unconfirmed_error | 결과를 모르는 저장·기록·정리 노드와 그 이유 |
@@ -125,3 +125,4 @@ E01은 생성 기록에서 확인한 작성자 ID를 `author`로 받아 입력 �
 - E01 작업자는 자신의 results 조각만 반환한다. 최초 병합의 기본값은 빈 사전이다. 같은 응답의 재전달은 허용하고 상충하는 값은 수동 확인한다. 새 회차에는 새 키를 쓴다.
 - Result는 라우팅용 요약이다. 공통 평가 모델의 원본 판정과 평가 ID를 보존하고, 유효한 최종 점수만 SCORED로 변환한다. TypedDict는 런타임 검증을 하지 않으므로 어댑터에서 키와 평가 대상·버전·점수 범위를 확인한다.
 - thread_id로 실행을 구분한다. H00·H01·H02 직전에는 대상 버전과 검토 요청을, 외부 호출 이후에는 확인된 ID를 체크포인트에 남긴다. 대용량 파일과 인증 정보는 포함하지 않는다.
+- 단계 간 공통 계약은 [PR #81](https://github.com/766min/Before_We_Reelforge/pull/81)의 `src/reelforge/contracts/`(`SourceRef`, `DocumentRef`, `StoredTil`, `TilAdoption`, `OriginalComparison`, `SelectionRecord`, `VideoRef`, `PublicationRequest`, `Approval`, `PublicationState`, `TransmissionCheck`, `RefinementBatch`)로 검증한다.
