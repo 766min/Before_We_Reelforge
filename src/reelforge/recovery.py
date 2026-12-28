@@ -1,7 +1,7 @@
 """Inspect a saved run before anyone resumes an uncertain operation."""
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, cast
 
 from langchain_core.runnables import RunnableConfig
@@ -9,7 +9,7 @@ from langgraph.types import StateSnapshot
 
 from adapters import resources, run_records
 from adapters.checkpoint import open_run
-from common.exceptions import FatalError, ReelforgeError
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError
 from ports.publisher import PostResult, Publisher
 
 from .cleanup import unresolved_retention_effects
@@ -19,6 +19,7 @@ from .state import State
 
 type Action = Literal["MANUAL", "ANSWER", "VERIFY_POST", "RESUME", "COMPLETE"]
 type BookingLookup = Callable[[State], resources.Record | None]
+type ReviewRecorded = Callable[[State], bool]
 
 
 @dataclass(frozen=True)
@@ -100,17 +101,38 @@ def plan_recovery(snapshot: StateSnapshot, events: Sequence[run_records.Event]) 
     return plan("RESUME", "CONTINUE_SAVED_STEP")
 
 
+def _discard_review_hold(state: State, review_recorded: ReviewRecorded | None) -> str | None:
+    if not any(
+        (answer.get("stage"), answer.get("decision")) == ("H02", "discard")
+        for answer in state.get("answers", [])
+    ):
+        return None
+    if review_recorded is None:
+        return "VIDEO_REVIEW_LOOKUP_REQUIRED"
+    try:
+        if review_recorded(state) is not True:
+            return "VIDEO_REVIEW_NOT_RECORDED"
+    except ManualRequiredError:
+        return "VIDEO_REVIEW_UNVERIFIED"
+    except (ReelforgeError, OSError, ValueError):
+        return "VIDEO_REVIEW_LOOKUP_FAILED"
+    return None
+
+
 def inspect_recovery(
     run_id: str,
     build: Build,
     *,
     read_booking: BookingLookup | None = None,
     publisher: Publisher | None = None,
+    review_recorded: ReviewRecorded | None = None,
 ) -> RecoveryPlan:
     """Read the checkpoint, execution log and optionally the confirmed Buffer operation.
 
     read_booking must bind its lookup to this run, approved video revision and
     approval digest. A caller opens the saved request separately after inspection.
+    review_recorded must be a trusted, read-only comparison of the saved H02
+    answers and the review ledger for this run and its video revisions.
     """
     if not run_id.strip():
         raise FatalError("실행 ID가 필요합니다.")
@@ -122,6 +144,8 @@ def inspect_recovery(
         if state.get("run_id") != run_id:
             raise FatalError("요청한 실행의 체크포인트가 없습니다.")
         plan = plan_recovery(snapshot, run_records.read(run_id))
+        if plan.action == "COMPLETE" and (reason := _discard_review_hold(state, review_recorded)):
+            return replace(plan, action="MANUAL", reason=reason)
         needs_lookup = plan.action == "VERIFY_POST" or plan.reason in (
             "BOOKING_OR_PUBLICATION_UNCERTAIN",
             "APPROVED_RUN_WITHOUT_PROVEN_PUBLICATION",
