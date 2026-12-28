@@ -1,0 +1,243 @@
+"""TIL 올리기 API. 실제 DB에 저장하고 Drive만 가짜로 대신한다. DB는 CI에만 있다."""
+
+import os
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, cast
+from uuid import uuid4
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from adapters import migrate, uploads
+from adapters.db import connect
+from adapters.uploads import NOT_MARKDOWN, NOT_SAVED
+from adapters.users import Role, User
+from common.exception_handlers import register_exception_handlers
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
+from ports.files import FileStore
+from reelforge import auth
+from reelforge.upload_api import MAX_BYTES, MAX_FILES, upload_router
+
+pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+
+
+class Drive:
+    """파일 ID마다 내용을 하나만 갖는 가짜 Drive."""
+
+    def __init__(self) -> None:
+        self.stored: dict[str, tuple[str, str, bytes]] = {}
+        self.fails: list[ReelforgeError] = []
+
+    def new_file_id(self) -> str:
+        return "file-" + uuid4().hex
+
+    def save_document(self, content: bytes, sha256: str, **where: Any) -> None:
+        if self.fails:
+            raise self.fails.pop(0)
+        self.stored[where["file_id"]] = (where["folder_id"], where["name"], content)
+
+    def check_document(self, sha256: str, **where: Any) -> None:
+        assert where["file_id"] in self.stored
+
+
+class World:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.drive = Drive()
+
+    def client(self, person: str = "me", role: Role | None = "USER") -> TestClient:
+        app = FastAPI()
+        register_exception_handlers(app)
+        app.include_router(upload_router(cast(FileStore, self.drive)))
+        user = User(user_id=f"{self.name}-{person}", email="x", role=role, verify_code=None)
+        app.dependency_overrides[auth.logged_in] = lambda: user
+        return TestClient(app)
+
+    def send(
+        self,
+        *files: tuple[str, str],
+        upload_id: str = "",
+        sharing: str = "ALLOWED",
+        client: TestClient | None = None,
+    ) -> Any:
+        # 시험마다 본문을 다르게 해 다른 시험의 원문과 겹치지 않게 한다
+        parts = [("file", (name, f"{self.name} {body}".encode())) for name, body in files]
+        data = {"upload_id": upload_id or str(uuid4()), "sharing": sharing}
+        return (client or self.client()).post("/uploads", data=data, files=parts)
+
+    def rows(self, columns: str) -> list[tuple[Any, ...]]:
+        with connect() as conn:
+            return conn.execute(
+                f"select {columns} from uploaded_files where uploaded_by like %s"
+                " order by uploaded_at, file_number",
+                (f"{self.name}-%",),
+            ).fetchall()
+
+
+@pytest.fixture
+def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
+    migrate.run()
+    monkeypatch.setenv("DRIVE_TIL_RAW_FOLDER_ID", "folder-raw")
+    made = World("up-" + os.urandom(4).hex())
+    with connect() as conn:
+        for person in ("me", "other"):
+            conn.execute(
+                "insert into users (user_id, email, google_sub) values (%s, %s, %s)",
+                (f"{made.name}-{person}", f"{made.name}-{person}@example.com", made.name + person),
+            )
+    yield made
+    ids = [f"upload/{row[0]}" for row in made.rows("source_id") if row[0]]
+    with connect() as conn:
+        conn.execute("delete from uploaded_files where uploaded_by like %s", (f"{made.name}-%",))
+        conn.execute("delete from users where user_id like %s", (f"{made.name}-%",))
+        keys = [f"drive:til_raw:{target}:v1" for target in ids]
+        conn.execute("delete from external_resources where operation_key = any(%s)", (keys,))
+
+
+def test_only_markdown_is_saved_and_each_file_gets_its_result(world: World) -> None:
+    answer = world.send(("첫 글.md", "하나"), ("사진.png", "x"), ("둘째.MD", "둘"))
+    assert answer.status_code == 200
+    # 원문 번호나 Drive 파일 ID는 화면에 보내지 않는다
+    assert answer.json() == [
+        {"file_number": 1, "file_name": "첫 글.md", "status": "SAVED", "failure_reason": None},
+        {
+            **{"file_number": 2, "file_name": "사진.png", "status": "FAILED"},
+            "failure_reason": NOT_MARKDOWN,
+        },
+        {"file_number": 3, "file_name": "둘째.MD", "status": "SAVED", "failure_reason": None},
+    ]
+    sources = [row[0] for row in world.rows("source_id") if row[0]]
+    assert sorted(world.drive.stored.values()) == sorted(
+        ("folder-raw", f"upload-{source}-r1.md", f"{world.name} {body}".encode())
+        for source, body in zip(sources, ("하나", "둘"), strict=True)
+    )
+
+
+def test_sending_the_same_upload_again_saves_nothing_twice(world: World) -> None:
+    upload_id = str(uuid4())
+    first = world.send(("a.md", "글"), ("b.md", "글"), upload_id=upload_id)
+    assert world.send(("a.md", "글"), ("b.md", "글"), upload_id=upload_id).json() == first.json()
+    assert len(world.drive.stored) == 1 and len(world.rows("file_name")) == 2
+
+
+def test_two_people_uploading_the_same_file_share_one_original(world: World) -> None:
+    clients = [world.client(person) for person in ("me", "other")]
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda client: world.send(("a.md", "같은 글"), client=client), clients))
+    # 동시에 맡지 못한 쪽은 확인 중으로 남지만, 저장이 끝나면 함께 바뀐다
+    assert {row[0] for row in world.rows("status")} == {"SAVED"}
+    assert len(world.drive.stored) == 1
+    assert len({row[0] for row in world.rows("drive_file_id")}) == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "reason"),
+    [
+        (FatalError("비공개"), "FAILED", NOT_SAVED),
+        # 저장됐을 수도 있어 실패했다고 하지 않는다
+        (RetryableError("비공개"), "PENDING", None),
+        (ManualRequiredError("비공개"), "PENDING", None),
+    ],
+)
+def test_one_failure_does_not_stop_the_other_files(
+    world: World,
+    caplog: pytest.LogCaptureFixture,
+    error: ReelforgeError,
+    status: str,
+    reason: str | None,
+) -> None:
+    world.drive.fails = [error]
+    answer = world.send(("a.md", "하나"), ("b.md", "둘")).json()
+    assert [(one["status"], one["failure_reason"]) for one in answer] == [
+        (status, reason),
+        ("SAVED", None),
+    ]
+    assert type(error).__name__ in caplog.text
+    assert "비공개" not in caplog.text and "a.md" not in caplog.text
+
+
+def _refused(world: World) -> None:
+    world.drive.fails = [FatalError("거절")]
+
+
+def _busy(world: World) -> None:
+    world.drive.fails = [RetryableError("끊김")]
+
+
+@pytest.mark.parametrize("trouble", [_refused, _busy])
+def test_failed_file_can_be_sent_again(world: World, trouble: Callable[[World], None]) -> None:
+    trouble(world)
+    upload_id = str(uuid4())
+    assert world.send(("a.md", "글"), upload_id=upload_id).json()[0]["status"] != "SAVED"
+    with connect() as conn:  # 맡은 시간이 지난 뒤
+        conn.execute(
+            "update external_resources set claim_expires_at = now() - interval '1 second'"
+            " where operation_key like 'drive:til_raw:%' and status <> 'DONE'"
+        )
+    assert world.send(("a.md", "글"), upload_id=upload_id).json()[0]["status"] == "SAVED"
+    assert len(world.drive.stored) == 1
+
+
+def test_sharing_is_unknown_until_the_person_confirms(world: World) -> None:
+    world.send(("a.md", "글"), sharing="UNKNOWN")
+    assert world.rows("sharing, sharing_decided_by") == [("UNKNOWN", None)]
+    assert world.send(("a.md", "글"), sharing="확인함").status_code == 422
+
+
+@pytest.mark.parametrize("role", ["USER", "ADMIN"])
+def test_approved_people_can_upload(world: World, role: Role) -> None:
+    assert world.send(("a.md", "글"), client=world.client(role=role)).status_code == 200
+    assert world.rows("uploaded_by") == [(f"{world.name}-me",)]
+
+
+def test_waiting_person_cannot_upload(world: World) -> None:
+    assert world.send(("a.md", "글"), client=world.client(role=None)).status_code == 403
+    assert world.rows("file_name") == []
+
+
+def test_upload_id_of_another_person_shows_nothing(world: World) -> None:
+    upload_id = str(uuid4())
+    world.send(("a.md", "글"), upload_id=upload_id)
+    answer = world.send(("a.md", "글"), upload_id=upload_id, client=world.client("other"))
+    assert answer.status_code == 500 and "a.md" not in answer.text
+    assert uploads.results(upload_id, f"{world.name}-other") == []
+
+
+def _large(world: World) -> Any:
+    return world.send(("작은.md", "글"), ("큰.md", "가" * (MAX_BYTES // 3 + 1)))
+
+
+def _many(world: World) -> Any:
+    return world.send(*[(f"{n}.md", str(n)) for n in range(MAX_FILES + 1)])
+
+
+def _korean_encoding(world: World) -> Any:
+    data = {"upload_id": str(uuid4()), "sharing": "ALLOWED"}
+    parts = [("file", ("메모장.md", "한글".encode("cp949")))]
+    return world.client().post("/uploads", data=data, files=parts)
+
+
+@pytest.mark.parametrize(
+    ("send", "status", "message"),
+    [
+        (_large, 413, "큰.md: 1MB보다 큰"),
+        (_many, 413, "20개까지"),
+        (_korean_encoding, 422, "메모장.md: UTF-8로"),
+    ],
+)
+def test_file_that_cannot_be_read_later_registers_nothing(
+    world: World, send: Callable[[World], Any], status: int, message: str
+) -> None:
+    answer = send(world)
+    assert answer.status_code == status and message in answer.json()["detail"]
+    assert world.rows("file_name") == [] and world.drive.stored == {}
+
+
+def test_missing_folder_setting_registers_nothing(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DRIVE_TIL_RAW_FOLDER_ID", "")
+    assert world.send(("a.md", "글")).status_code == 500
+    assert world.rows("file_name") == []

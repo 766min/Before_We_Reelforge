@@ -1,0 +1,98 @@
+"""TIL 올리기 API. 파일을 등록하고 Drive에 한 번만 저장한 뒤 파일마다 결과를 돌려준다."""
+
+import logging
+import traceback
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
+
+from adapters import uploads
+from adapters.save_once import save_document
+from adapters.uploads import NewFile, Result, Source
+from adapters.users import User
+from common.config import require
+from common.exceptions import FatalError, ReelforgeError
+from ports.files import FileStore, Sharing
+
+from .auth import current_user
+
+logger = logging.getLogger(__name__)
+
+# 임시값. 한 번에 받는 양은 팀에서 아직 정하지 않았다
+MAX_FILES = 20
+MAX_BYTES = 1_000_000
+
+
+def upload_router(files: FileStore) -> APIRouter:
+    """files: 원문을 저장할 곳. 폴더는 DRIVE_TIL_RAW_FOLDER_ID에 적은, 사람이 미리 만든 폴더다."""
+    router = APIRouter()
+
+    @router.post("/uploads")
+    def upload(
+        user: Annotated[User, Depends(current_user)],
+        upload_id: Annotated[UUID, Form()],
+        sharing: Annotated[Sharing, Form()],
+        file: list[UploadFile],
+    ) -> list[Result]:
+        """답을 못 받았으면 같은 upload_id와 파일로 다시 보낸다. 두 번 저장하지 않는다.
+
+        sharing은 올리는 사람이 직접 확인했을 때만 ALLOWED나 FORBIDDEN이다.
+        """
+        # 설정이 없거나 받을 수 없는 파일이 있으면 하나도 등록하지 않는다
+        folder_id = require("DRIVE_TIL_RAW_FOLDER_ID")
+        if len(file) > MAX_FILES:
+            raise HTTPException(413, f"한 번에 {MAX_FILES}개까지 올릴 수 있어요.")
+        # Drive 함수가 비동기 코드를 따로 돌려서 이 함수와 파일 읽기는 동기로 둔다
+        received = [
+            NewFile(one.filename or "", one.file.read(MAX_BYTES + 1), sharing) for one in file
+        ]
+        for one in received:
+            _check(one)
+
+        sources = uploads.add(str(upload_id), user.user_id, received)
+        contents = {
+            source.source_id: (source, one.content)
+            for source, one in zip(sources, received, strict=True)
+            if source and not source.drive_file_id
+        }
+        for source, content in contents.values():
+            _save(files, folder_id, source, content)
+        return uploads.results(str(upload_id), user.user_id)
+
+    return router
+
+
+def _check(file: NewFile) -> None:
+    if file.sha256 is None:
+        return  # .md가 아니면 그 파일만 실패로 남긴다
+    if len(file.content) > MAX_BYTES:
+        raise HTTPException(413, f"{file.name}: 1MB보다 큰 파일은 올릴 수 없어요.")
+    try:
+        file.content.decode("utf-8")
+    except UnicodeDecodeError:
+        # 그대로 받으면 한참 뒤 정제할 때 읽지 못해 멈춘다
+        raise HTTPException(422, f"{file.name}: UTF-8로 저장한 뒤 다시 올려 주세요.") from None
+
+
+def _save(files: FileStore, folder_id: str, source: Source, content: bytes) -> None:
+    """하나가 실패해도 나머지는 저장한다. 저장됐는지 모르면 FAILED로 적지 않고 PENDING으로 둔다."""
+    try:
+        file_id = save_document(
+            files,
+            content,
+            kind="text/markdown",
+            folder_id=folder_id,
+            name=f"{source.source_namespace}-{source.source_id}-{source.revision}.md",
+            resource_type="til_raw",
+            # 누가 몇 번 올려도 같은 원문이면 같은 작업이다
+            target_id=f"{source.source_namespace}/{source.source_id}",
+            version=int(source.revision.removeprefix("r")),
+        )
+        uploads.saved(source, file_id)
+    except ReelforgeError as error:
+        if isinstance(error, FatalError):
+            uploads.failed(source)
+        # 예외 문구에는 비공개 자료가 섞일 수 있어 종류와 코드 위치만 남긴다
+        where = "".join(traceback.format_tb(error.__traceback__))
+        logger.error("원문 저장 실패: %s %s\n%s", source.source_id, type(error).__name__, where)
