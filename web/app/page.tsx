@@ -6,6 +6,7 @@ import { Login } from "./login";
 import { Members } from "./members";
 import { AskName } from "./name";
 import { Reviews } from "./reviews";
+import { Selections } from "./selections";
 
 // 구글 로그인에 실패하면 서버가 /?error=이름 으로 돌려보낸다 (auth.py)
 const GOOGLE_ERRORS: Record<string, string> = {
@@ -15,7 +16,7 @@ const GOOGLE_ERRORS: Record<string, string> = {
   password: "비밀번호로 가입한 이메일이에요. 비밀번호로 로그인해 주세요.",
 };
 
-const TABS = { members: "팀원 관리", reviews: "영상 확인" };
+const TABS = { members: "팀원 관리", selections: "콘티 고르기", reviews: "영상 확인" };
 
 export default function Page() {
   // undefined는 아직 확인 중, null은 로그인하지 않은 상태
@@ -162,6 +163,9 @@ export default function Page() {
         )}
         {me?.name && me.role === "ADMIN" && tab === "members" && (
           <Members me={me} accounts={accounts} busy={busy} run={run} refresh={refresh} />
+        )}
+        {me?.name && me.role === "ADMIN" && tab === "selections" && (
+          <Selections busy={busy} run={run} />
         )}
         {me?.name && (me.role === "USER" || (me.role === "ADMIN" && tab === "reviews")) && (
           <Reviews role={me.role} busy={busy} run={run} />

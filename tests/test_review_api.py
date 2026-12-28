@@ -17,7 +17,7 @@ from adapters.checkpoint import open_run
 from adapters.users import Role, User
 from common.exception_handlers import register_exception_handlers
 from common.exceptions import FatalError
-from reelforge import review_api
+from reelforge import waiting
 from reelforge.auth import current_user
 from reelforge.review_api import review_router
 from reelforge.runs import start
@@ -166,7 +166,7 @@ def test_changed_or_missing_file_is_not_shown(run_id: str, tmp_path: Path) -> No
 def test_long_work_goes_on_after_the_reply(
     run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(review_api, "WAIT_SECONDS", 1)
+    monkeypatch.setattr(waiting, "WAIT_SECONDS", 1)
     go = Event()
 
     def save(s: Any) -> Any:

@@ -1,0 +1,145 @@
+"""콘티 고르기 API를 실제 DB로 확인한다. 노드와 저장한 콘티는 가짜다. 시험용 DB는 CI에만 있다."""
+
+import os
+from collections.abc import Iterator
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+
+from adapters import migrate, storyboards
+from adapters.checkpoint import open_run
+from adapters.users import Role, User
+from common.exception_handlers import register_exception_handlers
+from common.exceptions import RetryableError
+from reelforge.auth import logged_in
+from reelforge.runs import start
+from reelforge.selection_api import selection_router
+from reelforge.storyboard_node import FoundBody
+
+pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+
+
+class Quiet:
+    def send(self, text: str) -> None:
+        pass
+
+
+def body(row: Any) -> FoundBody:
+    if row.candidate_id == "c":
+        raise RetryableError("비공개 문구")
+    scene = {"scene_id": "s1", "narration": "말", "subtitle": "자막", "screen": "화면"}
+    board = {"speaker_id": "ieum", "title": row.candidate_id, "caption": "글"}
+    return FoundBody("file", {**board, "scenes": [{**scene, "visual": {}}], "content_sha256": "x"})
+
+
+class Site:
+    def __init__(self, run_id: str, run: Run) -> None:
+        self.run, self.url = run, f"/admin/selections/{run_id}"
+        self.app = FastAPI()
+        register_exception_handlers(self.app)
+
+        def build(saver: Any) -> Any:
+            return run.app.builder.compile(checkpointer=saver)
+
+        self.app.include_router(selection_router(build, Quiet(), body))
+        first = {"dedup_key": run_id, "config_rev": "1", "topic_id": "t", "source_refs": ["s"]}
+        start({"run_id": run_id, **first}, build, Quiet())  # type: ignore[typeddict-item]
+        run.calls.clear()
+        self.client = TestClient(self.app)
+        self.login("ADMIN")
+
+    def login(self, role: Role) -> None:
+        user = User("u1", "u1@x.test", role, None, "유")
+        self.app.dependency_overrides[logged_in] = lambda: user
+
+    def request(self) -> dict[str, Any]:
+        found: dict[str, Any] = self.client.get(self.url).json()["request"]
+        return found
+
+    def send(self, decision: str, **values: object) -> Any:
+        said = {"request_id": self.request()["request_id"], "decision": decision, **values}
+        return self.client.post(self.url, json=said)
+
+
+@pytest.fixture
+def run_id(made_runs: list[str], monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    finding = {
+        "location": {"field": "narration", "scene_id": "s1"},
+        "description": "근거가 약함",
+        "suggestion": "예시 추가",
+        "evidence_refs": ["TIL-DOC-001@1#1"],
+    }
+    monkeypatch.setattr(
+        storyboards,
+        "read",
+        lambda id_, version: SimpleNamespace(candidate_id=id_, version=version, release="UNKNOWN"),
+    )
+    monkeypatch.setattr(
+        storyboards, "read_evaluation", lambda id_: SimpleNamespace(findings=[finding])
+    )
+    migrate.run()
+    name = "select_" + os.urandom(4).hex()
+    made_runs.append(name)
+    yield name
+    with open_run(name) as saver:
+        saver.delete_thread(name)
+
+
+def test_admin_compares_and_picks_one(run_id: str) -> None:
+    site = Site(run_id, Run((80, 80, 59)))
+    listed = [row for row in site.client.get("/admin/selections").json() if row["run_id"] == run_id]
+    (asked,) = [row["request"] for row in listed]
+    assert (asked["choices"], asked["override"]) == (["a@1", "b@1"], False)
+    params = {"request_id": asked["request_id"]}
+    a, b, c = site.client.get(site.url + "/storyboards", params=params).json()
+    assert (a["key"], a["score"], a["board"]["title"]) == ("a@1", 80, "a")
+    assert a["board"]["scenes"] == [
+        {"scene_id": "s1", "narration": "말", "subtitle": "자막", "screen": "화면"}
+    ]
+    assert a["findings"] == [
+        {"scene_id": "s1", "description": "근거가 약함", "suggestion": "예시 추가"}
+    ]
+    # 한 편을 못 읽어도 나머지를 보여 주고, 못 읽은 것은 비워 둔다
+    assert (b["board"]["title"], c["key"].partition("@")[0], c["board"]) == ("b", "c", None)
+    done = site.send("select", selected_id="b@1").json()
+    assert (done["status"], done["request"]) == ("PENDING_APPROVAL", None)
+    assert site.run.calls == ["M01", "M02", "M03"]
+    assert site.client.get(site.url + "/storyboards", params=params).status_code == 409
+
+
+def test_member_cannot_see_or_answer(run_id: str) -> None:
+    site = Site(run_id, Run((80, 80, 59)))
+    said = {"request_id": site.request()["request_id"], "decision": "discard"}
+    site.login("USER")
+    assert site.client.get("/admin/selections").status_code == 403
+    assert site.client.get(site.url).status_code == 403
+    params = {"request_id": said["request_id"]}
+    assert site.client.get(site.url + "/storyboards", params=params).status_code == 403
+    assert site.client.post(site.url, json=said).status_code == 403
+    assert site.run.calls == []
+
+
+def test_low_score_needs_a_reason_and_is_not_produced(run_id: str) -> None:
+    site = Site(run_id, Run((59, 58, 57), 59))
+    asked = site.request()
+    assert (asked["choices"], asked["override"]) == (["m@1"], True)
+    refused = site.send("select", selected_id="m@1").json()["request"]
+    assert refused["request_id"] == asked["request_id"]
+    assert "이유가 필요" in refused["error"]
+    done = site.send("select", selected_id="m@1", feedback="시연에 필요해요").json()
+    assert (done["status"], done["request"]) == ("HELD", None)
+    assert site.run.calls == []
+
+
+def test_someone_elses_earlier_answer_is_not_taken_for_mine(run_id: str) -> None:
+    """전에 같은 사람이 같은 답을 했어도, 이번 답이 버려졌으면 알린다."""
+    site = Site(run_id, Run((80, 80, 59)))
+    first = site.request()["request_id"]
+    again = site.send("regenerate").json()["request"]
+    assert again["request_id"] != first
+    with open_run(run_id):
+        assert site.send("regenerate").status_code == 409

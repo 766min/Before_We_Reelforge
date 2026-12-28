@@ -98,7 +98,7 @@ test("상태도 확인하지 못하면 목록을 다시 불러오기 전에는 �
   });
   render(<Page />);
   await approve();
-  await screen.findByText("영상 목록을 불러오지 못했어요.");
+  await screen.findByText("목록을 불러오지 못했어요.");
   expect(screen.queryByRole("button", { name: "승인하기" })).toBeNull();
 });
 

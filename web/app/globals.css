@@ -38,7 +38,8 @@ body {
 h1,
 h2,
 p,
-ul {
+ul,
+ol {
   margin: 0;
 }
 h1 {
@@ -200,7 +201,8 @@ button:disabled {
   letter-spacing: 0.08em;
 }
 
-ul {
+ul,
+ol {
   padding: 0;
   list-style: none;
 }
@@ -238,6 +240,33 @@ nav {
 }
 .review input {
   width: 100%;
+}
+.boards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.board {
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+}
+.board h2 {
+  font-size: 17px;
+}
+.choice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.choice input {
+  width: 20px;
+  min-height: 20px;
+  accent-color: var(--blue);
+}
+summary {
+  cursor: pointer;
 }
 .caption {
   white-space: pre-wrap;
