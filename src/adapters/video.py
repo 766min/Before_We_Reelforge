@@ -224,7 +224,7 @@ def make_video(
 
     같은 시간표와 음성으로 다시 부르면 이미 만든 영상을 확인하고 돌려준다. 같은 버전에 다른 영상은
     만들지 않는다. 오류가 나면 완성된 이름의 영상은 남지 않는다. 승인 전 영상이라 본인만 읽을 수
-    있고, 만들었을 때의 해시를 옆에 둔 파일의 이름에 남긴다.
+    있고, 만들었을 때의 해시를 옆의 video-vNNN.sha256에 적어 둔다.
     """
     # 음성(M01)과 같은 폴더를 쓴다. Windows와 macOS에서는 대소문자만 다르면 같은 폴더다
     if not re.fullmatch(r"[a-z0-9_-]+", run_id) or version < 1:
@@ -253,18 +253,18 @@ def make_video(
         for path, voice in zip(checked, voices, strict=True):
             path.write_bytes(voice)
         _add_sound(silent, checked, frames, source, done)
-        _check(done, sum(frames), source)
-        done.chmod(0o600)
-        sha256 = _hash(done)
-        note = _note(target, sha256)
-        # 영상보다 먼저 둔다. 이름에 해시가 있어 동시에 만들어도 다른 쪽의 기록을 덮어쓰지 않는다
-        note.touch(mode=0o600)
+        if problem := _problem(done, sum(frames), source):
+            raise RetryableError(problem)
+        sha256, note = _hash(done), work / "sha256"
+        note.write_text(sha256, encoding="ascii")
+        for path in (done, note):
+            path.chmod(0o600)
         try:
             os.link(done, target)  # 그사이 다른 쪽이 만들었으면 덮어쓰지 않고 실패한다
         except FileExistsError:
-            if _hash(target) != sha256:
-                note.unlink()
             return _made_before(target, sum(frames), source)
+        # 영상을 둔 쪽만 적는다. 그 직전에 꺼지면 기록이 없어 다음에 사람이 확인한다
+        os.replace(note, target.with_suffix(".sha256"))
     return Video(target, sha256)
 
 
@@ -313,13 +313,13 @@ def _add_sound(
         raise RetryableError(f"소리를 합치지 못했습니다 (종료 코드 {done.returncode}).")
 
 
-def _check(path: Path, frames: int, source: str) -> None:
-    """규격이 다르거나 장면이 빠진 영상은 다음 단계로 넘기지 않는다."""
+def _problem(path: Path, frames: int, source: str) -> str:
+    """규격이 다르거나 장면이 빠졌으면 무엇이 다른지. 검사하지 못했으면 RetryableError다."""
     info = _probe(path, "-count_frames")
     streams = info.get("streams", [])
     kinds = sorted(str(stream.get("codec_type")) for stream in streams)
     if kinds != ["audio", "video"]:
-        raise RetryableError("영상에 화면과 소리가 하나씩 있지 않습니다.")
+        return "영상에 화면과 소리가 하나씩 있지 않습니다."
     sound, picture = sorted(streams, key=lambda stream: str(stream["codec_type"]))
     wanted = {
         "codec_name": "h264",
@@ -336,26 +336,18 @@ def _check(path: Path, frames: int, source: str) -> None:
         wrong.append("audio duration")
     if info.get("format", {}).get("tags", {}).get("comment") != source:
         wrong.append("source")
-    if wrong:
-        raise RetryableError(f"만든 영상이 규격과 다릅니다: {', '.join(wrong)}")
+    return f"만든 영상이 규격과 다릅니다: {', '.join(wrong)}" if wrong else ""
 
 
 def _made_before(target: Path, frames: int, source: str) -> Video:
-    try:
-        _check(target, frames, source)
-    except RetryableError:
+    note, sha256 = target.with_suffix(".sha256"), _hash(target)
+    if not note.exists() or note.read_text(encoding="ascii") != sha256:
+        raise ManualRequiredError(f"{target.name}이 만든 뒤에 바뀌었는지 사람이 확인해야 합니다.")
+    if _problem(target, frames, source):
         raise FatalError(
             f"{target.name}이 이미 있는데 내용이 다릅니다. 영상 버전을 올려 다시 만드세요."
-        ) from None
-    sha256 = _hash(target)
-    if not _note(target, sha256).exists():
-        raise ManualRequiredError(f"{target.name}이 만든 뒤에 바뀌었는지 사람이 확인해야 합니다.")
+        )
     return Video(target, sha256)
-
-
-def _note(target: Path, sha256: str) -> Path:
-    """이 해시의 영상을 여기서 만들었다는 기록. 내용은 비어 있다."""
-    return target.with_name(f"{target.stem}-{sha256}.sha256")
 
 
 def _hash(path: Path) -> str:

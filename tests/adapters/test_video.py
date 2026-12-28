@@ -187,7 +187,7 @@ def test_video_is_saved_where_the_next_step_reads_it(
 
     assert made.path == tmp_path / "videos" / "run-1" / "video-v002.mp4"
     assert made.sha256 == hashlib.sha256(made.path.read_bytes()).hexdigest()
-    assert files(tmp_path / "videos") == [f"video-v002-{made.sha256}.sha256", "video-v002.mp4"]
+    assert files(tmp_path / "videos") == ["video-v002.mp4", "video-v002.sha256"]
 
 
 def test_each_scene_lasts_as_long_as_its_voice(
@@ -264,9 +264,9 @@ def test_voice_changed_while_rendering_is_not_used(
     tools: Tools, audio: list[Path], tmp_path: Path
 ) -> None:
     tools.while_rendering = lambda: audio[1].write_bytes(b"other voice")
-    made = make_video(timeline(), audio, "run-1", 1, tmp_path / "videos")
+    make_video(timeline(), audio, "run-1", 1, tmp_path / "videos")
     assert tools.mixed == [b"silent", b"1.wav", b"2.wav", b"3.wav"]
-    assert files(tmp_path / "videos") == [f"video-v001-{made.sha256}.sha256", "video-v001.mp4"]
+    assert files(tmp_path / "videos") == ["video-v001.mp4", "video-v001.sha256"]
 
 
 @pytest.mark.parametrize(
@@ -344,7 +344,7 @@ def _edit_video(made: Path) -> None:
 
 
 def _lose_hash(made: Path) -> None:
-    next(made.parent.glob("*.sha256")).unlink()
+    made.with_suffix(".sha256").unlink()
 
 
 @pytest.mark.parametrize("change", [_edit_video, _lose_hash])
@@ -357,17 +357,54 @@ def test_video_changed_after_it_was_made_is_not_used(
     assert tools.count("node") == 1
 
 
-def test_stopping_just_before_the_video_is_placed_can_be_continued(
+def test_output_of_a_stopped_run_is_never_accepted(
     tools: Tools, audio: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """다 그리고 꺼진 영상은 확정된 적이 없다. 다시 만든 뒤에 그 파일로 바꿔도 쓰지 않는다."""
+    stopped: list[bytes] = []
+
     def stop(done: Path, target: Path) -> None:
+        stopped.append(done.read_bytes())
+        raise KeyboardInterrupt
+
+    tools.tail = "|stopped"
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(os, "link", stop)
+        make_video(timeline(), audio, "run-1", 1, tmp_path)
+    tools.tail = ""
+    made = make_video(timeline(), audio, "run-1", 1, tmp_path)
+    assert make_video(timeline(), audio, "run-1", 1, tmp_path) == made
+
+    made.path.write_bytes(stopped[0])
+    with pytest.raises(ManualRequiredError, match="사람이 확인"):
+        make_video(timeline(), audio, "run-1", 1, tmp_path)
+
+
+def test_video_without_a_record_waits_for_a_person(
+    tools: Tools, audio: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """영상을 두고 해시를 적기 직전에 꺼진 경우."""
+
+    def stop(note: Path, target: Path) -> None:
         raise KeyboardInterrupt
 
     with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
-        patch.setattr(os, "link", stop)
-        make_video(timeline("다른 대사다."), audio, "run-1", 1, tmp_path)
+        patch.setattr(os, "replace", stop)
+        make_video(timeline(), audio, "run-1", 1, tmp_path)
+    with pytest.raises(ManualRequiredError, match="사람이 확인"):
+        make_video(timeline(), audio, "run-1", 1, tmp_path)
+
+
+def test_finished_video_is_kept_when_it_cannot_be_checked_for_now(
+    tools: Tools, audio: list[Path], tmp_path: Path
+) -> None:
     made = make_video(timeline(), audio, "run-1", 1, tmp_path)
+    tools.exits["ffprobe"] = 1
+    with pytest.raises(RetryableError, match="검사하지 못했습니다"):
+        make_video(timeline(), audio, "run-1", 1, tmp_path)
+    tools.exits.clear()
     assert make_video(timeline(), audio, "run-1", 1, tmp_path) == made
+    assert tools.count("node") == 1
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows는 폴더의 ACL을 따른다")
@@ -395,47 +432,33 @@ def test_other_content_does_not_replace_a_video(
     assert make_video(other, audio, "run-1", 2, tmp_path).path != first.path
 
 
-@pytest.mark.parametrize("same", [True, False])
-def test_video_finished_by_another_run_first_is_kept(
-    tools: Tools,
-    audio: list[Path],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    same: bool,
+@pytest.mark.parametrize("tails", [("", "|late", "|late"), ("", "", "")])
+def test_first_of_three_runs_is_kept(
+    tools: Tools, audio: list[Path], tmp_path: Path, tails: tuple[str, str, str]
 ) -> None:
-    link = os.link
-    theirs = b"their source"
+    """같은 콘티를 동시에 그려도 먼저 끝난 영상과 그 기록이 남고, 모두 그것을 돌려받는다."""
+    first, second, third = tails
+    made: list[Video] = []
 
-    def other_run_wins(done: Path, target: Path) -> None:
-        target.write_bytes(done.read_bytes() if same else theirs)
-        link(done, target)
+    def run(tail: str) -> None:
+        made.append(make_video(timeline(), audio, "run-1", 1, tmp_path))
+        tools.tail = tail  # 다음에 끝나는 작업이 만드는 바이트
 
-    monkeypatch.setattr(os, "link", other_run_wins)
-    target = tmp_path / "run-1" / "video-v001.mp4"
-    if same:
-        assert make_video(timeline(), audio, "run-1", 1, tmp_path).path == target
-    else:
-        with pytest.raises(FatalError, match="이미 있는데"):
-            make_video(timeline(), audio, "run-1", 1, tmp_path)
-        assert target.read_bytes() == theirs
+    def second_starts() -> None:
+        tools.while_rendering = first_runs
+        run(third)
 
-
-def test_late_run_does_not_touch_the_record_of_the_first(
-    tools: Tools, audio: list[Path], tmp_path: Path
-) -> None:
-    """같은 콘티를 동시에 그렸는데 두 파일의 바이트가 조금 다른 경우."""
-    first: list[Video] = []
-
-    def first_run_finishes() -> None:
+    def first_runs() -> None:
         tools.while_rendering = lambda: None
-        first.append(make_video(timeline(), audio, "run-1", 1, tmp_path))
-        tools.tail = "|late"
+        tools.tail = first
+        run(second)
 
-    tools.while_rendering = first_run_finishes
-    assert make_video(timeline(), audio, "run-1", 1, tmp_path) == first[0]
-    assert tools.count("node") == 2
-    assert files(tmp_path / "run-1") == [f"video-v001-{first[0].sha256}.sha256", "video-v001.mp4"]
-    assert make_video(timeline(), audio, "run-1", 1, tmp_path) == first[0]
+    tools.while_rendering = second_starts
+    run("")
+    assert made == [made[0]] * 3
+    assert tools.count("node") == 3
+    assert files(tmp_path / "run-1") == ["video-v001.mp4", "video-v001.sha256"]
+    assert make_video(timeline(), audio, "run-1", 1, tmp_path) == made[0]
 
 
 def test_storyboard_changed_after_saving_is_rejected() -> None:
