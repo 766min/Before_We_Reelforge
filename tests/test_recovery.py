@@ -112,6 +112,32 @@ def test_different_saved_run_is_rejected(locked_run: Mock) -> None:
         inspect_recovery("different-run", locked_run)
 
 
+def test_saved_run_inspection_binds_read_only_production_evidence(locked_run: Mock) -> None:
+    from reelforge.publication_nodes import read_booking
+
+    publisher = Mock()
+    with pytest.MonkeyPatch.context() as patch:
+        inspect = Mock(return_value=recovery.RecoveryPlan("MANUAL", "B01", "BOOKING_IN_PROGRESS"))
+        patch.setattr(recovery, "inspect_recovery", inspect)
+        plan = recovery.inspect_saved_run("run-1", locked_run, publisher=publisher)
+
+    inspect.assert_called_once_with(
+        "run-1",
+        locked_run,
+        read_booking=read_booking,
+        publisher=publisher,
+        review_recorded=recovery._saved_review_recorded,
+    )
+    assert plan == inspect.return_value
+    assert not publisher.mock_calls
+
+
+def test_saved_run_inspection_does_not_enable_external_lookup_implicitly(locked_run: Mock) -> None:
+    plan = recovery.inspect_saved_run("run-1", locked_run)
+
+    assert (plan.action, plan.reason) == ("MANUAL", "BOOKING_OR_PUBLICATION_UNCERTAIN")
+
+
 @pytest.fixture
 def discarded_run(monkeypatch: pytest.MonkeyPatch) -> Run:
     run = Run().start()
