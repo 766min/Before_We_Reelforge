@@ -10,6 +10,7 @@ from common.logger import MaskingFormatter, setup_logging
 
 # .env.example에서 로그에 나와도 되는 이름. 새 이름은 여기 적거나 로그에서 가려져야 한다
 _NOT_SECRET = {
+    *("APP_ORIGIN", "SMTP_HOST", "SMTP_PORT"),
     *("APP_ENV", "TIMEZONE", "SCAN_CRON", "REELFORGE_PROMPT_LABEL"),
     *("LLM_PROVIDER", "LLM_MODEL_LUNA", "LLM_MODEL_SOL", "LLM_MODEL_TERA"),
     *("DRIVE_MCP_URL", "DRIVE_CREDENTIALS_PATH", "DRIVE_TOKEN_PATH", "DRIVE_ROOT_FOLDER_ID"),
@@ -83,7 +84,18 @@ def test_exceptions_do_not_overlap() -> None:
         assert [other for other in kinds if issubclass(kind, other)] == [kind]
 
 
-@pytest.mark.parametrize("name", ["SOME_KEY", "SOME_SECRET", "SOME_TOKEN", "SOME_PASSWORD"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "SOME_KEY",
+        "SOME_SECRET",
+        "SOME_TOKEN",
+        "SOME_PASSWORD",
+        "PGPASSWORD",
+        "SMTP_USER",
+        "SMTP_FROM",
+    ],
+)
 def test_log_hides_env_secrets(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     monkeypatch.setenv(name, "fake-value-1234")
     assert _format("a fake-value-1234 b fake-value-1234") == "a *** b ***"

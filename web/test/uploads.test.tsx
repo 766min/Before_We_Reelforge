@@ -99,12 +99,12 @@ test.each([
 });
 
 test("답을 못 받으면 같은 업로드로 다시 보내고, 파일을 바꾸면 새 업로드가 된다", async () => {
-  const sent = open("USER", [0], [500], [200, [row(1, "a.md", "SAVED")]], [
+  const sent = open("USER", [0], [502], [503, { code: "RETRYABLE" }], [200, [row(1, "a.md", "SAVED")]], [
     200,
     [row(1, "b.md", "SAVED")],
   ]);
   await pick("a.md");
-  for (let n = 1; n <= 2; n++) {
+  for (let n = 1; n <= 3; n++) {
     await upload();
     await screen.findByText(/두 번 저장되지 않아요/);
     await vi.waitFor(() => expect(sent).toHaveLength(n));
@@ -116,9 +116,21 @@ test("답을 못 받으면 같은 업로드로 다시 보내고, 파일을 바�
   await upload();
   await screen.findByText("1개 중 1개를 저장했어요");
   const ids = sent.map((form) => form.get("upload_id"));
-  expect(new Set(ids.slice(0, 3)).size).toBe(1);
-  expect(ids[3]).not.toBe(ids[0]);
+  expect(new Set(ids.slice(0, 4)).size).toBe(1);
+  expect(ids[4]).not.toBe(ids[0]);
 });
+
+test.each(["FATAL", "MANUAL_REQUIRED", "INTERNAL_ERROR"])(
+  "%s이면 다시 보내라고 하지 않고 팀장에게 알리게 한다",
+  async (code) => {
+    const sent = open("USER", [500, { code, message: "서버의 안내" }]);
+    await pick("a.md");
+    await upload();
+    await screen.findByText(/다시 보내지 말고 팀장에게 알려 주세요/);
+    expect(screen.queryByText(/두 번 저장되지 않아요/)).toBeNull();
+    expect(sent).toHaveLength(1);
+  },
+);
 
 test("저장하지 못한 파일은 같은 업로드로 다시 보낸다", async () => {
   const sent = open("USER", [200, [row(1, "a.md", "PENDING")]], [200, [row(1, "a.md", "SAVED")]]);

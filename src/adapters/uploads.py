@@ -141,11 +141,6 @@ def failed(source: Source) -> None:
     _finish(source, "FAILED", None, NOT_SAVED)
 
 
-def pending(source: Source) -> None:
-    """저장됐는지 모른다고 적는다. 전에 실패했어도 이번 결과를 모르면 실패가 아니다."""
-    _finish(source, "PENDING", None, None)
-
-
 def find(source_namespace: str, source_id: str, revision: str) -> Source | None:
     """원문과 지금의 공유 결정. 없으면 None이고, 공유 여부를 모르는 것으로 다뤄야 한다."""
     with connect() as conn:
