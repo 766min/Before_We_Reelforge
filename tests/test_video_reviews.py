@@ -93,6 +93,21 @@ def test_video_approved_twice_keeps_both_approvals(run_id: str) -> None:
     first_, second = (r.request for r in videos.reviews(run_id))
     assert first_ and second and (first_.caption, second.caption) == ("문구", "바뀐 문구")
     assert videos.can_book(second) and not videos.can_book(first_)
+    assert review.recorded() is True
+
+
+def test_two_rejections_then_an_approval_count_the_videos(run_id: str) -> None:
+    review = Reviewing(run_id)
+    review.answer("redo_video", feedback=BODY)
+    review.answer("edit_conti", feedback=BODY)
+    review.answer("approve")
+    assert [row[:3] for row in saved(run_id)] == [
+        (1, 1, "redo_video"),
+        (2, 2, "edit_conti"),
+        (3, 3, "approve"),
+    ]
+    assert boards(run_id) == [(1, "a", 1), (2, "a", 1), (3, "a", 2)]
+    assert review.recorded() is True
 
 
 def test_discarded_video_is_recorded(run_id: str) -> None:
@@ -238,30 +253,8 @@ def other_terms(rows: Rows) -> Rows:
     return [rows[0], replace(rows[1], request=request)]
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        lambda rows: [replace(rows[0], decision="edit_conti"), rows[1]],
-        lambda rows: [replace(rows[0], reviewer_id="u2"), rows[1]],
-        lambda rows: [
-            replace(rows[0], reviewed_at=rows[0].reviewed_at + timedelta(microseconds=1)),
-            rows[1],
-        ],
-        lambda rows: [replace(rows[0], reason="다른 이유"), rows[1]],
-        lambda rows: [rows[0], replace(rows[1], reason="없던 의견")],
-        other_terms,
-        lambda rows: [*rows, rows[1]],
-        lambda rows: [],
-    ],
-    ids=["결정", "검수자", "시각", "이유", "없던 이유", "승인 해시", "더 많음", "두 개 빠짐"],
-)
-def test_run_stops_when_the_records_differ_from_its_answers(
-    run_id: str,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    change: Callable[[Rows], Rows],
-) -> None:
-    """이미 다음 단계로 간 실행을 이어 갈 때도 기록이 답과 다르면 그 단계를 돌리지 않는다."""
+def stopped_after_approval(run_id: str) -> Reviewing:
+    """영상을 한 번 반려한 뒤 승인했고, 영상을 저장하다 일시 오류로 멈춘 실행."""
     left = [RetryableError("잠시 안 됨")]
 
     def store(s: Any) -> Any:
@@ -274,6 +267,60 @@ def test_run_stops_when_the_records_differ_from_its_answers(
     with pytest.raises(RetryableError):
         review.answer("approve")
     review.run.calls.clear()
+    return review
+
+
+def test_run_stops_when_the_approved_video_file_differs(run_id: str) -> None:
+    review = stopped_after_approval(run_id)
+    with connect() as conn:
+        conn.execute(
+            "update videos set sha256 = %s where run_id = %s and version = 2", ("f" * 64, run_id)
+        )
+    with pytest.raises(ManualRequiredError, match="저장된 답과 다릅니다"):
+        review.proceed()
+    assert review.run.calls == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda rows: [replace(rows[0], decision="edit_conti"), rows[1]],
+        lambda rows: [replace(rows[0], reviewer_id="u2"), rows[1]],
+        lambda rows: [
+            replace(rows[0], reviewed_at=rows[0].reviewed_at + timedelta(microseconds=1)),
+            rows[1],
+        ],
+        lambda rows: [replace(rows[0], reason="다른 이유"), rows[1]],
+        lambda rows: [rows[0], replace(rows[1], reason="없던 의견")],
+        other_terms,
+        lambda rows: [rows[0], replace(rows[1], review_round=3)],
+        lambda rows: [replace(rows[0], video_version=2), rows[1]],
+        lambda rows: [replace(rows[0], video_id="다른 영상"), rows[1]],
+        lambda rows: [*rows, rows[1]],
+        lambda rows: [],
+    ],
+    ids=[
+        "결정",
+        "검수자",
+        "시각",
+        "이유",
+        "없던 이유",
+        "승인 해시",
+        "회차 번호",
+        "영상 버전",
+        "영상 ID",
+        "더 많음",
+        "두 개 빠짐",
+    ],
+)
+def test_run_stops_when_the_records_differ_from_its_answers(
+    run_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    change: Callable[[Rows], Rows],
+) -> None:
+    """이미 다음 단계로 간 실행을 이어 갈 때도 기록이 답과 다르면 그 단계를 돌리지 않는다."""
+    review = stopped_after_approval(run_id)
     find = videos.reviews
     with monkeypatch.context() as patch:
         patch.setattr(videos, "reviews", lambda run_id: change(find(run_id)))
