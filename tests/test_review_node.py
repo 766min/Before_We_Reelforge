@@ -937,6 +937,48 @@ def test_version_taken_by_another_run_is_not_the_one_we_fixed(weak: Review) -> N
     assert f'previous_draft_ref: "{weak.s["topic_id"]}@draft-1"' in text
 
 
+def take_next(review: Review) -> Callable[[], None]:
+    """다른 실행이 다음 판을 가져간다. 돌려준 함수를 부르면 저장까지 마친다."""
+    issued = documents.issue(review.s["topic_id"], "DOC", "0" * 64, "other-run")
+    return lambda: documents.mark_stored(
+        issued.document_id, issued.version, f"other-{os.urandom(4).hex()}"
+    )
+
+
+@needs_db
+@pytest.mark.parametrize("while_comparing", [False, True])
+@pytest.mark.parametrize(("support", "status"), [("SUPPORTED", "HOLD"), ("UNSUPPORTED", "REJECT")])
+def test_version_stored_in_between_leaves_the_revision_uncompared(
+    weak: Review, while_comparing: bool, support: str, status: str
+) -> None:
+    finish, answer = take_next(weak), weak.answer
+    if while_comparing:
+        weak.after_ask = lambda: finish() if len(weak.asked) == 3 else None
+    else:
+        finish()
+    weak.answer = lambda prompt: (
+        answer(prompt) if len(weak.asked) == 1 else judged(prompt, f1={"support": support})
+    )
+    found = weak.node(weak.s)
+    assert found["til_status"] == status and "비교하지 않음" in found["review_log"][-1]
+    assert "normalized_ref" not in found
+    third = by_version(weak)[1]
+    assert (third.version, third.compared_evaluation_id, third.adopted) == (3, None, None)
+    assert third.decision == ("READY" if support == "SUPPORTED" else "REJECT")
+    assert len(weak.asked) == 2 + while_comparing
+    assert weak.node(weak.s) == found and len(weak.asked) == 2 + while_comparing
+
+
+@needs_db
+def test_version_stored_after_the_comparison_changes_nothing(weak: Review) -> None:
+    finish = take_next(weak)
+    found = weak.node(weak.s)
+    kept = by_version(weak)
+    finish()
+    assert found["til_status"] == "READY" and weak.node(weak.s) == found
+    assert by_version(weak) == kept and len(weak.asked) == 3
+
+
 @needs_db
 def test_every_problem_becomes_one_request(weak: Review) -> None:
     def answer(prompt: str) -> Any:

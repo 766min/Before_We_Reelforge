@@ -13,6 +13,7 @@ from hashlib import sha256
 from typing import Annotated, Any, Literal, Protocol
 from uuid import uuid4
 
+from psycopg import Connection
 from pydantic import BaseModel, ConfigDict, Field
 
 from adapters import documents, resources, til_evaluations
@@ -64,6 +65,7 @@ from .refine_node import (
 )
 from .state import State
 
+type _Conn = Connection[tuple[Any, ...]]
 RUBRIC = "v2"  # evals/README.md
 # 외부 AI에 보내는 항목. 전송 검사의 allowed_fields에 모두 있어야 한다
 ORIGINAL_FIELDS = {"originals"}
@@ -286,7 +288,8 @@ class ReviewNode:
         open_folder(self.refine.folder, s["run_id"])
         first = self._judge(s, _ref(s["draft_ref"]))
         # 고치더라도 처음 판정은 그대로 남긴다
-        _save(first)
+        with connect() as conn:
+            _save(conn, first)
         if first.found.decision == "READY" or first.found.release != "CLEAR":
             return _result(first, first.found.decision, first.log)
 
@@ -306,29 +309,22 @@ class ReviewNode:
             return _result(first, first.found.decision, [*first.log, "고쳐 쓴 새 판이 없음"])
 
         second = self._judge(s, new)
-        compared = self._compare(s, first, second)
-        review = RevisionReview(
-            first.event,
-            second.event,
-            tuple(RequestCheck(r.request_id, r.fixed) for r in compared.requests),
-            compared.preserved,
-            compared.new_error,
-        )
-        accepted = review.decide(first.found, second.found)
-        fixed = [r.fixed for r in compared.requests]
-        _save(
-            second,
-            compared_evaluation_id=first.event.evaluation_id,
-            requests_resolved=None if None in fixed else all(fixed),
-            facts_and_limits_preserved=compared.preserved,
-            new_errors=compared.new_error,
-            adopted={"ACCEPT": True, "REJECT": False, "HOLD": None}[accepted],
-        )
+        log = [*first.log, f"한 번 고침 · {new.key}", *second.log]
+        with connect() as conn:
+            passed_over = _passed_over(conn, first, second)
+        compared = None if passed_over else self._compare(s, first, second)
+        with connect() as conn:
+            # 비교하는 사이에 저장된 판도 있을 수 있어 기록과 같은 트랜잭션에서 다시 본다
+            if compared is None or _passed_over(conn, first, second):
+                _save(conn, second)
+                status = "REJECT" if second.found.decision == "REJECT" else "HOLD"
+                reason = "다른 실행이 그사이 저장한 판이 있어 앞의 판과 비교하지 않음"
+                return _result(second, status, [*log, reason])
+            accepted = _save_compared(conn, first, second, compared)
         status = second.found.decision
         if status == "READY" and accepted != "ACCEPT":
             status = accepted
-        log = [*first.log, f"한 번 고침 · {new.key}", *second.log, *_comparison_log(compared)]
-        return _result(second, status, log)
+        return _result(second, status, [*log, *_comparison_log(compared)])
 
     def _judge(self, s: State, ref: DocumentRef) -> _Judgement:
         topic, stored, content = self._read(s, ref)
@@ -461,7 +457,39 @@ class ReviewNode:
                 raise ManualRequiredError("원문과 초안을 외부 AI에 보낼 수 없습니다.")
 
 
-def _save(seen: _Judgement, **compared: Any) -> None:
+def _passed_over(conn: _Conn, first: _Judgement, second: _Judgement) -> bool:
+    """두 판을 비교할 수 없는가. 새 판의 평가를 이미 남겼으면 그때 정한 대로 따른다."""
+    kept = til_evaluations.read(conn, second.event.evaluation_id)
+    if kept:
+        return kept.compared_evaluation_id is None
+    return til_evaluations.stored_between(conn, first.ref, second.ref)
+
+
+def _save_compared(
+    conn: _Conn, first: _Judgement, second: _Judgement, compared: _Compared
+) -> Literal["ACCEPT", "REJECT", "HOLD"]:
+    review = RevisionReview(
+        first.event,
+        second.event,
+        tuple(RequestCheck(r.request_id, r.fixed) for r in compared.requests),
+        compared.preserved,
+        compared.new_error,
+    )
+    accepted = review.decide(first.found, second.found)
+    fixed = [r.fixed for r in compared.requests]
+    _save(
+        conn,
+        second,
+        compared_evaluation_id=first.event.evaluation_id,
+        requests_resolved=None if None in fixed else all(fixed),
+        facts_and_limits_preserved=compared.preserved,
+        new_errors=compared.new_error,
+        adopted={"ACCEPT": True, "REJECT": False, "HOLD": None}[accepted],
+    )
+    return accepted
+
+
+def _save(conn: _Conn, seen: _Judgement, **compared: Any) -> None:
     found, target = seen.found, seen.event.target
     assert isinstance(target, TilIdentity)
     record = TilEvaluation(
@@ -475,8 +503,7 @@ def _save(seen: _Judgement, **compared: Any) -> None:
         release=found.release,
         **compared,
     )
-    with connect() as conn:
-        til_evaluations.save(conn, record)
+    til_evaluations.save(conn, record)
 
 
 def _result(seen: _Judgement, status: str, log: list[str]) -> Update:
