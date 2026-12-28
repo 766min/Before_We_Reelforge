@@ -142,7 +142,7 @@ class UploadService:
                     new_file.content,
                     kind="text/markdown",
                     folder_id=self.folder_id,
-                    name=f"{source.source_id}-{source.revision}.md",
+                    name=f"{source.source_namespace}-{source.source_id}-{source.revision}.md",
                     resource_type="til_raw",
                     target_id=f"{source.source_namespace}/{source.source_id}",
                     version=version,

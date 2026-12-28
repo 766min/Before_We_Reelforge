@@ -249,7 +249,7 @@ def test_mixed_batch_saves_only_markdown_with_safe_names() -> None:
             "content": first_bytes,
             "kind": "text/markdown",
             "folder_id": "raw-folder",
-            "name": "S01-r1.md",
+            "name": "upload-S01-r1.md",
             "resource_type": "til_raw",
             "target_id": "upload/S01",
             "version": 1,
@@ -259,7 +259,7 @@ def test_mixed_batch_saves_only_markdown_with_safe_names() -> None:
             "content": second_bytes,
             "kind": "text/markdown",
             "folder_id": "raw-folder",
-            "name": "S02-r1.md",
+            "name": "upload-S02-r1.md",
             "resource_type": "til_raw",
             "target_id": "upload/S02",
             "version": 1,
@@ -500,7 +500,9 @@ def test_db_backed_upload_service_end_to_end() -> None:
         ref1 = source_ref(src1)
         assert outcome1.saved_refs == (ref1,)
         assert REF.fullmatch(ref1)
-        assert store.files[src1.drive_file_id]["name"] == f"{src1.source_id}-{src1.revision}.md"
+        assert (
+            store.files[src1.drive_file_id]["name"] == f"upload-{src1.source_id}-{src1.revision}.md"
+        )
         assert store.files[src1.drive_file_id]["folder_id"] == folder_id
         assert len(store.files) == 1
 
