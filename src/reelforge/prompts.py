@@ -48,6 +48,9 @@ def resume_pilot_prompt(
         raise FatalError("저장된 프롬프트 참조 형식이 잘못됐습니다.") from None
     if ref.name != PILOT or not re.fullmatch(r"[0-9a-f]{64}", ref.content_sha256):
         raise FatalError("저장된 콘티 프롬프트 이름 또는 해시가 잘못됐습니다.")
+    version_pattern = r"local-[0-9a-f]{12}" if ref.source_id == "bundled" else r"[1-9][0-9]{0,19}"
+    if not re.fullmatch(version_pattern, ref.version):
+        raise FatalError("저장된 콘티 프롬프트 버전 형식이 잘못됐습니다.")
     label = optional("REELFORGE_PROMPT_LABEL", "")
     if started_in_production is not (label == PRODUCTION):
         raise FatalError("실행 시작 당시의 운영 여부가 없거나 현재 설정과 다릅니다.")
