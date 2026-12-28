@@ -77,7 +77,7 @@ export default function Page() {
     history.replaceState(null, "", "/");
     run(async () => {
       await enter();
-      if (GOOGLE_ERRORS[reason]) return { text: GOOGLE_ERRORS[reason], error: true };
+      if (Object.hasOwn(GOOGLE_ERRORS, reason)) return { text: GOOGLE_ERRORS[reason], error: true };
     });
     // 처음 열 때 한 번만 한다
   }, []);

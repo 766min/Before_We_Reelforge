@@ -94,3 +94,10 @@ test("역할을 저장한 뒤 목록만 못 불러오면 목록만 다시 불러
   await screen.findByText("new@b.test");
   expect(count("PUT /admin/users/w")).toBe(1);
 });
+
+test("주소에 모르는 오류 이름이 있어도 로그인 화면을 연다", async () => {
+  history.replaceState(null, "", "/?error=__proto__");
+  server({ "GET /auth/me": [[401]] });
+  render(<Page />);
+  await screen.findByLabelText("비밀번호");
+});
