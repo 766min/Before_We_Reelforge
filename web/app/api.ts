@@ -1,5 +1,11 @@
 export type Role = "USER" | "ADMIN";
-export type Me = { user_id: string; email: string; role: Role | null; verify_code: string | null };
+export type Me = {
+  user_id: string;
+  email: string;
+  role: Role | null;
+  verify_code: string | null;
+  name: string | null;
+};
 export type Account = { user_id: string; email: string; role: Role | null; verified: boolean };
 export type Notice = { text: string; error?: boolean };
 /** 버튼을 누른 일 하나를 처리한다. 끝나면 돌려준 안내를 보여 준다. */

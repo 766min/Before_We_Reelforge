@@ -17,7 +17,7 @@ function open(role: string, ...answers: [status: number, body?: unknown][]) {
   const sent: FormData[] = [];
   vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
     if (path === "/auth/me") {
-      return Response.json({ user_id: "u", email: "me@b.test", role, verify_code: null });
+      return Response.json({ user_id: "u", email: "me@b.test", role, verify_code: null, name: "나" });
     }
     if (path === "/admin/users") return Response.json([]);
     expect(`${init.method} ${path}`).toBe("POST /uploads");

@@ -38,6 +38,16 @@ def folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+def run_before(new: str, folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """new 앞의 파일까지만 적용한다."""
+    with monkeypatch.context() as patch:
+        for name in REQUIRED[: REQUIRED.index(new)]:
+            shutil.copy(migrate.FOLDER / name, folder)
+        patch.setattr(migrate, "FOLDER", folder)
+        patch.setattr(migrate, "REQUIRED", set())
+        migrate.run()
+
+
 def add(folder: Path, name: str, sql: str) -> None:
     (folder / name).write_text(sql, encoding="utf-8")
 
@@ -146,12 +156,7 @@ def test_answers_with_the_same_number_stop_0008(
 ) -> None:
     """0007까지 적용한 DB. 번호가 같은 답이 두 건이면 어느 것도 지우지 않고 멈춘다."""
     new = "0008_saved_answers.sql"
-    with monkeypatch.context() as patch:
-        for name in REQUIRED[: REQUIRED.index(new)]:
-            shutil.copy(migrate.FOLDER / name, tmp_path)
-        patch.setattr(migrate, "FOLDER", tmp_path)
-        patch.setattr(migrate, "REQUIRED", set())
-        migrate.run()
+    run_before(new, tmp_path, monkeypatch)
     with connect() as conn:
         conn.execute("insert into workflow_runs values ('r', 'r', 'PUBLISHED')")
         for decision in decisions:
@@ -178,6 +183,24 @@ def test_answers_with_the_same_number_stop_0008(
         assert rows(unique) == old_rules
         assert (new,) not in rows(applied)
     assert rows(events) == old_events
+
+
+@needs_db
+def test_0012_keeps_accounts_and_logins(
+    empty_db: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new = "0012_user_names.sql"
+    run_before(new, tmp_path, monkeypatch)
+    with connect() as conn:
+        conn.execute(
+            "insert into users (user_id, email, google_sub, role) values"
+            " ('u1', 'a@b.test', 's1', 'ADMIN'), ('u2', 'c@b.test', 's2', null)"
+        )
+        conn.execute("insert into login_sessions values ('t', 'u1', '2030-01-01T00:00:00Z')")
+    accounts, logins = rows("select * from users"), rows("select * from login_sessions")
+    assert new in migrate.run()
+    assert rows("select * from users") == [(*account, None) for account in accounts]
+    assert rows("select * from login_sessions") == logins
 
 
 @needs_db

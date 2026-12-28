@@ -75,6 +75,45 @@ def test_read_returns_the_version_as_it_is_now(code: str) -> None:
 
 
 @needs_db
+def test_first_stored_returns_the_lowest_stored_version(code: str) -> None:
+    topic = f"{code.lower()}-a"
+    assert documents.first_stored(f"TIL-{code}-001") is None
+    v1 = issue(topic, code, A, f"{code}-1")
+    assert documents.first_stored(v1.document_id) is None
+    v2 = issue(topic, code, B, f"{code}-2")
+    mark_stored(v2.document_id, 2, f"{code}-file-2")
+    assert documents.first_stored(v1.document_id) == Issued(
+        v1.document_id, 2, "STORED", f"{code}-file-2", B
+    )
+    mark_stored(v1.document_id, 1, f"{code}-file-1")
+    assert documents.first_stored(v1.document_id) == Issued(
+        v1.document_id, 1, "STORED", f"{code}-file-1", A
+    )
+
+
+@needs_db
+def test_previous_stored_skips_reserved_versions(code: str) -> None:
+    topic = f"{code.lower()}-a"
+    c = "c" * 64
+    v1 = issue(topic, code, A, f"{code}-1")
+    issue(topic, code, B, f"{code}-2")
+    issue(topic, code, c, f"{code}-3")
+    mark_stored(v1.document_id, 1, f"{code}-file-1")
+    mark_stored(v1.document_id, 3, f"{code}-file-3")
+    assert documents.previous_stored(v1.document_id, 1) is None
+    assert documents.previous_stored(v1.document_id, 2) == Issued(
+        v1.document_id, 1, "STORED", f"{code}-file-1", A
+    )
+    assert documents.previous_stored(v1.document_id, 3) == Issued(
+        v1.document_id, 1, "STORED", f"{code}-file-1", A
+    )
+    mark_stored(v1.document_id, 2, f"{code}-file-2")
+    assert documents.previous_stored(v1.document_id, 3) == Issued(
+        v1.document_id, 2, "STORED", f"{code}-file-2", B
+    )
+
+
+@needs_db
 def test_numbers_after_999_do_not_repeat(code: str) -> None:
     with connect() as conn:
         for number in ("999", "1000"):

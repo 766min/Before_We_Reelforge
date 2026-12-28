@@ -9,6 +9,9 @@ import secrets
 from getpass import getpass
 from hashlib import scrypt, sha256
 from typing import Any, Literal, NamedTuple
+from unicodedata import normalize
+
+from psycopg.errors import UniqueViolation
 
 from common.exceptions import FatalError
 
@@ -17,6 +20,7 @@ from .db import connect
 Role = Literal["USER", "ADMIN"]
 EMAIL = r"^[^@\s\x00]+@[^@\s\x00]+\.[^@\s\x00]+$"
 MIN_PASSWORD, MAX_PASSWORD = 10, 128
+MIN_NAME, MAX_NAME = 2, 20
 SESSION_HOURS = 12
 
 
@@ -25,6 +29,7 @@ class User(NamedTuple):
     email: str
     role: Role | None  # None은 승인 대기
     verify_code: str | None  # 본인에게만 보여 준다. None은 확인을 마친 계정
+    name: str | None  # None이면 승인된 뒤에 화면이 묻는다
 
 
 def _hash(password: str, salt: str) -> str:
@@ -46,6 +51,19 @@ def _new_id() -> str:
 
 def _token_hash(token: str) -> str:
     return sha256(token.encode()).hexdigest()
+
+
+def clean_name(name: str) -> str:
+    """공백을 정리한 이름. TIL 문서에 그대로 들어가므로 보이지 않는 문자는 받지 않는다."""
+    # 맥에서는 같은 한글이 자음과 모음으로 나뉘어 올 수 있어, 합쳐야 중복을 찾는다
+    name = normalize("NFC", " ".join(name.split()))
+    if not MIN_NAME <= len(name) <= MAX_NAME or not name.isprintable():
+        raise ValueError("쓸 수 없는 이름입니다.")
+    return name
+
+
+class NameTaken(Exception):
+    """다른 사람이 쓰는 이름이다."""
 
 
 def signup(email: str, password: str) -> bool:
@@ -120,12 +138,30 @@ def find(token: str) -> User | None:
     """로그인한 사람. 역할은 매번 새로 읽어 바꾸면 바로 적용된다."""
     with connect() as conn:
         row = conn.execute(
-            "select user_id, email, role, verify_code"
+            "select user_id, email, role, verify_code, name"
             " from login_sessions join users using (user_id)"
             " where token_hash = %s and expires_at > now()",
             (_token_hash(token),),
         ).fetchone()
     return User(*row) if row else None
+
+
+def set_name(user_id: str, name: str) -> bool:
+    """승인받은 사람의 이름을 한 번만 정한다. 승인 전이거나 다른 이름이 이미 있으면 False.
+
+    승인 전에 받으면 모르는 사람이 팀원의 이름을 먼저 차지하고, 바꾸게 하면 비운 이름을 다른
+    사람이 써서 전에 만든 정제본의 작성자와 구분할 수 없다.
+    """
+    with connect() as conn:
+        try:
+            changed = conn.execute(
+                "update users set name = %s where user_id = %s and role is not null"
+                " and (name is null or name = %s)",  # 답을 못 받아 다시 보낸 것은 성공이다
+                (name, user_id, name),
+            )
+        except UniqueViolation:
+            raise NameTaken from None
+        return changed.rowcount == 1
 
 
 def logout(token: str) -> None:

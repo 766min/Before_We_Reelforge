@@ -51,7 +51,7 @@ class World:
         app = FastAPI()
         register_exception_handlers(app)
         app.include_router(upload_router(cast(FileStore, self.drive)))
-        user = User(user_id=f"{self.name}-{person}", email="x", role=role, verify_code=None)
+        user = User(f"{self.name}-{person}", "x", role, verify_code=None, name=None)
         app.dependency_overrides[auth.logged_in] = lambda: user
         return TestClient(app)
 
