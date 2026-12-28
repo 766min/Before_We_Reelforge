@@ -31,15 +31,9 @@
 - 수동 시작 버튼을 둘지 (#46)
 
 ## 고치기
-화면은 [web 폴더](../web/)의 Next.js 프로젝트입니다. `npm run build`로 화면을 파일로 뽑으면(`web/out/`) 파이썬 서버가 그 파일을 보여 줍니다. Node 서버는 따로 켜지 않습니다.
+화면은 [web 폴더](../web/)의 Next.js 프로젝트입니다. 빌드하면 화면이 파일(`web/out/`)로 나오고, 파이썬 서버가 그 파일을 보여 줍니다. Node 서버는 따로 켜지 않습니다.
 
-```bash
-cd web
-npm ci
-npm run build
-```
-
-`npm ci`는 처음과 `package-lock.json`이 바뀌었을 때만 합니다. 고친 뒤에는 `npm run build`를 다시 하고 새로고침합니다. `web/out/`을 처음 만들었으면 서버도 다시 켭니다. `next dev`에는 로그인 API가 없어서 이 방법으로 확인합니다.
+처음 빌드하는 명령은 [서버 켜기](login.md#서버-켜기)에 있습니다. 고친 뒤에는 `npm --prefix web run build`를 다시 하고 새로고침합니다. `next dev`에는 로그인 API가 없어서 이 방법으로 확인합니다.
 
 | 파일 (`web/app/`) | 내용 |
 |---|---|
