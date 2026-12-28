@@ -13,7 +13,6 @@ import subprocess
 import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -22,6 +21,7 @@ from pydantic import BaseModel, FiniteFloat
 
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from common.private_folder import make_private_folder
+from ports.speech import Word, words_match
 from storyboard.pilot import validate_saved
 
 # 임시값. 영상 규격은 팀에서 아직 정하지 않았다 (BEF-5)
@@ -114,7 +114,11 @@ def make_timeline(
         raise FatalError("음성 시간표가 이 콘티로 만든 것이 아닙니다.")
 
     scenes = []
+    before = 0.0
     for n, (scene, spoken) in enumerate(zip(board.scenes, voice.scenes, strict=True), start=1):
+        if abs(spoken.start - before) > 0.001:  # M01은 소수 셋째 자리에서 반올림한다
+            raise FatalError(f"{n}번째 장면의 시각이 앞 장면에 이어지지 않습니다.")
+        before = spoken.end
         seconds = spoken.end - spoken.start
         if not _fits(spoken, scene.narration) or round(seconds * FPS) < 1:
             raise FatalError(f"{n}번째 장면의 대사와 음성 시각이 맞지 않습니다.")
@@ -151,12 +155,10 @@ def make_timeline(
 
 
 def _fits(spoken: _VoiceScene, narration: str) -> bool:
-    """단어가 대사와 같고 시각이 장면 안에서 앞으로 가는가."""
-    words = spoken.words
-    return (
-        [word.text for word in words] == narration.split()
-        and all(spoken.start <= word.start <= word.end <= spoken.end for word in words)
-        and all(a.start <= b.start for a, b in pairwise(words))
+    """단어가 대사와 같고 시각이 장면 안에서 앞으로 가는가. M01이 음성을 받을 때와 같은 기준이다."""
+    words = [Word(word.text, word.start, word.end) for word in spoken.words]
+    return words_match(words, narration, spoken.end) and all(
+        spoken.start <= word.start for word in words
     )
 
 

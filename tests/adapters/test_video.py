@@ -539,6 +539,8 @@ def test_broken_times_are_rejected(wrong: object) -> None:
         [("비공개", 2.0, 3.0), ("대사다.", 3.0, 5.1)],  # 장면보다 늦게 끝
         [("비공개", 3.0, 2.5), ("대사다.", 3.0, 4.0)],  # 시작하기 전에 끝
         [("비공개", 3.0, 4.0), ("대사다.", 2.5, 4.0)],  # 뒤 단어가 먼저
+        [("비공개", 2.0, 4.0), ("대사다.", 2.5, 3.0)],  # 앞 단어가 더 늦게 끝
+        [("비공개", 2.0, 2.0), ("대사다.", 2.5, 3.0)],  # 말하는 단어에 길이가 없음
     ],
 )
 def test_words_must_match_the_narration_and_stay_in_the_scene(
@@ -550,6 +552,17 @@ def test_words_must_match_the_narration_and_stay_in_the_scene(
     with pytest.raises(FatalError, match="2번째 장면의 대사와 음성 시각") as error:
         make(board, timings)
     assert "비공개" not in str(error.value)
+
+
+@pytest.mark.parametrize("moved", [1.0, -0.5], ids=["gap", "overlap"])
+def test_scenes_must_follow_each_other(moved: float) -> None:
+    board = storyboard()
+    timings = voice(board, 2.0, 3.01, 1.5)
+    scene = timings["scenes"][1]
+    for one in (scene, *scene["words"]):
+        one |= {"start": one["start"] + moved, "end": one["end"] + moved}
+    with pytest.raises(FatalError, match="2번째 장면의 시각이 앞 장면에"):
+        make(board, timings)
 
 
 def test_scene_too_short_to_show_is_rejected() -> None:
