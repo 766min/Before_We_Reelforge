@@ -97,15 +97,24 @@ def answer(
             notify(notifier, run_id, notice.alert, notice.details)
 
 
-def proceed(run_id: str, build: Build, notifier: Notifier) -> StateSnapshot:
+def proceed(
+    run_id: str,
+    build: Build,
+    notifier: Notifier,
+    *,
+    check: Callable[[StateSnapshot], None] | None = None,
+) -> StateSnapshot:
     """꺼지거나 일시 오류로 멈춘 실행을 그 단계부터 이어 가고, 게시 확인을 기다리면 다시 확인한다.
 
     RetryableError가 아닌 오류로 멈췄으면 다시 돌리지 않고 예외를 낸다. 사람의 답을 기다리거나
     끝난 실행은 그대로 둔다. 게시를 다시 확인할 시각이 됐는지는 부르는 쪽이 본다.
     멈춘 단계는 처음부터 다시 돌므로, 외부에 쓰는 노드는 스스로 중복을 막아야 한다.
+    check는 실행을 잠근 채 저장된 상태를 받아, 이어 가면 안 될 때 예외를 낸다.
     """
     with _open(run_id, build, notifier) as (graph, config):
         snapshot = _saved(graph, config, run_id)
+        if check:
+            check(snapshot)
         if snapshot.interrupts:
             if snapshot.interrupts[0].value.get("stage") != "V01":
                 return snapshot

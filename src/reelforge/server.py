@@ -1,6 +1,7 @@
 """웹 서버. 화면과 로그인, 가입 승인, TIL 올리기 API를 켠다."""
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -12,11 +13,13 @@ from adapters.drive import DriveFiles
 from common.config import optional
 from common.exception_handlers import register_exception_handlers
 from common.logger import setup_logging
+from ports.files import FileStore
 from ports.notifier import Notifier
 
 from . import auth
 from .adoption_api import adoption_router
 from .runs import Build
+from .schedule import schedule_router
 from .upload_api import limit_body, upload_router
 
 logger = logging.getLogger(__name__)
@@ -69,18 +72,25 @@ async def protect(request: Request, call_next: RequestResponseEndpoint) -> Respo
     return response
 
 
-def create_app(*, adoption: tuple[Build, Notifier] | None = None) -> FastAPI:
-    """준비된 실행 그래프가 있으면 TIL 채택 API까지 켠다."""
+def create_app(
+    *,
+    files: FileStore | None = None,
+    scheduled_run: Callable[[], object] | None = None,
+    adoption: tuple[Build, Notifier] | None = None,
+) -> FastAPI:
+    """웹 앱을 조립한다. 스케줄 라우터와 TIL 채택 API는 넘겨받은 것만 켠다."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     register_exception_handlers(app)
     app.middleware("http")(limit_body)
     # 나중에 붙인 것이 먼저 돈다. 크기로 거절한 답에도 보안 헤더가 붙는다
     app.middleware("http")(protect)
     app.include_router(auth.router)
-    app.include_router(upload_router(DriveFiles()))
+    app.include_router(upload_router(files if files is not None else DriveFiles()))
     if adoption:
         app.include_router(adoption_router(*adoption))
     # schedule_router는 정제 작업이 생기면 붙인다. 먼저 붙이면 하지 않은 회차도 실행한 것으로 남는다
+    if scheduled_run is not None:
+        app.include_router(schedule_router(scheduled_run))
     # API 주소를 먼저 찾고, 없을 때만 화면 파일을 찾는다
     if WEB.is_dir():
         app.frontend("/", directory=WEB, fallback=None)

@@ -404,3 +404,83 @@ def test_video_made_again_does_not_announce_the_storyboard_again(
         "영상을 확인해 주세요",
         "영상을 확인해 주세요",
     ]
+
+
+def test_get_run_and_exists(made_runs: list[str]) -> None:
+    migrate.run()
+    name = "bef37_get_" + os.urandom(4).hex()
+    made_runs.append(name)
+    assert run_records.get_run(name) is None
+    assert run_records.exists(name) is False
+
+    run_records.set_status(name, "DRAFT")
+    assert run_records.exists(name) is True
+    first_record = run_records.get_run(name)
+    assert first_record is not None
+    assert (first_record.run_id, first_record.thread_id, first_record.status) == (
+        name,
+        name,
+        "DRAFT",
+    )
+    assert isinstance(first_record.created_at, datetime)
+    assert isinstance(first_record.updated_at, datetime)
+
+    run_records.set_status(name, "PENDING_APPROVAL")
+    updated = run_records.get_run(name)
+    assert updated is not None
+    assert updated.status == "PENDING_APPROVAL"
+    assert updated.updated_at >= first_record.updated_at
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
+def test_blank_run_id_skips_db(monkeypatch: pytest.MonkeyPatch, blank: str) -> None:
+    def fail() -> Any:
+        raise AssertionError("DB should not be called for a blank run_id")
+
+    monkeypatch.setattr(run_records, "connect", fail)
+    assert run_records.get_run(blank) is None
+    assert run_records.exists(blank) is False
+
+
+def test_list_runs_orders_newest_first(made_runs: list[str]) -> None:
+    migrate.run()
+    prefix = "bef37_list_" + os.urandom(4).hex()
+    older, newer, tie_1, tie_2 = (
+        f"{prefix}_older",
+        f"{prefix}_newer",
+        f"{prefix}_tie_1",
+        f"{prefix}_tie_2",
+    )
+    made_runs.extend((older, newer, tie_1, tie_2))
+    rows = [
+        (older, "DRAFT", "2099-01-01T00:00:00+00:00"),
+        (newer, "PENDING_APPROVAL", "2099-01-02T00:00:00+00:00"),
+        (tie_1, "FAILED", "2099-01-03T00:00:00+00:00"),
+        (tie_2, "PUBLISHED", "2099-01-03T00:00:00+00:00"),
+    ]
+    with connect() as conn:
+        for name, status, created_at in rows:
+            conn.execute(
+                "insert into workflow_runs (run_id, thread_id, status, created_at, updated_at)"
+                " values (%s, %s, %s, %s, %s)",
+                (name, name, status, created_at, created_at),
+            )
+
+    listed = run_records.list_runs(limit=4)
+    assert [(r.run_id, r.status) for r in listed] == [
+        (tie_2, "PUBLISHED"),
+        (tie_1, "FAILED"),
+        (newer, "PENDING_APPROVAL"),
+        (older, "DRAFT"),
+    ]
+    assert [r.run_id for r in run_records.list_runs(limit=2)] == [tie_2, tie_1]
+
+
+@pytest.mark.parametrize("limit", [0, -1, 201, True, False])
+def test_list_runs_rejects_invalid_limit(monkeypatch: pytest.MonkeyPatch, limit: int) -> None:
+    def fail() -> Any:
+        raise AssertionError("DB should not be called for an invalid limit")
+
+    monkeypatch.setattr(run_records, "connect", fail)
+    with pytest.raises(FatalError, match="조회 개수"):
+        run_records.list_runs(limit)

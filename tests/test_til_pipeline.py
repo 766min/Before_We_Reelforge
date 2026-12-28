@@ -28,6 +28,7 @@ from ports.files import DocumentKind, Sharing, VideoFolder
 from reelforge import refine_node, review_node
 from reelforge.contracts.documents import DocumentRef
 from reelforge.graph import NODES, Node, Update, build_graph
+from reelforge.raw_topic import contributor_name
 from reelforge.refine_node import CATEGORIES
 from reelforge.state import AdoptionCheck, State
 from reelforge.til_pipeline import (
@@ -1076,3 +1077,19 @@ def test_db_backed_til_pipeline_end_to_end(tmp_path: Path, monkeypatch: pytest.M
             conn.execute("delete from workflow_runs where run_id = %s", (run_id,))
             conn.execute("delete from uploaded_files where uploaded_by = %s", (user_id,))
             conn.execute("delete from users where user_id = %s", (user_id,))
+
+
+def test_build_til_nodes_uses_contributor_name_by_default() -> None:
+    files = cast(Any, object())
+    author = ModelBinding(cast(Any, object()), "tera", *AUTHOR_DEST)
+    evaluator = ModelBinding(cast(Any, object()), "sol", *EVAL_DEST)
+    nodes = build_til_nodes(
+        files=files,
+        drafts_folder_id=DRAFTS_FOLDER,
+        runtime_folder=Path("."),
+        category=CATEGORIES.__getitem__,
+        author=author,
+        evaluator=evaluator,
+        approved_destinations=APPROVED,
+    )
+    assert nodes.load.contributor is contributor_name
