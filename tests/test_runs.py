@@ -7,18 +7,19 @@ from contextlib import contextmanager
 from multiprocessing import get_context
 from time import monotonic, sleep
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 from test_graph import Run, checked  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 
-from adapters import migrate, run_records
+from adapters import migrate, run_records, videos
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge.auth import current_admin
 from reelforge.graph import run_status
-from reelforge.runs import Build, answer, proceed, start
+from reelforge.runs import Build, StaleAnswerError, answer, proceed, start
 from reelforge.server import ORIGIN, create_app
 from reelforge.state import Input, State
 
@@ -78,7 +79,28 @@ class Quiet:
         pass
 
 
+class Recorder:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    def send(self, text: str) -> None:
+        self.sent.append(text)
+
+
 QUIET = Quiet()
+
+
+def _workflow_row(run_id: str) -> Any:
+    with connect() as conn:
+        return conn.execute(
+            "select run_id, thread_id, status, updated_at from workflow_runs where run_id = %s",
+            (run_id,),
+        ).fetchone()
+
+
+def _saved_state(run_id: str, run: Any) -> Any:
+    with open_run(run_id) as saver:
+        return on_db(run)(saver).get_state({"configurable": {"thread_id": run_id}})
 
 
 def on_db(run: Any) -> Build:
@@ -215,6 +237,87 @@ def test_answer_for_wrong_stage_does_not_resume(run_id: str) -> None:
             expected_stage="H00",
         )
     assert run.calls == []
+
+
+def test_adoption_http_wrong_stage_does_not_run_cleanup(run_id: str) -> None:
+    run, notifier = Run(), Recorder()
+    waiting = start(first(run_id), on_db(run), notifier)
+    assert waiting.interrupts[0].value["stage"] == "H02"
+    with connect() as conn:
+        deleted = conn.execute(
+            "delete from execution_events where run_id = %s and status = 'NOTIFIED'",
+            (run_id,),
+        )
+        assert deleted.rowcount >= 1
+    run.calls.clear()
+    row = _workflow_row(run_id)
+    events = run_records.read(run_id)
+    reviews = videos.reviews(run_id)
+    before = _saved_state(run_id, run)
+    sent = notifier.sent.copy()
+
+    app = create_app(adoption=(on_db(run), notifier))
+    app.dependency_overrides[current_admin] = lambda: "u1"
+    client = TestClient(app, base_url=ORIGIN)
+    response = client.post(
+        f"/admin/til-adoptions/{run_id}",
+        json={"request_id": waiting.interrupts[0].value["request_id"], "decision": "approve"},
+    )
+    assert response.status_code == 409
+    assert run.calls == []
+    assert _saved_state(run_id, run) == before
+    assert videos.reviews(run_id) == reviews
+    assert run_records.read(run_id) == events
+    assert _workflow_row(run_id) == row
+    assert notifier.sent == sent
+
+
+def test_adoption_http_on_discarded_run_skips_review_and_notice_cleanup(
+    run_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run, notifier = Run(), Recorder()
+    waiting = start(first(run_id), on_db(run), notifier)
+    assert waiting.interrupts[0].value["stage"] == "H02"
+    with monkeypatch.context() as patch:
+        patch.setattr(videos, "add_review", Mock(side_effect=RetryableError("interrupted write")))
+        discarded = answer(
+            run_id,
+            reply(waiting, decision="discard", feedback="폐기 사유"),
+            on_db(run),
+            notifier,
+        )
+    assert run_status(discarded) == "DISCARDED"
+    assert videos.reviews(run_id) == []
+    run.calls.clear()
+    row = _workflow_row(run_id)
+    events = run_records.read(run_id)
+    before = _saved_state(run_id, run)
+    sent = notifier.sent.copy()
+
+    app = create_app(adoption=(on_db(run), notifier))
+    app.dependency_overrides[current_admin] = lambda: "u1"
+    client = TestClient(app, base_url=ORIGIN)
+    stale = {"request_id": waiting.interrupts[0].value["request_id"], "decision": "approve"}
+    assert client.post(f"/admin/til-adoptions/{run_id}", json=stale).status_code == 409
+    with pytest.raises(StaleAnswerError, match="기다리는 요청"):
+        answer(
+            run_id,
+            reply(waiting, decision="approve"),
+            on_db(run),
+            notifier,
+            expected_stage="H00",
+        )
+    assert run.calls == []
+    assert videos.reviews(run_id) == []
+    assert _saved_state(run_id, run) == before
+    assert run_records.read(run_id) == events
+    assert _workflow_row(run_id) == row
+    assert notifier.sent == sent
+
+    repaired = proceed(run_id, on_db(run), notifier)
+    assert run_status(repaired) == "DISCARDED"
+    assert len(videos.reviews(run_id)) == 1
+    assert videos.reviews(run_id)[0].decision == "discard"
 
 
 @pytest.mark.parametrize(

@@ -67,22 +67,34 @@ def answer(
 ) -> StateSnapshot:
     """기다리는 요청에 사람의 답을 넣어 재개한다. 이미 처리했거나 다른 요청의 답은 넣지 않는다.
 
+    재개 전에 거절한 답(단계·요청 불일치 등)은 상태·검수 원장·알림 정리를 실행하지 않는다.
     reviewer_id와 role은 부르는 쪽이 로그인 정보로 채운다.
     """
-    with _open(run_id, build, notifier) as (graph, config):
-        waiting = _saved(graph, config, run_id).interrupts
-        expected = waiting[0].value.get("request_id") if waiting else None
-        stage = waiting[0].value.get("stage") if waiting else None
-        if (
-            (expected_stage is not None and stage != expected_stage)
-            or not expected
-            or reply.get("request_id") != expected
-        ):
-            error = f"지금 기다리는 요청의 답이 아닙니다: {run_id}"
-            if expected_stage is not None:
-                raise StaleAnswerError(error)
-            raise FatalError(error)
-        return _run(graph, config, Command(resume=dict(reply)), notifier)
+    notice = None
+    try:
+        with open_run(run_id) as saver:
+            graph: Graph = build(saver)
+            config: RunnableConfig = {"configurable": {"thread_id": run_id}}
+            waiting = _saved(graph, config, run_id).interrupts
+            expected = waiting[0].value.get("request_id") if waiting else None
+            stage = waiting[0].value.get("stage") if waiting else None
+            if (
+                (expected_stage is not None and stage != expected_stage)
+                or not expected
+                or reply.get("request_id") != expected
+            ):
+                error = f"지금 기다리는 요청의 답이 아닙니다: {run_id}"
+                if expected_stage is not None:
+                    raise StaleAnswerError(error)
+                raise FatalError(error)
+            try:
+                return _run(graph, config, Command(resume=dict(reply)), notifier)
+            finally:
+                notice = _stopped(graph, config, run_id)
+    finally:
+        # 전송이 오래 걸려도 그사이 온 답을 막지 않도록 실행의 잠금을 푼 뒤 보낸다
+        if notice:
+            notify(notifier, run_id, notice.alert, notice.details)
 
 
 def proceed(run_id: str, build: Build, notifier: Notifier) -> StateSnapshot:
