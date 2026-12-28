@@ -12,6 +12,7 @@ from adapters.checkpoint import open_run
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError
 from ports.publisher import PostResult, Publisher
 
+from . import publication_nodes, runs
 from .cleanup import unresolved_retention_effects
 from .graph import run_status
 from .runs import Build
@@ -30,6 +31,24 @@ class RecoveryPlan:
     last_event: run_records.EventStatus | None = None
     post: PostResult | None = None
     retention_event: str | None = None
+
+
+def inspect_saved_run(
+    run_id: str, build: Build, *, publisher: Publisher | None = None
+) -> RecoveryPlan:
+    """Inspect with the existing read-only review and booking ledger adapters.
+
+    No publisher is created implicitly. Supplying one opts into result lookup
+    after the saved booking evidence is checked; no execution or repair is run.
+    Use inspect_recovery directly when injecting a different evidence source.
+    """
+    return inspect_recovery(
+        run_id,
+        build,
+        read_booking=publication_nodes.read_booking,
+        publisher=publisher,
+        review_recorded=runs.review_recorded,
+    )
 
 
 def _saved_cleanup_retry(snapshot: StateSnapshot) -> bool:
