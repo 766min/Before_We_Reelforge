@@ -197,12 +197,17 @@ def unsaved(source: Source, operation_key: str) -> None:
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
         # 확인하고 적는 사이에 다른 쪽이 작업을 맡지 못하게 잠근다
-        row = conn.execute(
+        query = (
             "select status = 'PENDING'"
             " and coalesce(claim_expires_at <= clock_timestamp(), true)"
-            " from external_resources where operation_key = %s for update",
-            (operation_key,),
-        ).fetchone()
+            " from external_resources where operation_key = %s"
+        )
+        row = conn.execute(f"{query} for update", (operation_key,)).fetchone()
+        if row is None:
+            # 아직 없는 작업은 행으로 잠글 수 없다. 등록하던 쪽이 끝나기를 기다렸다가 다시 읽는다.
+            # 표를 잠그면 행도 바뀌지 않는다. 행까지 잠그면 그 행을 잠그고 쓰려는 쪽과 서로 기다린다
+            conn.execute("lock table external_resources in share row exclusive mode")
+            row = conn.execute(query, (operation_key,)).fetchone()
         if row is None or row[0]:
             _update(conn, source, "FAILED", None, NOT_SAVED)
         else:
