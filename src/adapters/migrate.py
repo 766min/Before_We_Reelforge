@@ -25,7 +25,8 @@ REQUIRED = {
     "0006_users.sql",
     "0007_workflow_runs.sql",
     "0008_saved_answers.sql",
-    "0009_til_evaluations.sql",
+    "0009_uploads.sql",
+    "0010_til_evaluations.sql",
 }
 
 # 지금 스키마에 있는 표의 컬럼과 제약. 저장된 데이터는 읽지 않는다

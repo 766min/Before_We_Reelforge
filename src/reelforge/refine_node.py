@@ -617,7 +617,7 @@ def read_stored(
 
 
 def _basis(s: State, topic: RawTopic) -> str:
-    """무엇을 정제했는지. 공유 결정은 바뀔 수 있어 빼고 _load가 매번 따로 본다."""
+    """무엇을 정제했는지. 공유 결정은 바뀔 수 있어 빼고 read_sources가 매번 따로 본다."""
     sources = [raw.model_dump(exclude={"sharing", "body"}) for raw in topic.sources]
     return _hash([s["run_id"], s["topic_id"], topic.category, sources])
 
