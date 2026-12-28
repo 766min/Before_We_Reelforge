@@ -1192,6 +1192,116 @@ def test_sources_changed_before_the_rewriting_are_not_sent(
     assert len(weak.world.asked) == 1
 
 
+def before_revising(monkeypatch: pytest.MonkeyPatch, change: Callable[[], None]) -> None:
+    """처음 판정을 저장한 뒤, 고쳐 쓰기 전에 바깥이 바뀐다."""
+    revise = refine_node.RefineNode.revise
+
+    def late(*args: Any, **values: Any) -> DocumentRef:
+        change()
+        return revise(*args, **values)
+
+    monkeypatch.setattr(refine_node.RefineNode, "revise", late)
+
+
+def spoil_file(review: Review) -> None:
+    for each in review.world.drive.values():
+        each["content"] += b"x"
+
+
+def lose_track(review: Review) -> None:
+    with connect() as conn:
+        conn.execute(
+            "update external_resources set status = 'UNKNOWN' where operation_key = %s",
+            (review.key,),
+        )
+
+
+@needs_db
+@pytest.mark.parametrize("change", [spoil_file, lose_track])
+@pytest.mark.parametrize("kept", [False, True], ids=["새로", "남긴 글로"])
+def test_judged_draft_changed_before_the_rewriting_stops_it(
+    weak: Review, monkeypatch: pytest.MonkeyPatch, change: Callable[[Review], None], kept: bool
+) -> None:
+    if kept:  # 고친 글을 남긴 뒤 새 판을 발급하기 전에 멈췄다
+        with monkeypatch.context() as patch:
+            patch.setattr(documents, "issue", lambda *a: (_ for _ in ()).throw(Killed))
+            with pytest.raises(Killed):
+                weak.node(weak.s)
+    before_revising(monkeypatch, lambda: change(weak))
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 1 + kept
+    assert len(weak.world.drive) == 1 and len(weak.kept) == 1
+
+
+@needs_db
+def test_draft_changed_while_rewriting_is_not_followed(weak: Review) -> None:
+    weak.world.after_ask = lambda: spoil_file(weak)
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 2 and len(weak.world.drive) == 1
+
+
+@needs_db
+def test_local_draft_must_be_what_was_judged(weak: Review) -> None:
+    path = weak.world.folder / f"{weak.s['run_id']}.json"
+    local = json.loads(path.read_text(encoding="utf-8"))
+    local["written"]["reason"] = "바꾼 이유"
+    path.write_text(json.dumps(local), encoding="utf-8")
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 1 and len(weak.kept) == 1
+
+
+@needs_db
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        _each(1, version=2),
+        _each(1, target_id="TIL-DOC-999"),
+        _each(1, file=raw(body="다른 글").source),
+        _each(1, allowed_fields=("draft", "items")),
+        _each(1, allowed_fields=("requests",)),
+        _each(1, service="other"),
+        _each(1, project="other"),
+        _each(1, sharing_ok=None),
+        _each(1, redaction_ok=None),
+        _each(0, sharing_ok=None),
+        lambda c: Clearance("other", c.checks),
+        lambda c: Clearance(c.comparison_id, c.checks[:1]),
+    ],
+)
+def test_judged_draft_needs_clearance_before_the_rewriting(weak: Review, spoil: Spoil) -> None:
+    weak.check = lambda text, **to: (
+        spoil(clear(text, **to)) if refine_node.REVISE in text else clear(text, **to)
+    )
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 1 and len(weak.kept) == 1
+
+
+@needs_db
+def test_rewriting_is_cleared_for_the_model_that_rewrites(weak: Review) -> None:
+    seen: list[Any] = []
+
+    def check(text: str, **to: Any) -> Clearance:
+        seen.append((text, to["service"], to["project"], to["evaluation_id"], to["draft"].key))
+        return clear(text, **to)
+
+    weak.check = check
+    weak.world.place = ("writer-ai", "writer-p")
+    weak.node(weak.s)
+    first = by_version(weak)[0]
+    assert seen[1] == (
+        weak.world.asked[1],
+        "writer-ai",
+        "writer-p",
+        first.evaluation_id,
+        weak.s["draft_ref"],
+    )
+    assert {each[1:3] for each in (seen[0], *seen[2:])} == {("ai", "p")}
+
+
 @needs_db
 def test_first_draft_of_this_run_must_still_be_here(weak: Review) -> None:
     (weak.world.folder / f"{weak.s['run_id']}.json").unlink()

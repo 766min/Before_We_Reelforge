@@ -68,6 +68,7 @@ RUBRIC = "v2"  # evals/README.md
 # 외부 AI에 보내는 항목. 전송 검사의 allowed_fields에 모두 있어야 한다
 ORIGINAL_FIELDS = {"originals"}
 DRAFT_FIELDS = {"draft", "items"}
+REWRITE_FIELDS = {"draft", "requests"}
 PREVIOUS_FIELDS = {"previous", "requests"}
 REVISED_FIELDS = {"revised"}
 ANSWER = "answer"
@@ -263,8 +264,9 @@ class ReviewNode:
     refine: build_graph에 넣은 P01. 원문, Drive, 폴더를 함께 쓰고, 초안을 고칠 때도 이 노드가 쓴다.
     check: 이 글을 지금 외부 AI에 보내도 되는가. 원문마다 하나, 끝에 초안 하나의 검사를 새로 한다.
         original_comparison과 같이 원문은 REFINE_TIL, 초안은 EVALUATE_TIL로 검사하고
-        comparison_id에는 받은 evaluation_id를 넣는다. 고치기 전후를 비교할 때는 같은 글로 초안마다
-        한 번씩 부른다.
+        comparison_id에는 받은 evaluation_id를 넣는다. 초안을 고쳐 달라고 refine의 모델에 보낼 때도
+        첫 평가의 ID와 그 초안으로 부른다. 고치기 전후를 비교할 때는 같은 글로 초안마다 한 번씩
+        부른다.
     author, evaluator: refine이 쓰는 모델과 판정할 모델의 이름. 같으면 부르지 않는다. 이름이 실제
         모델과 맞는지는 노드가 알 수 없다. 모델을 만드는 쪽이 같은 설정에서 함께 채운다.
     """
@@ -287,7 +289,19 @@ class ReviewNode:
         _save(first)
         if first.found.decision == "READY" or first.found.release != "CLEAR":
             return _result(first, first.found.decision, first.log)
-        new = self.refine.revise(s, first.ref, first.found.record)
+
+        def may_send(text: str) -> None:
+            topic = self._unchanged(s, first)
+            drafts = ((first.stored, REWRITE_FIELDS),)
+            self._clear(topic, text, first.event.evaluation_id, drafts, self.refine.model)
+
+        new = self.refine.revise(
+            s,
+            first.ref,
+            first.found.record,
+            may_send=may_send,
+            unchanged=lambda: self._unchanged(s, first),
+        )
         if new == first.ref:
             return _result(first, first.found.decision, [*first.log, "고쳐 쓴 새 판이 없음"])
 
@@ -363,11 +377,16 @@ class ReviewNode:
         if local.basis != basis:
             raise ManualRequiredError("비교한 두 판이나 평가 설정이 지금과 다릅니다.")
         # 고치고 비교하는 사이 공유가 취소되거나 원문, 어느 초안이든 바뀌었으면 저장하지 않는다
-        for each in (first, second):
+        self._unchanged(s, first, second)
+        return local.compared
+
+    def _unchanged(self, s: State, *seen: _Judgement) -> RawTopic:
+        """판정할 때 본 초안과 원문이 지금도 그대로인지 새로 읽어 확인한다."""
+        for each in seen:
             topic, stored, _ = self._read(s, each.ref)
             if self._basis(s, topic, stored) != each.basis:
-                raise ManualRequiredError("비교하는 사이에 원문이나 초안이 바뀌었습니다.")
-        return local.compared
+                raise ManualRequiredError("판정한 뒤에 원문이나 초안이 바뀌었습니다.")
+        return topic
 
     def _read(self, s: State, ref: DocumentRef) -> tuple[RawTopic, StoredTil, bytes]:
         """지금의 원문과 저장된 초안. 공유가 허용됐고 기록과 같을 때만 돌려준다."""
@@ -414,8 +433,19 @@ class ReviewNode:
         evaluation_id: str,
         drafts: tuple[tuple[StoredTil, set[str]], ...],
     ) -> str:
-        """원문과 초안을 모두 새로 검사한 뒤에만 보낸다. drafts에는 초안마다 보낼 항목을 적는다."""
-        text, model = instructions + json.dumps(data, ensure_ascii=False), self.model
+        text = instructions + json.dumps(data, ensure_ascii=False)
+        self._clear(topic, text, evaluation_id, drafts, self.model)
+        return self.model.llm.generate(text)
+
+    def _clear(
+        self,
+        topic: RawTopic,
+        text: str,
+        evaluation_id: str,
+        drafts: tuple[tuple[StoredTil, set[str]], ...],
+        model: RefineModel,
+    ) -> None:
+        """원문과 초안을 model에 보내도 되는지 새로 검사한다. drafts에는 보낼 항목도 적는다."""
         sources = tuple((raw.ref, raw.source) for raw in topic.sources)
         started = datetime.now(UTC)
         for draft, fields in drafts:
@@ -429,7 +459,6 @@ class ReviewNode:
             )
             if not _cleared(clearance, evaluation_id, sources, draft, fields, model, started):
                 raise ManualRequiredError("원문과 초안을 외부 AI에 보낼 수 없습니다.")
-        return model.llm.generate(text)
 
 
 def _save(seen: _Judgement, **compared: Any) -> None:

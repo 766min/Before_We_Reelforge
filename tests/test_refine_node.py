@@ -116,6 +116,7 @@ class World:
     safe: Callable[[str], Any] = lambda text: True
     inspected: list[str] = field(default_factory=list)  # may_save가 본 글
     revised: dict[str, Any] | None = None  # 고쳐 달라고 했을 때의 답. 없으면 처음과 같다
+    place: tuple[str, str] = ("ai", "p")  # 쓰는 모델이 글을 받는 곳
     named: int = 0  # 새 파일 ID를 받은 횟수
 
     @property
@@ -123,7 +124,7 @@ class World:
         return RefineNode(
             load=lambda s: RawTopic(category=self.category, sources=tuple(self.sources)),
             check=self.check or allow,
-            model=RefineModel(self, "ai", "p"),
+            model=RefineModel(self, *self.place),
             may_save=self.may_save,
             files=self,  # type: ignore[arg-type]  # 쓰는 함수만 있다
             folder_id="folder",

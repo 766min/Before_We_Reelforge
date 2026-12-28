@@ -248,6 +248,15 @@ SCHEMA = "\n## 출력 형식(JSON Schema)\n\n"
 
 
 @dataclass(frozen=True)
+class _Rewrite:
+    """앞서 쓴 초안을 고쳐 달라는 요청."""
+
+    revised: _Revised
+    data: Mapping[str, object]  # 원문과 함께 보낼 초안과 고칠 점
+    may_send: Callable[[str], None]
+
+
+@dataclass(frozen=True)
 class RefineNode:
     """build_graph에 넣는 P01.
 
@@ -275,7 +284,7 @@ class RefineNode:
             raise FatalError("주제 ID의 형식을 확인하세요.")
         open_folder(self.folder, s["run_id"])
         topic = read_sources(self.load, s)
-        local = self._write(s, topic, None, {})
+        local = self._write(s, topic)
         if not local.written.facts:
             raise ManualRequiredError("원문에서 확인된 사실을 찾지 못했습니다.")
         ref = self._save(s, topic, local)
@@ -284,32 +293,46 @@ class RefineNode:
             "evidence_refs": [e.evidence_id for e in local.written.evidence],
         }
 
-    def revise(self, s: State, ref: DocumentRef, found: EvaluationFindings) -> DocumentRef:
+    def revise(
+        self,
+        s: State,
+        ref: DocumentRef,
+        found: EvaluationFindings,
+        *,
+        may_send: Callable[[str], None],
+        unchanged: Callable[[], object],
+    ) -> DocumentRef:
         """P02가 부른다. 이 실행이 쓴 ref를 고칠 점대로 한 번 다시 써서 새 판으로 저장한다.
 
         고친 내용이 그대로거나 확인된 사실이 남지 않았으면 새 판을 만들지 않고 ref를 돌려준다.
+        may_send: 보내기 직전에 부른다. 평가한 초안과 고칠 점을 이 노드의 모델에 보낼 수 없으면
+            예외를 낸다. 원문은 P01과 같이 check로 따로 검사한다.
+        unchanged: 새 판을 저장하기 전에 부른다. 평가한 초안이나 원문이 바뀌었으면 예외를 낸다.
         """
         topic = read_sources(self.load, s)
         first = read_private(self._path(s, None), _Local, "초안")
         if first is None or first.basis != _basis(s, topic):
             raise ManualRequiredError("고칠 초안이 없거나 지금과 다른 원문으로 쓴 초안입니다.")
+        # 다른 실행이 먼저 저장한 같은 내용의 판이면 파일의 날짜는 다를 수 있어 내용으로 대조한다
+        issued = documents.read(ref.document_id, ref.version)
+        digest = _content_sha256(s["topic_id"], topic, first.written)
+        if issued is None or issued.content_sha256 != digest:
+            raise ManualRequiredError(f"서버에 남은 초안이 평가한 판과 다릅니다: {ref.key}")
         revised = _Revised(version=ref.version, evaluation_id=found.event.evaluation_id)
-        more = {"draft": first.written.model_dump(mode="json"), "requests": requested(found)}
-        local = self._write(s, topic, revised, more)
-        return self._save(s, topic, local) if local.written.facts else ref
+        data = {"draft": first.written.model_dump(mode="json"), "requests": requested(found)}
+        local = self._write(s, topic, _Rewrite(revised, data, may_send))
+        if not local.written.facts:
+            return ref
+        unchanged()
+        return self._save(s, topic, local)
 
-    def _write(
-        self,
-        s: State,
-        topic: RawTopic,
-        revised: _Revised | None,
-        more: Mapping[str, object],
-    ) -> _Local:
+    def _write(self, s: State, topic: RawTopic, rewrite: _Rewrite | None = None) -> _Local:
         """앞서 돌다가 멈춘 이 실행의 글이 있으면 AI를 다시 부르지 않고 그것을 쓴다."""
+        revised = rewrite.revised if rewrite else None
         path = self._path(s, revised)
         local = read_private(path, _Local, "초안")
         if local is None:
-            local = self._ask(s, topic, revised, more)
+            local = self._ask(s, topic, rewrite)
             write_private(path, local.model_dump_json())
             # AI가 쓰는 사이에 공유가 금지되거나 원문이 바뀌었을 수 있다
             self._recheck(s, local)
@@ -321,31 +344,31 @@ class RefineNode:
         if _basis(s, read_sources(self.load, s)) != local.basis:
             raise ManualRequiredError("정제하는 사이에 원문이 바뀌었습니다.")
 
-    def _ask(
-        self, s: State, topic: RawTopic, revised: _Revised | None, more: Mapping[str, object]
-    ) -> _Local:
+    def _ask(self, s: State, topic: RawTopic, rewrite: _Rewrite | None) -> _Local:
         data = {
-            **more,
+            **(rewrite.data if rewrite else {}),
             "topic_id": s["topic_id"],
             "category": topic.category,
             "originals": numbered(topic),
         }
         schema = json.dumps(_Written.model_json_schema(), ensure_ascii=False)
-        guide = f"{PROMPT}{REVISE if revised else ''}{SCHEMA}{schema}"
+        guide = f"{PROMPT}{REVISE if rewrite else ''}{SCHEMA}{schema}"
         text = f"{guide}\n\n## 입력\n\n{json.dumps(data, ensure_ascii=False)}"
         refs = tuple(raw.ref for raw in topic.sources)
         started = datetime.now(UTC)
         model = self.model
         batch = self.check(text, sources=refs, service=model.service, project=model.project)
-        if not batch_passed(batch, refs, model, REVISE_FIELDS if revised else FIELDS, started):
+        if not batch_passed(batch, refs, model, REVISE_FIELDS if rewrite else FIELDS, started):
             raise ManualRequiredError("원문을 외부 AI에 보낼 수 없습니다.")
+        if rewrite:
+            rewrite.may_send(text)
         answer = model.llm.generate(text)
         written = parse_answer(_Written, answer, lambda w: _check_evidence(w, topic), "초안")
         return _Local(
             basis=_basis(s, topic),
             created_at=f"{datetime.now(KST):%Y-%m-%d}",
             written=written,
-            revised=revised,
+            revised=rewrite.revised if rewrite else None,
         )
 
     def _path(self, s: State, revised: _Revised | None) -> Path:
