@@ -9,7 +9,14 @@ from fastmcp.exceptions import ToolError
 from adapters import buffer
 from common.exceptions import FatalError, RetryableError
 
-CHANNEL = {"service": "instagram", "type": "business", "isDisconnected": False, "isLocked": False}
+CHANNEL = {
+    "id": "channel-fake",
+    "organizationId": "organization-fake",
+    "service": "instagram",
+    "type": "business",
+    "isDisconnected": False,
+    "isLocked": False,
+}
 
 
 @pytest.fixture(autouse=True)
@@ -68,6 +75,9 @@ def test_invalid_channel_id(monkeypatch: pytest.MonkeyPatch, channel_id: str) ->
 @pytest.mark.parametrize(
     "change",
     [
+        {"organizationId": "other"},
+        {"organizationId": None},
+        {"id": None},
         {"service": "threads"},
         {"isDisconnected": True},
         {"isDisconnected": None},

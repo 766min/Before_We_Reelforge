@@ -42,7 +42,10 @@ class BufferPublisher:
             if existing := await _find_post(client, channel_id, caption, due):
                 # 영상까지 같은지는 Buffer에서 알 수 없어 이 예약을 그대로 쓰지 않는다
                 raise ManualRequiredError(f"같은 문구와 시각의 게시물이 이미 있습니다: {existing}")
-            asset_id = await _upload(client, video.name, content)
+            organization_id = require("BUFFER_ORGANIZATION_ID")
+            await _before_write(client, channel_id, organization_id)
+            asset_id = await _upload(client, video.name, content, organization_id)
+            await _before_write(client, channel_id, organization_id)
             try:
                 post = await call(
                     client,
@@ -145,13 +148,13 @@ async def _find_post(
     return str(found[0])
 
 
-async def _upload(client: Client[Any], name: str, content: bytes) -> str:
+async def _upload(client: Client[Any], name: str, content: bytes, organization_id: str) -> str:
     """영상을 올리고 자산 ID를 돌려준다. 아직 게시물이 없어 실패하면 다시 해도 된다."""
     asset = await call(
         client,
         "upload_asset",
         {
-            "organizationId": require("BUFFER_ORGANIZATION_ID"),
+            "organizationId": organization_id,
             "file": {"name": name, "size": len(content)},
         },
     )
@@ -228,6 +231,15 @@ async def checked_channel_id() -> str:
     # 게시물이 없으면 빈 목록이 온다. 목록 자체가 없으면 조회한 것으로 보지 않는다
     if not isinstance(posts.get("edges"), list):
         raise FatalError("Buffer list_posts 응답에 게시물 목록이 없어 확인할 수 없습니다.")
+    _verify_channel(channel, channel_id, organization_id)
+    return channel_id
+
+
+def _verify_channel(channel: dict[str, Any], channel_id: str, organization_id: str) -> None:
+    if channel.get("id") != channel_id or channel.get("organizationId") != organization_id:
+        raise FatalError(
+            "BUFFER_CHANNEL_ID와 조직을 확인할 수 없습니다. 대상을 바꾸면 다시 승인하세요."
+        )
     # 값이 없거나 모르는 값이면 게시할 수 있다고 보지 않는다
     if channel.get("service") != "instagram":
         raise FatalError("BUFFER_CHANNEL_ID가 Instagram 채널이 아닙니다.")
@@ -235,9 +247,16 @@ async def checked_channel_id() -> str:
         raise FatalError("Instagram 연결이 정상인지 확인되지 않습니다. Buffer에서 다시 연결하세요.")
     if channel.get("type") != "business":
         raise FatalError("비즈니스 계정으로 확인되지 않아 자동 게시할 수 없습니다.")
-    if "id" in channel and channel["id"] != channel_id:
-        raise FatalError("조회한 채널이 BUFFER_CHANNEL_ID와 다릅니다.")
-    return channel_id
+
+
+async def _before_write(client: Client[Any], approved: str, organization_id: str) -> None:
+    channel = await call(client, "get_channel", {"channelId": approved})
+    if (
+        require("BUFFER_CHANNEL_ID") != approved
+        or require("BUFFER_ORGANIZATION_ID") != organization_id
+    ):
+        raise FatalError("게시 대상이 달라졌습니다. 다시 승인하세요.")
+    _verify_channel(channel, approved, organization_id)
 
 
 def main() -> None:
