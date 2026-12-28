@@ -64,6 +64,15 @@ def test_new_topics_get_the_next_number(code: str) -> None:
 
 
 @needs_db
+def test_read_returns_the_version_as_it_is_now(code: str) -> None:
+    first = issue(f"{code.lower()}-a", code, A, f"{code}-1")
+    assert documents.read(first.document_id, 1) == first
+    assert documents.read(first.document_id, 2) is None
+    mark_stored(first.document_id, 1, "file-1")
+    assert documents.read(first.document_id, 1) == Issued(first.document_id, 1, "STORED", "file-1")
+
+
+@needs_db
 def test_numbers_after_999_do_not_repeat(code: str) -> None:
     with connect() as conn:
         for number in ("999", "1000"):

@@ -90,6 +90,16 @@ def issue(topic_id: str, category_code: str, content_sha256: str, operation_key:
         return _version(conn, document_id, last)[1]
 
 
+def read(document_id: str, version: int) -> Issued | None:
+    with connect() as conn:
+        row = conn.execute(
+            "select status, drive_file_id from document_versions"
+            " where document_id = %s and version = %s",
+            (document_id, version),
+        ).fetchone()
+    return Issued(document_id, version, *row) if row else None
+
+
 def mark_stored(document_id: str, version: int, drive_file_id: str) -> None:
     """Drive에 저장한 것을 확인한 뒤 적는다. 같은 파일 ID로 다시 불러도 된다.
 

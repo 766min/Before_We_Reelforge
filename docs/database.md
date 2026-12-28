@@ -94,8 +94,28 @@ TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에
 
 `external_resources`, `storyboard_candidates`, `til_adoptions`에 새로 넣는 행은 `run_id`가 `workflow_runs`에 있어야 합니다. `runs.py`로 돌리면 먼저 만들어집니다. 테스트에서 직접 넣을 때는 `run_records.set_status(run_id, "DRAFT")`를 먼저 부르고, `made_runs` 픽스처에 실행 ID를 넣어 끝난 뒤 지웁니다.
 
+## 업로드 기록 보기
+[`uploads.py`](../src/adapters/uploads.py)가 올린 파일마다 `uploaded_files`에 한 줄씩 남깁니다. 컬럼과 규칙은 [공통 스키마](schema.md#업로드한-파일)에 있습니다. 본문은 저장하지 않고 해시(`sha256`)만 남깁니다.
+
+```bash
+docker compose exec db psql -U postgres -d reelforge -c "select file_number, file_name, status, failure_reason, sharing, source_id, original_upload_id from uploaded_files where upload_id = '업로드 ID' order by file_number"
+```
+
+| 함수 | 언제 부르나 |
+|---|---|
+| `add` | 파일을 받은 직후. 한 번에 올린 파일을 모두 넘깁니다. `.md`가 아니면 `FAILED`로 남깁니다 |
+| `saved`, `failed` | Drive 저장이 끝났거나 실패했을 때. 같은 원문을 다시 올린 줄도 함께 바뀝니다. 실패 이유는 다른 사람에게도 보여서 정해진 문구만 남기고, 자세한 오류는 부르는 쪽이 로그에 남깁니다 |
+| `results` | 올린 사람에게 결과를 보여 줄 때. 남이 올린 것이면 빈 목록을 돌려줍니다 |
+| `find` | 원문 번호로 파일과 지금의 공유 여부를 찾을 때. 공유 여부는 바뀔 수 있으므로 외부로 보내기 전에 매번 다시 부릅니다 |
+
+- 원문 번호는 `upload`, `S01`, `r1` 모양으로 발급합니다. 내용이 같은 파일을 다시 올리면 새 번호를 만들지 않고 처음 줄을 가리킵니다.
+- 응답을 받지 못해 다시 부를 때는 같은 `upload_id`를 씁니다. 줄이 늘지 않습니다. 다른 사람이나 다른 파일에 쓰면 거절합니다.
+- `user_id`는 화면이 보낸 값이 아니라 로그인한 사람의 것을 넣습니다. 공유 여부는 올린 사람이 직접 확인했을 때만 `ALLOWED`나 `FORBIDDEN`으로 넘기고, 아니면 `UNKNOWN`입니다.
+
+아직 화면과 API, Drive 저장에는 연결하지 않았습니다. 고친 파일을 올리면 지금은 새 원문으로 등록합니다. 어느 원문을 고친 것인지 확인하는 방법이 정해지지 않아 `r2`는 발급하지 않습니다. 등록한 뒤 공유 여부만 따로 바꾸는 기능도 없습니다. 확인하지 않은(`UNKNOWN`) 원문은 같은 파일을 다시 올린 다른 사람도 `ALLOWED`로 바꿀 수 있습니다. 이대로 둘지는 아직 정하지 않았습니다.
+
 ## 표를 추가하거나 바꾸기
-1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0009_videos.sql`
+1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0010_videos.sql`
 2. SQL을 적습니다. 컬럼과 규칙은 [공통 스키마](schema.md)에서 정한 것을 따릅니다.
 3. `src/adapters/migrate.py`의 `REQUIRED`에 파일 이름을 넣습니다. 배포에서 그 파일이 빠지면 DB에 연결하기 전에 멈춥니다. 넣지 않으면 테스트가 실패합니다.
 4. 표를 읽고 쓰는 코드의 테스트는 먼저 `migrate.run()`을 부릅니다.

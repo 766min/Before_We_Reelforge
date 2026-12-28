@@ -24,7 +24,7 @@ from ports.llm import TextGenerator
 from .contracts.adoption import AdoptionSource
 from .contracts.base import Contract, Text, Version
 from .contracts.documents import DocumentRef, SourceRef
-from .contracts.preflight import RefinementBatch, check_fields
+from .contracts.preflight import RefinementBatch, TransmissionCheck, check_fields
 from .evaluation.til import _restricted
 from .graph import Update
 from .state import State
@@ -64,6 +64,10 @@ CONFIRMATIONS = {
     "unverified": "미확인",
 }
 UNCONFIRMED = {"initial_hypothesis", "unverified"}
+# 초안에서 P02와 콘티가 읽는 부분
+HANDOFF = "## 콘티 인계용 공통 학습 자료"
+RECORDS = "## P01·P02 처리 기록 (시스템 작성)"
+FACT_HEADER = ("ref", "text", "원문 근거 ID")
 
 
 class RawSource(Contract):
@@ -240,17 +244,11 @@ class RefineNode:
     folder: Path
 
     def __call__(self, s: State) -> Update:
-        # 파일 이름이 된다. Windows와 macOS에서는 대소문자만 다르면 같은 파일이다
-        if not re.fullmatch(r"[a-z0-9_-]+", s["run_id"]):
-            raise FatalError("실행 ID를 파일 이름으로 쓸 수 없습니다.")
         # 버전을 발급할 때도 보지만 그때는 이미 AI 비용을 쓴 뒤다
         if not re.fullmatch(documents.TOPIC_ID, s["topic_id"]):
             raise FatalError("주제 ID의 형식을 확인하세요.")
-        make_private_folder(self.folder)
-        # 토큰 폴더와 달리 목록을 보는 것도 막는다. Windows는 make_private_folder가 이미 막는다
-        if sys.platform != "win32" and self.folder.stat().st_mode & 0o077:
-            raise FatalError(f"{self.folder} 폴더를 본인만 열 수 있게 하세요 (chmod 700).")
-        topic = self._load(s)
+        open_folder(self.folder, s["run_id"])
+        topic = read_sources(self.load, s)
         local = self._read_local(s, topic)
         if local is None:
             local = self._ask(s, topic)
@@ -264,47 +262,15 @@ class RefineNode:
             "evidence_refs": [e.evidence_id for e in local.written.evidence],
         }
 
-    def _load(self, s: State) -> RawTopic:
-        """원문 전부가 요청과 맞고, 바뀌지 않았고, 지금 공유가 허용됐을 때만 돌려준다."""
-        topic = self.load(s)
-        sources, requested = topic.sources, s["source_refs"]
-        if topic.category not in CATEGORIES:
-            raise ManualRequiredError("등록하지 않은 대주제입니다.")
-        if len(set(requested)) != len(requested):
-            raise ManualRequiredError("같은 원문을 두 번 요청했습니다.")
-        if not sources or sorted(r.requested for r in sources) != sorted(requested):
-            raise ManualRequiredError("요청한 원문과 읽은 원문의 목록이 다릅니다.")
-        if len({(r.ref.source_id, r.ref.revision) for r in sources}) != len(sources) or len(
-            {(r.source.upload_id, r.source.file_number) for r in sources}
-        ) != len(sources):
-            raise ManualRequiredError("같은 원문이 두 번 들어 있습니다.")
-        if len({r.ref.source_namespace for r in sources}) != 1:
-            raise ManualRequiredError("등록 범위가 다른 원문은 함께 정제할 수 없습니다.")
-        for raw in sources:
-            name = f"{raw.ref.source_id}@{raw.ref.revision}"
-            if not raw.body.strip() or sha256(raw.body.encode()).hexdigest() != raw.source.sha256:
-                raise ManualRequiredError(f"원문이 비었거나 등록한 내용과 다릅니다: {name}")
-            if raw.sharing != "ALLOWED" or _restricted(raw.body):
-                raise ManualRequiredError(f"공유가 허용되지 않은 원문입니다: {name}")
-        # 읽은 순서가 달라져도 근거의 원문 번호와 초안의 해시가 같아야 한다
-        by_request = {raw.requested: raw for raw in sources}
-        return topic.model_copy(update={"sources": tuple(by_request[key] for key in requested)})
-
     def _recheck(self, s: State, local: _Local) -> None:
-        if _basis(s, self._load(s)) != local.basis:
+        if _basis(s, read_sources(self.load, s)) != local.basis:
             raise ManualRequiredError("정제하는 사이에 원문이 바뀌었습니다.")
 
     def _ask(self, s: State, topic: RawTopic) -> _Local:
         data = {
             "topic_id": s["topic_id"],
             "category": topic.category,
-            "originals": [
-                {
-                    "source": number,
-                    "lines": [f"{n}: {line}" for n, line in enumerate(raw.body.splitlines(), 1)],
-                }
-                for number, raw in enumerate(topic.sources, 1)
-            ],
+            "originals": numbered(topic),
         }
         schema = json.dumps(_Written.model_json_schema(), ensure_ascii=False)
         text = f"{PROMPT}{schema}\n\n## 입력\n\n{json.dumps(data, ensure_ascii=False)}"
@@ -312,39 +278,14 @@ class RefineNode:
         started = datetime.now(UTC)
         model = self.model
         batch = self.check(text, sources=refs, service=model.service, project=model.project)
-        if (
-            batch.sources != refs
-            or (batch.service, batch.project) != (model.service, model.project)
-            or not batch.allowed
-            or not all(
-                check_fields(c.allowed_fields, FIELDS)
-                # 앞서 보관한 검사 결과를 다시 쓰지 못하게 한다
-                and started <= datetime.fromisoformat(c.checked_at) <= datetime.now(UTC)
-                for c in batch.checks
-            )
-        ):
+        if not batch_passed(batch, refs, model, FIELDS, started):
             raise ManualRequiredError("원문을 외부 AI에 보낼 수 없습니다.")
         answer = model.llm.generate(text)
-        try:
-            written = _Written.model_validate_json(answer)
-            _check_evidence(written, topic)
-        except ValidationError as error:
-            # 원래 오류와 AI가 지어낸 항목 이름에는 원문 내용이 들어 있을 수 있다
-            found = {
-                e["type"] if e["type"] == "extra_forbidden" else f"{e['loc']} {e['type']}"
-                for e in error.errors(include_url=False, include_input=False)
-            }
-            raise RetryableError(f"초안 형식 오류: {sorted(found)}") from None
-        except ValueError as error:  # _check_evidence가 낸, 원문이 섞이지 않은 문구다
-            raise RetryableError(f"초안 근거 오류: {error}") from None
+        written = parse_answer(_Written, answer, lambda w: _check_evidence(w, topic), "초안")
         local = _Local(
             basis=_basis(s, topic), created_at=f"{datetime.now(KST):%Y-%m-%d}", written=written
         )
-        # 본인만 여는 임시 파일에 다 쓴 뒤 이름을 바꾼다. 쓰다가 멈춰도 반쯤 쓴 파일을 읽지 않는다
-        handle, temporary = tempfile.mkstemp(dir=self.folder)
-        with os.fdopen(handle, "wb") as file:
-            file.write(local.model_dump_json().encode())
-        os.replace(temporary, self._path(s))
+        write_private(self._path(s), local.model_dump_json())
         return local
 
     def _path(self, s: State) -> Path:
@@ -352,17 +293,8 @@ class RefineNode:
 
     def _read_local(self, s: State, topic: RawTopic) -> _Local | None:
         """앞서 돌다가 멈춘 이 실행의 초안. 있으면 AI를 다시 부르지 않는다."""
-        path = self._path(s)
-        try:
-            text = path.read_bytes()
-            if others_allowed(path):
-                raise ManualRequiredError("다른 사용자도 열 수 있던 초안 파일입니다.")
-            local = _Local.model_validate_json(text)
-        except FileNotFoundError:
-            return None
-        except ValueError:  # 원래 오류에는 초안 내용이 들어 있을 수 있다
-            raise ManualRequiredError("서버에 남긴 초안을 읽을 수 없습니다.") from None
-        if local.basis != _basis(s, topic):
+        local = read_private(self._path(s), _Local, "초안")
+        if local and local.basis != _basis(s, topic):
             raise ManualRequiredError("지금과 다른 원문으로 쓴 초안입니다.")
         return local
 
@@ -375,39 +307,14 @@ class RefineNode:
             f"p01:{s['run_id']}",
         )
         ref = DocumentRef(document_id=issued.document_id, version=issued.version)
-        name = f"{ref.document_id}-v{ref.version:03}.md"
         content = _markdown(ref, s["topic_id"], topic, local).encode()
         work = resources.read(
             resources.operation_key("drive", "til_normalized", ref.document_id, ref.version)
         )
         if issued.status == "STORED":
             # 이 실행이 앞서 저장했거나, 내용이 같은 초안을 다른 실행이 이미 저장했다
-            if not (work and work.content_hash and work.parent_id) or (
-                work.status,
-                work.external_id,
-            ) != ("DONE", issued.drive_file_id):
-                raise ManualRequiredError(f"저장한 초안의 기록이 맞지 않습니다: {ref.key}")
-            claim = resources.claim(
-                "drive",
-                "til_normalized",
-                ref.document_id,
-                ref.version,
-                content_hash=work.content_hash,
-                parent_id=work.parent_id,
-            )
             # 날짜는 이번에 만든 글과 다를 수 있어 저장된 글을 읽어 확인한다
-            try:
-                stored = self.files.read_document(
-                    kind="text/markdown",
-                    folder_id=work.parent_id,
-                    name=name,
-                    file_id=issued.drive_file_id or "",
-                )
-                if sha256(stored).hexdigest() != work.content_hash:
-                    raise ManualRequiredError(f"저장한 초안의 내용이 바뀌었습니다: {ref.key}")
-            except ManualRequiredError:  # 없거나 다르다. 읽지 못했을 뿐이면 다른 오류다
-                resources.unknown(claim)
-                raise
+            claim, stored = read_stored(self.files, ref, issued)
             self._inspect(s, local, ref, stored)
             # 확인하는 사이 다른 쪽이 UNKNOWN으로 바꿨으면 실패한다
             resources.done(claim, issued.drive_file_id or "")
@@ -421,7 +328,7 @@ class RefineNode:
             content,
             kind="text/markdown",
             folder_id=self.folder_id,
-            name=name,
+            name=_file_name(ref),
             resource_type="til_normalized",
             target_id=ref.document_id,
             version=ref.version,
@@ -438,8 +345,176 @@ class RefineNode:
         self._recheck(s, local)
 
 
+# ---- P02(review_node.py)도 함께 쓰는 확인 ----
+
+
+def open_folder(folder: Path, run_id: str) -> None:
+    """AI가 쓴 글을 남길 본인 전용 폴더를 만들고, 실행 ID를 파일 이름으로 써도 되는지 본다."""
+    # Windows와 macOS에서는 대소문자만 다르면 같은 파일이다
+    if not re.fullmatch(r"[a-z0-9_-]+", run_id):
+        raise FatalError("실행 ID를 파일 이름으로 쓸 수 없습니다.")
+    make_private_folder(folder)
+    # 토큰 폴더와 달리 목록을 보는 것도 막는다. Windows는 make_private_folder가 이미 막는다
+    if sys.platform != "win32" and folder.stat().st_mode & 0o077:
+        raise FatalError(f"{folder} 폴더를 본인만 열 수 있게 하세요 (chmod 700).")
+
+
+def write_private(path: Path, text: str) -> None:
+    # 본인만 여는 임시 파일에 다 쓴 뒤 이름을 바꾼다. 쓰다가 멈춰도 반쯤 쓴 파일을 읽지 않는다
+    handle, temporary = tempfile.mkstemp(dir=path.parent)
+    with os.fdopen(handle, "wb") as file:
+        file.write(text.encode())
+    os.replace(temporary, path)
+
+
+def read_private[T: BaseModel](path: Path, kind: type[T], what: str) -> T | None:
+    try:
+        text = path.read_bytes()
+        if others_allowed(path):
+            raise ManualRequiredError(f"다른 사용자도 열 수 있던 {what} 파일입니다.")
+        return kind.model_validate_json(text)
+    except FileNotFoundError:
+        return None
+    except ValueError:  # 원래 오류에는 AI가 쓴 내용이 들어 있을 수 있다
+        raise ManualRequiredError(f"서버에 남긴 {what}을 읽을 수 없습니다.") from None
+
+
+def read_sources(load: Callable[[State], RawTopic], s: State) -> RawTopic:
+    """원문 전부가 요청과 맞고, 바뀌지 않았고, 지금 공유가 허용됐을 때만 돌려준다."""
+    topic = load(s)
+    sources, requested = topic.sources, s["source_refs"]
+    if topic.category not in CATEGORIES:
+        raise ManualRequiredError("등록하지 않은 대주제입니다.")
+    if len(set(requested)) != len(requested):
+        raise ManualRequiredError("같은 원문을 두 번 요청했습니다.")
+    if not sources or sorted(r.requested for r in sources) != sorted(requested):
+        raise ManualRequiredError("요청한 원문과 읽은 원문의 목록이 다릅니다.")
+    if len({(r.ref.source_id, r.ref.revision) for r in sources}) != len(sources) or len(
+        {(r.source.upload_id, r.source.file_number) for r in sources}
+    ) != len(sources):
+        raise ManualRequiredError("같은 원문이 두 번 들어 있습니다.")
+    if len({r.ref.source_namespace for r in sources}) != 1:
+        raise ManualRequiredError("등록 범위가 다른 원문은 함께 정제할 수 없습니다.")
+    for raw in sources:
+        name = f"{raw.ref.source_id}@{raw.ref.revision}"
+        if not raw.body.strip() or sha256(raw.body.encode()).hexdigest() != raw.source.sha256:
+            raise ManualRequiredError(f"원문이 비었거나 등록한 내용과 다릅니다: {name}")
+        if raw.sharing != "ALLOWED" or _restricted(raw.body):
+            raise ManualRequiredError(f"공유가 허용되지 않은 원문입니다: {name}")
+    # 읽은 순서가 달라져도 근거의 원문 번호와 초안의 해시가 같아야 한다
+    by_request = {raw.requested: raw for raw in sources}
+    return topic.model_copy(update={"sources": tuple(by_request[key] for key in requested)})
+
+
+def numbered(topic: RawTopic) -> list[dict[str, object]]:
+    """AI에 보낼 원문. 근거를 줄 번호로 받으려고 줄마다 번호를 붙인다."""
+    return [
+        {
+            "source": number,
+            "lines": [f"{n}: {line}" for n, line in enumerate(raw.body.splitlines(), 1)],
+        }
+        for number, raw in enumerate(topic.sources, 1)
+    ]
+
+
+def cited(topic: RawTopic, source: int, first_line: int, last_line: int) -> str:
+    """근거로 적은 줄. 실제로 있고 비어 있지 않아야 한다."""
+    if source > len(topic.sources):
+        raise ValueError("없는 원문입니다")
+    lines = topic.sources[source - 1].body.splitlines()
+    if not first_line <= last_line <= len(lines):
+        raise ValueError("원문에 없는 줄입니다")
+    if not lines[first_line - 1].strip() or not lines[last_line - 1].strip():
+        raise ValueError("빈 줄을 근거로 썼습니다")
+    return "\n".join(lines[first_line - 1 : last_line])
+
+
+def check_passed(check: TransmissionCheck, fields: set[str], started: datetime) -> bool:
+    return (
+        check.allowed
+        and check_fields(check.allowed_fields, fields)
+        # 앞서 보관한 검사 결과를 다시 쓰지 못하게 한다
+        and started <= datetime.fromisoformat(check.checked_at) <= datetime.now(UTC)
+    )
+
+
+def batch_passed(
+    batch: RefinementBatch,
+    refs: tuple[SourceRef, ...],
+    model: RefineModel,
+    fields: set[str],
+    started: datetime,
+) -> bool:
+    """원문 전부를, 지금 부를 그 모델에 보내도 된다고 이번에 확인했는가."""
+    return (
+        batch.sources == refs
+        and (batch.service, batch.project) == (model.service, model.project)
+        and batch.allowed
+        and all(check_passed(c, fields, started) for c in batch.checks)
+    )
+
+
+def parse_answer[T: BaseModel](
+    kind: type[T], answer: str, check: Callable[[T], object], what: str
+) -> T:
+    """check는 형식 밖의 규칙을 보고, 원문이 섞이지 않은 문구로 ValueError를 낸다."""
+    try:
+        written = kind.model_validate_json(answer)
+        check(written)
+    except ValidationError as error:
+        # 원래 오류와 AI가 지어낸 항목 이름에는 원문 내용이 들어 있을 수 있다
+        found = {
+            e["type"] if e["type"] == "extra_forbidden" else f"{e['loc']} {e['type']}"
+            for e in error.errors(include_url=False, include_input=False)
+        }
+        raise RetryableError(f"{what} 형식 오류: {sorted(found)}") from None
+    except ValueError as error:
+        raise RetryableError(f"{what} 근거 오류: {error}") from None
+    return written
+
+
+def _file_name(ref: DocumentRef) -> str:
+    return f"{ref.document_id}-v{ref.version:03}.md"
+
+
+def read_stored(
+    files: FileStore, ref: DocumentRef, issued: documents.Issued
+) -> tuple[resources.Claim, bytes]:
+    """저장이 끝난 초안을 읽는다. 없거나 바뀌었으면 사람이 확인하도록 기록하고 멈춘다."""
+    work = resources.read(
+        resources.operation_key("drive", "til_normalized", ref.document_id, ref.version)
+    )
+    if not (work and work.content_hash and work.parent_id and issued.drive_file_id) or (
+        issued.status,
+        work.status,
+        work.external_id,
+    ) != ("STORED", "DONE", issued.drive_file_id):
+        raise ManualRequiredError(f"저장한 초안의 기록이 맞지 않습니다: {ref.key}")
+    claim = resources.claim(
+        "drive",
+        "til_normalized",
+        ref.document_id,
+        ref.version,
+        content_hash=work.content_hash,
+        parent_id=work.parent_id,
+    )
+    try:
+        stored = files.read_document(
+            kind="text/markdown",
+            folder_id=work.parent_id,
+            name=_file_name(ref),
+            file_id=issued.drive_file_id,
+        )
+        if sha256(stored).hexdigest() != work.content_hash:
+            raise ManualRequiredError(f"저장한 초안의 내용이 바뀌었습니다: {ref.key}")
+    except ManualRequiredError:  # 없거나 다르다. 읽지 못했을 뿐이면 다른 오류다
+        resources.unknown(claim)
+        raise
+    return claim, stored
+
+
 def _basis(s: State, topic: RawTopic) -> str:
-    """무엇을 정제했는지. 공유 결정은 바뀔 수 있어 빼고 _load가 매번 따로 본다."""
+    """무엇을 정제했는지. 공유 결정은 바뀔 수 있어 빼고 read_sources가 매번 따로 본다."""
     sources = [raw.model_dump(exclude={"sharing", "body"}) for raw in topic.sources]
     return _hash([s["run_id"], s["topic_id"], topic.category, sources])
 
@@ -464,11 +539,7 @@ def _check_evidence(written: _Written, topic: RawTopic) -> None:
     if {e.source for e in written.evidence} != set(range(1, len(topic.sources) + 1)):
         raise ValueError("쓰지 않았거나 없는 원문이 있습니다")
     for e in written.evidence:
-        lines = topic.sources[e.source - 1].body.splitlines()
-        if not e.first_line <= e.last_line <= len(lines):
-            raise ValueError("원문에 없는 줄입니다")
-        if not lines[e.first_line - 1].strip() or not lines[e.last_line - 1].strip():
-            raise ValueError("빈 줄을 근거로 썼습니다")
+        cited(topic, e.source, e.first_line, e.last_line)
     confirmed = {
         e.evidence_id for e in written.evidence if UNCONFIRMED.isdisjoint(e.confirmation_types)
     }
@@ -668,7 +739,7 @@ def _markdown(ref: DocumentRef, topic_id: str, topic: RawTopic, local: _Local) -
         "### 출처 간 교차 검증 및 남은 쟁점",
         *alone,
         *(checks if w.cross_checks else [] if alone else ["기록된 비교 없음"]),
-        "## 콘티 인계용 공통 학습 자료",
+        HANDOFF,
         "\n".join(
             [
                 f"- topic · {question}",
@@ -678,10 +749,10 @@ def _markdown(ref: DocumentRef, topic_id: str, topic: RawTopic, local: _Local) -
             ]
         ),
         _table(
-            ("ref", "text", "원문 근거 ID"),
+            FACT_HEADER,
             [(ref.fact(n), f.text, _ids(f.evidence)) for n, f in enumerate(w.facts, 1)],
         ),
-        "## P01·P02 처리 기록 (시스템 작성)",
+        RECORDS,
         "\n".join(
             [
                 f"- P01 · 원문 {originals} · 최초 통합 초안 {draft_ref}",
