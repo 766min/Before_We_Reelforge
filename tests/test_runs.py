@@ -41,7 +41,7 @@ def reviewable(run_id: str) -> Iterator[None]:
         )
     yield
     with connect() as conn:
-        for table in ("review_records", "videos"):
+        for table in ("publications", "review_records", "videos"):
             conn.execute(f"delete from {table} where run_id = %s", (run_id,))
         conn.execute("delete from storyboard_versions where candidate_id in ('a', 'b', 'c', 'm')")
         conn.execute("delete from storyboard_candidates where run_id = %s", (run_id,))
