@@ -133,7 +133,7 @@ def test_other_content_with_the_same_id_is_refused(run_id: str, change: dict[str
 @pytest.mark.parametrize(
     "broken",
     [
-        "update document_versions set status = 'RESERVED', drive_file_id = null"
+        "update document_versions set status = 'RESERVED'"
         " where document_id = %(name)s and version = 1",
         "update external_resources set status = 'UNKNOWN' where operation_key = %(key)s",
         "update external_resources set external_id = 'other-file' where operation_key = %(key)s",
