@@ -21,6 +21,7 @@ from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.notifier import Notifier
 from reelforge import schedule
 from reelforge.graph import run_status
+from reelforge.intake_node import make_dedup_key
 from reelforge.runs import Build, Graph
 from reelforge.schedule import ScanSchedule, schedule_router
 from reelforge.state import Input, State
@@ -290,46 +291,94 @@ def test_externally_started_batch_is_skipped_without_creating_run_id() -> None:
     )
 
 
-def test_explicit_dedup_key_is_honored_and_inputs_are_still_validated() -> None:
+def test_dedup_key_is_the_one_a01_recomputes() -> None:
+    refs = ("upload/S02@r1", "upload/S01@r1")
+    assert batch_dedup_key("topic-a", refs, "cfg-1") == make_dedup_key("topic-a", refs, "cfg-1")
+
+
+def test_explicit_dedup_key_must_match_the_inputs() -> None:
     started: list[Input] = []
+    key = batch_dedup_key("topic-a", ("upload/S01@r1",), "cfg-1")
     batches = (
-        TopicBatch("topic-a", ("upload/S01@r1",), dedup_key="custom-key-1"),
-        TopicBatch("topic-b", ("upload/S02@r1",), dedup_key="   "),
-        TopicBatch("topic-c", ("upload/S03@r1",), dedup_key=""),
-        TopicBatch("topic-d", ("upload/S04@r1", "notion/S05@r1"), dedup_key="custom-key-mixed"),
-        TopicBatch("Bad-Topic", ("upload/S06@r1",), dedup_key="custom-key-bad-topic"),
-        TopicBatch("topic-e", (), dedup_key="custom-key-empty"),
-        TopicBatch("topic-f", ("upload/S07@r1", "upload/S07@r1"), dedup_key="custom-key-dup"),
-        TopicBatch("topic-g", ("bad",), dedup_key="custom-key-bad-ref"),
+        TopicBatch("topic-a", ("upload/S01@r1",), dedup_key=key),
+        TopicBatch("topic-b", ("upload/S02@r1",), dedup_key="custom-key-1"),
+        TopicBatch("topic-c", ("upload/S03@r1",), dedup_key=key),
+        TopicBatch("topic-d", ("upload/S04@r1",), dedup_key=""),
+        TopicBatch("topic-e", ("upload/S05@r1", "notion/S06@r1"), dedup_key=key),
+        TopicBatch("topic-f", (), dedup_key=key),
     )
 
     def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
         started.append(first)
         return _snapshot(dict(first))
 
-    runner = TilBatchRunner(
+    summary = TilBatchRunner(
         discover=lambda: batches,
         build=_unused_build,
         notifier=QUIET,
         config_rev="cfg-1",
-        new_run_id=lambda b, k: "run-ok",
         start_run=start,
-    )
-    summary = runner()
-    assert len(started) == 1
-    assert started[0]["dedup_key"] == "custom-key-1"
-    assert (summary.started_count, summary.skipped_count, summary.failed_count) == (1, 0, 7)
-    assert summary.outcomes[0].status == "STARTED"
-    assert [o.error_type for o in summary.outcomes[1:]] == [
-        "FatalError",
-        "FatalError",
-        "ManualRequiredError",
-        "FatalError",
-        "FatalError",
-        "ManualRequiredError",
-        "FatalError",
+    )()
+    assert [row["dedup_key"] for row in started] == [key]
+    assert [(o.status, o.error_type) for o in summary.outcomes] == [
+        ("STARTED", None),
+        ("FAILED", "FatalError"),
+        ("FAILED", "FatalError"),
+        ("FAILED", "FatalError"),
+        ("FAILED", "ManualRequiredError"),
+        ("FAILED", "FatalError"),
     ]
     assert all(o.run_id == "" and o.dedup_key == "" for o in summary.outcomes[1:])
+
+
+@pytest.mark.parametrize("broken", ["key", "lookup", "run_id", "status"])
+def test_failure_at_each_point_does_not_stop_the_next_batch(
+    broken: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    started: list[str] = []
+    refs = ("upload/S01@r1",)
+    # 짝이 없는 서로게이트는 형식 검사를 지나 키를 만들 때 UnicodeEncodeError를 낸다
+    bad = TopicBatch("topic-bad", ("\ud800/S01@r1",) if broken == "key" else refs)
+    bad_key = "" if broken == "key" else batch_dedup_key("topic-bad", refs, "cfg-1")
+
+    def lookup(key: str) -> bool:
+        if broken == "lookup" and key == bad_key:
+            raise RetryableError("SECRET-SENTINEL")
+        return False
+
+    def new_id(batch: TopicBatch, key: str) -> str:
+        if broken == "run_id" and key == bad_key:
+            raise RuntimeError("SECRET-SENTINEL")
+        return "run-" + batch.topic_id
+
+    def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
+        started.append(first["topic_id"])
+        unknown = broken == "status" and first["topic_id"] == "topic-bad"
+        return _snapshot(dict(first), stage="SECRET-SENTINEL" if unknown else "H02")
+
+    with caplog.at_level(logging.WARNING):
+        failed, ok = TilBatchRunner(
+            discover=lambda: (bad, TopicBatch("topic-ok", refs)),
+            build=_unused_build,
+            notifier=QUIET,
+            config_rev="cfg-1",
+            is_already_started=lookup,
+            new_run_id=new_id,
+            start_run=start,
+        )().outcomes
+
+    assert (ok.status, ok.run_status) == ("STARTED", "PENDING_APPROVAL")
+    if broken == "status":  # 이미 시작했으므로 실행 ID를 남겨 확인할 수 있게 한다
+        assert started == ["topic-bad", "topic-ok"]
+        assert (failed.status, failed.run_id) == ("STARTED", "run-topic-bad")
+        assert (failed.run_status, failed.error_type) == (None, "KeyError")
+    else:
+        kinds = {"key": "UnicodeEncodeError", "lookup": "RetryableError", "run_id": "RuntimeError"}
+        assert started == ["topic-ok"]
+        assert (failed.status, failed.run_id) == ("FAILED", "")
+        assert (failed.dedup_key, failed.error_type) == (bad_key, kinds[broken])
+    assert "topic-bad" in caplog.text
+    assert "SECRET-SENTINEL" not in caplog.text
 
 
 def test_invalid_generated_run_id_is_isolated_and_next_batch_runs(
@@ -435,10 +484,10 @@ def test_per_batch_errors_are_isolated_and_hide_exception_messages(
         "RetryableError",
         "FatalError",
         "RuntimeError",
-        "Invalid_Topic",
         "topic-bad-ref",
     ):
         assert expected in caplog.text
+    assert "Invalid_Topic" not in caplog.text  # 형식이 틀린 주제 ID에는 비공개 내용이 섞일 수 있다
 
 
 def test_discover_exception_propagates() -> None:
