@@ -1,0 +1,693 @@
+"""StoryboardSelection 단위 검사 및 PostgreSQL 영속 그래프 통합 검사."""
+
+import json
+import os
+import re
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from adapters import migrate, run_records, storyboards
+from adapters.db import connect
+from common.exceptions import FatalError, ManualRequiredError
+from ports.notifier import Notifier
+from ports.storyboards import StoredEvaluation, StoredStoryboard
+from reelforge import runs
+from reelforge.contracts.documents import DocumentRef
+from reelforge.evaluation import (
+    EvaluationFindings,
+    Evidence,
+    Finding,
+    FindingLocation,
+    StoryboardIdentity,
+)
+from reelforge.evaluation.domain import ImprovementRequest
+from reelforge.evaluation.persona import (
+    IndependentInput,
+    Observation,
+    PersonaEvent,
+    evaluate,
+)
+from reelforge.graph import NODES, Node, build_graph
+from reelforge.state import AdoptionCheck, Input, Result, State
+from reelforge.storyboard_selection import StoryboardSelection
+from storyboard.pilot import PilotInput, Storyboard, to_saved
+
+needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+
+TIL = DocumentRef(document_id="TIL-DOC-001", version=1)
+_DOC = Path(__file__).parents[1] / "docs/storyboard/파일럿_콘티_입출력예시.md"
+_INPUT, _OUTPUT = (
+    text.replace("til-docker-volume@1", TIL.key)
+    for text in re.findall(r"```json\n(.*?)\n```", _DOC.read_text(encoding="utf-8"), re.S)[:2]
+)
+SOURCE = PilotInput.model_validate_json(_INPUT)
+FACTS = [source.ref for source in SOURCE.sources]
+ALL_YES = dict.fromkeys("Q1 Q2 Q3 Q4 Q5 speaker evidence template screen_match".split(), "YES")
+
+
+class _SilentNotifier(Notifier):
+    def send(self, text: str) -> None:
+        return None
+
+
+def _areas(total: int) -> dict[str, int]:
+    """evidence_points=10 고정으로 0~100 총점을 만족하는 영역 점수."""
+    left = total - 10
+    facts_extra = min(25, max(0, left))
+    left -= facts_extra
+    flow = min(25, max(0, left))
+    left -= flow
+    visual = min(20, max(0, left))
+    left -= visual
+    persona = min(10, max(0, left))
+    left -= persona
+    common = min(10, max(0, left))
+    return {
+        "facts": 10 + facts_extra,
+        "flow": flow,
+        "visual": visual,
+        "persona": persona,
+        "common": common,
+    }
+
+
+def _stored_board(
+    candidate_id: str = "cand-a",
+    version: int = 1,
+    *,
+    status: str = "STORED",
+    drive_file_id: str | None = "drv-1",
+    til_version: str = TIL.key,
+    release: str = "CLEAR",
+) -> StoredStoryboard:
+    return StoredStoryboard(
+        candidate_id=candidate_id,
+        version=version,
+        content_sha256="a" * 64,
+        status=status,  # type: ignore[arg-type]
+        drive_file_id=drive_file_id,
+        til_version=til_version,
+        release=release,  # type: ignore[arg-type]
+    )
+
+
+def _stored_eval(
+    evaluation_id: str = "ev-1",
+    *,
+    run_id: str = "run-1",
+    candidate_id: str = "cand-a",
+    version: int = 1,
+    til_version: str = TIL.key,
+    total: int = 85,
+    decision: str = "PASS",
+    gates: dict[str, str] | None = None,
+    fabricated_experience: bool = False,
+    fact_reversal: bool = False,
+    evaluator: str = "judge",
+    rubric_version: str = "v2",
+    selection_policy_version: str = "p1",
+    persona_version: str = "doldori@1",
+    template_version: str = "1.0",
+) -> StoredEvaluation:
+    return StoredEvaluation(
+        evaluation_id=evaluation_id,
+        request_id=f"req-{evaluation_id}",
+        run_id=run_id,
+        candidate_id=candidate_id,
+        version=version,
+        til_version=til_version,
+        persona_version=persona_version,
+        template_version=template_version,
+        rubric_version=rubric_version,
+        selection_policy_version=selection_policy_version,
+        evaluator=evaluator,
+        total=total,
+        decision=decision,  # type: ignore[arg-type]
+        areas=_areas(total),
+        evidence_points=10,
+        gates=dict(ALL_YES if gates is None else gates),
+        fabricated_experience=fabricated_experience,
+        fact_reversal=fact_reversal,
+        findings=[],
+        requests=[],
+    )
+
+
+def _row(
+    evaluation_id: str = "ev-1",
+    *,
+    candidate_id: str = "cand-a",
+    revision: int = 1,
+    score: int | None = 85,
+    verdict: str = "SCORED",
+) -> Result:
+    return {
+        "candidate_id": candidate_id,
+        "revision": revision,
+        "score": score,
+        "verdict": verdict,  # type: ignore[typeddict-item]
+        "evaluation_id": evaluation_id,
+    }
+
+
+def _selection(
+    boards: dict[tuple[str, int], StoredStoryboard],
+    evals: dict[str, StoredEvaluation],
+    latest: dict[tuple[str, int], StoredEvaluation | None] | None = None,
+    **kwargs: Any,
+) -> StoryboardSelection:
+    latest_map = (
+        {(ev.candidate_id, ev.version): ev for ev in evals.values()} if latest is None else latest
+    )
+    return StoryboardSelection(
+        read_board=lambda cid, ver: boards.get((cid, ver)),
+        read_evaluation=evals.get,
+        latest_evaluation=lambda cid, ver: latest_map.get((cid, ver)),
+        **kwargs,
+    )
+
+
+def _base_state(row: Result, **extra: Any) -> State:
+    base: State = {
+        "run_id": "run-1",
+        "dedup_key": "dedup-1",
+        "config_rev": "1",
+        "topic_id": "volume",
+        "source_refs": ["upload/S01@r1"],
+        "normalized_ref": TIL.key,
+        "til_adoption": "ADOPTED",
+        "expected": ["k1"],
+        "results": {"k1": row},
+        "selected_id": "k1",
+    }
+    return cast(State, {**base, **extra})
+
+
+# ---- 순수 단위 검사 ----
+
+
+@pytest.mark.parametrize(("total", "decision"), [(85, "PASS"), (72, "REVISE"), (55, "EXCLUDE")])
+def test_judge_returns_verified_decision(total: int, decision: str) -> None:
+    board = _stored_board()
+    ev = _stored_eval(total=total, decision=decision)
+    sel = _selection({("cand-a", 1): board}, {"ev-1": ev})
+    row = _row(score=total)
+    assert sel.judge(_base_state(row), "k1", row) == decision
+
+
+@pytest.mark.parametrize(
+    ("row", "board", "ev"),
+    [
+        (_row(evaluation_id=""), _stored_board(), _stored_eval()),
+        (_row(verdict="HOLD", score=None), _stored_board(), _stored_eval()),
+        (_row(), None, _stored_eval()),
+        (_row(), _stored_board(), None),
+        (_row(), _stored_board(status="RESERVED"), _stored_eval()),
+        (_row(), _stored_board(drive_file_id=None), _stored_eval()),
+        (_row(), _stored_board(), _stored_eval(run_id="other-run")),
+        (_row(revision=2), _stored_board(version=2), _stored_eval(version=1)),
+        (_row(score=90), _stored_board(), _stored_eval(total=85)),
+        (_row(), _stored_board(til_version="TIL-DOC-001@2"), _stored_eval()),
+        (_row(score=70), _stored_board(), _stored_eval(total=70, decision="PASS")),
+        (
+            _row(score=70),
+            _stored_board(),
+            _stored_eval(total=70, decision="HOLD", gates={**ALL_YES, "Q1": "UNKNOWN"}),
+        ),
+    ],
+)
+def test_judge_rejects_mismatched_or_tampered_records(
+    row: Result, board: StoredStoryboard | None, ev: StoredEvaluation | None
+) -> None:
+    boards = {("cand-a", board.version): board} if board else {}
+    evals = {"ev-1": ev} if ev else {}
+    sel = _selection(boards, evals)
+    with pytest.raises(ManualRequiredError):
+        sel.judge(_base_state(row), "k1", row)
+
+
+def test_can_override_allows_only_score_shortfall_on_clear_latest() -> None:
+    board = _stored_board()
+    ev = _stored_eval(total=72, decision="REVISE")
+    row = _row(score=72)
+    sel = _selection({("cand-a", 1): board}, {"ev-1": ev}, expected_rubric="v2")
+    assert sel.can_override(_base_state(row), "k1") is True
+
+    cases: list[
+        tuple[StoredStoryboard, StoredEvaluation, dict[Any, Any] | None, dict[str, Any]]
+    ] = [
+        (
+            board,
+            _stored_eval(total=72, decision="REVISE", gates={**ALL_YES, "Q1": "NO"}),
+            None,
+            {},
+        ),
+        (
+            board,
+            _stored_eval(total=72, decision="HOLD", gates={**ALL_YES, "Q1": "UNKNOWN"}),
+            None,
+            {},
+        ),
+        (board, _stored_eval(total=72, decision="EXCLUDE", fabricated_experience=True), None, {}),
+        (board, _stored_eval(total=72, decision="EXCLUDE", fact_reversal=True), None, {}),
+        (_stored_board(release="BLOCK"), ev, None, {}),
+        (_stored_board(release="UNKNOWN"), ev, None, {}),
+        (board, ev, {("cand-a", 1): None}, {}),
+        (board, ev, {("cand-a", 1): _stored_eval("ev-new", total=72, decision="REVISE")}, {}),
+        (board, ev, None, {"check_til": lambda s, til: False}),
+        (board, ev, None, {"expected_rubric": "v3"}),
+        (board, ev, None, {"expected_policy": "p2"}),
+    ]
+    for bad_board, bad_ev, latest, kwargs in cases:
+        bad_sel = _selection({("cand-a", 1): bad_board}, {"ev-1": bad_ev}, latest, **kwargs)
+        assert bad_sel.can_override(_base_state(row), "k1") is False
+
+    pass_row = _row(score=85)
+    pass_sel = _selection({("cand-a", 1): board}, {"ev-1": _stored_eval(total=85, decision="PASS")})
+    assert pass_sel.can_override(_base_state(pass_row), "k1") is False
+
+
+def test_can_produce_checks_latest_pass_clear_and_adoption() -> None:
+    board = _stored_board()
+    ev = _stored_eval(total=85, decision="PASS")
+    row = _row(score=85)
+    sel = _selection(
+        {("cand-a", 1): board},
+        {"ev-1": ev},
+        expected_rubric="v2",
+        expected_policy="p1",
+        check_til=lambda s, til: til == TIL.key,
+    )
+    assert sel.can_produce(_base_state(row)) is True
+    assert sel.can_produce(_base_state(row, til_adoption="ASK")) is False
+    assert sel.can_produce(_base_state(row, selected_id="missing")) is False
+
+    tampered = StoredEvaluation(**{**ev.__dict__, "areas": _areas(84)})
+    cases: list[
+        tuple[StoredStoryboard, StoredEvaluation, dict[Any, Any] | None, dict[str, Any]]
+    ] = [
+        (_stored_board(release="BLOCK"), ev, None, {}),
+        (_stored_board(release="UNKNOWN"), ev, None, {}),
+        (board, ev, {("cand-a", 1): None}, {}),
+        (board, ev, {("cand-a", 1): _stored_eval("ev-new", total=85, decision="PASS")}, {}),
+        (board, _stored_eval(evaluator=" "), None, {}),
+        (board, _stored_eval(rubric_version=""), None, {}),
+        (board, ev, None, {"expected_rubric": "v3"}),
+        (board, ev, None, {"expected_policy": "p2"}),
+        (
+            board,
+            _stored_eval(total=85, decision="REVISE", gates={**ALL_YES, "Q1": "NO"}),
+            None,
+            {},
+        ),
+        (board, tampered, None, {}),
+        (board, ev, None, {"check_til": lambda s, til: False}),
+    ]
+    for bad_board, bad_ev, latest, kwargs in cases:
+        bad_sel = _selection({("cand-a", 1): bad_board}, {"ev-1": bad_ev}, latest, **kwargs)
+        assert bad_sel.can_produce(_base_state(row)) is False
+
+
+def test_reevaluated_detects_new_scored_and_hold_and_blocks_mismatch() -> None:
+    row = _row(score=90)
+    unchanged = _selection({("cand-a", 1): _stored_board()}, {"ev-1": _stored_eval(total=90)})
+    assert unchanged.reevaluated(_base_state(row)) == {}
+
+    new_ev = _stored_eval("ev-2", total=75, decision="REVISE")
+    changed = _selection(
+        {("cand-a", 1): _stored_board()},
+        {"ev-1": _stored_eval(total=90)},
+        {("cand-a", 1): new_ev},
+    )
+    found = changed.reevaluated(_base_state(row))
+    assert list(found.values()) == [
+        {
+            "candidate_id": "cand-a",
+            "revision": 1,
+            "score": 75,
+            "verdict": "SCORED",
+            "evaluation_id": "ev-2",
+        }
+    ]
+
+    hold_ev = _stored_eval("ev-3", total=75, decision="HOLD", gates={**ALL_YES, "Q1": "UNKNOWN"})
+    held = _selection(
+        {("cand-a", 1): _stored_board()},
+        {"ev-1": _stored_eval(total=90)},
+        {("cand-a", 1): hold_ev},
+    )
+    (hold_row,) = held.reevaluated(_base_state(row)).values()
+    assert (hold_row["verdict"], hold_row["score"], hold_row["evaluation_id"]) == (
+        "HOLD",
+        None,
+        "ev-3",
+    )
+
+    for bad in (
+        _stored_eval("ev-2", run_id="other"),
+        _stored_eval("ev-2", til_version="TIL-DOC-001@2"),
+        _stored_eval("ev-old", total=75, decision="REVISE"),
+    ):
+        bad_sel = _selection(
+            {("cand-a", 1): _stored_board()},
+            {"ev-1": _stored_eval(total=90)},
+            {("cand-a", 1): bad},
+        )
+        with pytest.raises(ManualRequiredError):
+            bad_sel.reevaluated(_base_state(row, results={"k0": _row("ev-old"), "k1": row}))
+
+
+# ---- 실제 PostgreSQL 16 + 영속 PostgresSaver 통합 검사 ----
+
+
+def _make_board(run_id: str, speaker: str) -> dict[str, Any]:
+    raw = json.loads(_OUTPUT) | {"title": f"제목-{speaker}"}
+    return to_saved(
+        Storyboard.model_validate(raw),
+        candidate_id=f"{run_id}-{speaker}",
+        version=1,
+        speaker_id=speaker,
+        persona_version=f"{speaker}@1",
+    )
+
+
+def _store_and_eval(
+    run_id: str,
+    speaker: str,
+    req_id: str,
+    eval_id: str,
+    total: int,
+    *,
+    release: str = "CLEAR",
+    gates: dict[str, str] | None = None,
+    store_board: bool = True,
+    save_eval: bool = True,
+) -> tuple[str, str]:
+    saved = _make_board(run_id, speaker)
+    if store_board:
+        stored = storyboards.reserve(
+            saved,
+            run_id=run_id,
+            til=TIL,
+            facts=FACTS,
+            technical_retry_count=0,
+            after_evaluation=False,
+        )
+        storyboards.mark_stored(stored.candidate_id, 1, f"{run_id}-{speaker}-drv")
+        if release == "CLEAR":
+            with connect() as conn:
+                conn.execute(
+                    "update storyboard_versions set release = 'CLEAR' where candidate_id = %s",
+                    (stored.candidate_id,),
+                )
+        elif release == "BLOCK":
+            storyboards.block(stored.candidate_id, 1)
+    target = StoryboardIdentity(
+        run_id,
+        saved["candidate_id"],
+        1,
+        TIL.key,
+        saved["persona_version"],
+        saved["template_version"],
+        "v2",
+        "p1",
+    )
+    source = SOURCE.model_copy(
+        update={"persona": SOURCE.persona.model_copy(update={"speaker_id": speaker})}
+    )
+    packet = IndependentInput(target, source, saved, author="writer", request_id=req_id)
+    storyboards.request_evaluation(packet)
+    if save_eval:
+        fact = packet.payload()["context"]["sources"][0]
+        report = EvaluationFindings(
+            PersonaEvent(target, eval_id, "judge", packet.request),
+            (
+                Evidence(target, fact["ref"], fact["text"]),
+                Observation(target, "board:title", saved["title"]),
+            ),
+            (
+                Finding(
+                    "F1",
+                    FindingLocation("title"),
+                    "FACT_ERROR",
+                    "high",
+                    "제목 확인",
+                    "근거 반영",
+                    (fact["ref"], "board:title"),
+                ),
+            ),
+            (ImprovementRequest("R1", "F1", "수정", True),),
+        )
+        result = evaluate(
+            packet,
+            report,
+            expected=packet.request,
+            areas=tuple(_areas(total).items()),
+            gates=ALL_YES if gates is None else gates,
+            evidence_points=10,
+            fabricated_experience=False,
+            fact_reversal=False,
+        )
+        storyboards.save_evaluation(result)
+    return saved["candidate_id"], eval_id
+
+
+@pytest.fixture
+def run_id() -> Iterator[str]:
+    migrate.run()
+    name = "sel-" + os.urandom(4).hex()
+    run_records.set_status(name, "DRAFT")
+    yield name
+    with connect() as conn:
+        for table in ("evaluations", "evaluation_requests", "versions", "candidates"):
+            conn.execute(
+                f"delete from storyboard_{table} where candidate_id like %s", (f"{name}%",)
+            )
+        conn.execute("delete from execution_events where run_id = %s", (name,))
+        conn.execute("delete from workflow_runs where run_id = %s", (name,))
+        for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
+            conn.execute(f"delete from {table} where thread_id = %s", (name,))
+
+
+def _build_with_selection(
+    selection: StoryboardSelection,
+    results_map: dict[str, Result],
+    calls: list[tuple[str, str]],
+    *,
+    before_check: Any = None,
+) -> Any:
+    def adopt_ok(s: State) -> AdoptionCheck:
+        return {
+            "result": "ADOPTED",
+            "evaluation_id": "til-ev-1",
+            "sha256": "0" * 64,
+            "basis_sha256": "1" * 64,
+            "basis": None,
+            "reason": "",
+        }
+
+    def p04(s: State) -> dict[str, Any]:
+        calls.append(("P04", ""))
+        return {"phase": "GENERAL", "expected": list(results_map), "results": results_map}
+
+    def e01(s: State) -> dict[str, Any]:
+        calls.append(("E01", ""))
+        if before_check is not None:
+            before_check()
+        return {}
+
+    def m01(s: State) -> dict[str, Any]:
+        calls.append(("M01", s["selected_id"]))
+        return {
+            "video_id": "vid-1",
+            "video_version": 1,
+            "preview_ref": "p",
+            "preview_sha256": "2" * 64,
+        }
+
+    def h02_stop(s: State) -> dict[str, Any]:
+        return {
+            "qc": True,
+            "caption": "cap",
+            "channel_id": "ch",
+            "publish_at": "2099-01-01T00:00:00+00:00",
+        }
+
+    nodes: dict[str, Node] = {name: (lambda s: {}) for name in NODES}
+    nodes["A01"] = lambda s: {"intake": "NEW"}
+    nodes["P02"] = lambda s: {
+        "normalized_ref": TIL.key,
+        "til_status": "READY",
+        "til_sha256": "0" * 64,
+    }
+    nodes["P04"] = p04
+    nodes["E01"] = e01
+    nodes["M01"] = m01
+    nodes["M03"] = h02_stop
+
+    def build(checkpointer: Any) -> Any:
+        return build_graph(
+            nodes,
+            judge=selection.judge,
+            can_override=selection.can_override,
+            can_produce=selection.can_produce,
+            reevaluated=selection.reevaluated,
+            check_adoption=adopt_ok,
+            save_adoption=lambda target: None,
+            checkpointer=checkpointer,
+        )
+
+    return build
+
+
+def _first_input(run_id: str) -> Input:
+    return {
+        "run_id": run_id,
+        "dedup_key": run_id,
+        "config_rev": "1",
+        "topic_id": "volume",
+        "source_refs": ["upload/S01@r1"],
+    }
+
+
+@needs_db
+def test_tie_admin_selection_and_duplicate_reply_with_real_db(run_id: str) -> None:
+    cand_a, ev_a = _store_and_eval(run_id, "doldori", f"{run_id}-ra", f"{run_id}-ea", 85)
+    cand_b, ev_b = _store_and_eval(run_id, "susung", f"{run_id}-rb", f"{run_id}-eb", 85)
+    cand_c, ev_c = _store_and_eval(run_id, "cheong", f"{run_id}-rc", f"{run_id}-ec", 55)
+    rows = {
+        "a@1": _row(ev_a, candidate_id=cand_a, score=85),
+        "b@1": _row(ev_b, candidate_id=cand_b, score=85),
+        "c@1": _row(ev_c, candidate_id=cand_c, score=55),
+    }
+    calls: list[tuple[str, str]] = []
+    build = _build_with_selection(StoryboardSelection(), rows, calls)
+    notifier = _SilentNotifier()
+
+    waiting = runs.start(_first_input(run_id), build, notifier)
+    assert waiting.interrupts and waiting.interrupts[0].value["stage"] == "H01"
+    request_id = waiting.interrupts[0].value["request_id"]
+
+    denied = runs.answer(
+        run_id,
+        {
+            "request_id": request_id,
+            "decision": "select",
+            "selected_id": "b@1",
+            "reviewer_id": "user-1",
+            "role": "USER",
+            "answered_at": "2026-12-28T00:00:00+00:00",
+        },
+        build,
+        notifier,
+    )
+    assert denied.interrupts[0].value["stage"] == "H01"
+    assert [c for c in calls if c[0] == "M01"] == []
+
+    chosen = runs.answer(
+        run_id,
+        {
+            "request_id": request_id,
+            "decision": "select",
+            "selected_id": "b@1",
+            "reviewer_id": "admin-1",
+            "role": "ADMIN",
+            "answered_at": "2026-12-28T00:01:00+00:00",
+        },
+        build,
+        notifier,
+    )
+    assert chosen.values["selected_id"] == "b@1"
+    assert chosen.values["production"] == "PRODUCE"
+    assert [c for c in calls if c[0] == "M01"] == [("M01", "b@1")]
+
+    with pytest.raises(FatalError, match="기다리는 요청"):
+        runs.answer(
+            run_id,
+            {
+                "request_id": request_id,
+                "decision": "select",
+                "selected_id": "a@1",
+                "reviewer_id": "admin-1",
+                "role": "ADMIN",
+                "answered_at": "2026-12-28T00:02:00+00:00",
+            },
+            build,
+            notifier,
+        )
+    assert [c for c in calls if c[0] == "M01"] == [("M01", "b@1")]
+
+
+@needs_db
+def test_reevaluation_before_production_uses_db_ledger(run_id: str) -> None:
+    cand_a, ev_a = _store_and_eval(run_id, "doldori", f"{run_id}-ra1", f"{run_id}-ea1", 95)
+    cand_b, ev_b = _store_and_eval(run_id, "susung", f"{run_id}-rb1", f"{run_id}-eb1", 84)
+    cand_c, ev_c = _store_and_eval(run_id, "cheong", f"{run_id}-rc1", f"{run_id}-ec1", 59)
+    rows = {
+        "a@1": _row(ev_a, candidate_id=cand_a, score=95),
+        "b@1": _row(ev_b, candidate_id=cand_b, score=84),
+        "c@1": _row(ev_c, candidate_id=cand_c, score=59),
+    }
+    reeval_done = False
+
+    def insert_reeval() -> None:
+        nonlocal reeval_done
+        if reeval_done:
+            return
+        reeval_done = True
+        _store_and_eval(
+            run_id,
+            "doldori",
+            f"{run_id}-ra2",
+            f"{run_id}-ea2",
+            82,
+            store_board=False,
+        )
+
+    calls: list[tuple[str, str]] = []
+    build = _build_with_selection(StoryboardSelection(), rows, calls, before_check=insert_reeval)
+    snap = runs.start(_first_input(run_id), build, _SilentNotifier())
+    assert (snap.values["selected_id"], snap.values["basis"]) == ("b@1", "TOP_SCORE")
+    assert snap.values["production"] == "PRODUCE"
+    assert [c for c in calls if c[0] == "M01"] == [("M01", "b@1")]
+
+
+@needs_db
+@pytest.mark.parametrize("mode", ["pending_reeval", "blocked_release"])
+def test_pending_reevaluation_or_blocked_release_stops_production(run_id: str, mode: str) -> None:
+    cand_a, ev_a = _store_and_eval(run_id, "doldori", f"{run_id}-ra1", f"{run_id}-ea1", 92)
+    cand_b, ev_b = _store_and_eval(run_id, "susung", f"{run_id}-rb1", f"{run_id}-eb1", 55)
+    cand_c, ev_c = _store_and_eval(run_id, "cheong", f"{run_id}-rc1", f"{run_id}-ec1", 54)
+    rows = {
+        "a@1": _row(ev_a, candidate_id=cand_a, score=92),
+        "b@1": _row(ev_b, candidate_id=cand_b, score=55),
+        "c@1": _row(ev_c, candidate_id=cand_c, score=54),
+    }
+    mutated = False
+
+    def mutate() -> None:
+        nonlocal mutated
+        if mutated:
+            return
+        mutated = True
+        if mode == "pending_reeval":
+            _store_and_eval(
+                run_id,
+                "doldori",
+                f"{run_id}-ra2",
+                f"{run_id}-ea2",
+                92,
+                store_board=False,
+                save_eval=False,
+            )
+        else:
+            storyboards.block(cand_a, 1)
+
+    calls: list[tuple[str, str]] = []
+    build = _build_with_selection(StoryboardSelection(), rows, calls, before_check=mutate)
+    snap = runs.start(_first_input(run_id), build, _SilentNotifier())
+    assert snap.values["production"] == "BLOCK"
+    assert [c for c in calls if c[0] == "M01"] == []

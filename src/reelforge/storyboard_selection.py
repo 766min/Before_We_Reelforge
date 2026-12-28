@@ -1,0 +1,198 @@
+"""build_graph의 콘티 판정·예외·제작·재평가 확인을 storyboards 원장에 연결한다."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from adapters import storyboards
+from common.exceptions import ManualRequiredError
+from ports.storyboards import StoredEvaluation, StoredStoryboard
+
+from .evaluation.scoring import Decision, StoryboardScore, score_storyboard
+from .graph import PASS_SCORE
+from .state import Result, State
+
+_REQUIRED_GATES = frozenset(
+    {"Q1", "Q2", "Q3", "Q4", "Q5", "speaker", "evidence", "template", "screen_match"}
+)
+
+
+def _non_empty(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _recompute(ev: StoredEvaluation) -> StoryboardScore | None:
+    try:
+        return score_storyboard(
+            tuple(ev.areas.items()),
+            ev.gates,
+            evidence_points=ev.evidence_points,
+            fabricated_experience=ev.fabricated_experience,
+            fact_reversal=ev.fact_reversal,
+        )
+    except ValueError:
+        return None
+
+
+def _matches_context(s: State, row: Result, ev: StoredEvaluation, board: StoredStoryboard) -> bool:
+    normalized_ref = s.get("normalized_ref", "")
+    return (
+        ev.run_id == s["run_id"]
+        and ev.candidate_id == row["candidate_id"]
+        and ev.version == row["revision"]
+        and type(row["score"]) is int
+        and type(ev.total) is int
+        and ev.total == row["score"]
+        and board.status == "STORED"
+        and _non_empty(board.drive_file_id)
+        and board.til_version == ev.til_version
+        and (not _non_empty(normalized_ref) or board.til_version == normalized_ref)
+    )
+
+
+def _unique_key(base: str, used: set[str]) -> str:
+    if base not in used:
+        return base
+    suffix = 2
+    while f"{base}:{suffix}" in used:
+        suffix += 1
+    return f"{base}:{suffix}"
+
+
+@dataclass(frozen=True)
+class StoryboardSelection:
+    """그래프 선정·제작 단계에서 콘티와 평가 기록을 DB 원장과 대조한다."""
+
+    read_board: Callable[[str, int], StoredStoryboard | None] = storyboards.read
+    read_evaluation: Callable[[str], StoredEvaluation | None] = storyboards.read_evaluation
+    latest_evaluation: Callable[[str, int], StoredEvaluation | None] = storyboards.latest_evaluation
+    check_til: Callable[[State, str], bool] | None = None
+    expected_rubric: str | None = None
+    expected_policy: str | None = None
+
+    def _matches_versions(self, ev: StoredEvaluation) -> bool:
+        if self.expected_rubric is not None and ev.rubric_version != self.expected_rubric:
+            return False
+        return self.expected_policy is None or ev.selection_policy_version == self.expected_policy
+
+    def _load(self, s: State, row: Result) -> tuple[StoredEvaluation, StoredStoryboard] | None:
+        if row["verdict"] != "SCORED" or not _non_empty(row["evaluation_id"]):
+            return None
+        ev = self.read_evaluation(row["evaluation_id"])
+        board = self.read_board(row["candidate_id"], row["revision"])
+        if ev is None or board is None or not _matches_context(s, row, ev, board):
+            return None
+        return ev, board
+
+    def judge(self, s: State, key: str, row: Result) -> Decision:
+        """평가 기록과 저장된 콘티, 다시 계산한 점수가 모두 맞을 때 최종 판정을 돌려준다."""
+        loaded = self._load(s, row)
+        if loaded is None:
+            raise ManualRequiredError(f"평가 기록과 저장된 콘티를 확인할 수 없습니다: {key}")
+        ev, _ = loaded
+        recomputed = _recompute(ev)
+        if (
+            recomputed is None
+            or (ev.total, ev.decision) != (recomputed.total, recomputed.decision)
+            or ev.decision == "HOLD"
+        ):
+            raise ManualRequiredError(f"평가 점수와 판정이 맞지 않습니다: {key}")
+        return ev.decision
+
+    def can_override(self, s: State, key: str) -> bool:
+        """필수 조건·사실·공유에 문제가 없고 점수만 미달한 최신 평가인지 본다."""
+        row = s.get("results", {}).get(key)
+        if row is None:
+            return False
+        loaded = self._load(s, row)
+        if loaded is None:
+            return False
+        ev, board = loaded
+        latest = self.latest_evaluation(row["candidate_id"], row["revision"])
+        if latest is None or latest.evaluation_id != ev.evaluation_id:
+            return False
+        if not self._matches_versions(ev) or board.release != "CLEAR":
+            return False
+        if ev.fabricated_experience or ev.fact_reversal:
+            return False
+        if ev.gates.keys() != _REQUIRED_GATES or any(value != "YES" for value in ev.gates.values()):
+            return False
+        recomputed = _recompute(ev)
+        if recomputed is None or (ev.total, ev.decision) != (recomputed.total, recomputed.decision):
+            return False
+        if ev.decision not in ("REVISE", "EXCLUDE") or ev.total >= PASS_SCORE:
+            return False
+        return self.check_til is None or self.check_til(s, board.til_version) is True
+
+    def can_produce(self, s: State) -> bool:
+        """제작 직전에 선정된 콘티가 채택 TIL의 최신 PASS·CLEAR 평가인지 다시 확인한다."""
+        selected_id = s.get("selected_id", "")
+        if not selected_id or selected_id not in s.get("expected", []):
+            return False
+        row = s.get("results", {}).get(selected_id)
+        if row is None or type(row["score"]) is not int or row["score"] < PASS_SCORE:
+            return False
+        if not _non_empty(s.get("normalized_ref", "")) or s.get("til_adoption") != "ADOPTED":
+            return False
+        loaded = self._load(s, row)
+        if loaded is None:
+            return False
+        ev, board = loaded
+        latest = self.latest_evaluation(row["candidate_id"], row["revision"])
+        if latest is None or latest.evaluation_id != ev.evaluation_id:
+            return False
+        metadata = (
+            ev.evaluator,
+            ev.rubric_version,
+            ev.selection_policy_version,
+            ev.persona_version,
+            ev.template_version,
+        )
+        if not all(_non_empty(value) for value in metadata):
+            return False
+        if not self._matches_versions(ev) or board.release != "CLEAR":
+            return False
+        if ev.decision != "PASS" or ev.total < PASS_SCORE:
+            return False
+        if ev.fabricated_experience or ev.fact_reversal:
+            return False
+        if ev.gates.keys() != _REQUIRED_GATES or any(value != "YES" for value in ev.gates.values()):
+            return False
+        recomputed = _recompute(ev)
+        if recomputed is None or (ev.total, ev.decision) != (recomputed.total, recomputed.decision):
+            return False
+        return self.check_til is None or self.check_til(s, board.til_version) is True
+
+    def reevaluated(self, s: State) -> dict[str, Result]:
+        """expected 후보마다 그 뒤에 저장된 최신 평가를 찾아 새 키의 Result로 돌려준다."""
+        results = s.get("results", {})
+        used_ids = {row["evaluation_id"] for row in results.values()}
+        used_keys = set(results)
+        normalized_ref = s.get("normalized_ref", "")
+        found: dict[str, Result] = {}
+        for key in s.get("expected", []):
+            current = results[key]
+            latest = self.latest_evaluation(current["candidate_id"], current["revision"])
+            if latest is None or latest.evaluation_id == current["evaluation_id"]:
+                continue
+            if (
+                latest.run_id != s["run_id"]
+                or (latest.candidate_id, latest.version)
+                != (current["candidate_id"], current["revision"])
+                or (_non_empty(normalized_ref) and latest.til_version != normalized_ref)
+            ):
+                raise ManualRequiredError(f"재평가 기록이 현재 실행·판본과 다릅니다: {key}")
+            if not _non_empty(latest.evaluation_id) or latest.evaluation_id in used_ids:
+                raise ManualRequiredError(f"재평가 평가 ID가 없거나 이미 썼습니다: {key}")
+            new_key = _unique_key(
+                f"{latest.candidate_id}@{latest.version}#{latest.evaluation_id}", used_keys
+            )
+            used_ids.add(latest.evaluation_id)
+            used_keys.add(new_key)
+            found[new_key] = {
+                "candidate_id": latest.candidate_id,
+                "revision": latest.version,
+                "score": None if latest.decision == "HOLD" else latest.total,
+                "verdict": "HOLD" if latest.decision == "HOLD" else "SCORED",
+                "evaluation_id": latest.evaluation_id,
+            }
+        return found
