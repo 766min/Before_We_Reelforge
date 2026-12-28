@@ -191,7 +191,7 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 - **DB 저장 규칙** · [0012_user_names.sql](../src/adapters/migrations/0012_user_names.sql)을 적용하면 기존 계정의 `name`은 `NULL`이다. 값이 있으면 2~20자이고 양끝에 스페이스가 없어야 한다. `lower(name)`의 고유 인덱스가 대소문자만 다른 이름도 중복으로 막는다.
 - **앱 입력 규칙** · 가입할 때는 이름을 받지 않는다. 승인된 계정에 이름이 없으면 화면이 입력을 요청한다. [이름 저장 API](login.md#api)는 양끝 공백을 빼고 연속된 공백 문자를 스페이스 하나로 바꾼 뒤 유니코드 NFC로 정규화한다. 그 결과가 2~20자이며 표시 가능한 문자로 되어 있어야 한다.
 - **최초 저장과 재시도** · 승인된 계정에서 한 번만 이름을 정할 수 있다. 정규화한 결과가 이미 저장된 이름과 같으면 다시 보내도 성공한다. 자신의 이름을 다른 값으로 바꾸거나 다른 계정이 쓰는 이름을 요청하면 거절된다. 승인을 취소해도 저장된 이름은 남는다.
-- **사용처** · 승인·선택·설정 변경 기록에는 계속 `user_id`를 쓴다. `name`은 [정제 TIL](#정제-til)의 작성자(`contributors`)에 쓸 표시 이름이다. `contributors`는 같은 이름을 하나로 합치므로 두 사람이 같은 이름을 쓰면 한 사람으로 보일 수 있다. 계정의 `name`을 정제 작업에 넘기는 연결은 [후속 작업](login.md#아직-없는-것)이다.
+- **사용처** · 승인·선택·설정 변경 기록에는 계속 `user_id`를 쓴다. `name`은 [정제 TIL](#정제-til)의 작성자(`contributors`)에 쓸 표시 이름이다. `contributors`는 같은 이름을 하나로 합치므로 두 사람이 같은 이름을 쓰면 한 사람으로 보일 수 있다. 정제할 때 원문을 올린 사람의 `name`을 읽어 넣는다.
 
 **`role_changes`** · 역할을 바꾼 기록이다. 코드는 행을 추가만 한다.
 
@@ -228,6 +228,8 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 
 [#166](https://github.com/766min/Before_We_Reelforge/pull/166)에서 [`uploaded_files` 테이블](../src/adapters/migrations/0009_uploads.sql)과 [업로드 저장·조회 코드](../src/adapters/uploads.py)를 추가했다. 파일 하나마다 행을 만들고, 파일 수는 같은 `upload_id`의 행을 센다. V1 화면에는 저장 여부, 들어온 파일 수, 실패 사유를 보여 주기로 했다 (12/24 회의). 조회 방법과 API·화면·Drive 연결 상태는 [업로드 기록 보기](database.md#업로드-기록-보기)를 참고한다.
 
+[PR #207](https://github.com/766min/Before_We_Reelforge/pull/207)에서 `revises_source_id`와 아래 수정 판본 규칙을 추가했다. 테이블은 기존 `0009`에 [`0014`](https://github.com/766min/Before_We_Reelforge/blob/b9ffb58313071cee9c8bc94ede39d56eecd00694/src/adapters/migrations/0014_upload_revises.sql)를 적용한 구조다.
+
 | 이름 | 형식 | 필수 | 원본 | 근거 |
 |---|---|---|---|---|
 | `upload_id`, `file_number` | 문자열, 1 이상의 정수 | 예. 둘을 묶어 중복 불가 | PostgreSQL | 업로드 테이블의 기본 키 |
@@ -238,6 +240,7 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 | `sharing_decided_by`, `sharing_decided_at` | 문자열, 시각 | `sharing`이 `UNKNOWN`이 아닐 때 | PostgreSQL | 공유 여부를 확인한 사람과 시각. `sharing_decided_by`는 `users.user_id` 참조 |
 | `source_namespace`, `source_id`, `revision` | "원문 참조"와 같다 | 원문으로 새로 등록했을 때. 셋을 묶어 중복 불가 | PostgreSQL | 원문 조회 키 |
 | `original_upload_id`, `original_file_number` | 문자열, 1 이상의 정수 | 이미 등록한 원문을 다시 올렸을 때 | PostgreSQL | 처음 등록한 행을 참조 |
+| `revises_source_id` | 빈 문자열이 아닌 문자열 또는 `null` | 새 `r1` 원문 행은 `null`, 새 `r2` 이상 원문 행은 자신의 `source_id`와 같아야 함 | PostgreSQL | [`0014`](https://github.com/766min/Before_We_Reelforge/blob/b9ffb58313071cee9c8bc94ede39d56eecd00694/src/adapters/migrations/0014_upload_revises.sql). 최초 요청의 `NewFile.revises`를 보존. 중복 참조 행과 비 Markdown 실패 행에도 요청한 대상 또는 `null`을 남김 |
 | `sha256` | 소문자 16진수 64자 | `.md` 파일일 때 | PostgreSQL | 업로드 파일 바이트의 해시 |
 | `drive_file_id` | 문자열 | `SAVED`일 때 | Drive | 확인된 저장 파일의 ID |
 | `uploaded_by`, `uploaded_at` | 문자열, 시각 | 예 | PostgreSQL | 업로더와 업로드 시각. `uploaded_by`는 `users.user_id` 참조 |
@@ -247,13 +250,22 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 - `uploads.find()`는 원문 참조 세 값으로 처음 등록한 행을 찾아 `drive_file_id`, `sha256`, 현재 `sharing` 등을 돌려준다. Notion의 숫자 `Version`으로는 `r2` 같은 `revision`을 되찾을 수 없다.
 - 사용자용 업로드 결과를 연결할 때는 로그인한 사용자의 ID를 `uploads.results()`에 넘긴다. 이 함수는 그 사용자가 올린 해당 `upload_id`의 파일 순번·이름·상태·실패 사유만 돌려준다.
 - 현재 [P01 정제 노드](../src/reelforge/refine_node.py)는 호출부가 전달한 원문 목록을 요청 목록과 대조한다. 각 원문의 내용 해시가 일치하고, 공유 상태가 `ALLOWED`이며, 공유 금지 표시가 없어야 정제를 진행한다. 업로드 결과를 조회해 이 입력을 만드는 연결은 후속 작업이다.
-- 처음 등록하는 원문의 번호는 `upload`, `S01`, `r1` 형식으로 발급한다. 내용이 달라진 파일을 올리면 현재 저장 코드는 새 원문 번호를 발급한다.
-- **수정한 원문을 잇는 제안** · 같은 원문의 수정본임을 확인했을 때 기존 `source_id`에 새 `revision`을 발급하고 기존 행의 파일 ID와 해시를 보존한다. 이전 `revision`이 `FORBIDDEN`이면 새 판에도 금지를 이어 준다. 어느 원문의 수정본인지 확인하는 방법은 BEF-39에 남아 있다.
+- 처음 등록하는 원문의 번호는 `upload`, `S01`, `r1` 형식으로 발급한다. [저장 코드](https://github.com/766min/Before_We_Reelforge/blob/b9ffb58313071cee9c8bc94ede39d56eecd00694/src/adapters/uploads.py)는 수정 대상을 지정하지 않고 기존 원문과 내용이 다른 파일을 올리면 새 원문 번호를 발급한다. 기존 원문을 고친 파일은 아래 규칙으로 판본을 잇는다.
+
+**수정한 원문을 잇는 규칙**
+
+- [저장 코드](https://github.com/766min/Before_We_Reelforge/blob/b9ffb58313071cee9c8bc94ede39d56eecd00694/src/adapters/uploads.py)의 `originals(user_id)`는 본인이 처음 등록한 원문을 하나씩 돌려준다. 이름과 판본은 해당 원문의 가장 최근 판본 기준이고 최근 업로드부터 정렬한다. `NewFile.revises`에 그 `source_id`를 넣으면 소유자를 확인한 뒤 같은 원문의 다음 번호(`r2`, `r3`, …)를 발급한다. 기존 판본의 파일 ID와 해시는 바꾸지 않는다.
+- 같은 원문의 어느 기존 판본과 바이트 해시가 같으면 그 판본을 재사용하고 번호를 올리지 않는다. 다른 원문으로 이미 등록된 바이트를 수정본으로 지정하거나, 남의 원문·없는 원문을 수정하려 하면 거절한다. 한 업로드 묶음에서 같은 원문의 수정본을 두 개 지정하거나 같은 바이트에 서로 다른 수정 대상을 지정해도 거절한다.
+- 원문 판본 행에는 `source_namespace`, `source_id`, `revision`이 함께 있다. 같은 바이트를 재사용한 **중복 참조 행**은 이 세 값을 비우고 해당 판본의 원문 행을 `original_upload_id`, `original_file_number`로 가리킨다. 이때 `revises_source_id`는 비우는 것이 아니라 최초 요청의 수정 대상(없으면 `null`)을 그대로 남긴다. `.md`가 아닌 실패 행도 요청 대상을 보존한다.
+- 같은 `upload_id`를 재시도할 때는 파일 순서와 수, 각 파일의 `uploaded_by`, `file_name`, `sha256`, `revises_source_id`가 최초 요청과 같아야 한다. 중복 참조 행·과거 판본 재사용·비 Markdown 실패 행에서도 수정 대상의 생략·추가·변경은 거절한다.
+- [`0014`](https://github.com/766min/Before_We_Reelforge/blob/b9ffb58313071cee9c8bc94ede39d56eecd00694/src/adapters/migrations/0014_upload_revises.sql)는 기존 `0009`를 고치지 않고 컬럼과 제약을 추가한다. 기존 `r1`·중복 참조 행은 `null`로 보존한다. 새 `r2` 이상 원문 행은 `revises_source_id IS NOT DISTINCT FROM source_id` 제약으로 수정 대상의 누락과 불일치를 모두 거절한다. 중복 참조 행은 원문 행의 이 일치 제약과 구분한다.
+- 앞선 판본 중 하나라도 `FORBIDDEN`이면 새 판본도 `FORBIDDEN`으로 시작한다. 기존 판본을 나중에 금지해도 이미 있는 뒤 판본까지 금지가 전파되며, 뒤 판본의 금지가 앞 판본으로 거슬러 올라가지는 않는다. 앞선 금지가 없으면 새 판본의 공유 여부는 새 요청에서 확인한 값을 사용하고 이전 `ALLOWED`를 자동으로 물려받지 않는다.
+- [사용법](https://github.com/766min/Before_We_Reelforge/blob/b9ffb58313071cee9c8bc94ede39d56eecd00694/docs/database.md#업로드-기록-보기)과 [업로드 테스트](https://github.com/766min/Before_We_Reelforge/blob/b9ffb58313071cee9c8bc94ede39d56eecd00694/tests/adapters/test_uploads.py), [기존 행 보존 테스트](https://github.com/766min/Before_We_Reelforge/blob/b9ffb58313071cee9c8bc94ede39d56eecd00694/tests/adapters/test_migrate.py)에서 이 범위를 확인할 수 있다. 화면·API에서 수정할 원문을 고르고 `revises`로 넘기는 연결은 [#45](https://github.com/766min/Before_We_Reelforge/issues/45)의 후속 범위다.
 
 **같은 원문을 다시 올렸을 때**
 
 - 원문 번호가 있는 행 중에 `source_namespace`와 `sha256`이 같은 행이 있으면 같은 원문으로 본다. 이 둘도 묶어 중복을 막아, 동시에 올려도 원문이 하나만 등록되게 한다.
-- 원문 ID는 재사용한다. Drive에 중복 파일을 만들지 않으려면 [Drive 연결 작업 #84](https://github.com/766min/Before_We_Reelforge/issues/84)에서 처음 행의 저장 작업을 이어 쓰는지 확인해야 한다.
+- 원문 ID는 재사용한다. [현행 업로드 서비스](../src/reelforge/upload_service.py)는 이미 `SAVED`인 원문을 다시 저장하지 않고, 저장이 끝나지 않았으면 같은 원문 ID와 판본의 저장 작업을 이어 쓴다. 실제 Drive에서의 중복 방지 검증과 로컬 테스트 결과는 구분한다.
 - 업로드 행은 하나 만들되 원문 번호 세 값은 비우고, 처음 등록한 행을 `original_upload_id`, `original_file_number`로 가리킨다. 저장 성공을 기록할 때 처음 행과 중복 행에 같은 `drive_file_id`와 `SAVED` 상태를 적는다.
 - 공유 여부는 처음 등록한 행의 `sharing`을 기준으로 판단한다. 저장 코드는 다시 올린 사람의 확인값에 따라 `UNKNOWN`을 `ALLOWED` 또는 `FORBIDDEN`으로, `ALLOWED`를 `FORBIDDEN`으로 바꾼다. 이때 확인한 사람과 시각도 갱신한다. 같은 파일을 다시 올려도 `FORBIDDEN`은 유지된다. 다른 사람이 처음 등록한 원문의 `UNKNOWN`을 누가 `ALLOWED`로 바꿀 수 있는지는 논의 중이다.
 
