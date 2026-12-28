@@ -2,7 +2,9 @@
 
 import hashlib
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -11,8 +13,7 @@ import pytest
 
 from adapters import migrate, resources, uploads
 from adapters.db import connect
-from adapters.resources import DocumentType, Record
-from adapters.resources import Status as LedgerStatus
+from adapters.resources import DocumentType
 from adapters.uploads import NOT_MARKDOWN, NOT_SAVED, NewFile, Result, Source
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.files import DocumentKind, FileStore, Sharing, VideoFolder
@@ -29,6 +30,7 @@ class FakeFileStore(FileStore):
     def __init__(self) -> None:
         self.files: dict[str, dict[str, Any]] = {}
         self.save_errors: list[BaseException] = []
+        self.before_save: list[Callable[[], object]] = []
         self.save_calls: int = 0
         self.check_calls: int = 0
         self.next_index: int = 1
@@ -60,6 +62,8 @@ class FakeFileStore(FileStore):
         file_id: str,
     ) -> None:
         self.save_calls += 1
+        if self.before_save:
+            self.before_save.pop(0)()
         if self.save_errors:
             raise self.save_errors.pop(0)
         item = {
@@ -144,10 +148,9 @@ class _Harness:
     files: FakeFileStore = field(default_factory=FakeFileStore)
     saved_calls: list[tuple[Source, str]] = field(default_factory=list)
     failed_calls: list[Source] = field(default_factory=list)
-    pending_calls: list[Source] = field(default_factory=list)
+    unsaved_calls: list[tuple[Source, str]] = field(default_factory=list)
     save_raw_calls: list[dict[str, Any]] = field(default_factory=list)
     save_raw_side_effects: dict[str, str | BaseException] = field(default_factory=dict)
-    ledger: dict[str, Record] = field(default_factory=dict)
     register_calls: list[tuple[str, str, list[NewFile]]] = field(default_factory=list)
     file_names: list[str] = field(default_factory=list)
     _file_id_by_target: dict[tuple[str, int], str] = field(default_factory=dict)
@@ -198,24 +201,23 @@ class _Harness:
     def mark_failed(self, source: Source) -> None:
         self.failed_calls.append(source)
 
-    def mark_pending(self, source: Source) -> None:
-        self.pending_calls.append(source)
+    def mark_unsaved(self, source: Source, operation_key: str) -> None:
+        self.unsaved_calls.append((source, operation_key))
 
-    def read_results(self, upload_id: str, user_id: str) -> list[Result]:
-        saved_ids = {s.source_id for s, _ in self.saved_calls}
+    def read_outcomes(self, upload_id: str, user_id: str) -> list[tuple[Result, Source | None]]:
+        saved_ids = {s.source_id: file_id for s, file_id in self.saved_calls}
         failed_ids = {s.source_id for s in self.failed_calls}
-        out: list[Result] = []
+        out: list[tuple[Result, Source | None]] = []
         for idx, (name, source) in enumerate(zip(self.file_names, self.registered, strict=True), 1):
             if source is None:
-                out.append(Result(idx, name, "FAILED", NOT_MARKDOWN))
-            elif source.source_id in saved_ids or (
-                source.status == "SAVED" and source.drive_file_id
-            ):
-                out.append(Result(idx, name, "SAVED", None))
-            elif source.source_id in failed_ids or source.status == "FAILED":
-                out.append(Result(idx, name, "FAILED", NOT_SAVED))
-            else:
-                out.append(Result(idx, name, "PENDING", None))
+                out.append((Result(idx, name, "FAILED", NOT_MARKDOWN), None))
+                continue
+            if source.source_id in saved_ids:
+                source = replace(source, status="SAVED", drive_file_id=saved_ids[source.source_id])
+            elif source.source_id in failed_ids:
+                source = replace(source, status="FAILED", drive_file_id=None)
+            reason = NOT_SAVED if source.status == "FAILED" else None
+            out.append((Result(idx, name, source.status, reason), source))
         return out
 
     def service(self, folder_id: str = "raw-folder") -> UploadService:
@@ -225,10 +227,9 @@ class _Harness:
             register=self.register,
             mark_saved=self.mark_saved,
             mark_failed=self.mark_failed,
-            mark_pending=self.mark_pending,
-            read_results=self.read_results,
+            mark_unsaved=self.mark_unsaved,
+            read_outcomes=self.read_outcomes,
             save_raw=self.save_raw,
-            read_record=self.ledger.get,
         )
 
 
@@ -337,29 +338,9 @@ def test_retry_previously_failed_upload_finishes_saving() -> None:
     assert outcome.saved_refs == ("upload/S01@r1",)
 
 
-def _record(status: LedgerStatus, *, in_progress: bool = False) -> Record:
-    return Record(
-        "drive:til_raw:upload/S01:v1", status, "file-x", None, "raw-folder", "0" * 64, in_progress
-    )
-
-
 @pytest.mark.parametrize("error_cls", [RetryableError, FatalError, ManualRequiredError])
-@pytest.mark.parametrize(
-    ("record", "expected"),
-    [
-        pytest.param(None, "FAILED", id="등록 전 실패"),
-        pytest.param(_record("PENDING"), "FAILED", id="보내지 않았거나 확실히 거절됨"),
-        pytest.param(_record("PENDING", in_progress=True), "PENDING", id="다른 쪽이 진행 중"),
-        pytest.param(_record("SENT"), "PENDING", id="보낸 결과를 모름"),
-        pytest.param(_record("UNKNOWN"), "PENDING", id="사람이 확인해야 함"),
-        pytest.param(_record("DONE"), "PENDING", id="저장했지만 확인 실패"),
-    ],
-)
-def test_failure_is_confirmed_only_by_ledger_and_batch_continues(
-    error_cls: type[ReelforgeError],
-    record: Record | None,
-    expected: str,
-    caplog: pytest.LogCaptureFixture,
+def test_failure_goes_to_ledger_check_and_batch_continues(
+    error_cls: type[ReelforgeError], caplog: pytest.LogCaptureFixture
 ) -> None:
     first_bytes = "실패 파일".encode()
     second_bytes = "성공 파일".encode()
@@ -367,8 +348,6 @@ def test_failure_is_confirmed_only_by_ledger_and_batch_continues(
     second = _make_source("S02", second_bytes, file_number=2)
     harness = _Harness([first, second])
     harness.save_raw_side_effects["upload/S01"] = error_cls("sensitive detail")
-    if record:
-        harness.ledger[record.operation_key] = record
 
     outcome = harness.service().upload(
         "up-1",
@@ -379,11 +358,9 @@ def test_failure_is_confirmed_only_by_ledger_and_batch_continues(
         ],
     )
 
-    assert harness.failed_calls == ([first] if expected == "FAILED" else [])
-    assert harness.pending_calls == ([first] if expected == "PENDING" else [])
+    assert harness.unsaved_calls == [(first, "drive:til_raw:upload/S01:v1")]
+    assert harness.failed_calls == []
     assert harness.saved_calls == [(second, "file-1")]
-    assert [result.status for result in outcome.results] == [expected, "SAVED"]
-    assert [src and src.status for src in outcome.sources] == [expected, "SAVED"]
     assert outcome.saved_refs == ("upload/S02@r1",)
     assert error_cls.__name__ in caplog.text
     assert "sensitive detail" not in caplog.text
@@ -674,10 +651,6 @@ def test_db_lost_response_after_rejection_is_no_longer_failed(db_user: str) -> N
     outcome = service.upload(f"{db_user}-1", db_user, batch)
     assert outcome.results == (Result(1, "til.md", "SAVED", None), ok)
     assert len(store.files) == 2
-    # 늦게 끝난 요청이 모른다고 적어도 저장한 결과는 바뀌지 않는다
-    assert outcome.sources[0]
-    uploads.pending(outcome.sources[0])
-    assert tuple(uploads.results(f"{db_user}-1", db_user)) == outcome.results
 
 
 @needs_db
@@ -701,3 +674,121 @@ def test_db_manual_check_keeps_other_files_going(db_user: str) -> None:
 
     assert service.upload(f"{db_user}-1", db_user, batch).results == expected
     assert store.save_calls == 2
+
+
+def _registered(db_user: str) -> tuple[Source, str]:
+    (source,) = uploads.add(
+        f"{db_user}-1", db_user, [NewFile("til.md", f"{db_user} raw".encode(), "ALLOWED")]
+    )
+    assert source is not None
+    return source, resources.operation_key("drive", "til_raw", f"upload/{source.source_id}", 1)
+
+
+def _claim(db_user: str, source: Source) -> resources.Claim:
+    return resources.claim(
+        "drive",
+        "til_raw",
+        f"upload/{source.source_id}",
+        1,
+        content_hash=source.sha256,
+        parent_id=f"raw-{db_user}",
+    )
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("ledger", "expected"),
+    [
+        pytest.param(None, "FAILED", id="등록 전 실패"),
+        pytest.param("RELEASED", "FAILED", id="보내지 않았거나 확실히 거절됨"),
+        pytest.param("PENDING", "PENDING", id="다른 쪽이 진행 중"),
+        pytest.param("SENT", "PENDING", id="보낸 결과를 모름"),
+        pytest.param("UNKNOWN", "PENDING", id="사람이 확인해야 함"),
+        pytest.param("DONE", "PENDING", id="저장했지만 확인 실패"),
+    ],
+)
+def test_db_unsaved_is_failed_only_when_ledger_says_so(
+    db_user: str, ledger: str | None, expected: str
+) -> None:
+    source, key = _registered(db_user)
+    if ledger:
+        claim = _claim(db_user, source)
+        if ledger == "RELEASED":
+            resources.release(claim)
+        elif ledger != "PENDING":
+            resources.reserve_id(claim, f"file-{db_user}")
+            resources.mark_sent(claim)
+            if ledger == "UNKNOWN":
+                resources.unknown(claim)
+            elif ledger == "DONE":
+                resources.done(claim, f"file-{db_user}")
+
+    uploads.unsaved(source, key)
+
+    ((result, stored),) = uploads.outcomes(f"{db_user}-1", db_user)
+    assert result.status == expected
+    assert stored is not None and stored.status == expected
+
+
+@needs_db
+def test_db_unsaved_waits_for_another_claim(db_user: str) -> None:
+    source, key = _registered(db_user)
+    resources.release(_claim(db_user, source))
+    with ThreadPoolExecutor(1) as pool:
+        with connect() as conn:
+            # 다른 요청이 작업을 맡는 중이고 아직 커밋하지 않았다
+            conn.execute(
+                "update external_resources set claimed_by = 'other', claim_expires_at ="
+                " clock_timestamp() + interval '10 minutes' where operation_key = %s",
+                (key,),
+            )
+            late = pool.submit(uploads.unsaved, source, key)
+            with pytest.raises(FutureTimeout):
+                late.result(timeout=0.5)
+        late.result(timeout=5)
+    assert uploads.results(f"{db_user}-1", db_user) == [Result(1, "til.md", "PENDING", None)]
+
+
+@needs_db
+@pytest.mark.parametrize("error_cls", [RetryableError, FatalError, ManualRequiredError])
+def test_db_late_error_returns_the_save_finished_by_another_request(
+    db_user: str, error_cls: type[ReelforgeError]
+) -> None:
+    store = FakeFileStore()
+    service = UploadService(files=store, folder_id=f"raw-{db_user}")
+    batch = [NewFile("til.md", f"{db_user} raced".encode(), "ALLOWED")]
+
+    def other_request_finishes() -> None:
+        _expire_claims(service.folder_id)
+        assert service.upload(f"{db_user}-2", db_user, batch).results[0].status == "SAVED"
+        store.save_errors = [error_cls("늦은 오류")]
+
+    store.before_save = [other_request_finishes]
+    outcome = service.upload(f"{db_user}-1", db_user, batch)
+
+    assert outcome.results == (Result(1, "til.md", "SAVED", None),)
+    (source,) = outcome.sources
+    assert source is not None and source.status == "SAVED" and source.drive_file_id in store.files
+    assert outcome.saved_refs == (source_ref(source),)
+    assert len(store.files) == 1
+
+
+@needs_db
+def test_db_late_error_stays_pending_while_another_request_works(db_user: str) -> None:
+    store = FakeFileStore()
+    service = UploadService(files=store, folder_id=f"raw-{db_user}")
+    batch = [NewFile("til.md", f"{db_user} taken".encode(), "ALLOWED")]
+
+    def other_request_claims() -> None:
+        _expire_claims(service.folder_id)
+        (source,) = uploads.add(f"{db_user}-2", db_user, batch)
+        assert source is not None
+        _claim(db_user, source)
+
+    store.before_save = [other_request_claims]
+    store.save_errors = [FatalError("거절")]
+    outcome = service.upload(f"{db_user}-1", db_user, batch)
+
+    assert outcome.results == (Result(1, "til.md", "PENDING", None),)
+    assert [source and source.status for source in outcome.sources] == ["PENDING"]
+    assert outcome.saved_refs == ()

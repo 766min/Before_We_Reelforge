@@ -1,10 +1,11 @@
 """업로드한 파일의 저장 결과, 공유 여부, 원문 번호를 DB에 남긴다. 본문은 저장하지 않는다.
 
-add → Drive 저장 → saved나 failed 순서로 부른다. 규칙은 docs/schema.md의 "업로드한 파일"에 있다.
+add → Drive 저장 → saved, failed, unsaved 중 하나를 부른다.
+규칙은 docs/schema.md의 "업로드한 파일"에 있다.
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime
 from hashlib import sha256
 from typing import Any, Literal
@@ -53,6 +54,9 @@ class Source:
     sharing_decided_at: datetime | None
     uploaded_by: str
     sharing_decided_by: str | None = None
+
+
+SOURCE_COLUMNS = tuple(field.name for field in fields(Source))
 
 
 @dataclass(frozen=True)
@@ -106,11 +110,6 @@ def failed(source: Source) -> None:
     _finish(source, "FAILED", None, NOT_SAVED)
 
 
-def pending(source: Source) -> None:
-    """저장됐는지 모른다고 적는다. 전에 실패했어도 이번 결과를 모르면 실패가 아니다."""
-    _finish(source, "PENDING", None, None)
-
-
 def find(source_namespace: str, source_id: str, revision: str) -> Source | None:
     """원문과 지금의 공유 결정. 없으면 None이고, 공유 여부를 모르는 것으로 다뤄야 한다."""
     with connect() as conn:
@@ -132,6 +131,41 @@ def results(upload_id: str, user_id: str) -> list[Result]:
             (upload_id, user_id),
         ).fetchall()
     return [Result(*row) for row in rows]
+
+
+def outcomes(upload_id: str, user_id: str) -> list[tuple[Result, Source | None]]:
+    """results와 같은 결과에 원문을 붙인다. 한 번에 읽어 둘의 상태가 어긋나지 않는다."""
+    with connect() as conn:
+        rows = conn.execute(
+            "select f.file_number, f.file_name, f.status, f.failure_reason,"
+            f" {', '.join(f's.{column}' for column in SOURCE_COLUMNS)}"
+            " from uploaded_files f left join uploaded_files s on s.source_id is not null"
+            " and s.upload_id = coalesce(f.original_upload_id, f.upload_id)"
+            " and s.file_number = coalesce(f.original_file_number, f.file_number)"
+            " where f.upload_id = %s and f.uploaded_by = %s order by f.file_number",
+            (upload_id, user_id),
+        ).fetchall()
+    return [(Result(*row[:4]), Source(*row[4:]) if row[4] else None) for row in rows]
+
+
+def unsaved(source: Source, operation_key: str) -> None:
+    """저장 요청이 오류로 끝났다고 적는다. 저장되지 않은 것이 확실할 때만 실패다.
+
+    예외만으로는 앞선 요청이나 다른 쪽이 저장했는지 알 수 없어 작업 기록(resources)을 본다.
+    """
+    with connect() as conn:
+        conn.execute(LOCK_TIMEOUT)
+        # 확인하고 적는 사이에 다른 쪽이 작업을 맡지 못하게 잠근다
+        row = conn.execute(
+            "select status = 'PENDING'"
+            " and coalesce(claim_expires_at <= clock_timestamp(), true)"
+            " from external_resources where operation_key = %s for update",
+            (operation_key,),
+        ).fetchone()
+        if row is None or row[0]:
+            _update(conn, source, "FAILED", None, NOT_SAVED)
+        else:
+            _update(conn, source, "PENDING", None, None)
 
 
 def _insert(
@@ -192,20 +226,30 @@ def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> No
 
 
 def _finish(source: Source, status: Status, drive_file_id: str | None, reason: str | None) -> int:
-    """처음 행과 다시 올린 행을 함께 바꾼다. 이미 저장한 파일은 다른 결과로 바꾸지 않는다."""
-    key = (source.upload_id, source.file_number)
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
         try:
-            return conn.execute(
-                "update uploaded_files set status = %s, drive_file_id = %s, failure_reason = %s"
-                " where ((upload_id, file_number) = (%s, %s)"
-                " or (original_upload_id, original_file_number) = (%s, %s))"
-                " and (status <> 'SAVED' or drive_file_id = %s)",
-                (status, drive_file_id, reason, *key, *key, drive_file_id),
-            ).rowcount
+            return _update(conn, source, status, drive_file_id, reason)
         except UniqueViolation:
             raise FatalError(f"다른 원문에 이미 쓴 Drive 파일입니다: {source.source_id}") from None
+
+
+def _update(
+    conn: Connection[tuple[Any, ...]],
+    source: Source,
+    status: Status,
+    drive_file_id: str | None,
+    reason: str | None,
+) -> int:
+    """처음 행과 다시 올린 행을 함께 바꾼다. 이미 저장한 파일은 다른 결과로 바꾸지 않는다."""
+    key = (source.upload_id, source.file_number)
+    return conn.execute(
+        "update uploaded_files set status = %s, drive_file_id = %s, failure_reason = %s"
+        " where ((upload_id, file_number) = (%s, %s)"
+        " or (original_upload_id, original_file_number) = (%s, %s))"
+        " and (status <> 'SAVED' or drive_file_id = %s)",
+        (status, drive_file_id, reason, *key, *key, drive_file_id),
+    ).rowcount
 
 
 def _same(conn: Connection[tuple[Any, ...]], file: NewFile) -> Source | None:
@@ -214,9 +258,7 @@ def _same(conn: Connection[tuple[Any, ...]], file: NewFile) -> Source | None:
 
 def _source(conn: Connection[tuple[Any, ...]], where: str, *values: str | None) -> Source | None:
     row = conn.execute(
-        "select source_namespace, source_id, revision, upload_id, file_number, sha256, status,"
-        " drive_file_id, sharing, sharing_decided_at, uploaded_by, sharing_decided_by"
-        f" from uploaded_files where {where}",
+        f"select {', '.join(SOURCE_COLUMNS)} from uploaded_files where {where}",
         values,
     ).fetchone()
     return Source(*row) if row else None

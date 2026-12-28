@@ -4,11 +4,11 @@ import logging
 import re
 import traceback
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Protocol
 
 from adapters import resources, save_once, uploads
-from adapters.resources import DocumentType, Record
+from adapters.resources import DocumentType
 from adapters.uploads import NewFile, Source
 from common.exceptions import FatalError, ReelforgeError
 from ports.files import DocumentKind, FileStore
@@ -62,7 +62,7 @@ def _is_valid_markdown(content: bytes) -> bool:
 
 @dataclass(frozen=True)
 class UploadOutcome:
-    """업로드 한 번의 파일별 결과와 등록할 때 읽은 원문 정보.
+    """업로드 한 번의 파일별 결과와 원문 정보. 저장을 마친 뒤 DB에서 함께 읽은 값이다.
 
     sources의 공유 여부는 그 뒤에 바뀔 수 있다. 외부로 보내기 전에는 uploads.find로 다시 읽는다.
     """
@@ -92,16 +92,11 @@ class UploadService:
     register: Callable[[str, str, list[NewFile]], list[Source | None]] = uploads.add
     mark_saved: Callable[[Source, str], None] = uploads.saved
     mark_failed: Callable[[Source], None] = uploads.failed
-    mark_pending: Callable[[Source], None] = uploads.pending
-    read_results: Callable[[str, str], list[uploads.Result]] = uploads.results
+    mark_unsaved: Callable[[Source, str], None] = uploads.unsaved
+    read_outcomes: Callable[[str, str], list[tuple[uploads.Result, Source | None]]] = (
+        uploads.outcomes
+    )
     save_raw: SaveRawDocument = save_once.save_document
-    read_record: Callable[[str], Record | None] = resources.read
-
-    def _surely_not_saved(self, source: Source, version: int) -> bool:
-        """예외 종류만으로는 앞선 요청이나 다른 쪽이 저장했는지 알 수 없어 작업 기록을 본다."""
-        target_id = f"{source.source_namespace}/{source.source_id}"
-        record = self.read_record(resources.operation_key("drive", "til_raw", target_id, version))
-        return record is None or (record.status == "PENDING" and not record.in_progress)
 
     def upload(self, upload_id: str, user_id: str, files: Sequence[NewFile]) -> UploadOutcome:
         """업로드 묶음을 등록하고 아직 저장하지 않은 원문을 Drive에 저장한다.
@@ -121,22 +116,22 @@ class UploadService:
         if len(registered) != len(batch):
             raise FatalError("등록된 원문 수가 업로드 파일 수와 다릅니다.")
 
-        outcomes_by_key: dict[tuple[str, str, str], Source] = {}
+        seen: set[tuple[str, str, str]] = set()
         for new_file, source in zip(batch, registered, strict=True):
             if source is None:
                 continue
             key = (source.source_namespace, source.source_id, source.revision)
-            if key in outcomes_by_key:
+            if key in seen:
                 continue
+            seen.add(key)
             if source.status == "SAVED" and source.drive_file_id:
-                outcomes_by_key[key] = source
                 continue
             source_ref(source)
             version = _revision_number(source.revision)
             if not _is_valid_markdown(new_file.content):
                 self.mark_failed(source)
-                outcomes_by_key[key] = replace(source, status="FAILED", drive_file_id=None)
                 continue
+            target_id = f"{source.source_namespace}/{source.source_id}"
             try:
                 file_id = self.save_raw(
                     self.files,
@@ -145,7 +140,7 @@ class UploadService:
                     folder_id=self.folder_id,
                     name=f"{source.source_namespace}-{source.source_id}-{source.revision}.md",
                     resource_type="til_raw",
-                    target_id=f"{source.source_namespace}/{source.source_id}",
+                    target_id=target_id,
                     version=version,
                     run_id=None,
                 )
@@ -155,25 +150,16 @@ class UploadService:
                 logger.error(
                     "원문 저장 실패: %s %s\n%s", source.source_id, type(error).__name__, where
                 )
-                if self._surely_not_saved(source, version):
-                    self.mark_failed(source)
-                    source = replace(source, status="FAILED", drive_file_id=None)
-                else:
-                    self.mark_pending(source)
-                    source = replace(source, status="PENDING", drive_file_id=None)
-                outcomes_by_key[key] = source
+                self.mark_unsaved(
+                    source, resources.operation_key("drive", "til_raw", target_id, version)
+                )
                 continue
             self.mark_saved(source, file_id)
-            outcomes_by_key[key] = replace(source, status="SAVED", drive_file_id=file_id)
 
-        final_sources = tuple(
-            None
-            if source is None
-            else outcomes_by_key[(source.source_namespace, source.source_id, source.revision)]
-            for source in registered
-        )
+        # 그사이 다른 요청이 저장을 끝냈을 수 있어 우리가 적은 값이 아니라 DB의 값을 돌려준다
+        final = self.read_outcomes(upload_id, user_id)
         return UploadOutcome(
             upload_id=upload_id,
-            results=tuple(self.read_results(upload_id, user_id)),
-            sources=final_sources,
+            results=tuple(result for result, _ in final),
+            sources=tuple(source for _, source in final),
         )
