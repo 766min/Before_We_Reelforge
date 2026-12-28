@@ -5,7 +5,7 @@ add → Drive 저장 → saved, failed, unsaved 중 하나를 부른다.
 """
 
 import re
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from hashlib import sha256
 from typing import Any, Literal
@@ -31,6 +31,7 @@ class NewFile:
     name: str
     content: bytes
     sharing: Sharing  # 올린 사람이 직접 확인한 값. 확인하지 않았으면 UNKNOWN
+    revises: str | None = None  # 본인이 올린 원문을 고친 파일이면 그 source_id
 
     @property
     def sha256(self) -> str | None:
@@ -69,30 +70,56 @@ class Result:
     failure_reason: str | None
 
 
+@dataclass(frozen=True)
+class Original:
+    """고친 파일을 올릴 때 고를 원문 하나. 이름과 판본은 가장 최근 판본의 값이다."""
+
+    source_id: str
+    file_name: str
+    revision: str
+    uploaded_at: datetime
+
+
 def add(upload_id: str, user_id: str, files: list[NewFile]) -> list[Source | None]:
     """한 번에 올린 파일을 모두 등록하고 파일마다 원문을 돌려준다. .md가 아니면 None이다.
 
     같은 인자로 다시 불러도 행이 늘지 않는다. 돌려준 원문의 drive_file_id가 비어 있으면 Drive에
     저장한다. 이미 등록한 원문이면 처음 행을 돌려주므로, 처음 저장이 실패했어도 이어서 하면 된다.
+
+    revises가 있으면 그 원문의 다음 revision으로 등록한다. 이미 있는 판본과 내용이 같으면 늘지
+    않는다. 앞선 판본 중 하나라도 공유를 금지했으면 새 판본도 금지다. 한 번에 한 원문은 하나만
+    고친다.
     """
     if not files or not re.fullmatch(r"\S+", upload_id):
         raise FatalError("업로드 ID와 파일을 확인하세요.")
+    revised = [file.revises for file in files if file.revises is not None]
+    if len(set(revised)) != len(revised):
+        raise FatalError("한 번에 같은 원문을 고친 파일은 하나만 올릴 수 있습니다.")
+    seen_revises: dict[str, str | None] = {}
+    for file in files:
+        if file.sha256 is None:
+            continue
+        if file.sha256 in seen_revises and seen_revises[file.sha256] != file.revises:
+            raise FatalError("같은 내용의 파일을 서로 다른 원문으로 함께 올릴 수 없습니다.")
+        seen_revises[file.sha256] = file.revises
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
         # 아직 없는 원문은 행으로 잠글 수 없다. 한 번에 하나씩만 등록해 번호가 겹치지 않게 한다
         conn.execute("lock table uploaded_files in share row exclusive mode")
         earlier = conn.execute(
-            "select uploaded_by, file_name, sha256 from uploaded_files"
+            "select uploaded_by, file_name, sha256, revises_source_id from uploaded_files"
             " where upload_id = %s order by file_number",
             (upload_id,),
         ).fetchall()
-        if earlier and earlier != [(user_id, file.name, file.sha256) for file in files]:
+        expected = [(user_id, file.name, file.sha256, file.revises) for file in files]
+        if earlier and earlier != expected:
             raise FatalError("같은 업로드 ID를 다른 사람이나 파일에 썼습니다.")
+        decided = [_inherit(conn, user_id, file) for file in files]
         if not earlier:
-            for number, file in enumerate(files, start=1):
-                _insert(conn, upload_id, number, user_id, file)
-        for file in files:
-            _share(conn, user_id, file)
+            for number, (file, decided_by) in enumerate(decided, start=1):
+                _insert(conn, upload_id, number, user_id, file, decided_by)
+        for file, decided_by in decided:
+            _share(conn, decided_by, file)
         # 같은 파일이 두 번 있으면 뒤의 결정이 앞의 원문도 바꾸므로 모두 반영한 뒤에 읽는다
         return [_same(conn, file) for file in files]
 
@@ -120,6 +147,20 @@ def find(source_namespace: str, source_id: str, revision: str) -> Source | None:
             source_id,
             revision,
         )
+
+
+def originals(user_id: str) -> list[Original]:
+    """본인이 처음 등록한 원문을 최근 것부터 돌려준다. revises에는 이 원문만 넣을 수 있다."""
+    with connect() as conn:
+        rows = conn.execute(
+            "select * from (select distinct on (source_id)"
+            " source_id, file_name, revision, uploaded_at from uploaded_files"
+            " where source_namespace = %s and uploaded_by = %s"
+            " order by source_id, substr(revision, 2)::integer desc) latest"
+            " order by uploaded_at desc, substr(source_id, 2)::integer desc",
+            (NAMESPACE, user_id),
+        ).fetchall()
+    return [Original(*row) for row in rows]
 
 
 def results(upload_id: str, user_id: str) -> list[Result]:
@@ -156,20 +197,57 @@ def unsaved(source: Source, operation_key: str) -> None:
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
         # 확인하고 적는 사이에 다른 쪽이 작업을 맡지 못하게 잠근다
-        row = conn.execute(
+        query = (
             "select status = 'PENDING'"
             " and coalesce(claim_expires_at <= clock_timestamp(), true)"
-            " from external_resources where operation_key = %s for update",
-            (operation_key,),
-        ).fetchone()
+            " from external_resources where operation_key = %s"
+        )
+        row = conn.execute(f"{query} for update", (operation_key,)).fetchone()
+        if row is None:
+            # 아직 없는 작업은 행으로 잠글 수 없다. 등록하던 쪽이 끝나기를 기다렸다가 다시 읽는다.
+            # 표를 잠그면 행도 바뀌지 않는다. 행까지 잠그면 그 행을 잠그고 쓰려는 쪽과 서로 기다린다
+            conn.execute("lock table external_resources in share row exclusive mode")
+            row = conn.execute(query, (operation_key,)).fetchone()
         if row is None or row[0]:
             _update(conn, source, "FAILED", None, NOT_SAVED)
         else:
             _update(conn, source, "PENDING", None, None)
 
 
+def _inherit(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> tuple[NewFile, str]:
+    """고칠 원문이 본인 것인지 보고, 앞선 판본에 금지한 것이 있으면 이어받는다."""
+    if file.revises is None:
+        return file, user_id
+    owned = conn.execute(
+        "select 1 from uploaded_files"
+        " where source_namespace = %s and source_id = %s and uploaded_by = %s limit 1",
+        (NAMESPACE, file.revises, user_id),
+    ).fetchone()
+    if owned is None:
+        raise FatalError("고칠 원문을 찾을 수 없습니다. 본인이 올린 원문만 고칠 수 있습니다.")
+    same = _same(conn, file)
+    if same and same.source_id != file.revises:
+        raise FatalError("이미 다른 원문으로 등록한 내용입니다.")
+    if same is not None:
+        return file, user_id
+    banned = conn.execute(
+        "select sharing_decided_by from uploaded_files"
+        " where source_namespace = %s and source_id = %s and sharing = 'FORBIDDEN'"
+        " order by substr(revision, 2)::integer asc limit 1",
+        (NAMESPACE, file.revises),
+    ).fetchone()
+    if banned is not None and banned[0] is not None:
+        return replace(file, sharing="FORBIDDEN"), str(banned[0])
+    return file, user_id
+
+
 def _insert(
-    conn: Connection[tuple[Any, ...]], upload_id: str, number: int, user_id: str, file: NewFile
+    conn: Connection[tuple[Any, ...]],
+    upload_id: str,
+    number: int,
+    user_id: str,
+    file: NewFile,
+    decided_by: str,
 ) -> None:
     status: Status = "PENDING"
     first = _same(conn, file)
@@ -178,16 +256,19 @@ def _insert(
         status = "FAILED"
     elif first:
         status = "SAVED" if first.status == "SAVED" else "PENDING"
+    elif file.revises:
+        source = (NAMESPACE, file.revises, _next_revision(conn, file.revises))
     else:
         source = (NAMESPACE, _new_id(conn), "r1")
-    decided_by = None if file.sharing == "UNKNOWN" else user_id
+    confirmed = file.sharing != "UNKNOWN"
     conn.execute(
         "insert into uploaded_files (upload_id, file_number, file_name, status, failure_reason,"
         " sharing, sharing_decided_by, sharing_decided_at,"
         " source_namespace, source_id, revision,"
-        " original_upload_id, original_file_number, sha256, drive_file_id, uploaded_by)"
+        " original_upload_id, original_file_number, sha256, drive_file_id, uploaded_by,"
+        " revises_source_id)"
         " values (%s, %s, %s, %s, %s, %s, %s, case when %s then now() end,"
-        " %s, %s, %s, %s, %s, %s, %s, %s)",
+        " %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
             upload_id,
             number,
@@ -195,14 +276,15 @@ def _insert(
             status,
             NOT_MARKDOWN if status == "FAILED" else None,
             file.sharing,
-            decided_by,
-            decided_by is not None,
+            decided_by if confirmed else None,
+            confirmed,
             *source,
             first and first.upload_id,
             first and first.file_number,
             file.sha256,
             first and first.drive_file_id,
             user_id,
+            file.revises,
         ),
     )
 
@@ -213,6 +295,8 @@ def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> No
     다른 사람이 허용한 것을 처음 올린 사람이 다시 허용하면 확인한 사람을 바꾼다. preflight가 처음
     올린 사람의 확인만 인정한다.
     """
+    if file.sha256 is None:
+        return
     conn.execute(
         "update uploaded_files set sharing = %s, sharing_decided_by = %s,"
         " sharing_decided_at = now()"
@@ -231,6 +315,18 @@ def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> No
             user_id,
         ),
     )
+    if file.sharing == "FORBIDDEN":
+        conn.execute(
+            "update uploaded_files later set sharing = 'FORBIDDEN', sharing_decided_by = %s,"
+            " sharing_decided_at = now()"
+            " from uploaded_files target"
+            " where target.source_namespace = %s and target.sha256 = %s"
+            " and later.source_namespace = target.source_namespace"
+            " and later.source_id = target.source_id"
+            " and substr(later.revision, 2)::integer > substr(target.revision, 2)::integer"
+            " and later.sharing <> 'FORBIDDEN'",
+            (user_id, NAMESPACE, file.sha256),
+        )
 
 
 def _finish(source: Source, status: Status, drive_file_id: str | None, reason: str | None) -> int:
@@ -281,3 +377,14 @@ def _new_id(conn: Connection[tuple[Any, ...]]) -> str:
     ).fetchone()
     assert row
     return f"S{row[0]:02d}"
+
+
+def _next_revision(conn: Connection[tuple[Any, ...]], source_id: str) -> str:
+    row = conn.execute(
+        "select max(substr(revision, 2)::integer) + 1 from uploaded_files"
+        " where source_namespace = %s and source_id = %s",
+        (NAMESPACE, source_id),
+    ).fetchone()
+    if not row or row[0] is None:
+        raise FatalError(f"고칠 원문을 찾을 수 없습니다: {source_id}")
+    return f"r{row[0]}"
