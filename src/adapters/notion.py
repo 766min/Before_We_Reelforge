@@ -179,10 +179,13 @@ _IDENTITY: dict[Database, tuple[str, str]] = {
 # 상태나 메모는 만든 뒤에 바뀌므로 넣지 않는다
 _FIXED: dict[Database, tuple[str, ...]] = {
     "Documents": ("Type", "Drive File ID", "Content Hash", "Source Documents", "Previous Version"),
-    "Personas": ("Drive File ID", "Content Hash", "Previous Version"),
+    "Personas": ("Drive File ID", "Content Hash", "Drive URL", "Previous Version"),
     "Storyboards": ("Run ID", "Drive File ID", "Content Hash", "Source TIL", "Persona"),
     "Publications": ("Drive File ID", "Video Hash", "Storyboard", "Previous Version"),
 }
+_DRIVE_LINK = re.compile(
+    r"https://drive\.google\.com/file/d/([A-Za-z0-9_-]+)(?:/view)?/?(?:\?[^\s#]*)?"
+)
 # 행을 만들지 않고 거절한 것이 분명한 코드. 그 밖의 오류는 만들어졌을 수 있다고 본다
 # https://developers.notion.com/reference/status-codes
 _REFUSALS: dict[str, type[ReelforgeError]] = {
@@ -223,17 +226,7 @@ class NotionRecords:
         source_id: str | None = None,
         before_write: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        key = _identity(database, values)
-        for column, value in values.items():
-            if not _fits(COLUMNS[_env_name(database)].get(column, "없음"), value):
-                raise FatalError(f"{database}의 {column}에 넣을 수 없는 값입니다.")
-        if not any(COLUMNS[_env_name(database)][column] == "title" for column in values):
-            raise FatalError(f"{database}에 만들 행의 제목이 없습니다.")
-        optional_columns = {"Previous Version"}  # 첫 판본에는 없다
-        if values.get("Type") == "RAW":
-            optional_columns.add("Source Documents")
-        if missing := set(_FIXED[database]) - optional_columns - values.keys():
-            raise FatalError(f"{database}에 꼭 필요한 값이 없습니다: {', '.join(sorted(missing))}")
+        key = _create_key(database, values)
         query = _query(database, key)
         # 설정은 _query에서 한 번만 읽는다. 도중에 바뀌어도 찾은 곳에만 만든다
         source = query["data_source_url"].removeprefix("collection://")
@@ -388,6 +381,40 @@ def _identity(database: Database, values: Values) -> Key:
     return {id_column: logical_id, version_column: version}
 
 
+def _create_key(database: Database, values: Values) -> Key:
+    """잘못된 요청이 같은 키의 저장을 막지 않도록 작업 등록 전에 검사한다."""
+    key = _identity(database, values)
+    columns = COLUMNS[_env_name(database)]
+    for column, value in values.items():
+        if not _fits(columns.get(column, "없음"), value):
+            raise FatalError(f"{database}의 {column}에 넣을 수 없는 값입니다.")
+    if not any(columns[column] == "title" for column in values):
+        raise FatalError(f"{database}에 만들 행의 제목이 없습니다.")
+    optional_columns = {"Previous Version"}  # 첫 판본에는 없다
+    if values.get("Type") == "RAW":
+        optional_columns.add("Source Documents")
+    if missing := set(_FIXED[database]) - optional_columns - values.keys():
+        raise FatalError(f"{database}에 꼭 필요한 값이 없습니다: {', '.join(sorted(missing))}")
+    for column in {"Content Hash", "Video Hash"} & values.keys():
+        if not re.fullmatch(r"[0-9a-f]{64}", str(values[column])):
+            raise FatalError(f"{database}의 {column}는 소문자 SHA-256 64자리여야 합니다.")
+    if "Drive URL" in values:
+        link = _DRIVE_LINK.fullmatch(str(values["Drive URL"]))
+        # 콘티의 Drive File ID는 JSON이고 링크는 Markdown이라 서로 다른 파일이다
+        if not link or (database != "Storyboards" and link[1] != values["Drive File ID"]):
+            raise FatalError(f"{database}의 Drive URL이 저장한 Drive 파일의 링크가 아닙니다.")
+    previous = values.get("Previous Version", [])
+    assert isinstance(previous, list)  # _fits가 확인했다
+    first = key[_IDENTITY[database][1]] == 1
+    # 문서와 영상은 저장하지 못한 판본이 있을 수 있어 이전 판본이 없어도 받는다
+    missing_previous = database == "Personas" and not first and not previous
+    if missing_previous or len(previous) > 1 or (first and previous):
+        raise FatalError(
+            f"{database}의 Previous Version은 첫 판본이면 비우고, 다음부터는 직전 판본 하나입니다."
+        )
+    return key
+
+
 def _fits(spec: str, value: object) -> bool:
     """컬럼에 넣을 수 있는 값인가. 사람, 날짜, 선택지를 정하지 않은 컬럼은 아직 받지 않는다."""
     kind, *options = spec.split()
@@ -433,7 +460,13 @@ def _fixed(database: Database, values: Mapping[str, Any]) -> dict[str, Any]:
 
 def _same_content(database: Database, row: dict[str, Any], values: Values) -> dict[str, Any]:
     old, new = _fixed(database, row), _fixed(database, values)
-    if wrong := [name for name in new if old[name] != new[name]]:
+    wrong = [name for name in new if old[name] != new[name]]
+    # _FIXED에 넣으면 작업 해시가 바뀌어 이미 끝낸 문서가 막힌다. 빈 링크는 다른 파일이 아니다
+    if database == "Documents" and "Drive URL" in values and row.get("Drive URL"):
+        link = _DRIVE_LINK.fullmatch(str(row["Drive URL"]))
+        if not link or link[1] != values["Drive File ID"]:
+            wrong.append("Drive URL")
+    if wrong:
         raise ManualRequiredError(
             f"{database}의 같은 버전에 다른 내용이 있습니다: {', '.join(wrong)}"
         )
