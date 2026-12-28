@@ -1041,3 +1041,55 @@ def test_link_changed_while_creating_the_row_marks_unknown(
     work = resources.read(resources.operation_key("notion", "storyboards", case.candidate_id, 1))
     assert work is not None and work.status == "UNKNOWN"
     assert len(case.notion.created) == 1
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("Source TIL", [TIL_V2_PAGE]),
+        ("Persona", [PERSONA_V2_PAGE]),
+        ("Drive URL", "https://drive.google.com/file/d/wrong-md-id/view"),
+        ("Drive File ID", "wrong-json-id"),
+        ("url", _page_url("9" * 32)),
+        ("twice", None),
+    ],
+)
+def test_row_changed_while_checking_the_links_marks_unknown(
+    case: Case, monkeypatch: pytest.MonkeyPatch, column: str, value: Any
+) -> None:
+    check_links = StoryboardRecords._check_links
+
+    def check_then_change(*args: Any) -> None:
+        check_links(*args)
+        rows = case.notion.tables["Storyboards"]
+        if rows and column == "twice":
+            rows.append(rows[0] | {"url": _page_url("9" * 32)})
+        elif rows:
+            rows[0][column] = value
+
+    board = case.board()
+    case.reserve(board)
+    monkeypatch.setattr(StoryboardRecords, "_check_links", check_then_change)
+    with pytest.raises(ManualRequiredError):
+        case.records.save(board)
+    work = resources.read(resources.operation_key("notion", "storyboards", case.candidate_id, 1))
+    assert work is not None and work.status == "UNKNOWN"
+    assert len(case.notion.created) == 1
+
+
+@needs_db
+def test_new_row_not_visible_yet_is_retried(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
+    find = NotionRecords.find
+
+    def late(self: NotionRecords, database: Any, *args: Any, **kwargs: Any) -> Any:
+        return None if database == "Storyboards" else find(self, database, *args, **kwargs)
+
+    board = case.board()
+    case.reserve(board)
+    with monkeypatch.context() as patch:
+        patch.setattr(NotionRecords, "find", late)
+        with pytest.raises(RetryableError):
+            case.records.save(board)
+    case.records.save(board)
+    assert len(case.notion.created) == 1

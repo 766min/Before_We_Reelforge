@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from common.exceptions import FatalError, ManualRequiredError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.records import RecordStore, Values
 from ports.storyboards import StoredStoryboard
 from storyboard.pilot import (
@@ -19,7 +19,7 @@ from storyboard.pilot import (
 
 from . import resources, storyboards
 from .db import connect
-from .notion import _DRIVE_LINK, _page_id
+from .notion import _DRIVE_LINK, _page_id, _same_content
 from .save_once import create_row, save_document
 from .storyboard_bodies import StoryboardBodies
 
@@ -228,6 +228,7 @@ class StoryboardRecords:
         notion_row = create_row(self.records, "Storyboards", values, run_id=run_id)
         notion_page_id = _page_id(notion_row, "Storyboards")
         self._check_links(board, doc_id, doc_ver, persona_ver, links)
+        notion_row = self._read_row(board, values, notion_page_id)
         _verify_markdown_link(notion_row, markdown_file_id, board.candidate_id, board.version)
         self._verify_registered(
             board=board,
@@ -297,6 +298,24 @@ class StoryboardRecords:
                 "저장하는 사이에 Source TIL이나 Persona 행이 바뀌었습니다:"
                 f" {board.candidate_id}@{board.version}"
             )
+
+    def _read_row(self, board: SavedStoryboard, values: Values, page_id: str) -> dict[str, Any]:
+        """연결을 확인하는 사이에 사람이 행을 고쳤을 수 있어 마지막에 다시 읽어 대조한다."""
+        key = f"{board.candidate_id}@{board.version}"
+        try:
+            row = self.records.find(
+                "Storyboards", {"Candidate ID": board.candidate_id, "Version": board.version}
+            )
+            # 방금 만든 행은 조회에 늦게 보일 수 있다. 지워졌으면 다음 저장이 멈춘다
+            if row is None:
+                raise RetryableError(f"Storyboards 행이 아직 조회되지 않습니다: {key}")
+            _same_content("Storyboards", row, values)
+            if _page_id(row, "Storyboards") != page_id:
+                raise ManualRequiredError(f"Storyboards 행이 만든 행과 다릅니다: {key}")
+        except ManualRequiredError:
+            _mark_row_unknown(board.candidate_id, board.version)
+            raise
+        return row
 
     def _verify_registered(
         self,
