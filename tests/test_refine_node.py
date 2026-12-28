@@ -107,6 +107,7 @@ class World:
 
     folder: Path
     category: str = "docker"
+    question: str | None = None
     sources: list[RawSource] = field(default_factory=lambda: [raw()])
     answer: dict[str, Any] | str = field(default_factory=written)
     asked: list[str] = field(default_factory=list)
@@ -122,7 +123,9 @@ class World:
     @property
     def node(self) -> RefineNode:
         return RefineNode(
-            load=lambda s: RawTopic(category=self.category, sources=tuple(self.sources)),
+            load=lambda s: RawTopic(
+                category=self.category, sources=tuple(self.sources), question=self.question
+            ),
             check=self.check or allow,
             model=RefineModel(self, *self.place),
             may_save=self.may_save,
@@ -938,3 +941,41 @@ def test_node_fits_the_graph(saved: World, made_runs: list[str]) -> None:
     run = Run(P01=replace(saved.node), P02=hold)
     run.app.invoke(state(saved, made_runs[0]), run.config)
     assert seen[0]["draft_ref"].endswith("@1") and seen[0]["evidence_refs"] == ["EV-01"]
+
+
+def test_registered_question_is_sent_checked_and_enforced(world: World) -> None:
+    expected_q = "컨테이너를 지우면 어떤 파일이 남을까?"
+    world.question = expected_q
+    s = state(world)
+    base_topic = RawTopic(category="docker", sources=tuple(world.sources))
+    linked_topic = RawTopic(category="docker", sources=tuple(world.sources), question=expected_q)
+    assert refine_node._basis(s, base_topic) != refine_node._basis(s, linked_topic)
+
+    # allowed_fields에 question이 없으면 외부 AI 호출 전에 막는다
+    world.check = lambda text, **to: allow(
+        text, **to, allowed_fields=tuple(refine_node.REVISE_FIELDS)
+    )
+    with pytest.raises(ManualRequiredError):
+        world.node(s)
+    assert not world.asked
+
+    # AI가 다른 질문으로 정제하면 거절한다
+    world.check = lambda text, **to: allow(
+        text, **to, allowed_fields=tuple(refine_node.QUESTION_FIELDS)
+    )
+    world.answer = written(question="다른 질문?")
+    with pytest.raises(ManualRequiredError, match="다른 질문"):
+        world.node(s)
+    assert len(world.asked) == 1
+    assert json.loads(world.asked[0].split("\n\n## 입력\n\n")[1])["question"] == expected_q
+
+
+@needs_db
+def test_registered_question_matching_answer_is_saved(saved: World, made_runs: list[str]) -> None:
+    saved.question = "컨테이너를 지우면 어떤 파일이 남을까?"
+    saved.check = lambda text, **to: allow(
+        text, **to, allowed_fields=tuple(refine_node.QUESTION_FIELDS)
+    )
+    saved.answer = written(question=saved.question)
+    saved.node(state(saved, made_runs[0]))
+    assert saved.question in saved.text

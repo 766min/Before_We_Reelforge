@@ -156,6 +156,8 @@ test.each([
       [200, { ...UNNAMED, name: "새 사람" }],
     ],
     "PUT /auth/me/name": [answer],
+    "GET /uploads/topics": [[200, []]],
+    "GET /uploads/originals": [[200, []]],
   });
   render(<Page />);
   await saveName();
@@ -168,6 +170,8 @@ test("이름을 저장한 뒤 확인만 실패하면 다시 저장하지 않는�
   const count = server({
     "GET /auth/me": [[200, UNNAMED], [503], [200, { ...UNNAMED, name: "새 사람" }]],
     "PUT /auth/me/name": [[204]],
+    "GET /uploads/topics": [[200, []]],
+    "GET /uploads/originals": [[200, []]],
   });
   render(<Page />);
   await saveName();

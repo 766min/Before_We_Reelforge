@@ -363,5 +363,33 @@ def test_0014_keeps_existing_uploads(
     before = rows("select * from uploaded_files order by upload_id, file_number")
     assert new in migrate.run()
     assert rows("select * from uploaded_files order by upload_id, file_number") == [
+        (*row, None, None) for row in before
+    ]
+
+
+@needs_db
+def test_0015_keeps_existing_uploads_unlinked(
+    empty_db: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new = "0015_learning_topics.sql"
+    run_before(new, tmp_path, monkeypatch)
+    digest = "0" * 64
+    with connect() as conn:
+        conn.execute(
+            "insert into users (user_id, email, google_sub) values ('p', 'p@a.test', 'sub')"
+        )
+        conn.execute(
+            "insert into uploaded_files (upload_id, file_number, file_name, status, sharing,"
+            " sharing_decided_by, sharing_decided_at,"
+            " source_namespace, source_id, revision, sha256, drive_file_id, uploaded_by)"
+            " values ('u1', 1, 'a.md', 'SAVED', 'ALLOWED', 'p', now(),"
+            " 'upload', 'S01', 'r1', %s, 'file-1', 'p')",
+            (digest,),
+        )
+    before = rows("select * from uploaded_files order by upload_id, file_number")
+    assert new in migrate.run()
+    assert {"learning_topics", "learning_topic_changes"} <= tables()
+    assert rows("select * from uploaded_files order by upload_id, file_number") == [
         (*row, None) for row in before
     ]
+    assert rows("select topic_id from uploaded_files") == [(None,)]
