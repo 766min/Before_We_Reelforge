@@ -215,3 +215,32 @@ li {
 li input {
   width: 130px;
 }
+
+nav {
+  margin-bottom: 20px;
+}
+[aria-pressed="true"] {
+  background: var(--soft);
+  color: var(--blue);
+}
+fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+legend {
+  padding: 0 0 8px;
+  font-weight: 650;
+}
+.choice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 400;
+}
+.choice input {
+  width: 20px;
+  min-height: 20px;
+  flex: none;
+  accent-color: var(--blue);
+}

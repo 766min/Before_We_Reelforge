@@ -18,12 +18,13 @@ export class ApiError extends Error {
 }
 
 export async function api<T = null>(method: string, path: string, body?: object): Promise<T> {
+  const form = body instanceof FormData; // 파일을 보낼 때. 형식은 브라우저가 적는다
   let response: Response;
   try {
     response = await fetch(path, {
       method,
-      headers: body && { "Content-Type": "application/json" },
-      body: body && JSON.stringify(body),
+      headers: body && !form ? { "Content-Type": "application/json" } : undefined,
+      body: form ? body : body && JSON.stringify(body),
       cache: "no-store",
     });
   } catch {
