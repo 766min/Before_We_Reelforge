@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from adapters import videos
 from adapters.buffer import publishing_channel
 from adapters.video import choose_background, make_timeline, make_video
-from common.exceptions import FatalError, ManualRequiredError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.storyboards import StoredStoryboard, StoryboardStore
 
 from .contracts.video import RenderOutput, TimelineOutput, VoiceOutput
@@ -124,16 +124,26 @@ class RenderNode(_Producing):
             channel_id=channel_id,
             publish_at="",
         )
-        videos.add_video(
-            videos.Video(
-                s["run_id"],
-                output.video_id,
-                output.video_version,
-                selected["candidate_id"],
-                selected["revision"],
-                output.preview_sha256,
-            )
+        video = videos.Video(
+            s["run_id"],
+            output.video_id,
+            output.video_version,
+            selected["candidate_id"],
+            selected["revision"],
+            output.preview_sha256,
         )
+        try:
+            videos.add_video(video)
+        except ManualRequiredError:
+            # 커밋 응답만 유실됐으면 저장한 판본과 현재 파일이 모두 일치해야 한다.
+            try:
+                saved = videos.videos(video.run_id)
+            except RetryableError as error:
+                raise ManualRequiredError("영상 저장 여부를 확인할 수 없습니다.") from error
+            if video not in saved:
+                raise
+            if sha256(_read(made.path)).hexdigest() != video.sha256:
+                raise ManualRequiredError("저장 확인 중 영상 파일이 바뀌었습니다.") from None
         return output.model_dump()
 
 
