@@ -8,12 +8,30 @@ export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> 
     event.preventDefault();
     const body = Object.fromEntries(new FormData(event.currentTarget));
     run(async () => {
+      let joined = false;
       try {
-        if (joining) await api("POST", "/auth/signup", body);
+        if (joining) {
+          await api("POST", "/auth/signup", body);
+          // 이제 계정이 있으니 다시 누르면 가입이 아니라 로그인을 한다
+          joined = true;
+          setJoining(false);
+        }
         await api("POST", "/auth/login", body);
       } catch (error) {
-        if (error instanceof ApiError && error.status === 422) {
+        if (!(error instanceof ApiError)) throw error;
+        if (joined) {
+          throw new ApiError(error.status, "가입은 됐지만 로그인하지 못했어요. 다시 로그인해 주세요.");
+        }
+        if (error.status === 422) {
           throw new ApiError(422, "이메일과 비밀번호 형식을 확인해 주세요.");
+        }
+        // 답을 받지 못했거나 서버 오류면 계정이 만들어졌는지 알 수 없다
+        if (joining && (error.status === 0 || error.status >= 500)) {
+          setJoining(false);
+          throw new ApiError(
+            error.status,
+            "가입됐는지 확인하지 못했어요. 먼저 로그인해 보고, 안 되면 다시 가입해 주세요.",
+          );
         }
         throw error;
       }

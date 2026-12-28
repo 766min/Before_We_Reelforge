@@ -1,9 +1,26 @@
 import { type FormEvent, useState } from "react";
-import { type Account, api, type Me, type Role, ROLES, type Run } from "./api";
+import { type Account, api, ApiError, type Me, type Role, ROLES, type Run } from "./api";
 
-type Actions = { me: Me; run: Run; enter: () => Promise<unknown> };
+type Actions = { me: Me; run: Run; refresh: () => Promise<void> };
 
-export function Members({ accounts, ...actions }: Actions & { accounts: Account[] }) {
+export function Members({
+  accounts,
+  busy,
+  ...actions
+}: Actions & { accounts?: Account[]; busy: boolean }) {
+  if (!accounts) {
+    return (
+      <section className="panel narrow field center">
+        <h1>팀원 관리</h1>
+        <p>{busy ? "목록을 불러오고 있어요." : "팀원 목록을 불러오지 못했어요."}</p>
+        {!busy && (
+          <button className="primary" onClick={() => actions.run(actions.refresh)}>
+            목록 다시 불러오기
+          </button>
+        )}
+      </section>
+    );
+  }
   const rows = (found: Account[]) =>
     // 역할이 바뀌면 새로 그려 고르던 값이 남지 않게 한다
     found.map((user) => <Row key={user.user_id + user.role} user={user} {...actions} />);
@@ -30,7 +47,7 @@ export function Members({ accounts, ...actions }: Actions & { accounts: Account[
   );
 }
 
-function Row({ user, me, run, enter }: Actions & { user: Account }) {
+function Row({ user, me, run, refresh }: Actions & { user: Account }) {
   // 빈 값은 승인 취소
   const [role, setRole] = useState<Role | "">(user.role ?? "USER");
 
@@ -39,12 +56,17 @@ function Row({ user, me, run, enter }: Actions & { user: Account }) {
     const code = new FormData(event.currentTarget).get("code")?.toString().trim() ?? null;
     run(async () => {
       await api("PUT", `/admin/users/${user.user_id}`, { role: role || null, code });
-      await enter();
-      return {
-        text: role
-          ? `${user.email} 님을 ${ROLES[role]}으로 정했어요.`
-          : `${user.email} 님의 승인을 취소했어요.`,
-      };
+      const saved = role
+        ? `${user.email} 님을 ${ROLES[role]}으로 정했어요.`
+        : `${user.email} 님의 승인을 취소했어요.`;
+      try {
+        await refresh();
+      } catch (error) {
+        if (!(error instanceof ApiError) || [401, 403].includes(error.status)) throw error;
+        // 저장은 끝났으므로 실패로 알리지 않는다. 다시 누를 목록도 남지 않는다
+        return { text: `${saved} 바뀐 목록은 아직 불러오지 못했어요.` };
+      }
+      return { text: saved };
     });
   }
 

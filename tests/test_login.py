@@ -306,6 +306,27 @@ def test_google_callback_needs_the_browser_that_started(monkeypatch: pytest.Monk
     assert back(error="access_denied", state=state) == "/?error=google"
 
 
+def test_google_trouble_returns_to_the_login_screen(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken(*_: str) -> None:
+        raise RetryableError("비공개 문구")
+
+    client = _client()
+    # 구글에 연결하지 못했을 때, 그다음에는 DB에 저장하지 못했을 때
+    for target, name in ((google_login, "identify"), (users, "google_login")):
+        with monkeypatch.context() as patch:
+            patch.setattr(google_login, "identify", lambda code: GoogleUser("1", "a@b.test"))
+            patch.setattr(target, name, broken)
+            client.get("/auth/google")
+            state = client.cookies[auth.STATE_COOKIE]
+            answer = client.get("/auth/google/callback", params={"code": "c", "state": state})
+        assert (answer.status_code, answer.headers["location"]) == (303, "/?error=unavailable")
+        assert auth.COOKIE not in client.cookies
+    assert "RetryableError" in caplog.text
+    assert "비공개 문구" not in caplog.text
+
+
 def _answer(token: httpx.Response, user: httpx.Response) -> Callable[[], httpx.Client]:
     def handle(request: httpx.Request) -> httpx.Response:
         if str(request.url) == google_login.TOKEN_URL:

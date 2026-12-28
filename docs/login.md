@@ -73,7 +73,7 @@ uv run python -m adapters.users 이메일 --password
 |---|---|---|
 | `POST /auth/signup` | `{"email": "...", "password": "..."}`로 가입. 비밀번호는 10~128자 | 204. 이미 있으면 409 |
 | `POST /auth/login` | 같은 형식으로 로그인 | 204와 쿠키. 틀리면 401 |
-| `GET /auth/google` | 구글 로그인 화면으로 이동. 버튼에 이 주소를 연결합니다 | 끝나면 쿠키를 받고 `/`로 이동. 실패하면 쿠키 없이 `/?error=이유`로 이동하고 화면이 안내 |
+| `GET /auth/google` | 구글 로그인 화면으로 이동. 버튼에 이 주소를 연결합니다 | 끝나면 쿠키를 받고 `/`로 이동. 실패하면 쿠키 없이 `/?error=이유`로 이동하고 화면이 안내. 구글 연결, 설정, DB 오류도 같고 오류 종류는 서버 로그에 남습니다 |
 | `POST /auth/logout` | 로그아웃 | 204 |
 | `GET /auth/me` | 로그인한 사람 | `user_id`, `email`, `role`, `verify_code`. `role`이 `null`이면 승인 대기 |
 | `GET /admin/users` | 가입한 사람 목록 (관리자) | `user_id`, `email`, `role`, `verified` |

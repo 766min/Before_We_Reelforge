@@ -14,8 +14,9 @@ def test_app_connects_login_and_error_answers(monkeypatch: pytest.MonkeyPatch) -
     client = TestClient(app)
     for url in ("/auth/me", "/admin/users"):
         assert client.get(url).status_code == 401
+    assert client.post("/auth/login", json={}).json()["code"] == "INVALID_REQUEST"
     response = client.get("/auth/google", follow_redirects=False)
-    assert (response.status_code, response.json()["code"]) == (500, "FATAL")
+    assert response.headers["location"] == "/?error=unavailable"
 
 
 @pytest.mark.skipif("CI" not in os.environ, reason="화면을 만들어야 한다 (npm run build)")

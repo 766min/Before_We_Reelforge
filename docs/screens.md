@@ -34,6 +34,8 @@
 
 처음 빌드하는 명령은 [서버 켜기](login.md#서버-켜기)에 있습니다. 고친 뒤에는 `npm --prefix web run build`를 다시 하고 새로고침합니다. `next dev`에는 로그인 API가 없어서 이 방법으로 확인합니다.
 
+`npm --prefix web test`는 저장한 뒤 다음 요청만 실패했을 때 같은 일을 다시 보내지 않는지 확인합니다([page.test.tsx](../web/test/page.test.tsx)). 서버 답은 가짜이고 색과 배치는 보지 않습니다. CI에서도 돌립니다.
+
 | 파일 (`web/app/`) | 내용 |
 |---|---|
 | `page.tsx` | 로그인한 사람에게 맞는 화면 고르기, 안내 문구, 승인 대기 화면 |
@@ -42,6 +44,7 @@
 | `api.ts` | API 호출과 오류 처리 |
 | `layout.tsx`, `globals.css` | 배경, 색, 카드, 버튼 |
 
+- 저장과 목록 불러오기는 따로 실패할 수 있습니다. 저장이 끝났으면 됐다고 알리고, 목록만 다시 불러오게 합니다.
 - 버튼을 감추는 것은 안내일 뿐입니다. 권한은 [API에서 확인합니다](login.md#다른-api에-붙이기).
 - 이메일이나 제목처럼 사람이 쓴 값은 `{값}`으로 넣습니다. `dangerouslySetInnerHTML`로 넣으면 그 안의 코드가 실행될 수 있습니다.
 - 파일로 뽑아 쓰므로 쿠키 읽기, 서버 액션처럼 [Node 서버가 필요한 기능](https://nextjs.org/docs/app/guides/static-exports#unsupported-features)은 쓸 수 없습니다. 필요한 값은 파이썬 API로 받습니다.
