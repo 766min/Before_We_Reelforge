@@ -223,7 +223,7 @@ def make_video(
 
     같은 시간표와 음성으로 다시 부르면 이미 만든 영상을 확인하고 돌려준다. 같은 버전에 다른 영상은
     만들지 않는다. 오류가 나면 완성된 이름의 영상은 남지 않는다. 승인 전 영상이라 본인만 읽을 수
-    있고, 만들었을 때의 해시를 옆의 video-vNNN.sha256에 적어 둔다.
+    있고, 만들었을 때의 해시를 옆에 둔 파일의 이름에 남긴다.
     """
     # 음성(M01)과 같은 폴더를 쓴다. Windows와 macOS에서는 대소문자만 다르면 같은 폴더다
     if not re.fullmatch(r"[a-z0-9_-]+", run_id) or version < 1:
@@ -253,15 +253,16 @@ def make_video(
             path.write_bytes(voice)
         _add_sound(silent, checked, frames, source, done)
         _check(done, sum(frames), source)
-        sha256, note = _hash(done), work / "sha256"
-        note.write_text(sha256, encoding="ascii")
-        for path in (done, note):
-            path.chmod(0o600)
-        # 해시를 먼저 둔다. 영상을 두기 전에 꺼지면 다시 만들 때 새로 적는다
-        os.replace(note, target.with_suffix(".sha256"))
+        done.chmod(0o600)
+        sha256 = _hash(done)
+        note = _note(target, sha256)
+        # 영상보다 먼저 둔다. 이름에 해시가 있어 동시에 만들어도 다른 쪽의 기록을 덮어쓰지 않는다
+        note.touch(mode=0o600)
         try:
             os.link(done, target)  # 그사이 다른 쪽이 만들었으면 덮어쓰지 않고 실패한다
         except FileExistsError:
+            if _hash(target) != sha256:
+                note.unlink()
             return _made_before(target, sum(frames), source)
     return Video(target, sha256)
 
@@ -345,10 +346,15 @@ def _made_before(target: Path, frames: int, source: str) -> Video:
         raise FatalError(
             f"{target.name}이 이미 있는데 내용이 다릅니다. 영상 버전을 올려 다시 만드세요."
         ) from None
-    note, sha256 = target.with_suffix(".sha256"), _hash(target)
-    if not note.exists() or note.read_text(encoding="ascii") != sha256:
+    sha256 = _hash(target)
+    if not _note(target, sha256).exists():
         raise ManualRequiredError(f"{target.name}이 만든 뒤에 바뀌었는지 사람이 확인해야 합니다.")
     return Video(target, sha256)
+
+
+def _note(target: Path, sha256: str) -> Path:
+    """이 해시의 영상을 여기서 만들었다는 기록. 내용은 비어 있다."""
+    return target.with_name(f"{target.stem}-{sha256}.sha256")
 
 
 def _hash(path: Path) -> str:

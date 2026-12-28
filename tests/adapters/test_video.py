@@ -117,6 +117,7 @@ class Tools:
         self.calls: list[list[str]] = []
         self.seconds: list[int] = []
         self.mixed: list[bytes] = []
+        self.tail = ""  # 출처와 규격은 같고 바이트만 다른 영상을 만든다
         self.while_rendering: Callable[[], object] = lambda: None
 
     def __call__(
@@ -131,7 +132,7 @@ class Tools:
             self.while_rendering()
         elif args[0] == "ffmpeg":
             source = args[args.index("-metadata") + 1].removeprefix("comment=")
-            Path(args[-1]).write_bytes(source.encode())
+            Path(args[-1]).write_bytes((source + self.tail).encode())
             self.mixed = [Path(args[i + 1]).read_bytes() for i, a in enumerate(args) if a == "-i"]
         else:
             answer = self._finished(Path(args[-1]))
@@ -186,7 +187,7 @@ def test_video_is_saved_where_the_next_step_reads_it(
 
     assert made.path == tmp_path / "videos" / "run-1" / "video-v002.mp4"
     assert made.sha256 == hashlib.sha256(made.path.read_bytes()).hexdigest()
-    assert files(tmp_path / "videos") == ["video-v002.mp4", "video-v002.sha256"]
+    assert files(tmp_path / "videos") == [f"video-v002-{made.sha256}.sha256", "video-v002.mp4"]
 
 
 def test_each_scene_lasts_as_long_as_its_voice(
@@ -263,9 +264,9 @@ def test_voice_changed_while_rendering_is_not_used(
     tools: Tools, audio: list[Path], tmp_path: Path
 ) -> None:
     tools.while_rendering = lambda: audio[1].write_bytes(b"other voice")
-    make_video(timeline(), audio, "run-1", 1, tmp_path / "videos")
+    made = make_video(timeline(), audio, "run-1", 1, tmp_path / "videos")
     assert tools.mixed == [b"silent", b"1.wav", b"2.wav", b"3.wav"]
-    assert files(tmp_path / "videos") == ["video-v001.mp4", "video-v001.sha256"]
+    assert files(tmp_path / "videos") == [f"video-v001-{made.sha256}.sha256", "video-v001.mp4"]
 
 
 @pytest.mark.parametrize(
@@ -343,7 +344,7 @@ def _edit_video(made: Path) -> None:
 
 
 def _lose_hash(made: Path) -> None:
-    made.with_suffix(".sha256").unlink()
+    next(made.parent.glob("*.sha256")).unlink()
 
 
 @pytest.mark.parametrize("change", [_edit_video, _lose_hash])
@@ -417,6 +418,24 @@ def test_video_finished_by_another_run_first_is_kept(
         with pytest.raises(FatalError, match="이미 있는데"):
             make_video(timeline(), audio, "run-1", 1, tmp_path)
         assert target.read_bytes() == theirs
+
+
+def test_late_run_does_not_touch_the_record_of_the_first(
+    tools: Tools, audio: list[Path], tmp_path: Path
+) -> None:
+    """같은 콘티를 동시에 그렸는데 두 파일의 바이트가 조금 다른 경우."""
+    first: list[Video] = []
+
+    def first_run_finishes() -> None:
+        tools.while_rendering = lambda: None
+        first.append(make_video(timeline(), audio, "run-1", 1, tmp_path))
+        tools.tail = "|late"
+
+    tools.while_rendering = first_run_finishes
+    assert make_video(timeline(), audio, "run-1", 1, tmp_path) == first[0]
+    assert tools.count("node") == 2
+    assert files(tmp_path / "run-1") == [f"video-v001-{first[0].sha256}.sha256", "video-v001.mp4"]
+    assert make_video(timeline(), audio, "run-1", 1, tmp_path) == first[0]
 
 
 def test_storyboard_changed_after_saving_is_rejected() -> None:
