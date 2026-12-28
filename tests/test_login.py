@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic, sleep
 from typing import Any
+from unicodedata import normalize
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -95,7 +96,7 @@ def test_new_account_waits_until_an_admin_approves(email: str) -> None:
         assert member.post("/auth/signup", json=body | {"email": email}).status_code == 409
         assert _login(member, email) == 204
         me = member.get("/auth/me").json()
-        assert (me["email"], me["role"]) == (email, None)
+        assert (me["email"], me["role"], me.pop("name")) == (email, None, None)
         assert email not in me["user_id"]
         # 헤더로 역할을 속여도 쓰지 않는다
         assert member.get(SCHEDULE, headers={"X-Role": "ADMIN"}).status_code == 403
@@ -286,6 +287,48 @@ def test_google_account_is_found_by_sub(email: str, monkeypatch: pytest.MonkeyPa
             found.append(client.get("/auth/me").json())
     assert found[0] == found[1]
     assert found[0]["role"] is None
+
+
+@needs_db
+def test_name_is_set_once_after_approval(email: str) -> None:
+    def save(client: TestClient, name: str) -> int:
+        return client.put("/auth/me/name", json={"name": name}).status_code
+
+    member_id, other_id = _join(email, "USER"), _join("other-" + email)
+    with _client() as member, _client() as other:
+        assert save(member, "돌돌이 kim") == 401
+        _login(member, email)
+        _login(other, "other-" + email)
+        # 승인 전에는 이름을 차지할 수 없다
+        assert save(other, "돌돌이 kim") == 403
+        assert users.set_name(other_id, "돌돌이 kim") is False
+        for wrong in ("", " 가 \n", "가" * 21, "돌돌\u200b이", "돌\0이"):
+            assert save(member, wrong) == 422
+        assert save(member, "  돌돌이   kim ") == 204
+        # 답을 못 받아 같은 이름을 다시 보낸 것은 괜찮고, 다른 이름으로는 못 바꾼다
+        assert [save(member, name) for name in ("돌돌이 kim", "새 이름")] == [204, 409]
+        assert member.get("/auth/me").json()["name"] == "돌돌이 kim"
+
+        with connect() as conn:
+            conn.execute(
+                "update users set role = 'USER', verify_code = null where user_id = %s", (other_id,)
+            )
+        users.set_role(member_id, None)  # 승인을 취소해도 전에 쓴 이름은 남는다
+        # 대소문자만 다르거나 한글을 나눠 적어도 같은 이름이다
+        assert save(other, normalize("NFD", "돌돌이 KIM")) == 409
+        assert other.get("/auth/me").json()["name"] is None
+
+
+@needs_db
+def test_two_people_cannot_take_a_name_at_once(email: str) -> None:
+    first, second = _join(email, "USER"), _join("b-" + email, "USER")
+    name = os.urandom(4).hex()
+    with ThreadPoolExecutor(1) as pool:
+        with connect() as conn:
+            conn.execute("update users set name = %s where user_id = %s", (name, first))
+            late = pool.submit(users.set_name, second, name)
+            _wait_for_locks(1)
+        assert isinstance(late.exception(timeout=10), users.NameTaken)
 
 
 @needs_db
@@ -492,3 +535,47 @@ def test_old_account_needs_mail_even_with_admin_role(email: str) -> None:
         body = {"email": email, "password": PASSWORD, "email_code": mail.call_args.args[1]}
         assert client.post("/auth/login", json=body).status_code == 204
         assert client.get("/admin/users").status_code == 200
+
+
+def test_mail_not_sent_when_commit_fails() -> None:
+    with patch.object(signup_mail, "connect") as db, patch.object(signup_mail, "deliver") as send:
+        db.return_value.__exit__.side_effect = RetryableError("commit failed")
+        with pytest.raises(RetryableError):
+            signup_mail.issue("member@example.org")
+        send.assert_not_called()
+
+
+@needs_db
+def test_mail_ack_lost_and_resend(email: str) -> None:
+    def status() -> str:
+        with connect() as conn:
+            row = conn.execute(
+                "select delivery from signup_codes where email_hash=%s",
+                (signup_mail.digest(email),),
+            ).fetchone()
+            assert row
+            return str(row[0])
+
+    def lose_ack(recipient: str, code: str) -> None:
+        assert status() == "pending"
+        raise RetryableError("no reply")
+
+    with patch.object(signup_mail, "deliver", side_effect=lose_ack) as send:
+        with pytest.raises(RetryableError):
+            signup_mail.issue(email)
+        first = send.call_args.args[1]
+    assert status() == "unknown"
+    with patch.object(signup_mail, "deliver") as resend:
+        signup_mail.issue(email)
+    assert status() == "accepted"
+    with pytest.raises(users.InvalidEmailCode):
+        users.signup(email, PASSWORD, first)
+    assert users.signup(email, PASSWORD, resend.call_args.args[1])
+
+
+@needs_db
+def test_delivered_code_survives_uncertain_status(email: str) -> None:
+    with patch.object(signup_mail, "deliver", side_effect=RetryableError("lost")) as mail:
+        with pytest.raises(RetryableError):
+            signup_mail.issue(email)
+    assert users.signup(email, PASSWORD, mail.call_args.args[1])

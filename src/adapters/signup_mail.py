@@ -61,13 +61,26 @@ def deliver(email: str, code: str) -> None:
 
 def issue(email: str) -> None:
     code = secrets.token_hex(16)
+    key, version = digest(email.lower()), digest(code)
     with connect() as conn:
         conn.execute("delete from signup_codes where expires_at <= now()")
         conn.execute(
-            "insert into signup_codes (email_hash, code_hash, expires_at)"
-            " values (%s, %s, now() + interval '10 minutes')"
+            "insert into signup_codes (email_hash, code_hash, delivery, expires_at)"
+            " values (%s, %s, 'pending', now() + interval '10 minutes')"
             " on conflict (email_hash) do update set code_hash = excluded.code_hash,"
-            " expires_at = excluded.expires_at",
-            (digest(email.lower()), digest(code)),
+            " delivery = excluded.delivery, expires_at = excluded.expires_at",
+            (key, version),
         )
+
+    # 저장이 확정된 뒤에만 메일을 보낸다. 응답이 유실돼도 도착한 코드는 사용할 수 있다.
+    state = "unknown"
+    try:
         deliver(email.lower(), code)
+        state = "accepted"
+    finally:
+        with connect() as conn:
+            # 그사이 소비되거나 새로 발급된 코드는 이전 발송의 결과로 덮지 않는다.
+            conn.execute(
+                "update signup_codes set delivery=%s where email_hash=%s and code_hash=%s",
+                (state, key, version),
+            )

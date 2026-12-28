@@ -5,8 +5,9 @@ import Page from "../app/page";
 
 afterEach(cleanup);
 
-const ADMIN = { user_id: "a", email: "admin@b.test", role: "ADMIN", verify_code: null };
-const WAITING = { user_id: "w", email: "new@b.test", role: null, verify_code: "CODE" };
+const ADMIN = { user_id: "a", email: "admin@b.test", role: "ADMIN", verify_code: null, name: "팀장" };
+const WAITING = { user_id: "w", email: "new@b.test", role: null, verify_code: "CODE", name: null };
+const UNNAMED = { ...WAITING, role: "USER", verify_code: null };
 const MEMBERS = [
   { user_id: "a", email: "admin@b.test", role: "ADMIN", verified: true },
   { user_id: "w", email: "new@b.test", role: null, verified: true },
@@ -136,6 +137,58 @@ test("저장됐는지 모르는데 목록도 못 불러오면 목록을 불러�
   await press("목록 다시 불러오기");
   await screen.findByRole("button", { name: "바꾸기" });
   expect(count("PUT /admin/users/w")).toBe(1);
+});
+
+async function saveName() {
+  fireEvent.change(await screen.findByLabelText(/이름/), { target: { value: "새 사람" } });
+  await press("저장하고 계속하기");
+}
+
+test.each([
+  ["저장되면", [204]],
+  ["답을 못 받았지만 저장됐으면", [0]],
+] as [string, [number]][])("이름이 %s 다시 묻지 않는다", async (_, answer) => {
+  const count = server({
+    "GET /auth/me": [
+      [200, UNNAMED],
+      [200, { ...UNNAMED, name: "새 사람" }],
+    ],
+    "PUT /auth/me/name": [answer],
+  });
+  render(<Page />);
+  await saveName();
+  await screen.findByText("로그인했어요");
+  expect(screen.getByRole("alert").textContent).toBe("");
+  expect(count("PUT /auth/me/name")).toBe(1);
+});
+
+test("이름을 저장한 뒤 확인만 실패하면 다시 저장하지 않는다", async () => {
+  const count = server({
+    "GET /auth/me": [[200, UNNAMED], [503], [200, { ...UNNAMED, name: "새 사람" }]],
+    "PUT /auth/me/name": [[204]],
+  });
+  render(<Page />);
+  await saveName();
+  await press("다시 확인하기");
+  await screen.findByText("로그인했어요");
+  expect(count("PUT /auth/me/name")).toBe(1);
+});
+
+test("이름이 저장되지 않았으면 이유를 알리고 다시 묻는다", async () => {
+  const count = server({
+    "GET /auth/me": [
+      [200, UNNAMED],
+      [200, UNNAMED],
+    ],
+    "PUT /auth/me/name": [[409, { detail: "다른 사람이 쓰는 이름입니다." }], [503]],
+  });
+  render(<Page />);
+  await saveName();
+  await screen.findByText("다른 사람이 쓰는 이름입니다.");
+  expect(count("GET /auth/me")).toBe(1);
+  await saveName();
+  await screen.findByText(/처리하지 못했어요/);
+  screen.getByLabelText(/이름/);
 });
 
 test("주소에 모르는 오류 이름이 있어도 로그인 화면을 연다", async () => {
