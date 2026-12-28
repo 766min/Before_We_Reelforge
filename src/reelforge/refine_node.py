@@ -5,7 +5,7 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from hashlib import sha256
@@ -25,6 +25,7 @@ from .contracts.adoption import AdoptionSource
 from .contracts.base import Contract, Text, Version
 from .contracts.documents import DocumentRef, SourceRef
 from .contracts.preflight import RefinementBatch, TransmissionCheck, check_fields
+from .evaluation.domain import EvaluationFindings
 from .evaluation.til import _restricted
 from .graph import Update
 from .state import State
@@ -42,6 +43,7 @@ CATEGORIES = {
 }
 # 외부 AI에 보내는 항목. 전송 검사의 allowed_fields에 모두 있어야 한다
 FIELDS = {"topic_id", "category", "original"}
+REVISE_FIELDS = FIELDS | {"draft", "requests"}
 KST = timezone(timedelta(hours=9))
 
 
@@ -63,6 +65,8 @@ CONFIRMATIONS = {
     "initial_hypothesis": "초기 가설",
     "unverified": "미확인",
 }
+# 본문 끝에 붙이는 근거 표시. 콘티가 읽는 글에서는 지운다
+MARKS = re.compile(r"\s*\[EV-\d+(?:\s*,\s*EV-\d+)*\]")
 UNCONFIRMED = {"initial_hypothesis", "unverified"}
 # 초안에서 P02와 콘티가 읽는 부분
 HANDOFF = "## 콘티 인계용 공통 학습 자료"
@@ -113,11 +117,14 @@ class _Json(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid", hide_input_in_errors=True)
 
 
-class _Evidence(_Json):
-    evidence_id: _EvidenceId
+class Span(_Json):
     source: Version  # 입력의 원문 번호
     first_line: Version
     last_line: Version
+
+
+class _Evidence(Span):
+    evidence_id: _EvidenceId
     confirmation_types: Annotated[
         tuple[
             Literal[
@@ -190,12 +197,20 @@ class _Written(_Json):
     changes: tuple[_Change, ...]
 
 
+class _Revised(_Json):
+    """어느 판을, 어느 평가의 고칠 점으로 고쳤는가."""
+
+    version: Version
+    evaluation_id: str
+
+
 class _Local(_Json):
     """서버 폴더에 남기는 파일. 다시 실행해도 같은 바이트가 나오게 날짜도 고정한다."""
 
     basis: str
     created_at: str
     written: _Written
+    revised: _Revised | None = None
 
 
 PROMPT = """\
@@ -213,12 +228,32 @@ PROMPT = """\
   근거만으로는 쓰지 않고 unverified에 남긴다. 확인된 사실이 없으면 빈 목록으로 둔다.
 - 본문의 주장 끝에는 [EV-01]처럼 근거를 붙인다. answer와 facts의 text에는 붙이지 않는다.
 - visual_requirement는 화면에서 비교해 확인할 차이 한 문장이다. 장면, 자막, 화자는 쓰지 않는다.
-- 다른 질문에 속하는 내용은 지우지 말고 changes에 "분리"로 남긴다.
+- 원문에 질문이 여러 개면 근거가 가장 분명하고 한두 문장으로 답할 수 있는 질문 하나만 고른다.
+  원문이 여러 개면 함께 답할 수 있는 질문을 고른다. question에 여러 물음을 묶지 않는다.
+- answer, facts와 본문에는 그 질문에 답하는 데 필요한 것만 쓴다. 다른 질문에 속하는 내용은 지우지
+  말고 질문마다 changes에 "분리"로 남기고 after에 분리 대기 사유를 쓴다.
+- check_kind의 "원문에서 실제 비교한 조건"은 원문에 그 조건을 바꿔 비교한 기록이 있을 때만 쓴다.
+- evidence의 observation에는 인용한 줄에 있는 내용만 쓴다.
 - 개인정보, 비밀키, 내부 링크는 옮기지 않는다. 제목(#), 표, 코드 블록, HTML도 쓰지 않는다.
 
-## 출력 형식(JSON Schema)
-
 """
+REVISE = """\
+- 입력의 draft는 앞서 쓴 초안이고, requests는 그 초안을 원문과 대조해 찾은 고칠 점이다. requests를
+  모두 반영해 초안 전체를 다시 쓴다. 고치면서 원문에 없는 내용을 넣지 않는다.
+- 고칠 점과 상관없는 사실, 수치, 조건, 예외, 실패 기록은 빼거나 바꾸지 않는다.
+- 고친 곳은 changes에 "정정", "보완", "범위 축소" 가운데 하나로 남긴다. draft의 changes도 지우지
+  않는다.
+"""
+SCHEMA = "\n## 출력 형식(JSON Schema)\n\n"
+
+
+@dataclass(frozen=True)
+class _Rewrite:
+    """앞서 쓴 초안을 고쳐 달라는 요청."""
+
+    revised: _Revised
+    data: Mapping[str, object]  # 원문과 함께 보낼 초안과 고칠 점
+    may_send: Callable[[str], None]
 
 
 @dataclass(frozen=True)
@@ -249,11 +284,7 @@ class RefineNode:
             raise FatalError("주제 ID의 형식을 확인하세요.")
         open_folder(self.folder, s["run_id"])
         topic = read_sources(self.load, s)
-        local = self._read_local(s, topic)
-        if local is None:
-            local = self._ask(s, topic)
-            # AI가 쓰는 사이에 공유가 금지되거나 원문이 바뀌었을 수 있다
-            self._recheck(s, local)
+        local = self._write(s, topic)
         if not local.written.facts:
             raise ManualRequiredError("원문에서 확인된 사실을 찾지 못했습니다.")
         ref = self._save(s, topic, local)
@@ -262,41 +293,87 @@ class RefineNode:
             "evidence_refs": [e.evidence_id for e in local.written.evidence],
         }
 
+    def revise(
+        self,
+        s: State,
+        ref: DocumentRef,
+        found: EvaluationFindings,
+        *,
+        may_send: Callable[[str], None],
+        unchanged: Callable[[], object],
+    ) -> DocumentRef:
+        """P02가 부른다. 이 실행이 쓴 ref를 고칠 점대로 한 번 다시 써서 새 판으로 저장한다.
+
+        고친 내용이 그대로거나 확인된 사실이 남지 않았으면 새 판을 만들지 않고 ref를 돌려준다.
+        may_send: 보내기 직전에 부른다. 평가한 초안과 고칠 점을 이 노드의 모델에 보낼 수 없으면
+            예외를 낸다. 원문은 P01과 같이 check로 따로 검사한다.
+        unchanged: 새 판을 저장하기 전에 부른다. 평가한 초안이나 원문이 바뀌었으면 예외를 낸다.
+        """
+        topic = read_sources(self.load, s)
+        first = read_private(self._path(s, None), _Local, "초안")
+        if first is None or first.basis != _basis(s, topic):
+            raise ManualRequiredError("고칠 초안이 없거나 지금과 다른 원문으로 쓴 초안입니다.")
+        # 다른 실행이 먼저 저장한 같은 내용의 판이면 파일의 날짜는 다를 수 있어 내용으로 대조한다
+        issued = documents.read(ref.document_id, ref.version)
+        digest = _content_sha256(s["topic_id"], topic, first.written)
+        if issued is None or issued.content_sha256 != digest:
+            raise ManualRequiredError(f"서버에 남은 초안이 평가한 판과 다릅니다: {ref.key}")
+        revised = _Revised(version=ref.version, evaluation_id=found.event.evaluation_id)
+        data = {"draft": first.written.model_dump(mode="json"), "requests": requested(found)}
+        local = self._write(s, topic, _Rewrite(revised, data, may_send))
+        if not local.written.facts:
+            return ref
+        unchanged()
+        return self._save(s, topic, local)
+
+    def _write(self, s: State, topic: RawTopic, rewrite: _Rewrite | None = None) -> _Local:
+        """앞서 돌다가 멈춘 이 실행의 글이 있으면 AI를 다시 부르지 않고 그것을 쓴다."""
+        revised = rewrite.revised if rewrite else None
+        path = self._path(s, revised)
+        local = read_private(path, _Local, "초안")
+        if local is None:
+            local = self._ask(s, topic, rewrite)
+            write_private(path, local.model_dump_json())
+            # AI가 쓰는 사이에 공유가 금지되거나 원문이 바뀌었을 수 있다
+            self._recheck(s, local)
+        elif local.basis != _basis(s, topic) or local.revised != revised:
+            raise ManualRequiredError("지금과 다른 원문이나 고칠 점으로 쓴 초안입니다.")
+        return local
+
     def _recheck(self, s: State, local: _Local) -> None:
         if _basis(s, read_sources(self.load, s)) != local.basis:
             raise ManualRequiredError("정제하는 사이에 원문이 바뀌었습니다.")
 
-    def _ask(self, s: State, topic: RawTopic) -> _Local:
+    def _ask(self, s: State, topic: RawTopic, rewrite: _Rewrite | None) -> _Local:
         data = {
+            **(rewrite.data if rewrite else {}),
             "topic_id": s["topic_id"],
             "category": topic.category,
             "originals": numbered(topic),
         }
         schema = json.dumps(_Written.model_json_schema(), ensure_ascii=False)
-        text = f"{PROMPT}{schema}\n\n## 입력\n\n{json.dumps(data, ensure_ascii=False)}"
+        guide = f"{PROMPT}{REVISE if rewrite else ''}{SCHEMA}{schema}"
+        text = f"{guide}\n\n## 입력\n\n{json.dumps(data, ensure_ascii=False)}"
         refs = tuple(raw.ref for raw in topic.sources)
         started = datetime.now(UTC)
         model = self.model
         batch = self.check(text, sources=refs, service=model.service, project=model.project)
-        if not batch_passed(batch, refs, model, FIELDS, started):
+        if not batch_passed(batch, refs, model, REVISE_FIELDS if rewrite else FIELDS, started):
             raise ManualRequiredError("원문을 외부 AI에 보낼 수 없습니다.")
+        if rewrite:
+            rewrite.may_send(text)
         answer = model.llm.generate(text)
         written = parse_answer(_Written, answer, lambda w: _check_evidence(w, topic), "초안")
-        local = _Local(
-            basis=_basis(s, topic), created_at=f"{datetime.now(KST):%Y-%m-%d}", written=written
+        return _Local(
+            basis=_basis(s, topic),
+            created_at=f"{datetime.now(KST):%Y-%m-%d}",
+            written=written,
+            revised=rewrite.revised if rewrite else None,
         )
-        write_private(self._path(s), local.model_dump_json())
-        return local
 
-    def _path(self, s: State) -> Path:
-        return self.folder / f"{s['run_id']}.json"
-
-    def _read_local(self, s: State, topic: RawTopic) -> _Local | None:
-        """앞서 돌다가 멈춘 이 실행의 초안. 있으면 AI를 다시 부르지 않는다."""
-        local = read_private(self._path(s), _Local, "초안")
-        if local and local.basis != _basis(s, topic):
-            raise ManualRequiredError("지금과 다른 원문으로 쓴 초안입니다.")
-        return local
+    def _path(self, s: State, revised: _Revised | None) -> Path:
+        # 실행 ID에는 점이 없어 다른 실행의 파일과 겹치지 않는다
+        return self.folder / f"{s['run_id']}{'.revised' if revised else ''}.json"
 
     def _save(self, s: State, topic: RawTopic, local: _Local) -> DocumentRef:
         """DB에서 버전 발급 → Drive → DB에 파일 ID 순서로 남긴다 (docs/schema.md 1절)."""
@@ -304,7 +381,7 @@ class RefineNode:
             s["topic_id"],
             CATEGORIES[topic.category],
             _content_sha256(s["topic_id"], topic, local.written),
-            f"p01:{s['run_id']}",
+            f"{'p02' if local.revised else 'p01'}:{s['run_id']}",
         )
         ref = DocumentRef(document_id=issued.document_id, version=issued.version)
         content = _markdown(ref, s["topic_id"], topic, local).encode()
@@ -417,6 +494,20 @@ def numbered(topic: RawTopic) -> list[dict[str, object]]:
     ]
 
 
+def requested(found: EvaluationFindings) -> list[dict[str, str]]:
+    """AI에 보낼 고칠 점."""
+    findings = {finding.finding_id: finding for finding in found.findings}
+    return [
+        {
+            "request_id": r.request_id,
+            "problem": findings[r.finding_id].error_type,
+            "text": findings[r.finding_id].description,
+            "instruction": r.instruction,
+        }
+        for r in found.requests
+    ]
+
+
 def cited(topic: RawTopic, source: int, first_line: int, last_line: int) -> str:
     """근거로 적은 줄. 실제로 있고 비어 있지 않아야 한다."""
     if source > len(topic.sources):
@@ -427,6 +518,19 @@ def cited(topic: RawTopic, source: int, first_line: int, last_line: int) -> str:
     if not lines[first_line - 1].strip() or not lines[last_line - 1].strip():
         raise ValueError("빈 줄을 근거로 썼습니다")
     return "\n".join(lines[first_line - 1 : last_line])
+
+
+def trim[T: Span](topic: RawTopic, at: T) -> T:
+    """AI가 적은 줄 범위의 앞뒤에서 빈 줄을 뺀다."""
+    if at.source > len(topic.sources):
+        raise ValueError("없는 원문입니다")
+    lines = topic.sources[at.source - 1].body.splitlines()
+    if not at.first_line <= at.last_line <= len(lines):
+        raise ValueError("원문에 없는 줄입니다")
+    filled = [n for n in range(at.first_line, at.last_line + 1) if lines[n - 1].strip()]
+    if not filled:
+        raise ValueError("빈 줄을 근거로 썼습니다")
+    return at.model_copy(update={"first_line": filled[0], "last_line": filled[-1]})
 
 
 def check_passed(check: TransmissionCheck, fields: set[str], started: datetime) -> bool:
@@ -454,13 +558,13 @@ def batch_passed(
     )
 
 
-def parse_answer[T: BaseModel](
-    kind: type[T], answer: str, check: Callable[[T], object], what: str
-) -> T:
-    """check는 형식 밖의 규칙을 보고, 원문이 섞이지 않은 문구로 ValueError를 낸다."""
+def parse_answer[T: BaseModel](kind: type[T], answer: str, check: Callable[[T], T], what: str) -> T:
+    """check는 형식 밖의 규칙을 보고 표기만 다듬은 값을 돌려준다.
+
+    규칙에 어긋나면 원문이 섞이지 않은 문구로 ValueError를 낸다.
+    """
     try:
-        written = kind.model_validate_json(answer)
-        check(written)
+        return check(kind.model_validate_json(answer))
     except ValidationError as error:
         # 원래 오류와 AI가 지어낸 항목 이름에는 원문 내용이 들어 있을 수 있다
         found = {
@@ -470,7 +574,6 @@ def parse_answer[T: BaseModel](
         raise RetryableError(f"{what} 형식 오류: {sorted(found)}") from None
     except ValueError as error:
         raise RetryableError(f"{what} 근거 오류: {error}") from None
-    return written
 
 
 def _file_name(ref: DocumentRef) -> str:
@@ -529,7 +632,7 @@ def _hash(value: object) -> str:
     return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def _check_evidence(written: _Written, topic: RawTopic) -> None:
+def _check_evidence(written: _Written, topic: RawTopic) -> _Written:
     """근거가 가리키는 줄이 있는지만 본다. 그 줄이 주장을 정말 뒷받침하는지는 P02가 본다."""
     ids = [e.evidence_id for e in written.evidence]
     if ids != [f"EV-{n:02}" for n in range(1, len(ids) + 1)]:
@@ -538,8 +641,7 @@ def _check_evidence(written: _Written, topic: RawTopic) -> None:
         raise ValueError("없는 근거를 가리킵니다")
     if {e.source for e in written.evidence} != set(range(1, len(topic.sources) + 1)):
         raise ValueError("쓰지 않았거나 없는 원문이 있습니다")
-    for e in written.evidence:
-        cited(topic, e.source, e.first_line, e.last_line)
+    evidence = tuple(trim(topic, e) for e in written.evidence)
     confirmed = {
         e.evidence_id for e in written.evidence if UNCONFIRMED.isdisjoint(e.confirmation_types)
     }
@@ -549,6 +651,24 @@ def _check_evidence(written: _Written, topic: RawTopic) -> None:
         claims.append(written.answer_evidence)
     if any(confirmed.isdisjoint(evidence) for evidence in claims):
         raise ValueError("가설이나 미확인 근거만 있는 사실입니다")
+    return written.model_copy(
+        update={
+            "evidence": evidence,
+            "question": _unmarked(written.question),
+            "answer": _unmarked(written.answer),
+            "visual_requirement": _unmarked(written.visual_requirement),
+            "facts": tuple(
+                fact.model_copy(update={"text": _unmarked(fact.text)}) for fact in written.facts
+            ),
+        }
+    )
+
+
+def _unmarked(text: str) -> str:
+    text = MARKS.sub("", text).strip()
+    if not text:
+        raise ValueError("근거 표시뿐인 글이 있습니다")
+    return text
 
 
 def _line(text: str) -> str:
@@ -587,6 +707,11 @@ def _markdown(ref: DocumentRef, topic_id: str, topic: RawTopic, local: _Local) -
     keywords = _unique(map(_line, w.keywords))
     types = _unique(t for e in w.evidence for t in e.confirmation_types)
     draft_ref = f"{topic_id}@draft-{ref.version}"
+    before = local.revised.version if local.revised else ref.version - 1
+    previous = f"{topic_id}@draft-{before}" if before else None
+    # 고친 판이면 이 실행이 처음 쓴 초안은 앞의 판이다
+    first = previous if local.revised else draft_ref
+    reason = "원문을 다시 정제" if previous else "최초 작성"
     places = [
         {
             "source_id": raws[e.source - 1].ref.source_id,
@@ -611,8 +736,8 @@ def _markdown(ref: DocumentRef, topic_id: str, topic: RawTopic, local: _Local) -
         "title": _line(w.title),
         "question": question,
         "version": ref.version,
-        "previous_draft_ref": f"{topic_id}@draft-{ref.version - 1}" if ref.version > 1 else None,
-        "change_reason": "원문을 다시 정제" if ref.version > 1 else "최초 작성",
+        "previous_draft_ref": previous,
+        "change_reason": "판정에서 나온 고칠 점 반영" if local.revised else reason,
         "source_refs": [p for n, p in enumerate(places) if p not in places[:n]],
         "source_count": len(source_ids),
         "contributors": _unique(_line(raw.contributor) for raw in raws),
@@ -660,11 +785,12 @@ def _markdown(ref: DocumentRef, topic_id: str, topic: RawTopic, local: _Local) -
             [(c.claim, _ids(c.evidence), c.result, c.note) for c in w.cross_checks],
         )
     ]
-    changes = [("P01", c.kind, c.location, c.before, c.after, _ids(c.evidence)) for c in w.changes]
+    stage = "P02" if local.revised else "P01"
+    changes = [(stage, c.kind, c.location, c.before, c.after, _ids(c.evidence)) for c in w.changes]
     originals = _ids(_unique(f"{raw.ref.source_id}@{raw.ref.revision}" for raw in raws))
     records = _ids(f"{r['source_id']} {r['record']}" for r in learned)
     pending = [
-        ("수정 전 버전", f"원문 {originals} / {draft_ref}", "Frontmatter source_refs"),
+        ("수정 전 버전", f"원문 {originals} / {first}", "Frontmatter source_refs"),
         *((item, "미실시", "해당 없음") for item in ("최초 사실 판정", "수정 요청")),
         ("보존 목록", "미확정", "해당 없음"),
         *(
@@ -755,9 +881,9 @@ def _markdown(ref: DocumentRef, topic_id: str, topic: RawTopic, local: _Local) -
         RECORDS,
         "\n".join(
             [
-                f"- P01 · 원문 {originals} · 최초 통합 초안 {draft_ref}",
+                f"- P01 · 원문 {originals} · 최초 통합 초안 {first}",
                 "- 과거 대본 비교(overlap) · unknown · 비교하지 않음",
-                "- P02 · 미실시",
+                f"- P02 · {f'{first}의 고칠 점 반영' if local.revised else '미실시'}",
             ]
         ),
         "### 통합·정정·보완 이력",
