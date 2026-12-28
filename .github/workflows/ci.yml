@@ -66,7 +66,7 @@ jobs:
           node-version: 24
       - name: 화면 만들기
         working-directory: web
-        run: npm ci && npm run build
+        run: npm ci && npm test && npm run build
       - run: uv sync --locked
       - run: uv run --locked pytest
 
@@ -128,6 +128,8 @@ jobs:
           docker compose -p reelforge run --rm -T --no-deps app sh -c \
             'mkdir videos/run-1 && echo video > videos/run-1/video-v001.mp4'
           docker compose -p reelforge run --rm -T --no-deps app cat videos/run-1/video-v001.mp4 | grep -qx video
+      - name: 인터넷 없이 영상을 만들고 규격 확인
+        run: docker run --rm -i --network none reelforge:test python - < scripts/check_video.py
       - name: 검사한 이미지를 파일로 저장
         if: github.event_name == 'push'
         run: docker save reelforge:test --output "$RUNNER_TEMP/image.tar"

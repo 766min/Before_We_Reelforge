@@ -81,7 +81,7 @@ uv run python -m adapters.users 이메일 --password
 |---|---|---|
 | `POST /auth/signup` | `{"email": "...", "password": "...", "name": "..."}`으로 가입. 비밀번호는 10~128자, 이름은 [2~20자](#이름별명) | 204. 이메일이나 이름을 이미 쓰고 있으면 409 |
 | `POST /auth/login` | `{"email": "...", "password": "..."}`로 로그인 | 204와 쿠키. 틀리면 401 |
-| `GET /auth/google` | 구글 로그인 화면으로 이동. 버튼에 이 주소를 연결합니다 | 끝나면 쿠키를 받고 `/`로 이동. 실패하면 쿠키 없이 `/?error=이유`로 이동하고 화면이 안내 |
+| `GET /auth/google` | 구글 로그인 화면으로 이동. 버튼에 이 주소를 연결합니다 | 끝나면 쿠키를 받고 `/`로 이동. 실패하면 쿠키 없이 `/?error=이유`로 이동하고 화면이 안내. 구글 연결, 설정, DB 오류도 같고 오류 종류는 서버 로그에 남습니다 |
 | `POST /auth/logout` | 로그아웃 | 204 |
 | `GET /auth/me` | 로그인한 사람 | `user_id`, `email`, `role`, `verify_code`, `name`. `role`이 `null`이면 승인 대기, `name`이 `null`이면 이름을 물어야 함 |
 | `PUT /auth/me/name` | `{"name": "..."}`으로 내 이름 저장. 승인 대기 중에도 가능 | 204. 쓸 수 없는 이름이면 422, 다른 사람이 쓰면 409 |

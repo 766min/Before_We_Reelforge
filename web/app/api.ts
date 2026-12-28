@@ -17,6 +17,7 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly code?: string, // 서버가 정한 오류 코드 (exception_handlers.py)
   ) {
     super(message);
   }
@@ -39,5 +40,6 @@ export async function api<T = null>(method: string, path: string, body?: object)
   throw new ApiError(
     response.status,
     answer.detail || answer.message || "처리하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+    answer.code,
   );
 }

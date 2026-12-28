@@ -4,7 +4,9 @@ API는 current_user나 current_admin으로 누가 요청했는지 확인한다.
 화면이 보낸 ID와 역할은 쓰지 않는다.
 """
 
+import logging
 import secrets
+import traceback
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Response
@@ -13,6 +15,9 @@ from pydantic import AfterValidator, BaseModel, Field
 
 from adapters import google_login, users
 from adapters.users import Role, User
+from common.exceptions import ReelforgeError
+
+logger = logging.getLogger(__name__)
 
 COOKIE = "reelforge_session"
 STATE_COOKIE = "reelforge_google_state"
@@ -98,7 +103,10 @@ def login(body: Login, response: Response) -> None:
 def google() -> RedirectResponse:
     """구글 로그인 화면으로 보낸다."""
     state = secrets.token_urlsafe(32)
-    response = RedirectResponse(google_login.login_url(state), 303)
+    try:
+        response = RedirectResponse(google_login.login_url(state), 303)
+    except ReelforgeError as error:
+        return _unavailable(error)
     _remember(response, STATE_COOKIE, state, 600)
     return response
 
@@ -106,6 +114,14 @@ def google() -> RedirectResponse:
 def _failed(reason: str) -> RedirectResponse:
     """로그인 화면으로 돌려보낸다. 안내 문구는 화면(web/app/page.tsx)이 이름을 보고 고른다."""
     return RedirectResponse(f"/?error={reason}", 303)
+
+
+def _unavailable(error: ReelforgeError) -> RedirectResponse:
+    """브라우저가 직접 여는 주소라 JSON 대신 로그인 화면을 보여 준다."""
+    # 예외 문구에는 비공개 자료가 섞일 수 있어 종류와 코드 위치만 남긴다
+    where = "".join(traceback.format_tb(error.__traceback__))
+    logger.error("구글 로그인 실패: %s\n%s", type(error).__name__, where)
+    return _failed("unavailable")
 
 
 @router.get("/auth/google/callback")
@@ -117,10 +133,13 @@ def google_callback(
     """구글에서 돌아오는 주소. 이 브라우저에서 시작한 로그인만 받는다."""
     if not saved or not secrets.compare_digest(state.encode(), saved.encode()):
         return _failed("retry")
-    found = google_login.identify(code) if code else None  # 취소하면 code가 없다
-    if found is None:
-        return _failed("google")
-    token = users.google_login(found.sub, found.email)
+    try:
+        found = google_login.identify(code) if code else None  # 취소하면 code가 없다
+        if found is None:
+            return _failed("google")
+        token = users.google_login(found.sub, found.email)
+    except ReelforgeError as error:
+        return _unavailable(error)
     if token is None:
         return _failed("password")
     response = RedirectResponse("/", 303)

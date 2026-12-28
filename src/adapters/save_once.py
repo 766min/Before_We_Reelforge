@@ -8,7 +8,7 @@ import json
 from typing import Any, get_args
 
 from adapters import resources
-from adapters.notion import _fixed, _identity, _page_id, _same_content
+from adapters.notion import _create_key, _fixed, _page_id, _same_content
 from adapters.resources import DocumentType
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.files import DocumentKind, FileStore
@@ -76,7 +76,7 @@ def create_row(
     records: RecordStore, database: Database, values: Values, *, run_id: str | None = None
 ) -> dict[str, Any]:
     """행을 한 번만 만들어 돌려준다. 보낸 적이 있으면 만들지 않고 찾아서 내용을 확인한다."""
-    key = _identity(database, values)
+    key = _create_key(database, values)
     target_id, version = key.values()
     # create처럼 만든 뒤에 바뀌는 상태나 메모는 비교하지 않는다
     fixed = json.dumps(_fixed(database, values))

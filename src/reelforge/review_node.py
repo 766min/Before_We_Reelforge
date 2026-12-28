@@ -57,7 +57,6 @@ from .refine_node import (
     open_folder,
     parse_answer,
     read_private,
-    read_sources,
     read_stored,
     requested,
     trim,
@@ -387,7 +386,7 @@ class ReviewNode:
 
     def _read(self, s: State, ref: DocumentRef) -> tuple[RawTopic, StoredTil, bytes]:
         """지금의 원문과 저장된 초안. 공유가 허용됐고 기록과 같을 때만 돌려준다."""
-        topic = read_sources(self.refine.load, s)
+        topic = self.refine.read(s)
         issued = documents.read(ref.document_id, ref.version)
         if issued is None:
             raise ManualRequiredError(f"발급하지 않은 초안입니다: {ref.key}")
