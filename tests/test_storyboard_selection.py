@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.memory import InMemorySaver
 
 from adapters import migrate, run_records, storyboards
 from adapters.db import connect
@@ -30,7 +32,7 @@ from reelforge.evaluation.persona import (
     PersonaEvent,
     evaluate,
 )
-from reelforge.graph import NODES, Node, build_graph
+from reelforge.graph import NODES, Node, aggregate, build_graph
 from reelforge.state import AdoptionCheck, Input, Result, State
 from reelforge.storyboard_selection import StoryboardSelection
 from storyboard.pilot import PilotInput, Storyboard, to_saved
@@ -233,7 +235,14 @@ def test_can_override_allows_only_score_shortfall_on_clear_latest() -> None:
     board = _stored_board()
     ev = _stored_eval(total=72, decision="REVISE")
     row = _row(score=72)
-    sel = _selection({("cand-a", 1): board}, {"ev-1": ev}, expected_rubric="v2")
+    check_ok = lambda s, til: til == TIL.key  # noqa: E731
+    sel = _selection(
+        {("cand-a", 1): board},
+        {"ev-1": ev},
+        expected_rubric="v2",
+        expected_policy="p1",
+        check_til=check_ok,
+    )
     assert sel.can_override(_base_state(row), "k1") is True
 
     cases: list[
@@ -257,16 +266,26 @@ def test_can_override_allows_only_score_shortfall_on_clear_latest() -> None:
         (_stored_board(release="UNKNOWN"), ev, None, {}),
         (board, ev, {("cand-a", 1): None}, {}),
         (board, ev, {("cand-a", 1): _stored_eval("ev-new", total=72, decision="REVISE")}, {}),
+        (board, ev, None, {"check_til": None}),
         (board, ev, None, {"check_til": lambda s, til: False}),
         (board, ev, None, {"expected_rubric": "v3"}),
         (board, ev, None, {"expected_policy": "p2"}),
     ]
     for bad_board, bad_ev, latest, kwargs in cases:
-        bad_sel = _selection({("cand-a", 1): bad_board}, {"ev-1": bad_ev}, latest, **kwargs)
+        bad_sel = _selection(
+            {("cand-a", 1): bad_board},
+            {"ev-1": bad_ev},
+            latest,
+            **{"check_til": check_ok, **kwargs},
+        )
         assert bad_sel.can_override(_base_state(row), "k1") is False
 
     pass_row = _row(score=85)
-    pass_sel = _selection({("cand-a", 1): board}, {"ev-1": _stored_eval(total=85, decision="PASS")})
+    pass_sel = _selection(
+        {("cand-a", 1): board},
+        {"ev-1": _stored_eval(total=85, decision="PASS")},
+        check_til=check_ok,
+    )
     assert pass_sel.can_override(_base_state(pass_row), "k1") is False
 
 
@@ -274,12 +293,13 @@ def test_can_produce_checks_latest_pass_clear_and_adoption() -> None:
     board = _stored_board()
     ev = _stored_eval(total=85, decision="PASS")
     row = _row(score=85)
+    check_ok = lambda s, til: til == TIL.key  # noqa: E731
     sel = _selection(
         {("cand-a", 1): board},
         {"ev-1": ev},
         expected_rubric="v2",
         expected_policy="p1",
-        check_til=lambda s, til: til == TIL.key,
+        check_til=check_ok,
     )
     assert sel.can_produce(_base_state(row)) is True
     assert sel.can_produce(_base_state(row, til_adoption="ASK")) is False
@@ -304,11 +324,179 @@ def test_can_produce_checks_latest_pass_clear_and_adoption() -> None:
             {},
         ),
         (board, tampered, None, {}),
+        (board, ev, None, {"check_til": None}),
         (board, ev, None, {"check_til": lambda s, til: False}),
     ]
     for bad_board, bad_ev, latest, kwargs in cases:
-        bad_sel = _selection({("cand-a", 1): bad_board}, {"ev-1": bad_ev}, latest, **kwargs)
+        bad_sel = _selection(
+            {("cand-a", 1): bad_board},
+            {"ev-1": bad_ev},
+            latest,
+            **{"check_til": check_ok, **kwargs},
+        )
         assert bad_sel.can_produce(_base_state(row)) is False
+
+
+def test_check_til_is_required_and_fails_closed() -> None:
+    board = _stored_board()
+    pass_ev = _stored_eval(total=85, decision="PASS")
+    pass_row = _row(score=85)
+    revise_ev = _stored_eval(total=72, decision="REVISE")
+    revise_row = _row(score=72)
+
+    assert (
+        _selection({("cand-a", 1): board}, {"ev-1": pass_ev}).can_produce(_base_state(pass_row))
+        is False
+    )
+    assert (
+        _selection({("cand-a", 1): board}, {"ev-1": revise_ev}).can_override(
+            _base_state(revise_row), "k1"
+        )
+        is False
+    )
+
+    assert (
+        _selection(
+            {("cand-a", 1): board}, {"ev-1": pass_ev}, check_til=lambda s, til: False
+        ).can_produce(_base_state(pass_row))
+        is False
+    )
+    assert (
+        _selection(
+            {("cand-a", 1): board}, {"ev-1": revise_ev}, check_til=lambda s, til: False
+        ).can_override(_base_state(revise_row), "k1")
+        is False
+    )
+
+    assert (
+        _selection(
+            {("cand-a", 1): board}, {"ev-1": pass_ev}, check_til=lambda s, til: til == TIL.key
+        ).can_produce(_base_state(pass_row))
+        is True
+    )
+    assert (
+        _selection(
+            {("cand-a", 1): board}, {"ev-1": revise_ev}, check_til=lambda s, til: til == TIL.key
+        ).can_override(_base_state(revise_row), "k1")
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("ev_kwargs", "sel_kwargs"),
+    [
+        ({"rubric_version": ""}, {}),
+        ({"rubric_version": " "}, {}),
+        ({"selection_policy_version": ""}, {}),
+        ({"selection_policy_version": " "}, {}),
+        ({"rubric_version": "v1"}, {"expected_rubric": "v2", "expected_policy": "p1"}),
+        ({"selection_policy_version": "p0"}, {"expected_rubric": "v2", "expected_policy": "p1"}),
+    ],
+)
+def test_judge_rejects_empty_or_mismatched_versions(
+    ev_kwargs: dict[str, Any], sel_kwargs: dict[str, Any]
+) -> None:
+    board = _stored_board()
+    ev = _stored_eval(total=85, decision="PASS", **ev_kwargs)
+    row = _row(score=85)
+    sel = _selection({("cand-a", 1): board}, {"ev-1": ev}, **sel_kwargs)
+    with pytest.raises(ManualRequiredError, match="버전"):
+        sel.judge(_base_state(row), "k1", row)
+
+
+@pytest.mark.parametrize(("total", "decision"), [(95, "PASS"), (72, "REVISE")])
+@pytest.mark.parametrize(
+    ("ev_kwargs", "sel_kwargs"),
+    [
+        ({"rubric_version": ""}, {}),
+        ({"selection_policy_version": ""}, {}),
+        ({"rubric_version": "v1"}, {"expected_rubric": "v2", "expected_policy": "p1"}),
+        ({"selection_policy_version": "p0"}, {"expected_rubric": "v2", "expected_policy": "p1"}),
+    ],
+)
+def test_reevaluated_rejects_empty_or_mismatched_versions(
+    total: int, decision: str, ev_kwargs: dict[str, Any], sel_kwargs: dict[str, Any]
+) -> None:
+    row = _row(score=85)
+    latest = _stored_eval("ev-2", total=total, decision=decision, **ev_kwargs)
+    sel = _selection(
+        {("cand-a", 1): _stored_board()},
+        {"ev-1": _stored_eval(total=85, decision="PASS")},
+        {("cand-a", 1): latest},
+        **sel_kwargs,
+    )
+    with pytest.raises(ManualRequiredError, match="버전"):
+        sel.reevaluated(_base_state(row))
+
+
+@pytest.mark.parametrize(
+    ("mode", "bad_total", "bad_decision"),
+    [("higher_pass", 95, "PASS"), ("revise", 72, "REVISE")],
+)
+@pytest.mark.parametrize(
+    ("rubric_version", "selection_policy_version"),
+    [("v1", "p1"), ("v2", "p0")],
+)
+def test_graph_blocks_mismatched_policy_candidates_at_e02(
+    mode: str,
+    bad_total: int,
+    bad_decision: str,
+    rubric_version: str,
+    selection_policy_version: str,
+) -> None:
+    boards = {
+        ("cand-a", 1): _stored_board("cand-a", 1),
+        ("cand-b", 1): _stored_board("cand-b", 1),
+        ("cand-c", 1): _stored_board("cand-c", 1),
+    }
+    evals = {
+        "ev-a": _stored_eval("ev-a", candidate_id="cand-a", total=82, decision="PASS"),
+        "ev-b": _stored_eval(
+            "ev-b",
+            candidate_id="cand-b",
+            total=bad_total,
+            decision=bad_decision,
+            rubric_version=rubric_version,
+            selection_policy_version=selection_policy_version,
+        ),
+        "ev-c": _stored_eval("ev-c", candidate_id="cand-c", total=55, decision="EXCLUDE"),
+    }
+    rows = {
+        "a@1": _row("ev-a", candidate_id="cand-a", score=82),
+        "b@1": _row("ev-b", candidate_id="cand-b", score=bad_total),
+        "c@1": _row("ev-c", candidate_id="cand-c", score=55),
+    }
+    sel = _selection(
+        boards,
+        evals,
+        check_til=lambda s, til: til == TIL.key,
+        expected_rubric="v2",
+        expected_policy="p1",
+    )
+
+    state = _base_state(
+        rows["a@1"],
+        phase="GENERAL",
+        expected=["a@1", "b@1", "c@1"],
+        results=rows,
+        selected_id="",
+    )
+    with pytest.raises(ManualRequiredError, match="버전"):
+        aggregate(state, sel.judge, sel.can_override)
+
+    calls: list[tuple[str, str]] = []
+    build = _build_with_selection(sel, rows, calls)
+    graph = build(InMemorySaver())
+    config: RunnableConfig = {"configurable": {"thread_id": f"graph-{mode}"}}
+    with pytest.raises(ManualRequiredError, match="버전"):
+        graph.invoke(_first_input("run-1"), config=config)
+
+    snap = graph.get_state(config)
+    assert snap.next == ("E02",)
+    assert not snap.values.get("selected_id")
+    assert [c for c in calls if c[0] == "P04"] == [("P04", "")]
+    assert [c for c in calls if c[0] == "P05"] == []
+    assert [c for c in calls if c[0] == "M01"] == []
 
 
 def test_reevaluated_detects_new_scored_and_hold_and_blocks_mismatch() -> None:
@@ -385,6 +573,8 @@ def _store_and_eval(
     gates: dict[str, str] | None = None,
     store_board: bool = True,
     save_eval: bool = True,
+    rubric_version: str = "v2",
+    selection_policy_version: str = "p1",
 ) -> tuple[str, str]:
     saved = _make_board(run_id, speaker)
     if store_board:
@@ -412,8 +602,8 @@ def _store_and_eval(
         TIL.key,
         saved["persona_version"],
         saved["template_version"],
-        "v2",
-        "p1",
+        rubric_version,
+        selection_policy_version,
     )
     source = SOURCE.model_copy(
         update={"persona": SOURCE.persona.model_copy(update={"speaker_id": speaker})}
@@ -493,6 +683,10 @@ def _build_with_selection(
         calls.append(("P04", ""))
         return {"phase": "GENERAL", "expected": list(results_map), "results": results_map}
 
+    def p05(s: State) -> dict[str, Any]:
+        calls.append(("P05", ""))
+        return {}
+
     def e01(s: State) -> dict[str, Any]:
         calls.append(("E01", ""))
         if before_check is not None:
@@ -524,6 +718,7 @@ def _build_with_selection(
         "til_sha256": "0" * 64,
     }
     nodes["P04"] = p04
+    nodes["P05"] = p05
     nodes["E01"] = e01
     nodes["M01"] = m01
     nodes["M03"] = h02_stop
@@ -564,7 +759,12 @@ def test_tie_admin_selection_and_duplicate_reply_with_real_db(run_id: str) -> No
         "c@1": _row(ev_c, candidate_id=cand_c, score=55),
     }
     calls: list[tuple[str, str]] = []
-    build = _build_with_selection(StoryboardSelection(), rows, calls)
+    sel = StoryboardSelection(
+        check_til=lambda s, til: til == TIL.key,
+        expected_rubric="v2",
+        expected_policy="p1",
+    )
+    build = _build_with_selection(sel, rows, calls)
     notifier = _SilentNotifier()
 
     waiting = runs.start(_first_input(run_id), build, notifier)
@@ -648,7 +848,12 @@ def test_reevaluation_before_production_uses_db_ledger(run_id: str) -> None:
         )
 
     calls: list[tuple[str, str]] = []
-    build = _build_with_selection(StoryboardSelection(), rows, calls, before_check=insert_reeval)
+    sel = StoryboardSelection(
+        check_til=lambda s, til: til == TIL.key,
+        expected_rubric="v2",
+        expected_policy="p1",
+    )
+    build = _build_with_selection(sel, rows, calls, before_check=insert_reeval)
     snap = runs.start(_first_input(run_id), build, _SilentNotifier())
     assert (snap.values["selected_id"], snap.values["basis"]) == ("b@1", "TOP_SCORE")
     assert snap.values["production"] == "PRODUCE"
@@ -687,7 +892,147 @@ def test_pending_reevaluation_or_blocked_release_stops_production(run_id: str, m
             storyboards.block(cand_a, 1)
 
     calls: list[tuple[str, str]] = []
-    build = _build_with_selection(StoryboardSelection(), rows, calls, before_check=mutate)
+    sel = StoryboardSelection(
+        check_til=lambda s, til: til == TIL.key,
+        expected_rubric="v2",
+        expected_policy="p1",
+    )
+    build = _build_with_selection(sel, rows, calls, before_check=mutate)
     snap = runs.start(_first_input(run_id), build, _SilentNotifier())
     assert snap.values["production"] == "BLOCK"
+    assert [c for c in calls if c[0] == "M01"] == []
+
+
+@needs_db
+@pytest.mark.parametrize("mode", ["missing_check_til", "revoked_check_til"])
+def test_missing_or_revoked_check_til_blocks_production_with_real_db(
+    run_id: str, mode: str
+) -> None:
+    cand_a, ev_a = _store_and_eval(run_id, "doldori", f"{run_id}-ra1", f"{run_id}-ea1", 92)
+    cand_b, ev_b = _store_and_eval(run_id, "susung", f"{run_id}-rb1", f"{run_id}-eb1", 55)
+    cand_c, ev_c = _store_and_eval(run_id, "cheong", f"{run_id}-rc1", f"{run_id}-ec1", 54)
+    rows = {
+        "a@1": _row(ev_a, candidate_id=cand_a, score=92),
+        "b@1": _row(ev_b, candidate_id=cand_b, score=55),
+        "c@1": _row(ev_c, candidate_id=cand_c, score=54),
+    }
+    til_shared = True
+
+    def revoke_til() -> None:
+        nonlocal til_shared
+        til_shared = False
+
+    if mode == "missing_check_til":
+        sel = StoryboardSelection()
+        before_check = None
+    else:
+        sel = StoryboardSelection(
+            check_til=lambda s, til: til_shared and til == TIL.key,
+            expected_rubric="v2",
+            expected_policy="p1",
+        )
+        before_check = revoke_til
+
+    calls: list[tuple[str, str]] = []
+    build = _build_with_selection(sel, rows, calls, before_check=before_check)
+    snap = runs.start(_first_input(run_id), build, _SilentNotifier())
+    assert snap.values["til_adoption"] == "ADOPTED"
+    stored = storyboards.read(cand_a, 1)
+    assert stored is not None and stored.release == "CLEAR"
+    assert snap.values["production"] == "BLOCK"
+    assert [c for c in calls if c[0] == "M01"] == []
+
+
+@needs_db
+@pytest.mark.parametrize(("mode", "bad_total"), [("higher_pass", 95), ("revise", 72)])
+@pytest.mark.parametrize(
+    ("rubric_version", "selection_policy_version"),
+    [("v1", "p1"), ("v2", "p0")],
+)
+def test_mismatched_version_at_e02_blocks_selection_and_revision_with_real_db(
+    run_id: str,
+    mode: str,
+    bad_total: int,
+    rubric_version: str,
+    selection_policy_version: str,
+) -> None:
+    cand_a, ev_a = _store_and_eval(run_id, "doldori", f"{run_id}-ra", f"{run_id}-ea", 82)
+    cand_b, ev_b = _store_and_eval(
+        run_id,
+        "susung",
+        f"{run_id}-rb",
+        f"{run_id}-eb",
+        bad_total,
+        rubric_version=rubric_version,
+        selection_policy_version=selection_policy_version,
+    )
+    cand_c, ev_c = _store_and_eval(run_id, "cheong", f"{run_id}-rc", f"{run_id}-ec", 55)
+    rows = {
+        "a@1": _row(ev_a, candidate_id=cand_a, score=82),
+        "b@1": _row(ev_b, candidate_id=cand_b, score=bad_total),
+        "c@1": _row(ev_c, candidate_id=cand_c, score=55),
+    }
+    sel = StoryboardSelection(
+        check_til=lambda s, til: til == TIL.key,
+        expected_rubric="v2",
+        expected_policy="p1",
+    )
+    calls: list[tuple[str, str]] = []
+    build = _build_with_selection(sel, rows, calls)
+    with pytest.raises(ManualRequiredError, match="버전"):
+        runs.start(_first_input(run_id), build, _SilentNotifier())
+    assert [c for c in calls if c[0] == "P04"] == [("P04", "")]
+    assert [c for c in calls if c[0] == "P05"] == []
+    assert [c for c in calls if c[0] == "M01"] == []
+
+
+@needs_db
+@pytest.mark.parametrize("bad_total", [95, 72])
+@pytest.mark.parametrize(
+    ("rubric_version", "selection_policy_version"),
+    [("v1", "p1"), ("v2", "p0")],
+)
+def test_mismatched_version_in_reevaluation_stops_production_with_real_db(
+    run_id: str,
+    bad_total: int,
+    rubric_version: str,
+    selection_policy_version: str,
+) -> None:
+    cand_a, ev_a = _store_and_eval(run_id, "doldori", f"{run_id}-ra1", f"{run_id}-ea1", 85)
+    cand_b, ev_b = _store_and_eval(run_id, "susung", f"{run_id}-rb1", f"{run_id}-eb1", 82)
+    cand_c, ev_c = _store_and_eval(run_id, "cheong", f"{run_id}-rc1", f"{run_id}-ec1", 55)
+    rows = {
+        "a@1": _row(ev_a, candidate_id=cand_a, score=85),
+        "b@1": _row(ev_b, candidate_id=cand_b, score=82),
+        "c@1": _row(ev_c, candidate_id=cand_c, score=55),
+    }
+    reeval_done = False
+
+    def insert_mismatched_reeval() -> None:
+        nonlocal reeval_done
+        if reeval_done:
+            return
+        reeval_done = True
+        _store_and_eval(
+            run_id,
+            "doldori",
+            f"{run_id}-ra2",
+            f"{run_id}-ea2",
+            bad_total,
+            store_board=False,
+            rubric_version=rubric_version,
+            selection_policy_version=selection_policy_version,
+        )
+
+    sel = StoryboardSelection(
+        check_til=lambda s, til: til == TIL.key,
+        expected_rubric="v2",
+        expected_policy="p1",
+    )
+    calls: list[tuple[str, str]] = []
+    build = _build_with_selection(sel, rows, calls, before_check=insert_mismatched_reeval)
+    with pytest.raises(ManualRequiredError, match="버전"):
+        runs.start(_first_input(run_id), build, _SilentNotifier())
+    assert [c for c in calls if c[0] == "P04"] == [("P04", "")]
+    assert [c for c in calls if c[0] == "P05"] == []
     assert [c for c in calls if c[0] == "M01"] == []

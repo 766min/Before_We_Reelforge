@@ -60,7 +60,11 @@ def _unique_key(base: str, used: set[str]) -> str:
 
 @dataclass(frozen=True)
 class StoryboardSelection:
-    """그래프 선정·제작 단계에서 콘티와 평가 기록을 DB 원장과 대조한다."""
+    """그래프 선정·제작 단계에서 콘티와 평가 기록을 DB 원장과 대조한다.
+
+    can_override와 can_produce는 명시적인 check_til 콜백이 필요하며,
+    생략(None)되었거나 True를 돌려주지 않으면 False를 반환한다.
+    """
 
     read_board: Callable[[str, int], StoredStoryboard | None] = storyboards.read
     read_evaluation: Callable[[str], StoredEvaluation | None] = storyboards.read_evaluation
@@ -70,6 +74,8 @@ class StoryboardSelection:
     expected_policy: str | None = None
 
     def _matches_versions(self, ev: StoredEvaluation) -> bool:
+        if not _non_empty(ev.rubric_version) or not _non_empty(ev.selection_policy_version):
+            return False
         if self.expected_rubric is not None and ev.rubric_version != self.expected_rubric:
             return False
         return self.expected_policy is None or ev.selection_policy_version == self.expected_policy
@@ -89,6 +95,8 @@ class StoryboardSelection:
         if loaded is None:
             raise ManualRequiredError(f"평가 기록과 저장된 콘티를 확인할 수 없습니다: {key}")
         ev, _ = loaded
+        if not self._matches_versions(ev):
+            raise ManualRequiredError(f"평가 기준·선정 정책 버전이 실행 설정과 다릅니다: {key}")
         recomputed = _recompute(ev)
         if (
             recomputed is None
@@ -121,7 +129,7 @@ class StoryboardSelection:
             return False
         if ev.decision not in ("REVISE", "EXCLUDE") or ev.total >= PASS_SCORE:
             return False
-        return self.check_til is None or self.check_til(s, board.til_version) is True
+        return self.check_til is not None and self.check_til(s, board.til_version) is True
 
     def can_produce(self, s: State) -> bool:
         """제작 직전에 선정된 콘티가 채택 TIL의 최신 PASS·CLEAR 평가인지 다시 확인한다."""
@@ -160,7 +168,7 @@ class StoryboardSelection:
         recomputed = _recompute(ev)
         if recomputed is None or (ev.total, ev.decision) != (recomputed.total, recomputed.decision):
             return False
-        return self.check_til is None or self.check_til(s, board.til_version) is True
+        return self.check_til is not None and self.check_til(s, board.til_version) is True
 
     def reevaluated(self, s: State) -> dict[str, Result]:
         """expected 후보마다 그 뒤에 저장된 최신 평가를 찾아 새 키의 Result로 돌려준다."""
@@ -181,6 +189,10 @@ class StoryboardSelection:
                 or (_non_empty(normalized_ref) and latest.til_version != normalized_ref)
             ):
                 raise ManualRequiredError(f"재평가 기록이 현재 실행·판본과 다릅니다: {key}")
+            if not self._matches_versions(latest):
+                raise ManualRequiredError(
+                    f"재평가 기준·선정 정책 버전이 실행 설정과 다릅니다: {key}"
+                )
             if not _non_empty(latest.evaluation_id) or latest.evaluation_id in used_ids:
                 raise ManualRequiredError(f"재평가 평가 ID가 없거나 이미 썼습니다: {key}")
             new_key = _unique_key(
