@@ -121,6 +121,9 @@ def test_video_already_saved_is_not_replaced(run: str) -> None:
     add_video(video)  # 저장한 뒤 다시 불러도 파일 ID가 남는다
     with pytest.raises(FatalError, match="다른 영상"):
         add_video(replace(video, sha256="f" * 64))
+    with pytest.raises(FatalError, match="다른 영상"):
+        add_video(replace(video, drive_file_id=f"{run}-other"))
+    add_video(replace(video, drive_file_id=f"{run}-file"))
     for version, file in ((1, f"{run}-other"), (2, f"{run}-file")):
         with pytest.raises(FatalError, match="다른 파일"):
             stored(video.video_id, version, file)

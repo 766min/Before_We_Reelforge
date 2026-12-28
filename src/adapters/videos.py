@@ -73,7 +73,7 @@ def add_video(video: Video) -> None:
                 " sha256, drive_file_id) values (%s, %s, %s, %s, %s, %s, %s)",
                 _values(video),
             )
-        elif replace(saved[0], drive_file_id=video.drive_file_id) != video:
+        elif video not in (saved[0], replace(saved[0], drive_file_id=None)):
             raise FatalError(f"같은 버전에 다른 영상이 있습니다: {video.video_id}@{video.version}")
 
 
