@@ -5,6 +5,7 @@ import os
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -766,6 +767,59 @@ def test_db_unsaved_waits_for_the_first_claim(db_user: str) -> None:
             with pytest.raises(FutureTimeout):
                 late.result(timeout=0.5)
         late.result(timeout=5)
+    assert uploads.results(f"{db_user}-1", db_user) == [Result(1, "til.md", "PENDING", None)]
+
+
+@needs_db
+def test_db_unsaved_does_not_wait_for_a_row_locked_after_the_first_read(
+    db_user: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """행을 잠근 쪽은 이어서 표에 쓴다. 표를 잠근 채 그 행을 기다리면 서로 멈춘다."""
+    source, key = _registered(db_user)
+    with connect() as sender:
+
+        class Racing:
+            def __init__(self, conn: Any) -> None:
+                self.conn = conn
+
+            def execute(self, query: str, *args: Any) -> Any:
+                if query.startswith("lock table external_resources"):
+                    _claim(db_user, source)
+                    sender.execute(
+                        "select 1 from external_resources where operation_key = %s for update",
+                        (key,),
+                    )
+                return self.conn.execute(query, *args)
+
+        @contextmanager
+        def racing() -> Iterator[Racing]:
+            with connect() as conn:
+                yield Racing(conn)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(uploads, "connect", racing)
+            uploads.unsaved(source, key)
+        # mark_sent처럼 잠가 둔 행을 이어서 바꿀 수 있다
+        sender.execute(
+            "update external_resources set status = 'SENT', sent_at = clock_timestamp(),"
+            " external_id = %s where operation_key = %s",
+            (f"file-{db_user}", key),
+        )
+    record = resources.read(key)
+    assert record and record.status == "SENT"
+    assert uploads.results(f"{db_user}-1", db_user) == [Result(1, "til.md", "PENDING", None)]
+
+
+@needs_db
+def test_db_unsaved_changes_nothing_when_the_lock_times_out(
+    db_user: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, key = _registered(db_user)
+    monkeypatch.setattr(uploads, "LOCK_TIMEOUT", "set local lock_timeout = '100ms'")
+    with connect() as conn:
+        conn.execute("lock table external_resources in row exclusive mode")
+        with pytest.raises(RetryableError):
+            uploads.unsaved(source, key)
     assert uploads.results(f"{db_user}-1", db_user) == [Result(1, "til.md", "PENDING", None)]
 
 
