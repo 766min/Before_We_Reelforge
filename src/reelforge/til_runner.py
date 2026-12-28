@@ -1,0 +1,168 @@
+"""정해진 시각에 발견한 주제 배치를 실행으로 넘기고, 중복과 배치별 오류를 격리한다."""
+
+import logging
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Literal, Protocol
+
+from langgraph.types import StateSnapshot
+
+from adapters import documents
+from common.exceptions import FatalError
+from ports.notifier import Notifier
+
+from . import runs
+from .graph import RunStatus, run_status
+from .intake_node import make_dedup_key
+from .runs import Build
+from .state import Input
+
+logger = logging.getLogger(__name__)
+
+_TOPIC_ID = re.compile(documents.TOPIC_ID)
+_NON_SPACE = re.compile(r"\S+")
+_RUN_ID = re.compile(r"[a-z0-9_-]+")
+
+
+class StartRun(Protocol):
+    def __call__(self, first: Input, build: Build, notifier: Notifier) -> StateSnapshot: ...
+
+
+@dataclass(frozen=True)
+class TopicBatch:
+    """자동 실행이 한 번에 묶어 시작할 주제와 원문 참조 목록.
+
+    dedup_key를 주면 입력으로 계산한 키와 같을 때만 시작한다.
+    """
+
+    topic_id: str
+    source_refs: tuple[str, ...]
+    dedup_key: str | None = None
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    """배치 하나를 처리한 결과. 실패해도 예외 문구는 담지 않고 종류 이름만 남긴다.
+
+    STARTED에는 같은 키로 이미 있던 실행도 들어간다. 다시 돌리지 않고 지금 상태만 읽는다.
+    FAILED인데 run_id가 있으면 시작을 시도한 것이라 실행이 남아 있을 수 있다.
+    STARTED인데 error_type이 있으면 시작했지만 상태를 읽지 못한 것이다. 둘 다 실행을 확인한다.
+    """
+
+    topic_id: str
+    run_id: str
+    dedup_key: str
+    status: Literal["STARTED", "SKIPPED", "FAILED"]
+    run_status: RunStatus | None = None
+    error_type: str | None = None
+
+
+@dataclass(frozen=True)
+class BatchSummary:
+    """한 회차의 자동 실행 결과 요약."""
+
+    config_rev: str
+    outcomes: tuple[RunOutcome, ...]
+
+    @property
+    def started_count(self) -> int:
+        return sum(1 for outcome in self.outcomes if outcome.status == "STARTED")
+
+    @property
+    def skipped_count(self) -> int:
+        return sum(1 for outcome in self.outcomes if outcome.status == "SKIPPED")
+
+    @property
+    def failed_count(self) -> int:
+        return sum(1 for outcome in self.outcomes if outcome.status == "FAILED")
+
+
+def _validate_config_rev(config_rev: str) -> None:
+    if not _NON_SPACE.fullmatch(config_rev):
+        raise FatalError("설정 버전(config_rev)을 확인하세요.")
+
+
+def batch_dedup_key(topic_id: str, source_refs: Sequence[str], config_rev: str) -> str:
+    """A01이 다시 계산해 대조하는 키. 원문 참조의 순서와 무관하다."""
+    _validate_config_rev(config_rev)
+    return make_dedup_key(topic_id, source_refs, config_rev)
+
+
+def _resolve_dedup_key(batch: TopicBatch, config_rev: str) -> str:
+    key = batch_dedup_key(batch.topic_id, batch.source_refs, config_rev)
+    if batch.dedup_key not in (None, key):
+        raise FatalError("중복 방지 키(dedup_key)가 배치의 입력과 다릅니다.")
+    return key
+
+
+def _log_failure(batch: TopicBatch, run_id: str, error: Exception) -> str:
+    """예외 문구와 형식이 틀린 주제 ID에는 비공개 자료가 섞일 수 있어 남기지 않는다."""
+    topic_id = batch.topic_id if _TOPIC_ID.fullmatch(batch.topic_id) else "(주제 ID 형식 오류)"
+    error_type = type(error).__name__
+    logger.error("배치 실패: %s %s %s", topic_id, run_id or "(시작 전)", error_type)
+    return error_type
+
+
+def _never_started(dedup_key: str) -> bool:
+    return False
+
+
+def _run_id_from_key(batch: TopicBatch, dedup_key: str) -> str:
+    """같은 키면 같은 ID라, 다음 회차나 다른 프로세스가 또 시작해도 runs.start가 하나만 돌린다."""
+    return dedup_key[:32]
+
+
+@dataclass(frozen=True)
+class TilBatchRunner:
+    """ScanSchedule이 호출할 진입점. 배치 하나가 실패해도 나머지 배치는 계속 시작한다."""
+
+    discover: Callable[[], Sequence[TopicBatch]]
+    build: Build
+    notifier: Notifier
+    config_rev: str
+    is_already_started: Callable[[str], bool] = _never_started
+    new_run_id: Callable[[TopicBatch, str], str] = _run_id_from_key
+    start_run: StartRun = runs.start
+
+    def __post_init__(self) -> None:
+        _validate_config_rev(self.config_rev)
+
+    def __call__(self) -> BatchSummary:
+        batches = tuple(self.discover())
+        seen_keys: set[str] = set()
+        outcomes: list[RunOutcome] = []
+        for batch in batches:
+            outcomes.append(self._process(batch, seen_keys))
+        return BatchSummary(config_rev=self.config_rev, outcomes=tuple(outcomes))
+
+    def _process(self, batch: TopicBatch, seen_keys: set[str]) -> RunOutcome:
+        dedup_key = run_id = ""
+        try:
+            dedup_key = _resolve_dedup_key(batch, self.config_rev)
+            if dedup_key in seen_keys or self.is_already_started(dedup_key):
+                return RunOutcome(batch.topic_id, "", dedup_key, "SKIPPED")
+            seen_keys.add(dedup_key)
+            new_id = self.new_run_id(batch, dedup_key)
+            if not _RUN_ID.fullmatch(new_id):
+                raise FatalError("실행 ID(run_id) 형식을 확인하세요.")
+            run_id = new_id
+            first: Input = {
+                "run_id": run_id,
+                "dedup_key": dedup_key,
+                "config_rev": self.config_rev,
+                "topic_id": batch.topic_id,
+                # 순서만 바뀐 같은 배치를 runs.start가 다른 입력으로 보지 않게 한다
+                "source_refs": sorted(batch.source_refs),
+            }
+            snapshot = self.start_run(first, self.build, self.notifier)
+        except Exception as error:
+            error_type = _log_failure(batch, run_id, error)
+            return RunOutcome(batch.topic_id, run_id, dedup_key, "FAILED", error_type=error_type)
+
+        try:
+            status = run_status(snapshot)
+        except Exception as error:
+            error_type = _log_failure(batch, run_id, error)
+            return RunOutcome(batch.topic_id, run_id, dedup_key, "STARTED", error_type=error_type)
+        return RunOutcome(batch.topic_id, run_id, dedup_key, "STARTED", run_status=status)
