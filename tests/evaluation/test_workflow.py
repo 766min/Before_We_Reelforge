@@ -146,16 +146,27 @@ HANDOFF = cases("handoff")
 
 @pytest.mark.parametrize("row", HANDOFF, ids=lambda r: r["id"])
 def test_handoff(row: dict[str, Any]) -> None:
+    invalid_target = {
+        "H16": TypeError,
+        "H17": TypeError,
+        "H21": ValueError,
+        "H22": ValueError,
+        "H23": ValueError,
+        "H24": ValueError,
+        "H29": ValueError,
+    }.get(row["id"])
+    if invalid_target is not None:
+        assert row["expected"] == {"action": "BLOCK", "auto_publish": False}
+        with pytest.raises(invalid_target):
+            StoryboardIdentity(**row["target"])
+        return
+
+    target = StoryboardIdentity(**row["target"])
     data = json.loads(record(LATEST))
     assert "action" not in data
     for key in HANDOFF[0]["evaluation"]:
         data.pop(key)
     data.update(row["evaluation"])
-    try:
-        target = StoryboardIdentity(**row["target"])
-    except (ValueError, TypeError):
-        assert row["expected"]["action"] == "BLOCK"
-        return
     ctx = replace(CTX, target=target, state=row["state"], author=row.get("author", ""))
     assert handoff(json.dumps(data), LATEST, ctx) == row["expected"]
 
@@ -174,12 +185,16 @@ def test_handoff(row: dict[str, Any]) -> None:
         ("saved", replace(REQUEST, request_id="old")),
         ("saved", replace(REQUEST, input_sha256="c" * 64)),
         ("saved", replace(REQUEST, content_sha256="c" * 64)),
+        ("current", replace(REQUEST, request_id="reissued")),
         ("current", replace(REQUEST, content_sha256="c" * 64)),
         ("current", replace(REQUEST, input_sha256="c" * 64)),
     ],
 )
 def test_recheck_at_production(key: str, value: Any) -> None:
-    assert handoff(record(LATEST), LATEST, replace(CTX, **{key: value}))["action"] == "BLOCK"
+    assert handoff(record(LATEST), LATEST, replace(CTX, **{key: value})) == {
+        "action": "BLOCK",
+        "auto_publish": False,
+    }
 
 
 def test_recheck_latest_and_reject_corruption() -> None:
