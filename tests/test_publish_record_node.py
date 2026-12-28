@@ -163,6 +163,19 @@ def test_another_card_is_not_written(row: dict[str, Any] | None) -> None:
     assert (run.waiting["node"], run.status) == ("F01", "MANUAL_REQUIRED")
 
 
+@pytest.mark.parametrize("changed", [{"Drive File ID": "other"}, {"Video Hash": "f" * 64}])
+@pytest.mark.parametrize("written", [["info"], ["info", "status"]])
+def test_card_whose_video_changed_while_writing_is_not_finished(
+    changed: dict[str, str], written: list[str]
+) -> None:
+    """같은 카드에서 영상만 바뀐 경우. 쓴 횟수만큼은 바뀌기 전의 카드가 보인다."""
+    world = World(PostResult("PUBLISHED", REEL, SENT), None, *[ROW] * len(written), ROW | changed)
+    run = world.run()
+    run.approve()
+    assert world.written == written
+    assert (run.waiting["node"], run.status) == ("F01", "MANUAL_REQUIRED")
+
+
 @pytest.mark.parametrize("step", ["result", "info", "status"])
 def test_retry_repeats_the_record_but_not_the_post(step: str) -> None:
     world = World(PostResult("PUBLISHED", REEL, SENT), {step: [RetryableError("잠시 안 됨")]})
