@@ -5,6 +5,7 @@ add → Drive 저장 → saved, failed, unsaved 중 하나를 부른다.
 """
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from hashlib import sha256
@@ -16,6 +17,7 @@ from psycopg.errors import UniqueViolation
 from common.exceptions import FatalError
 from ports.files import Sharing
 
+from . import learning_topics
 from .db import connect
 from .settings import LOCK_TIMEOUT
 
@@ -30,12 +32,19 @@ class UploadConflict(FatalError):
     """이미 등록한 업로드나 원문과 맞지 않아 아무것도 등록하지 않았다. 저장 장애가 아니다."""
 
 
+class SourceNotFound(FatalError):
+    """연결하거나 고칠 원문을 찾지 못했다."""
+
+
 @dataclass(frozen=True)
 class NewFile:
     name: str
     content: bytes
     sharing: Sharing  # 올린 사람이 직접 확인한 값. 확인하지 않았으면 UNKNOWN
     revises: str | None = None  # 본인이 올린 원문을 고친 파일이면 그 source_id
+    topic_id: str | None = None
+    question: str | None = None
+    category: str | None = None
 
     @property
     def sha256(self) -> str | None:
@@ -59,6 +68,7 @@ class Source:
     sharing_decided_at: datetime | None
     uploaded_by: str
     sharing_decided_by: str | None = None
+    topic_id: str | None = None
 
 
 SOURCE_COLUMNS = tuple(field.name for field in fields(Source))
@@ -82,6 +92,7 @@ class Original:
     file_name: str
     revision: str
     uploaded_at: datetime
+    topic_id: str | None = None
 
 
 def add(upload_id: str, user_id: str, files: list[NewFile]) -> list[Source | None]:
@@ -119,13 +130,33 @@ def add(upload_id: str, user_id: str, files: list[NewFile]) -> list[Source | Non
         if earlier and earlier != expected:
             raise UploadConflict("같은 업로드 ID를 다른 사람이나 파일에 썼습니다.")
         decided = [_inherit(conn, user_id, file) for file in files]
+        chosen = [_topic(conn, user_id, file) for file, _ in decided]
+        if earlier:
+            rows = conn.execute(
+                "select topic_id from uploaded_files where upload_id = %s order by file_number",
+                (upload_id,),
+            ).fetchall()
+            if [row[0] for row in rows] != chosen:
+                raise UploadConflict("같은 업로드 ID의 질문을 바꿀 수 없습니다.")
+            for (file, _), topic_id in zip(decided, chosen, strict=True):
+                if file.sha256 is None:
+                    continue
+                first = _same(conn, file)
+                if first is not None and first.topic_id != topic_id:
+                    raise UploadConflict("이미 등록된 원문의 질문과 다릅니다.")
+        changed_topics: list[str] = []
         if not earlier:
-            for number, (file, decided_by) in enumerate(decided, start=1):
-                _insert(conn, upload_id, number, user_id, file, decided_by)
+            for number, ((file, decided_by), topic_id) in enumerate(
+                zip(decided, chosen, strict=True), start=1
+            ):
+                if changed := _insert(conn, upload_id, number, user_id, file, decided_by, topic_id):
+                    changed_topics.append(changed)
         for file, decided_by in decided:
-            _share(conn, decided_by, file)
+            changed_topics.extend(_share(conn, decided_by, file))
         # 같은 파일이 두 번 있으면 뒤의 결정이 앞의 원문도 바꾸므로 모두 반영한 뒤에 읽는다
-        return [_same(conn, file) for file in files]
+        sources = [_same(conn, file) for file in files]
+        _record_changes(conn, changed_topics)
+        return sources
 
 
 def saved(source: Source, drive_file_id: str) -> None:
@@ -158,13 +189,86 @@ def originals(user_id: str) -> list[Original]:
     with connect() as conn:
         rows = conn.execute(
             "select * from (select distinct on (source_id)"
-            " source_id, file_name, revision, uploaded_at from uploaded_files"
+            " source_id, file_name, revision, uploaded_at, topic_id from uploaded_files"
             " where source_namespace = %s and uploaded_by = %s"
             " order by source_id, substr(revision, 2)::integer desc) latest"
             " order by uploaded_at desc, substr(source_id, 2)::integer desc",
             (NAMESPACE, user_id),
         ).fetchall()
     return [Original(*row) for row in rows]
+
+
+def latest_for_topic(topic_id: str) -> list[Source]:
+    """원문별 최신 판본을 돌려준다. 금지·실패 행도 포함하므로 호출부가 걸러서 쓴다."""
+    with connect() as conn:
+        rows = conn.execute(
+            f"select {', '.join(SOURCE_COLUMNS)} from ("
+            f"select distinct on (source_id) {', '.join(SOURCE_COLUMNS)}"
+            " from uploaded_files where source_namespace = %s and source_id is not null"
+            " order by source_id, substr(revision, 2)::integer desc"
+            ") latest where topic_id = %s order by source_id",
+            (NAMESPACE, topic_id),
+        ).fetchall()
+    return [Source(*row) for row in rows]
+
+
+def latest_for_source(source_id: str) -> Source | None:
+    """원문 하나의 최신 판본을 돌려준다. 없으면 None."""
+    with connect() as conn:
+        return _source(
+            conn,
+            "source_namespace = %s and source_id = %s"
+            " order by substr(revision, 2)::integer desc limit 1",
+            NAMESPACE,
+            source_id,
+        )
+
+
+def topic_changes(after: int = 0) -> list[tuple[int, str]]:
+    """지정한 change_id 이후에 바뀐 학습 질문 ID 목록을 순서대로 돌려준다."""
+    with connect() as conn:
+        rows = conn.execute(
+            "select change_id, topic_id from learning_topic_changes where change_id > %s"
+            " order by change_id",
+            (after,),
+        ).fetchall()
+    return [(int(change_id), str(topic_id)) for change_id, topic_id in rows]
+
+
+def assign_topic(actor_id: str, source_id: str, topic_id: str, *, is_admin: bool = False) -> None:
+    """소유자나 관리자가 원문의 모든 판본과 참조 행을 지정한 학습 질문으로 연결하거나 옮긴다."""
+    with connect() as conn:
+        conn.execute(LOCK_TIMEOUT)
+        conn.execute("lock table uploaded_files in share row exclusive mode")
+        learning_topics.get(conn, topic_id)
+        rows = conn.execute(
+            "select uploaded_by from uploaded_files where source_namespace = %s"
+            " and source_id = %s and source_id is not null",
+            (NAMESPACE, source_id),
+        ).fetchall()
+        if not rows or (not is_admin and any(row[0] != actor_id for row in rows)):
+            raise SourceNotFound("연결할 원문을 찾을 수 없습니다.")
+        target = (
+            "(source_namespace = %s and source_id = %s)"
+            " or (original_upload_id, original_file_number) in ("
+            "select upload_id, file_number from uploaded_files"
+            " where source_namespace = %s and source_id = %s)"
+        )
+        params = (NAMESPACE, source_id, NAMESPACE, source_id)
+        previous = {
+            str(row[0])
+            for row in conn.execute(
+                f"select distinct topic_id from uploaded_files where ({target})"
+                " and topic_id is not null",
+                params,
+            ).fetchall()
+        }
+        conn.execute(
+            f"update uploaded_files set topic_id = %s where {target}",
+            (topic_id, *params),
+        )
+        if previous != {topic_id}:
+            _record_changes(conn, sorted(previous | {topic_id}))
 
 
 def results(upload_id: str, user_id: str) -> list[Result]:
@@ -228,7 +332,7 @@ def _inherit(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> 
         (NAMESPACE, file.revises, user_id),
     ).fetchone()
     if owned is None:
-        raise FatalError("고칠 원문을 찾을 수 없습니다. 본인이 올린 원문만 고칠 수 있습니다.")
+        raise SourceNotFound("고칠 원문을 찾을 수 없습니다. 본인이 올린 원문만 고칠 수 있습니다.")
     same = _same(conn, file)
     if same and same.source_id != file.revises:
         raise UploadConflict("이미 다른 원문으로 등록한 내용입니다.")
@@ -245,6 +349,35 @@ def _inherit(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> 
     return file, user_id
 
 
+def _topic(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> str | None:
+    if file.revises is not None:
+        if file.topic_id is not None or file.question is not None or file.category is not None:
+            raise learning_topics.InvalidTopic("수정판의 질문은 원문에서 이어받습니다.")
+        row = conn.execute(
+            "select topic_id from uploaded_files where source_namespace = %s and source_id = %s"
+            " and uploaded_by = %s order by substr(revision, 2)::integer desc limit 1",
+            (NAMESPACE, file.revises, user_id),
+        ).fetchone()
+        if row is None:
+            raise SourceNotFound("고칠 원문을 찾을 수 없습니다.")
+        if file.sha256 is None:
+            return None
+        return str(row[0]) if row[0] is not None else None
+    if file.topic_id is not None:
+        if file.question is not None or file.category is not None:
+            raise learning_topics.InvalidTopic("기존 질문과 새 질문을 함께 지정할 수 없습니다.")
+        topic = learning_topics.get(conn, file.topic_id)
+        return None if file.sha256 is None else topic.topic_id
+    if file.question is not None or file.category is not None:
+        if file.question is None or file.category is None:
+            raise learning_topics.InvalidTopic("새 질문과 대주제를 함께 입력하세요.")
+        if file.sha256 is None:
+            learning_topics.validate_new(file.question, file.category)
+            return None
+        return learning_topics.create(conn, file.question, file.category).topic_id
+    return None  # 내부 호환 호출용. 업로드 API는 revises가 없으면 질문을 필수로 받는다
+
+
 def _insert(
     conn: Connection[tuple[Any, ...]],
     upload_id: str,
@@ -252,13 +385,16 @@ def _insert(
     user_id: str,
     file: NewFile,
     decided_by: str,
-) -> None:
+    topic_id: str | None,
+) -> str | None:
     status: Status = "PENDING"
     first = _same(conn, file)
     source: tuple[str | None, ...] = (None, None, None)
     if file.sha256 is None:
         status = "FAILED"
     elif first:
+        if first.topic_id != topic_id:
+            raise UploadConflict("이미 등록된 원문의 질문과 다릅니다.")
         status = "SAVED" if first.status == "SAVED" else "PENDING"
     elif file.revises:
         source = (NAMESPACE, file.revises, _next_revision(conn, file.revises))
@@ -270,9 +406,9 @@ def _insert(
         " sharing, sharing_decided_by, sharing_decided_at,"
         " source_namespace, source_id, revision,"
         " original_upload_id, original_file_number, sha256, drive_file_id, uploaded_by,"
-        " revises_source_id)"
+        " revises_source_id, topic_id)"
         " values (%s, %s, %s, %s, %s, %s, %s, case when %s then now() end,"
-        " %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        " %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
             upload_id,
             number,
@@ -289,24 +425,27 @@ def _insert(
             first and first.drive_file_id,
             user_id,
             file.revises,
+            topic_id,
         ),
     )
+    return topic_id if source[1] is not None else None
 
 
-def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> None:
+def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> list[str]:
     """직접 확인한 값만 처음 행에 반영한다. 금지는 다시 올려서 풀 수 없다.
 
     다른 사람이 허용한 것을 처음 올린 사람이 다시 허용하면 확인한 사람을 바꾼다. preflight가 처음
     올린 사람의 확인만 인정한다.
     """
     if file.sha256 is None:
-        return
-    conn.execute(
+        return []
+    changed = conn.execute(
         "update uploaded_files set sharing = %s, sharing_decided_by = %s,"
         " sharing_decided_at = now()"
         " where source_namespace = %s and sha256 = %s and (sharing = any(%s)"
         " or (sharing = 'ALLOWED' and %s = 'ALLOWED'"
-        " and uploaded_by = %s and sharing_decided_by <> uploaded_by))",
+        " and uploaded_by = %s and sharing_decided_by <> uploaded_by))"
+        " returning topic_id",
         (
             file.sharing,
             user_id,
@@ -318,9 +457,10 @@ def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> No
             file.sharing,
             user_id,
         ),
-    )
+    ).fetchall()
+    topics = [str(row[0]) for row in changed if row[0] is not None]
     if file.sharing == "FORBIDDEN":
-        conn.execute(
+        changed = conn.execute(
             "update uploaded_files later set sharing = 'FORBIDDEN', sharing_decided_by = %s,"
             " sharing_decided_at = now()"
             " from uploaded_files target"
@@ -328,9 +468,11 @@ def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> No
             " and later.source_namespace = target.source_namespace"
             " and later.source_id = target.source_id"
             " and substr(later.revision, 2)::integer > substr(target.revision, 2)::integer"
-            " and later.sharing <> 'FORBIDDEN'",
+            " and later.sharing <> 'FORBIDDEN' returning later.topic_id",
             (user_id, NAMESPACE, file.sha256),
-        )
+        ).fetchall()
+        topics.extend(str(row[0]) for row in changed if row[0] is not None)
+    return topics
 
 
 def _finish(source: Source, status: Status, drive_file_id: str | None, reason: str | None) -> int:
@@ -351,13 +493,26 @@ def _update(
 ) -> int:
     """처음 행과 다시 올린 행을 함께 바꾼다. 이미 저장한 파일은 다른 결과로 바꾸지 않는다."""
     key = (source.upload_id, source.file_number)
-    return conn.execute(
+    changed = conn.execute(
         "update uploaded_files set status = %s, drive_file_id = %s, failure_reason = %s"
         " where ((upload_id, file_number) = (%s, %s)"
         " or (original_upload_id, original_file_number) = (%s, %s))"
-        " and (status <> 'SAVED' or drive_file_id = %s)",
+        " and (status <> 'SAVED' or drive_file_id = %s) returning topic_id",
         (status, drive_file_id, reason, *key, *key, drive_file_id),
-    ).rowcount
+    ).fetchall()
+    _record_changes(conn, [str(row[0]) for row in changed if row[0] is not None])
+    return len(changed)
+
+
+def _record_changes(conn: Connection[tuple[Any, ...]], topic_ids: Iterable[str]) -> None:
+    """변경 ID 발급과 커밋 순서를 직렬화한다. 항상 트랜잭션의 마지막 쓰기로 부른다."""
+    unique = list(dict.fromkeys(topic_ids))
+    if not unique:
+        return
+    # identity 순번은 커밋 순서를 보장하지 않아 표 잠금으로 낮은 ID가 먼저 커밋되게 한다
+    conn.execute("lock table learning_topic_changes in share row exclusive mode")
+    for topic_id in unique:
+        conn.execute("insert into learning_topic_changes(topic_id) values (%s)", (topic_id,))
 
 
 def _same(conn: Connection[tuple[Any, ...]], file: NewFile) -> Source | None:

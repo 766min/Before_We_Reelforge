@@ -75,6 +75,20 @@ _REFINE_PAYLOAD_FIELDS: dict[frozenset[str], tuple[str, ...]] = {
         "draft",
         "requests",
     ),
+    frozenset({"topic_id", "category", "question", "originals"}): (
+        "topic_id",
+        "category",
+        "question",
+        "original",
+    ),
+    frozenset({"topic_id", "category", "question", "originals", "draft", "requests"}): (
+        "topic_id",
+        "category",
+        "question",
+        "original",
+        "draft",
+        "requests",
+    ),
 }
 
 _REVIEW_PAYLOAD_FIELDS: dict[frozenset[str], tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -159,9 +173,16 @@ def _source_sharing_ok(
     expected: AdoptionSource | None,
     find_source: Callable[[str, str, str], Source | None],
     allow_decider: Callable[[Source], bool],
+    topic_id: str | None = None,
+    find_latest: Callable[[str], Source | None] | None = None,
 ) -> bool:
     source = find_source(ref.source_namespace, ref.source_id, ref.revision)
     if source is None:
+        return False
+    if source.topic_id is not None and (
+        (topic_id is not None and source.topic_id != topic_id)
+        or (find_latest is not None and find_latest(source.source_id) != source)
+    ):
         return False
     if (source.source_namespace, source.source_id, source.revision) != (
         ref.source_namespace,
@@ -215,6 +236,12 @@ class TilPreflight:
     read_document: Callable[[str, int], Issued | None] = documents.read
     read_resource: Callable[[str], resources.Record | None] = resources.read
     allow_decider: Callable[[Source], bool] = _same_uploader
+    find_latest: Callable[[str], Source | None] | None = None
+
+    def _latest_lookup(self) -> Callable[[str], Source | None] | None:
+        if self.find_latest is not None:
+            return self.find_latest
+        return uploads.latest_for_source if self.find_source is uploads.find else None
 
     def refine(
         self,
@@ -233,6 +260,8 @@ class TilPreflight:
         # JSON으로 바뀐 글에서는 따옴표 등이 이스케이프돼 놓치므로 풀어 낸 값도 본다
         redaction_ok = is_safe_text(text) and not _leaks(payload)
         checked_at = datetime.now(UTC).isoformat()
+        checked_topic_id = payload.get("topic_id") if isinstance(payload, dict) else None
+        latest_lookup = self._latest_lookup()
         checks = tuple(
             TransmissionCheck(
                 source=ref,
@@ -242,7 +271,14 @@ class TilPreflight:
                 checked_at=checked_at,
                 allowed_fields=allowed_fields,
                 sharing_ok=destination_ok
-                and _source_sharing_ok(ref, None, self.find_source, self.allow_decider),
+                and _source_sharing_ok(
+                    ref,
+                    None,
+                    self.find_source,
+                    self.allow_decider,
+                    checked_topic_id if isinstance(checked_topic_id, str) else None,
+                    latest_lookup,
+                ),
                 fields_ok=fields_ok,
                 redaction_ok=redaction_ok,
             )
@@ -275,9 +311,18 @@ class TilPreflight:
         # JSON으로 바뀐 글에서는 따옴표 등이 이스케이프돼 놓치므로 풀어 낸 값도 본다
         redaction_ok = is_safe_text(text) and not _leaks(payload)
         checked_at = datetime.now(UTC).isoformat()
+        checked_topic_id = payload.get("topic_id") if isinstance(payload, dict) else None
+        latest_lookup = self._latest_lookup()
         orig_oks = [
             destination_ok
-            and _source_sharing_ok(ref, adoption_source, self.find_source, self.allow_decider)
+            and _source_sharing_ok(
+                ref,
+                adoption_source,
+                self.find_source,
+                self.allow_decider,
+                checked_topic_id if isinstance(checked_topic_id, str) else None,
+                latest_lookup,
+            )
             for ref, adoption_source in sources
         ]
         orig_checks = tuple(

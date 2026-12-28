@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from adapters import migrate, uploads, users
+from adapters import learning_topics, migrate, uploads, users
 from adapters.db import connect
 from adapters.uploads import NewFile, Source
 from common.exceptions import FatalError, ManualRequiredError
@@ -317,3 +317,67 @@ def test_legacy_invalid_name_blocks_then_recovers_after_fix(world: World) -> Non
         with connect() as conn:
             conn.execute("delete from uploaded_files where uploaded_by = %s", (me,))
             conn.execute("delete from users where user_id in (%s, %s)", (me, admin))
+
+
+def test_linked_topic_loads_registered_question_and_checks_latest_and_changes(world: World) -> None:
+    registered = learning_topics.Topic("topic-1", "볼륨은 왜 남나요?", "docker")
+    s1 = source(1, topic_id="topic-1")
+    s2 = source(2, topic_id="topic-1")
+    rows = {"upload/S01@r1": s1, "upload/S02@r1": s2}
+    latest_rows = {"S01": s1, "S02": s2}
+    topics_db = {"topic-1": registered}
+
+    def make_loader() -> LoadTopic:
+        return LoadTopic(
+            world,  # type: ignore[arg-type]
+            category=lambda tid: "docker",
+            contributor=lambda uid: f"{uid}의 별명",
+            find_source=lambda ns, sid, rev: rows.get(f"{ns}/{sid}@{rev}"),
+            find_latest=latest_rows.get,
+            find_topic=lambda tid: topics_db[tid],
+        )
+
+    topic_state: State = {
+        "run_id": "run-1",
+        "dedup_key": "run-1",
+        "config_rev": "1",
+        "topic_id": "topic-1",
+        "source_refs": ["upload/S01@r1", "upload/S02@r1"],
+    }
+    loaded = make_loader()(topic_state)
+    assert loaded.question == "볼륨은 왜 남나요?"
+    world.opened.clear()
+
+    # 혼합(연결 + 미연결) 차단
+    rows["upload/S02@r1"] = source(2, topic_id=None)
+    with pytest.raises(ManualRequiredError, match="질문 연결"):
+        make_loader()(topic_state)
+    assert world.opened == []
+
+    # 다른 topic_id 차단
+    rows["upload/S02@r1"] = source(2, topic_id="topic-2")
+    with pytest.raises(ManualRequiredError, match="질문이나 최신 판본"):
+        make_loader()(topic_state)
+    assert world.opened == []
+
+    # 최신 판본이 아니면 차단
+    rows["upload/S02@r1"] = s2
+    latest_rows["S02"] = source(2, revision="r2", topic_id="topic-1")
+    with pytest.raises(ManualRequiredError, match="질문이나 최신 판본"):
+        make_loader()(topic_state)
+    assert world.opened == []
+
+    # 대주제 불일치 차단
+    latest_rows["S02"] = s2
+    topics_db["topic-1"] = learning_topics.Topic("topic-1", "질문", "testing")
+    with pytest.raises(ManualRequiredError, match="질문 연결"):
+        make_loader()(topic_state)
+    assert world.opened == []
+
+    # 본문을 읽는 사이에 질문이 바뀌면 차단
+    topics_db["topic-1"] = registered
+    world.while_reading = lambda: topics_db.update(
+        {"topic-1": learning_topics.Topic("topic-1", "바뀐 질문?", "docker")}
+    )
+    with pytest.raises(ManualRequiredError, match="업로드 기록이 바뀌었습니다"):
+        make_loader()(topic_state)

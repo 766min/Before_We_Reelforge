@@ -241,11 +241,14 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 | `source_namespace`, `source_id`, `revision` | "원문 참조"와 같다 | 원문으로 새로 등록했을 때. 셋을 묶어 중복 불가 | PostgreSQL | 원문 조회 키 |
 | `original_upload_id`, `original_file_number` | 문자열, 1 이상의 정수 | 이미 등록한 원문을 다시 올렸을 때 | PostgreSQL | 처음 등록한 행을 참조 |
 | `revises_source_id` | 빈 문자열이 아닌 문자열 또는 `null` | 새 `r1` 원문 행은 `null`, 새 `r2` 이상 원문 행은 자신의 `source_id`와 같아야 함 | PostgreSQL | [`0014`](https://github.com/766min/Before_We_Reelforge/blob/b9ffb58313071cee9c8bc94ede39d56eecd00694/src/adapters/migrations/0014_upload_revises.sql). 최초 요청의 `NewFile.revises`를 보존. 중복 참조 행과 비 Markdown 실패 행에도 요청한 대상 또는 `null`을 남김 |
+| `topic_id` | 문자열 또는 `null` | 아니요 | PostgreSQL | [`0015`](../src/adapters/migrations/0015_learning_topics.sql). `learning_topics.topic_id` 참조. 기존 업로드 행은 `null`로 보존 |
 | `sha256` | 소문자 16진수 64자 | `.md` 파일일 때 | PostgreSQL | 업로드 파일 바이트의 해시 |
 | `drive_file_id` | 문자열 | `SAVED`일 때 | Drive | 확인된 저장 파일의 ID |
 | `uploaded_by`, `uploaded_at` | 문자열, 시각 | 예 | PostgreSQL | 업로더와 업로드 시각. `uploaded_by`는 `users.user_id` 참조 |
 
 `.md`가 아닌 파일은 `FAILED`로 남기고 이유를 적는다.
+
+- [`0015`](../src/adapters/migrations/0015_learning_topics.sql)는 학습 질문 표 `learning_topics(topic_id, question, category, created_at)`와 변경 이력 표 `learning_topic_changes(change_id, topic_id, changed_at)`를 추가한다. 기존 `uploaded_files` 행은 `topic_id = null`로 남기며, 소유자나 관리자가 모든 판본의 `topic_id`를 함께 연결·변경할 수 있다.
 
 - `uploads.find()`는 원문 참조 세 값으로 처음 등록한 행을 찾아 `drive_file_id`, `sha256`, 현재 `sharing` 등을 돌려준다. Notion의 숫자 `Version`으로는 `r2` 같은 `revision`을 되찾을 수 없다.
 - 사용자용 업로드 결과를 연결할 때는 로그인한 사용자의 ID를 `uploads.results()`에 넘긴다. 이 함수는 그 사용자가 올린 해당 `upload_id`의 파일 순번·이름·상태·실패 사유만 돌려준다.
