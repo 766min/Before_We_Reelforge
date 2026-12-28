@@ -3,8 +3,11 @@
 import hashlib
 import json
 import logging
+import os
 import re
+import threading
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import pytest
@@ -16,7 +19,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Interrupt, StateSnapshot
 from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 
-from adapters import settings
+from adapters import migrate, settings
+from adapters.checkpoint import open_run
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.notifier import Notifier
 from reelforge import schedule
@@ -173,7 +177,7 @@ def test_empty_discovery_starts_nothing() -> None:
     assert calls == []
 
 
-def test_starts_multiple_batches_in_order_and_uses_uuid_run_ids() -> None:
+def test_starts_multiple_batches_in_order_with_their_own_run_ids() -> None:
     started: list[Input] = []
     batches = (
         TopicBatch("topic-a", ("upload/S01@r1",)),
@@ -571,3 +575,42 @@ def test_schedule_router_accepts_til_batch_runner(schedule_db: dict[str, str]) -
         assert updated.status_code == 200
         assert updated.json()["applied"] == "0 6 * * *"
         assert schedule_db["scan_cron"] == "0 6 * * *"
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+def test_same_batch_makes_one_run_across_rounds_and_at_the_same_time(made_runs: list[str]) -> None:
+    migrate.run()
+    config_rev = "cfg-" + os.urandom(4).hex()
+    refs = ("upload/S01@r1", "upload/S02@r1")
+    run_id = batch_dedup_key("topic-a", refs, config_rev)[:32]
+    made_runs.append(run_id)
+    during: list[RunOutcome] = []
+
+    def scan(order: tuple[str, ...]) -> RunOutcome:
+        return TilBatchRunner(
+            discover=lambda: (TopicBatch("topic-a", order),),
+            build=lambda saver: run.app.builder.compile(checkpointer=saver),
+            notifier=QUIET,
+            config_rev=config_rev,
+        )().outcomes[0]
+
+    def meanwhile(s: State) -> dict[str, str]:
+        if threading.current_thread() is threading.main_thread():
+            with ThreadPoolExecutor(1) as other:  # 첫 실행이 도는 중에 다른 진입점이 시작한다
+                during.append(other.submit(scan, refs).result(30))
+        return {"intake": "NEW"}
+
+    run = Run((80, 59, 58), A01=meanwhile)
+    try:
+        first = scan(refs)
+        calls = list(run.calls)
+        again = scan(refs[::-1])  # 다음 회차에 순서만 바뀌어 다시 발견됐다
+    finally:
+        with open_run(run_id) as saver:
+            saver.delete_thread(run_id)
+    assert (first.run_id, first.run_status) == (run_id, "PENDING_APPROVAL")
+    assert [(o.status, o.run_id, o.error_type) for o in during] == [
+        ("FAILED", run_id, "RetryableError")
+    ]
+    assert again == first
+    assert run.calls == calls

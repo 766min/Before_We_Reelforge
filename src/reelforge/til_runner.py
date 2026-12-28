@@ -5,7 +5,6 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
-from uuid import uuid4
 
 from langgraph.types import StateSnapshot
 
@@ -46,6 +45,7 @@ class TopicBatch:
 class RunOutcome:
     """배치 하나를 처리한 결과. 실패해도 예외 문구는 담지 않고 종류 이름만 남긴다.
 
+    STARTED에는 같은 키로 이미 있던 실행도 들어간다. 다시 돌리지 않고 지금 상태만 읽는다.
     FAILED인데 run_id가 있으면 시작을 시도한 것이라 실행이 남아 있을 수 있다.
     STARTED인데 error_type이 있으면 시작했지만 상태를 읽지 못한 것이다. 둘 다 실행을 확인한다.
     """
@@ -108,8 +108,9 @@ def _never_started(dedup_key: str) -> bool:
     return False
 
 
-def _uuid_run_id(batch: TopicBatch, dedup_key: str) -> str:
-    return uuid4().hex
+def _run_id_from_key(batch: TopicBatch, dedup_key: str) -> str:
+    """같은 키면 같은 ID라, 다음 회차나 다른 프로세스가 또 시작해도 runs.start가 하나만 돌린다."""
+    return dedup_key[:32]
 
 
 @dataclass(frozen=True)
@@ -121,7 +122,7 @@ class TilBatchRunner:
     notifier: Notifier
     config_rev: str
     is_already_started: Callable[[str], bool] = _never_started
-    new_run_id: Callable[[TopicBatch, str], str] = _uuid_run_id
+    new_run_id: Callable[[TopicBatch, str], str] = _run_id_from_key
     start_run: StartRun = runs.start
 
     def __post_init__(self) -> None:
@@ -151,7 +152,8 @@ class TilBatchRunner:
                 "dedup_key": dedup_key,
                 "config_rev": self.config_rev,
                 "topic_id": batch.topic_id,
-                "source_refs": list(batch.source_refs),
+                # 순서만 바뀐 같은 배치를 runs.start가 다른 입력으로 보지 않게 한다
+                "source_refs": sorted(batch.source_refs),
             }
             snapshot = self.start_run(first, self.build, self.notifier)
         except Exception as error:
