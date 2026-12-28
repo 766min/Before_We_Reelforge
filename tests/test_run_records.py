@@ -9,7 +9,7 @@ import pytest
 from langgraph.checkpoint.postgres import PostgresSaver
 from pydantic import TypeAdapter, ValidationError
 from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
-from test_runs import first, on_db, reply  # type: ignore[import-not-found]
+from test_runs import first, on_db, reply, reviewable  # type: ignore[import-not-found]
 
 from adapters import migrate, run_records
 from adapters.checkpoint import open_run
@@ -27,7 +27,8 @@ def run_id(made_runs: list[str]) -> Iterator[str]:
     migrate.run()
     name = "bef70_" + os.urandom(4).hex()
     made_runs.append(name)
-    yield name
+    with reviewable(name):
+        yield name
     with open_run(name) as saver:
         saver.delete_thread(name)
 

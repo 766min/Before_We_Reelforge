@@ -21,6 +21,7 @@ from ports.storyboards import StoredStoryboard, StoryboardStore
 from storyboard.generate import make_candidate_id
 from storyboard.pilot import SavedStoryboard, validate_saved
 
+from .contracts.video import VoiceOutput
 from .graph import Update
 from .state import Result, State
 from .storyboard_node import FoundBody
@@ -128,11 +129,11 @@ class VoiceNode:
             }
         )
         _write(folder / "timings.json", timings)
-        return {
-            "audio_refs": [str(folder / _name(n)) for n in range(1, len(lines) + 1)],
-            "timings_ref": str(folder / "timings.json"),
-            "timings_sha256": _hash(timings),
-        }
+        return VoiceOutput(
+            audio_refs=[str(folder / _name(n)) for n in range(1, len(lines) + 1)],
+            timings_ref=str(folder / "timings.json"),
+            timings_sha256=_hash(timings),
+        ).model_dump()
 
     def _check_production(self, s: State) -> None:
         # 그래프의 CHECK처럼, 영상만 다시 만들 때는 이미 제작을 시작한 선정을 그대로 쓴다

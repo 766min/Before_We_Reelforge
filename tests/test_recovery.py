@@ -12,13 +12,13 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Interrupt, PregelTask, StateSnapshot
 from test_graph import Run, unknown  # type: ignore[import-not-found]  # tests is not a package
-from test_runs import QUIET, first, on_db, reply  # type: ignore[import-not-found]
+from test_runs import QUIET, first, on_db, reply, reviewable  # type: ignore[import-not-found]
 
 from adapters import migrate, run_records
 from adapters.checkpoint import open_run
 from adapters.resources import Record
 from adapters.run_records import Event
-from common.exceptions import FatalError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.publisher import PostResult
 from reelforge import recovery, runs
 from reelforge.recovery import inspect_recovery, plan_recovery
@@ -112,6 +112,72 @@ def test_different_saved_run_is_rejected(locked_run: Mock) -> None:
         inspect_recovery("different-run", locked_run)
 
 
+@pytest.fixture
+def discarded_run(monkeypatch: pytest.MonkeyPatch) -> Run:
+    run = Run().start()
+    run.resume(run.answer(decision="discard", feedback="Incorrect captions"))
+    monkeypatch.setattr(recovery, "open_run", lambda _: nullcontext(run.saver))
+    monkeypatch.setattr(run_records, "read", lambda _: [])
+    return run
+
+
+def test_discard_without_review_lookup_requires_manual_confirmation(discarded_run: Run) -> None:
+    prior_calls = discarded_run.calls.copy()
+
+    plan = inspect_recovery("run-1", on_db(discarded_run))
+
+    assert (plan.action, plan.reason) == ("MANUAL", "VIDEO_REVIEW_LOOKUP_REQUIRED")
+    assert discarded_run.calls == prior_calls
+
+
+@pytest.mark.parametrize(
+    "recorded, error, expected",
+    [
+        (True, None, ("COMPLETE", "NO_SAVED_STEP")),
+        (False, None, ("MANUAL", "VIDEO_REVIEW_NOT_RECORDED")),
+        (False, ManualRequiredError(), ("MANUAL", "VIDEO_REVIEW_UNVERIFIED")),
+        (
+            False,
+            ManualRequiredError("read connection interrupted"),
+            ("MANUAL", "VIDEO_REVIEW_UNVERIFIED"),
+        ),
+        (False, ManualRequiredError("mismatch"), ("MANUAL", "VIDEO_REVIEW_UNVERIFIED")),
+        (False, RetryableError("database unavailable"), ("MANUAL", "VIDEO_REVIEW_LOOKUP_FAILED")),
+        (False, ValueError("invalid evidence"), ("MANUAL", "VIDEO_REVIEW_LOOKUP_FAILED")),
+    ],
+)
+def test_discard_recovery_requires_exact_review_evidence(
+    discarded_run: Run, recorded: bool, error: Exception | None, expected: tuple[str, str]
+) -> None:
+    state = discarded_run.state
+    prior_calls = discarded_run.calls.copy()
+    review_recorded = Mock(return_value=recorded, side_effect=error)
+    publisher = Mock()
+
+    plan = inspect_recovery(
+        "run-1", on_db(discarded_run), review_recorded=review_recorded, publisher=publisher
+    )
+
+    assert (plan.action, plan.reason) == expected
+    review_recorded.assert_called_once_with(state)
+    assert discarded_run.state == state
+    assert discarded_run.calls == prior_calls
+    assert not publisher.mock_calls
+
+
+def test_storyboard_discard_does_not_require_a_video_review(locked_run: Mock) -> None:
+    locked_run.return_value.get_state.return_value = SAVED._replace(
+        values={"run_id": "run-1", "answers": [{"stage": "H01", "decision": "discard"}]},
+        next=(),
+    )
+    review_recorded = Mock()
+
+    plan = inspect_recovery("run-1", locked_run, review_recorded=review_recorded)
+
+    assert (plan.action, plan.reason) == ("COMPLETE", "NO_SAVED_STEP")
+    review_recorded.assert_not_called()
+
+
 @pytest.mark.parametrize("node, expected", [("C01", "MANUAL"), ("S01", "ANSWER")])
 def test_external_confirmation_route_depends_on_the_waiting_node(node: str, expected: str) -> None:
     saved = SAVED._replace(
@@ -153,7 +219,8 @@ def recovery_run_id(made_runs: list[str]) -> Iterator[str]:
     migrate.run()
     run_id = f"recovery_{uuid4().hex}"
     made_runs.append(run_id)
-    yield run_id
+    with reviewable(run_id):
+        yield run_id
     with open_run(run_id) as saver:
         saver.delete_thread(run_id)
 
