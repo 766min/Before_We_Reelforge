@@ -42,6 +42,7 @@ function server(answers: Record<string, [status: number, body?: unknown][]>) {
 }
 
 async function approve() {
+  fireEvent.loadedData(await screen.findByLabelText("완성된 영상"));
   fireEvent.change(await screen.findByLabelText(/게시 시각/), {
     target: { value: "2099-12-25T09:00" },
   });
@@ -118,6 +119,7 @@ test("그사이 영상이 바뀌면 새 영상을 보여 주고 앞에 쓴 답�
   await approve();
   await screen.findByText("내용이 바뀐 영상이에요.");
   await screen.findByText("new:1 글");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "승인하기" }).disabled).toBe(true);
   expect(screen.getByLabelText<HTMLInputElement>(/게시 시각/).value).toBe("");
 });
 
@@ -142,7 +144,7 @@ test("팀장은 이유를 적어 다시 만들게 한다", async () => {
 });
 
 test("영상을 볼 수 없거나 품질 검사에 걸리면 승인할 수 없다", async () => {
-  server({
+  const sent = server({
     "GET /auth/me": [[200, MEMBER]],
     "GET /reviews": [
       [200, [review(asked("q:0")), review(asked("bad:0", { qc: false }), { run_id: "s" })]],
@@ -152,6 +154,10 @@ test("영상을 볼 수 없거나 품질 검사에 걸리면 승인할 수 없�
   fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
   await screen.findByText("q:0 글");
   const buttons = screen.getAllByRole<HTMLButtonElement>("button", { name: "승인하기" });
+  expect(buttons.map((button) => button.disabled)).toEqual([true, true]);
+  fireEvent.click(buttons[0]);
+  expect(sent).toEqual([]);
+  container.querySelectorAll("video").forEach((video) => fireEvent.loadedData(video));
   expect(buttons.map((button) => button.disabled)).toEqual([false, true]);
   fireEvent.error(container.querySelector("video")!);
   expect(buttons[0].disabled).toBe(true);

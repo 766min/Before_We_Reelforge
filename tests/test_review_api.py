@@ -11,8 +11,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from test_graph import VIDEO, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+from test_runs import reviewable  # type: ignore[import-not-found]
 
-from adapters import migrate, run_records
+from adapters import migrate, run_records, videos
 from adapters.checkpoint import open_run
 from adapters.users import Role, User
 from common.exception_handlers import register_exception_handlers
@@ -75,7 +76,8 @@ def run_id(made_runs: list[str]) -> Iterator[str]:
     migrate.run()
     name = "review_" + os.urandom(4).hex()
     made_runs.append(name)
-    yield name
+    with reviewable(name):
+        yield name
     with open_run(name) as saver:
         saver.delete_thread(name)
 
@@ -108,6 +110,7 @@ def test_member_watches_and_approves_with_a_new_time(run_id: str, tmp_path: Path
         saved = site.run.app.builder.compile(checkpointer=saver).get_state(
             {"configurable": {"thread_id": run_id}}
         )
+    assert "S01" in site.run.calls
     assert saved.values["reviewer_id"] == "u1"
     assert saved.values["publish_at"] == "2099-12-25T00:00:00+00:00"
 
@@ -160,6 +163,41 @@ def test_changed_or_missing_file_is_not_shown(run_id: str, tmp_path: Path) -> No
     assert site.client.get(site.url + "/video", params=params).status_code == 409
     preview.unlink()
     assert site.client.get(site.url + "/video", params=params).status_code == 404
+
+
+@needs_db
+@pytest.mark.parametrize("status", [404, 409])
+@pytest.mark.parametrize("watch", [False, True])
+def test_approval_rechecks_the_preview(
+    run_id: str, tmp_path: Path, status: int, watch: bool
+) -> None:
+    preview = tmp_path / "v.mp4"
+    site = Site(run_id, preview)
+    request = site.request()["request_id"]
+    if watch:
+        assert (
+            site.client.get(site.url + "/video", params={"request_id": request}).status_code == 200
+        )
+    if status == 404:
+        preview.unlink()
+    else:
+        preview.write_bytes(b"other")
+    response = site.client.post(site.url, json={"request_id": request, "decision": "approve"})
+    assert response.status_code == status
+    assert site.request()["request_id"] == request
+    with open_run(run_id) as saver:
+        state = (
+            site.run.app.builder.compile(checkpointer=saver)
+            .get_state({"configurable": {"thread_id": run_id}})
+            .values
+        )
+    assert not any(a["stage"] == "H02" for a in state.get("answers", []))
+    assert not state.get("approval_digest")
+    assert videos.reviews(run_id) == []
+    assert "S01" not in site.run.calls
+    site.login("ADMIN")
+    assert site.send("redo_video", feedback="파일 오류").json()["request"]["request_id"] != request
+    assert "M03" in site.run.calls and "S01" not in site.run.calls
 
 
 @needs_db
@@ -232,3 +270,35 @@ def test_unknown_run_and_extra_fields(run_id: str, tmp_path: Path) -> None:
     assert site.client.get("/reviews/none").status_code == 404
     assert site.send("approve", role="ADMIN").status_code == 422
     assert site.send("approve", reviewer_id="other").status_code == 422
+
+
+@needs_db
+def test_same_user_in_two_tabs_gets_conflict(
+    tmp_path: Path, run_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = Site(run_id, tmp_path / "v.mp4")
+    first, second = (
+        "2099-12-25T09:00:00+09:00",
+        "2099-12-25T10:00:00+09:00",
+    )
+    request_id = site.request()["request_id"]
+    original = waiting.Waiting.asked
+    other: list[int] = []
+
+    def overlap(
+        self: waiting.Waiting, key: str, asked: str
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        # 먼저 연 탭이 요청을 읽은 직후, 다른 탭이 같은 계정으로 먼저 저장한다.
+        snapshot = original(self, key, asked)
+        monkeypatch.setattr(waiting.Waiting, "asked", original)
+        body = {"request_id": request_id, "decision": "approve", "publish_at": first}
+        other.append(site.client.post(site.url, json=body).status_code)
+        return snapshot
+
+    monkeypatch.setattr(waiting.Waiting, "asked", overlap)
+    body = {"request_id": request_id, "decision": "approve", "publish_at": second}
+    assert site.client.post(site.url, json=body).status_code == 409
+    assert other == [200]
+    assert site.run.calls.count("S01") == 1
+    (saved,) = videos.reviews(run_id)
+    assert saved.request and saved.request.publish_at == "2099-12-25T00:00:00+00:00"

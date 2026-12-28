@@ -58,7 +58,7 @@ function Card({
   send: (body: Answer) => void;
 }) {
   const [decision, setDecision] = useState<Decision>("approve");
-  const [broken, setBroken] = useState(false);
+  const [load, setLoad] = useState<"loading" | "ready" | "error">("loading");
   const approves = decision === "approve";
   const choices: Decision[] =
     role === "ADMIN"
@@ -67,6 +67,7 @@ function Card({
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (approves && (load !== "ready" || !asked.qc)) return;
     const form = new FormData(event.currentTarget);
     send({
       request_id: asked.request_id,
@@ -82,10 +83,12 @@ function Card({
     <form className="review" onSubmit={submit}>
       <video
         controls
-        preload="metadata"
+        preload="auto"
         aria-label="완성된 영상"
         src={video}
-        onError={() => setBroken(true)}
+        onLoadedData={() => setLoad("ready")}
+        onEmptied={() => setLoad("loading")}
+        onError={() => setLoad("error")}
       />
       <div className="stack">
         <div className="field">
@@ -99,7 +102,7 @@ function Card({
             </small>
           )}
         </div>
-        {broken && <p>영상을 불러오지 못해 승인할 수 없어요. 목록을 다시 불러와 주세요.</p>}
+        {load === "error" && <p>영상을 불러오지 못해 승인할 수 없어요. 목록을 다시 불러와 주세요.</p>}
         {!asked.qc && <p>품질 검사를 통과하지 못해 승인할 수 없어요.</p>}
         {choices.length > 1 && (
           <label className="field">
@@ -133,7 +136,7 @@ function Card({
             <textarea key="feedback" name="feedback" required maxLength={2000} rows={3} />
           </label>
         )}
-        <button className="primary" disabled={approves && (broken || !asked.qc)}>
+        <button className="primary" disabled={approves && (load !== "ready" || !asked.qc)}>
           {DECISIONS[decision]}
         </button>
       </div>
