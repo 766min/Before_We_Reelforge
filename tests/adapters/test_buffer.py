@@ -9,7 +9,14 @@ from fastmcp.exceptions import ToolError
 from adapters import buffer
 from common.exceptions import FatalError, RetryableError
 
-CHANNEL = {"service": "instagram", "type": "business", "isDisconnected": False, "isLocked": False}
+CHANNEL = {
+    "id": "channel-fake",
+    "organizationId": "organization-fake",
+    "service": "instagram",
+    "type": "business",
+    "isDisconnected": False,
+    "isLocked": False,
+}
 
 
 @pytest.fixture(autouse=True)
@@ -49,11 +56,28 @@ def test_missing_post_list_is_not_ready(monkeypatch: pytest.MonkeyPatch, posts: 
 def test_business_channel_without_posts_is_ready(monkeypatch: pytest.MonkeyPatch) -> None:
     _fake_buffer(monkeypatch, CHANNEL)
     assert asyncio.run(buffer.check()) == "business"
+    assert buffer.publishing_channel() == "channel-fake"
+
+
+def test_channel_id_must_match(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_buffer(monkeypatch, CHANNEL | {"id": "other"})
+    with pytest.raises(FatalError, match="BUFFER_CHANNEL_ID"):
+        asyncio.run(buffer.checked_channel_id())
+
+
+@pytest.mark.parametrize("channel_id", ["", " ", "bad channel"])
+def test_invalid_channel_id(monkeypatch: pytest.MonkeyPatch, channel_id: str) -> None:
+    monkeypatch.setenv("BUFFER_CHANNEL_ID", channel_id)
+    with pytest.raises(FatalError, match="BUFFER_CHANNEL_ID"):
+        asyncio.run(buffer.checked_channel_id())
 
 
 @pytest.mark.parametrize(
     "change",
     [
+        {"organizationId": "other"},
+        {"organizationId": None},
+        {"id": None},
         {"service": "threads"},
         {"isDisconnected": True},
         {"isDisconnected": None},
