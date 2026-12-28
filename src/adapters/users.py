@@ -191,6 +191,15 @@ def set_name(user_id: str, name: str) -> bool:
         return changed.rowcount == 1
 
 
+def name_of(user_id: str) -> str | None:
+    """계정의 이름(별명)만 조회한다. 없거나 비어 있으면 None이다. 이메일은 읽지 않는다."""
+    if not user_id or not user_id.strip():
+        return None
+    with connect() as conn:
+        row = conn.execute("select name from users where user_id = %s", (user_id,)).fetchone()
+    return row[0] if row and row[0] is not None else None
+
+
 def logout(token: str) -> None:
     with connect() as conn:
         conn.execute("delete from login_sessions where token_hash = %s", (_token_hash(token),))
