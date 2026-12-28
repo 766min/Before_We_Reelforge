@@ -20,6 +20,27 @@ def _is_identifier(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"\S+", value) is not None
 
 
+def _read_clear_board(
+    target_id: str,
+    version: int,
+    read_board: Callable[[str, int], StoredStoryboard | None],
+) -> StoredStoryboard | None:
+    board = read_board(target_id, version)
+    if (
+        board is None
+        or type(board.version) is not int
+        or (board.candidate_id, board.version) != (target_id, version)
+    ):
+        return None
+    if board.status != "STORED" or not board.drive_file_id or not board.drive_file_id.strip():
+        return None
+    if board.release != "CLEAR":
+        return None
+    if not board.til_version or not board.til_version.strip():
+        return None
+    return board
+
+
 def _board_sharing_ok(
     target_id: str,
     version: int,
@@ -29,20 +50,22 @@ def _board_sharing_ok(
     """저장된 콘티와 연결된 TIL이 현재 음성 합성 전송에 허용되는지 확인한다."""
     if check_til is None:
         return False
-    board = read_board(target_id, version)
-    if (
-        board is None
-        or type(board.version) is not int
-        or (board.candidate_id, board.version) != (target_id, version)
-    ):
+    board = _read_clear_board(target_id, version, read_board)
+    if board is None:
         return False
-    if board.status != "STORED" or not board.drive_file_id or not board.drive_file_id.strip():
+    if check_til(board.til_version) is not True:
         return False
-    if board.release != "CLEAR":
-        return False
-    if not board.til_version or not board.til_version.strip():
-        return False
-    return check_til(board.til_version) is True
+    # check_til 조회 사이에 콘티의 공유 상태·내용·연결 TIL이 바뀌었을 수 있어 다시 대조한다
+    refreshed = _read_clear_board(target_id, version, read_board)
+    return refreshed is not None and (
+        refreshed.content_sha256,
+        refreshed.drive_file_id,
+        refreshed.til_version,
+    ) == (
+        board.content_sha256,
+        board.drive_file_id,
+        board.til_version,
+    )
 
 
 @dataclass(frozen=True)

@@ -138,7 +138,7 @@ def test_valid_narration_passes_check_and_call() -> None:
     assert decision.reason is None
     assert decision.allowed_fields == ("narration",)
     assert guard("도커 볼륨은 컨테이너를 지워도 남습니다.", target_id=BOARD_ID, version=1) is True
-    assert seen == [(BOARD_ID, 1), (BOARD_ID, 1)]
+    assert seen == [(BOARD_ID, 1)] * 4
     assert seen_tils == [TIL.key, TIL.key]
 
 
@@ -335,6 +335,38 @@ def test_check_til_lookup_error_propagates() -> None:
         guard.check("정상 대사입니다.", target_id=BOARD_ID, version=1)
 
 
+@pytest.mark.parametrize(
+    "after",
+    [
+        None,
+        _stored_board(release="BLOCK"),
+        _stored_board(status="RESERVED"),
+        _stored_board(til_version="TIL-DOC-001@2"),
+        _stored_board(drive_file_id="file-2"),
+        replace(_stored_board(), content_sha256="b" * 64),
+    ],
+)
+def test_board_changed_during_check_til_is_blocked(after: StoredStoryboard | None) -> None:
+    current: StoredStoryboard | None = _stored_board()
+
+    def mutate_during_til_check(_til_version: str) -> bool:
+        nonlocal current
+        current = after
+        return True
+
+    guard = VoicePreflight(
+        destinations=frozenset({DEST}),
+        read_board=lambda _candidate_id, _version: current,
+        check_til=mutate_during_til_check,
+        service=DEST[0],
+        project=DEST[1],
+    )
+    decision = guard.check("정상 대사입니다.", target_id=BOARD_ID, version=1)
+    assert decision.allowed is False
+    assert decision.sharing_ok is False
+    assert decision.reason == "SHARING_UNVERIFIED"
+
+
 # ---- VoiceNode + PG16 통합 시험 ----
 
 
@@ -517,6 +549,30 @@ def test_voice_node_pg16_board_blocked_midway_stops_before_second_speak(
     with pytest.raises(ManualRequiredError):
         node(cast(Any, s))
     assert world.spoken == [(LINES[0], "voiceA")]
+
+
+@needs_db
+def test_voice_node_pg16_board_blocked_during_check_til_makes_zero_speak_calls(
+    pg_board: tuple[World, dict[str, Any], str],
+) -> None:
+    world, s, candidate_id = pg_board
+
+    def block_during_til_check(_til_version: str) -> bool:
+        # TIL 자체는 허용이지만 조회 사이에 콘티 공유가 BLOCK으로 바뀐다
+        storyboards.block(candidate_id, 1)
+        return True
+
+    guard = VoicePreflight(
+        destinations=frozenset({DEST}),
+        read_board=storyboards.read,
+        check_til=block_during_til_check,
+        service=DEST[0],
+        project=DEST[1],
+    )
+    node = _wire_voice_node(world, guard)
+    with pytest.raises(ManualRequiredError):
+        node(cast(Any, s))
+    assert world.spoken == []
 
 
 @needs_db
