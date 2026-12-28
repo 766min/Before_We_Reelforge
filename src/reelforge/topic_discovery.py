@@ -3,7 +3,7 @@
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 from psycopg import Connection
 
@@ -17,7 +17,15 @@ from . import runs
 from .graph import RunStatus
 from .preflight import _same_uploader
 from .runs import Build
-from .til_runner import BatchSummary, StartRun, TilBatchRunner, TopicBatch
+from .til_runner import (
+    BatchSummary,
+    ExistingRun,
+    StartRun,
+    TilBatchRunner,
+    TopicBatch,
+    lookup_recorded_run,
+    resume_recorded_run,
+)
 from .upload_service import source_ref
 
 TERMINAL_STATUSES: frozenset[RunStatus] = frozenset({"PUBLISHED", "DISCARDED", "COMPENSATED"})
@@ -127,36 +135,10 @@ def discover_topics(
     return DiscoveryResult(topics=tuple(topics), empty_topics=tuple(empty_topics))
 
 
-def is_batch_started(dedup_key: str) -> bool:
-    """같은 중복 방지 키로 이미 시작한 실행이 workflow_runs에 있는지 확인한다."""
-    if not dedup_key.strip():
-        raise FatalError("중복 방지 키를 확인하세요.")
-    run_id = dedup_key[:32]
-    with connect() as conn:
-        row = conn.execute(
-            "select 1 from workflow_runs where run_id = %s",
-            (run_id,),
-        ).fetchone()
-    return row is not None
-
-
-def recorded_run_status(dedup_key: str) -> RunStatus | None:
-    """같은 중복 방지 키의 실행 상태를 workflow_runs에서 읽는다."""
-    if not dedup_key.strip():
-        raise FatalError("중복 방지 키를 확인하세요.")
-    run_id = dedup_key[:32]
-    with connect() as conn:
-        row = conn.execute(
-            "select status from workflow_runs where run_id = %s",
-            (run_id,),
-        ).fetchone()
-    return cast(RunStatus, str(row[0])) if row else None
-
-
 def mark_topic_completed(
     topic_id: str,
     change_id: int,
-    status: RunStatus | str | None = None,
+    status: RunStatus | None = None,
 ) -> bool:
     """종료 상태(PUBLISHED, DISCARDED, COMPENSATED)일 때만 완료 커서를 단조 증가시킨다.
 
@@ -185,45 +167,33 @@ def mark_topic_completed(
 
 @dataclass(frozen=True)
 class TopicDiscoveryRunner:
-    """변경된 학습 질문을 찾아 TilBatchRunner로 실행하고 종료된 주제의 커서만 올린다."""
+    """변경된 학습 질문을 찾아 TilBatchRunner로 실행하고 종료된 주제의 커서만 올린다.
+
+    일시 오류로 멈춘 실행은 다음 회차에 잇고, 사람의 확인이 필요한 실행은 그대로 둔다.
+    """
 
     build: Build
     notifier: Notifier
     config_rev: str
     discover: Callable[[], DiscoveryResult] = discover_topics
-    is_already_started: Callable[[str], bool] = is_batch_started
+    find_existing: Callable[[str, Build], ExistingRun | None] = lookup_recorded_run
     start_run: StartRun = runs.start
-    complete_topic: Callable[[str, int, RunStatus | str | None], bool] = mark_topic_completed
-    read_run_status: Callable[[str], RunStatus | None] | None = None
+    complete_topic: Callable[[str, int, RunStatus | None], bool] = mark_topic_completed
 
     def __call__(self) -> BatchSummary:
         found = self.discover()
         change_ids = {item.batch.topic_id: item.change_id for item in found.topics}
-        runner = TilBatchRunner(
+        summary = TilBatchRunner(
             discover=lambda: found.batches,
             build=self.build,
             notifier=self.notifier,
             config_rev=self.config_rev,
-            is_already_started=self.is_already_started,
+            find_existing=self.find_existing,
             start_run=self.start_run,
-        )
-        summary = runner()
-        status_reader = (
-            self.read_run_status
-            if self.read_run_status is not None
-            else (recorded_run_status if self.is_already_started is is_batch_started else None)
-        )
+            proceed_run=resume_recorded_run,
+        )()
         for outcome in summary.outcomes:
-            change_id = change_ids.get(outcome.topic_id)
-            if change_id is None:
-                continue
-            if outcome.status == "STARTED" and outcome.error_type is None:
-                if outcome.run_status in TERMINAL_STATUSES:
-                    self.complete_topic(outcome.topic_id, change_id, outcome.run_status)
-            elif outcome.status == "SKIPPED" and outcome.dedup_key and status_reader is not None:
-                existing = status_reader(outcome.dedup_key)
-                if existing in TERMINAL_STATUSES:
-                    self.complete_topic(outcome.topic_id, change_id, existing)
+            self.complete_topic(outcome.topic_id, change_ids[outcome.topic_id], outcome.run_status)
         for empty in found.empty_topics:
             self.complete_topic(empty.topic_id, empty.change_id, "DISCARDED")
         return summary

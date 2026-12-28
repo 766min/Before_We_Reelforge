@@ -28,18 +28,18 @@ from adapters import learning_topics, migrate, run_records, uploads
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from adapters.uploads import NewFile, Source
-from common.exceptions import FatalError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.files import Sharing
 from ports.notifier import Notifier
-from reelforge import schedule
+from reelforge import runs, schedule
 from reelforge.adoption_evidence import AdoptionEvidenceReader, _ParsedMarkdown
 from reelforge.graph import RunStatus, run_status
 from reelforge.pipeline import til_build
 from reelforge.refine_node import CATEGORIES
 from reelforge.runs import Build, Graph
-from reelforge.state import Input
+from reelforge.state import Input, State
 from reelforge.til_pipeline import ModelBinding, build_til_nodes
-from reelforge.til_runner import TilBatchRunner, TopicBatch, batch_dedup_key
+from reelforge.til_runner import ExistingRun, TopicBatch, batch_dedup_key
 from reelforge.topic_discovery import (
     TERMINAL_STATUSES,
     DiscoveredTopic,
@@ -47,7 +47,6 @@ from reelforge.topic_discovery import (
     EmptyTopic,
     TopicDiscoveryRunner,
     discover_topics,
-    is_batch_started,
     mark_topic_completed,
 )
 
@@ -142,10 +141,9 @@ def test_discover_topics_propagates_db_errors() -> None:
 
 def test_runner_advances_cursor_only_on_terminal_statuses_and_empty_topics() -> None:
     completed: list[tuple[str, int, str | None]] = []
-    started_keys: set[str] = set()
 
-    def record_complete(topic_id: str, change_id: int, status: RunStatus | str | None) -> bool:
-        if status is not None and status not in TERMINAL_STATUSES:
+    def record_complete(topic_id: str, change_id: int, status: RunStatus | None) -> bool:
+        if status not in TERMINAL_STATUSES:
             return False
         completed.append((topic_id, change_id, status))
         return True
@@ -166,7 +164,6 @@ def test_runner_advances_cursor_only_on_terminal_statuses_and_empty_topics() -> 
         tid = first["topic_id"]
         if tid == "topic-fail":
             raise RetryableError("실행 실패")
-        started_keys.add(first["dedup_key"])
         config: RunnableConfig = {"configurable": {"thread_id": first["run_id"]}}
         if tid == "topic-pub":
             return StateSnapshot(
@@ -201,10 +198,9 @@ def test_runner_advances_cursor_only_on_terminal_statuses_and_empty_topics() -> 
         notifier=QUIET,
         config_rev="cfg-1",
         discover=lambda: batches,
-        is_already_started=lambda key: key in started_keys,
+        find_existing=lambda run_id, build: None,
         start_run=start,
         complete_topic=record_complete,
-        read_run_status=lambda key: None,
     )
     summary = runner()
     assert (summary.started_count, summary.skipped_count, summary.failed_count) == (5, 0, 1)
@@ -217,7 +213,7 @@ def test_runner_advances_cursor_only_on_terminal_statuses_and_empty_topics() -> 
 
     # 재실행 시 이미 시작한 키는 SKIPPED 되며, 대기 중이었던 항목이 종료 상태면 커서를 올린다
     completed.clear()
-    held_key = batch_dedup_key("topic-held", ("upload/S04@r1",), "cfg-1")
+    held_id = batch_dedup_key("topic-held", ("upload/S04@r1",), "cfg-1")[:32]
     runner2 = TopicDiscoveryRunner(
         build=runner.build,
         notifier=QUIET,
@@ -233,10 +229,11 @@ def test_runner_advances_cursor_only_on_terminal_statuses_and_empty_topics() -> 
             ),
             empty_topics=(),
         ),
-        is_already_started=lambda key: key in started_keys,
+        find_existing=lambda run_id, build: ExistingRun(
+            run_id, "PUBLISHED" if run_id == held_id else "PENDING_APPROVAL"
+        ),
         start_run=start,
         complete_topic=record_complete,
-        read_run_status=lambda key: "PUBLISHED" if key == held_key else "PENDING_APPROVAL",
     )
     summary2 = runner2()
     assert (summary2.started_count, summary2.skipped_count, summary2.failed_count) == (0, 2, 0)
@@ -530,7 +527,7 @@ def test_cursor_monotone_and_non_terminal_and_duplicate_delivery_pg16(pg_world: 
     dedup = batch_dedup_key(batch.topic_id, batch.source_refs, "cfg-cursor")
 
     # FAILED 및 대기 상태는 completed_change_id를 올리지 않는다
-    for non_terminal in (
+    waiting: tuple[RunStatus | None, ...] = (
         None,
         "FAILED",
         "DRAFT",
@@ -541,16 +538,15 @@ def test_cursor_monotone_and_non_terminal_and_duplicate_delivery_pg16(pg_world: 
         "PUBLISHING",
         "RENDERING",
         "MANUAL_REQUIRED",
-    ):
+    )
+    for non_terminal in waiting:
         assert mark_topic_completed(topic, c1, non_terminal) is False
     assert [item.batch.topic_id for item in discover_topics().topics] == [topic]
 
-    # 중복 실행 방지: workflow_runs에 이미 있으면 is_batch_started가 True이며 재시작하지 않는다
-    assert is_batch_started(dedup) is False
+    # 중복 실행 방지: workflow_runs에 이미 있으면 재시작하지 않는다
     run_id = dedup[:32]
     pg_world.created_runs.append(run_id)
     run_records.set_status(run_id, "HELD")
-    assert is_batch_started(dedup) is True
 
     start_calls = 0
 
@@ -559,12 +555,10 @@ def test_cursor_monotone_and_non_terminal_and_duplicate_delivery_pg16(pg_world: 
         start_calls += 1
         raise AssertionError("already started batch must not start again")
 
-    summary = TilBatchRunner(
-        discover=lambda: discover_topics().batches,
+    summary = TopicDiscoveryRunner(
         build=lambda saver: cast(Graph, Run((80, 59, 58)).app.builder.compile(checkpointer=saver)),
         notifier=QUIET,
         config_rev="cfg-cursor",
-        is_already_started=is_batch_started,
         start_run=never_start,
     )()
     assert start_calls == 0
@@ -584,6 +578,56 @@ def test_cursor_monotone_and_non_terminal_and_duplicate_delivery_pg16(pg_world: 
             (topic,),
         ).fetchone()
     assert row == (c2,)
+
+
+@needs_db
+def test_next_round_resumes_only_temporary_failures_on_pg16(pg_world: PgWorld) -> None:
+    with connect() as conn:
+        topics = {
+            kind: learning_topics.create(conn, f"{pg_world.me} {kind}", "docker").topic_id
+            for kind in ("일시 오류", "사람 확인", "끝까지")
+        }
+    pg_world.created_topics.extend(topics.values())
+    for number, topic in enumerate(topics.values(), 1):
+        pg_world.upload_saved(number, pg_world.md(f"원문 {number}", topic_id=topic))
+    calls: list[str] = []
+
+    def p01(s: State) -> dict[str, object]:
+        calls.append(s["topic_id"])
+        if s["topic_id"] == topics["사람 확인"]:
+            raise ManualRequiredError("사람 확인")
+        if calls.count(s["topic_id"]) == 1:
+            raise RetryableError("일시 오류")
+        if s["topic_id"] == topics["끝까지"]:
+            return {"til_status": "SKIP"}
+        return {"normalized_ref": "normalized"}
+
+    def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
+        pg_world.created_runs.append(first["run_id"])
+        return runs.start(first, build, notifier)
+
+    runner = TopicDiscoveryRunner(
+        build=lambda saver: cast(
+            Graph, Run((80, 59, 58), P01=p01).app.builder.compile(checkpointer=saver)
+        ),
+        notifier=QUIET,
+        config_rev="cfg-resume",
+        start_run=start,
+    )
+
+    assert [o.status for o in runner().outcomes] == ["FAILED"] * 3
+    assert len(discover_topics().topics) == 3
+    assert [(o.status, o.run_status) for o in runner().outcomes] == [
+        ("RESUMED", "PENDING_APPROVAL"),
+        ("SKIPPED", "MANUAL_REQUIRED"),
+        ("RESUMED", "DISCARDED"),
+    ]
+    # 이어서 끝난 질문만 완료하고, 사람을 기다리는 실행은 다시 돌리지 않는다
+    assert [(o.status, o.run_status) for o in runner().outcomes] == [
+        ("SKIPPED", "PENDING_APPROVAL"),
+        ("SKIPPED", "MANUAL_REQUIRED"),
+    ]
+    assert [calls.count(topic) for topic in topics.values()] == [2, 1, 2]
 
 
 @needs_db
