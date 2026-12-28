@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,14 @@ class BufferPublisher:
     """ports.publisher.Publisher를 Buffer MCP로 채운다."""
 
     def schedule(
-        self, video: Path, sha256: str, caption: str, channel_id: str, publish_at: datetime
+        self,
+        video: Path,
+        sha256: str,
+        caption: str,
+        channel_id: str,
+        publish_at: datetime,
+        *,
+        before_create: Callable[[], None] | None = None,
     ) -> str:
         if publish_at.tzinfo is None or publish_at <= datetime.now(UTC):
             raise FatalError("게시 시각은 시간대가 있는 미래 시각이어야 합니다.")
@@ -42,6 +50,8 @@ class BufferPublisher:
                 # 영상까지 같은지는 Buffer에서 알 수 없어 이 예약을 그대로 쓰지 않는다
                 raise ManualRequiredError(f"같은 문구와 시각의 게시물이 이미 있습니다: {existing}")
             asset_id = await _upload(client, video.name, content)
+            if before_create is not None:
+                before_create()
             try:
                 post = await call(
                     client,

@@ -1,8 +1,9 @@
 """B01과 V01을 PostgreSQL과 가짜 외부 서비스로 검증한다."""
 
 import os
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -10,7 +11,9 @@ from threading import Event
 from typing import Any, cast
 from uuid import uuid4
 
+import httpx
 import pytest
+from fastmcp import Client
 from langgraph.checkpoint.postgres import PostgresSaver
 from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 from test_publish_record_node import (  # type: ignore[import-not-found]  # tests는 패키지가 아니다
@@ -18,7 +21,7 @@ from test_publish_record_node import (  # type: ignore[import-not-found]  # test
     REEL,
 )
 
-from adapters import migrate, run_records, videos
+from adapters import buffer, migrate, run_records, videos
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
@@ -45,6 +48,7 @@ class Publisher:
         self.schedule_calls = 0
         self.lookups: list[str] = []
         self.post = PostResult("SCHEDULED", None)
+        self.publication_reads: Iterator[PostResult] | None = None
         self.booking_id = "post"
         self.error: BaseException | None = None
         self.before_return = Event()
@@ -52,7 +56,14 @@ class Publisher:
         self.unblock.set()
 
     def schedule(
-        self, video: Path, sha256: str, caption: str, channel_id: str, publish_at: datetime
+        self,
+        video: Path,
+        sha256: str,
+        caption: str,
+        channel_id: str,
+        publish_at: datetime,
+        *,
+        before_create: Callable[[], None] | None = None,
     ) -> str:
         self.schedule_calls += 1
         assert (video.read_bytes(), sha256, caption, channel_id, publish_at.isoformat()) == (
@@ -62,6 +73,8 @@ class Publisher:
             "channel",
             DUE,
         )
+        if before_create is not None:
+            before_create()
         self.before_return.set()
         assert self.unblock.wait(5)
         if self.error:
@@ -71,6 +84,8 @@ class Publisher:
     def result(self, post_id: str) -> PostResult:
         self.lookups.append(post_id)
         assert post_id == "post"
+        if self.publication_reads is not None:
+            return next(self.publication_reads)
         return self.post
 
 
@@ -175,13 +190,116 @@ def download(video: VideoRef) -> bytes:
     return CONTENT
 
 
+@pytest.mark.parametrize("change", ["allow", "sharing", "approval", "ownership"])
+def test_booking_rechecks_authorization_after_buffer_upload(
+    run_id: str, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    s = approved_state(run_id)
+    operations: list[str] = []
+    sharing = True
+
+    @asynccontextmanager
+    async def fake_connect() -> AsyncIterator[Client[Any]]:
+        yield cast(Client[Any], object())
+
+    async def fake_call(
+        client: Client[Any], tool: str, arguments: dict[str, Any], **options: Any
+    ) -> dict[str, Any]:
+        operations.append(tool)
+        match tool:
+            case "list_posts":
+                return {"edges": [], "pageInfo": {"hasNextPage": False}}
+            case "upload_asset":
+                return {"id": "asset", "upload": {"url": "https://uploads.buffer.com/fake"}}
+            case "create_post":
+                assert arguments["assets"] == [{"video": {"id": "asset"}}]
+                return {"id": "post"}
+            case _:
+                pytest.fail(f"허용하지 않은 도구: {tool}")
+
+    def put(request: httpx.Request) -> httpx.Response:
+        nonlocal sharing
+        assert request.content == CONTENT
+        operations.append("put")
+        booking = read_booking(s)
+        assert booking and booking.status == "SENT"
+        intent = videos.publication(run_id)
+        assert intent and intent.status == "UNKNOWN" and intent.buffer_post_id is None
+        if change == "sharing":
+            sharing = False
+        elif change == "approval":
+            videos.add_review(
+                videos.Review(
+                    run_id, 2, s["video_id"], 1, "discard", s["reviewer_id"], SENT, "회수"
+                )
+            )
+        elif change == "ownership":
+            with connect() as conn:
+                assert (
+                    conn.execute(
+                        "update external_resources"
+                        " set claim_expires_at = clock_timestamp() - interval '1 second'"
+                        " where operation_key = %s",
+                        (booking.operation_key,),
+                    ).rowcount
+                    == 1
+                )
+        return httpx.Response(200, json={"status": "ready"})
+
+    client = httpx.AsyncClient
+    monkeypatch.setenv("BUFFER_ORGANIZATION_ID", "organization-fake")
+    monkeypatch.setattr(buffer, "connect", fake_connect)
+    monkeypatch.setattr(buffer, "call", fake_call)
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(put), **kw)
+    )
+    node = BookingNode(buffer.BufferPublisher(), download, lambda state: sharing)
+
+    outcome = node(s)
+    expected = ["list_posts", "upload_asset", "put"]
+    assert operations == (expected + ["create_post"] if change == "allow" else expected)
+    saved = videos.publication(run_id)
+    assert saved
+    if change == "allow":
+        assert outcome["buffer_post_id"] == saved.buffer_post_id == "post"
+        assert saved.status == "SCHEDULED"
+    else:
+        assert outcome["publication"] == saved.status == "FAILED"
+        assert saved.buffer_post_id is None
+        journal = read_booking(s)
+        assert journal and journal.status == "PENDING" and journal.external_id is None
+        assert node(s) == {"publication": "FAILED"}
+        assert operations == expected
+
+
 @pytest.mark.parametrize(
-    ("uncertain", "post_url"),
-    [(False, REEL), (False, ""), (True, None)],
-    ids=["published", "published-with-empty-link", "uncertain-booking"],
+    ("uncertain", "post_url", "refresh", "written_url", "conflict"),
+    [
+        (False, REEL, PostResult("PUBLISHED", REEL, SENT), REEL, False),
+        (False, "", PostResult("PUBLISHED", "", SENT), None, False),
+        (True, None, None, None, False),
+        (False, REEL, PostResult("PUBLISHED", REEL), REEL, False),
+        (False, REEL + "\x00", PostResult("PUBLISHED", REEL + "\ud800"), None, False),
+        (False, None, PostResult("PUBLISHED", REEL), REEL, False),
+        (False, REEL, PostResult("PUBLISHED", "https://www.instagram.com/reel/other/"), None, True),
+    ],
+    ids=[
+        "published",
+        "published-with-empty-link",
+        "uncertain-booking",
+        "time-omitted-on-refresh",
+        "both-links-unstoreable",
+        "late-link",
+        "conflicting-post",
+    ],
 )
 def test_publication_graph_resumes_with_stored_state(
-    run_id: str, uncertain: bool, post_url: str | None
+    run_id: str,
+    uncertain: bool,
+    post_url: str | None,
+    refresh: PostResult | None,
+    written_url: str | None,
+    conflict: bool,
 ) -> None:
     publisher = Publisher()
     booking = BookingNode(publisher, download, lambda s: True)
@@ -263,7 +381,8 @@ def test_publication_graph_resumes_with_stored_state(
         if not uncertain:
             assert graph.waiting == {"stage": "V01", "next_check_at": DUE}
             assert saved.status == "SCHEDULED"
-    publisher.post = PostResult("PUBLISHED", post_url, SENT)
+    if refresh is not None:
+        publisher.publication_reads = iter((PostResult("PUBLISHED", post_url, SENT), refresh))
     with open_run(run_id) as saver:
         resumed = graph_with(saver)
         if uncertain:
@@ -274,7 +393,14 @@ def test_publication_graph_resumes_with_stored_state(
             assert not writes and not publisher.lookups and publisher.schedule_calls == 1
             return
         resumed.resume("check")
-        assert resumed.status == "PUBLISHED" and resumed.calls[-2:] == ["V01", "F01"]
+        assert resumed.calls[-2:] == ["V01", "F01"]
+        if conflict:
+            assert resumed.status == "MANUAL_REQUIRED" and not writes
+            assert videos.publication(run_id) == videos.Publication(
+                run_id, resumed.state["approval_digest"], "PUBLISHED", "post", SENT, post_url
+            )
+            return
+        assert resumed.status == "PUBLISHED"
         notice = notice_for(resumed.app.get_state(resumed.config))
         assert notice and notice.alert.name == "PUBLISHED"
     assert publisher.schedule_calls == 1 and publisher.lookups == ["post"] * 3
@@ -282,12 +408,12 @@ def test_publication_graph_resumes_with_stored_state(
     assert saved and (saved.status, saved.published_at, saved.permalink) == (
         "PUBLISHED",
         SENT,
-        post_url or None,
+        REEL if post_url == REEL else None,
     )
     assert writes == [
         {
             "Buffer Post ID": "post",
-            "Instagram URL": post_url or None,
+            "Instagram URL": written_url,
             "Published At": SENT,
         },
         "PUBLISHED",
@@ -437,7 +563,11 @@ def test_booking_expired_owner_cannot_overwrite_successor(run_id: str) -> None:
     s["buffer_post_id"] = booked["buffer_post_id"]
     assert check(s)["publication"] == "PENDING"
     publisher.post = PostResult("PUBLISHED", REEL, SENT)
-    assert check(s) == {"publication": "PUBLISHED", "permalink": REEL}
+    assert check(s) == {
+        "publication": "PUBLISHED",
+        "permalink": REEL,
+        "verification_ref": completed.operation_key,
+    }
     saved = videos.publication(run_id)
     assert saved and (saved.status, saved.published_at) == ("PUBLISHED", SENT)
     assert publisher.lookups == ["post", "post"] and publisher.schedule_calls == 1
@@ -564,13 +694,44 @@ def test_publication_preserves_confirmed_post_with_malformed_post_link(
     s["buffer_post_id"] = booked["buffer_post_id"]
     publisher.post = PostResult("PUBLISHED", url, SENT)
 
-    assert PublicationResultNode(publisher)(s) == {"publication": "PUBLISHED", "permalink": ""}
+    booking = read_booking(s)
+    assert booking
+    assert PublicationResultNode(publisher)(s) == {
+        "publication": "PUBLISHED",
+        "permalink": "",
+        "verification_ref": booking.operation_key,
+    }
     saved = videos.publication(run_id)
     assert saved and (saved.status, saved.published_at, saved.permalink) == (
         "PUBLISHED",
         SENT,
         None,
     )
+
+
+@pytest.mark.parametrize("changed", ["revision", "post", "verification"])
+def test_publication_record_rejects_mismatched_ledger_before_any_external_call(
+    run_id: str, changed: str
+) -> None:
+    s = approved_state(run_id)
+    publisher = Publisher()
+    s["buffer_post_id"] = BookingNode(publisher, download, lambda state: True)(s)["buffer_post_id"]
+    publisher.post = PostResult("PUBLISHED", REEL, SENT)
+    verified = PublicationResultNode(publisher)(s)
+    s["verification_ref"] = verified["verification_ref"]
+
+    match changed:
+        case "revision":
+            s["video_version"] = 2
+            s["approval_digest"] = approval_digest(s)
+        case "post":
+            s["buffer_post_id"] = "different-post"
+        case "verification":
+            s["verification_ref"] = "different-verification"
+
+    with pytest.raises(ManualRequiredError):
+        PublishRecordNode(publisher, cast(RecordStore, object()))(s)
+    assert publisher.lookups == ["post"]
 
 
 def test_booking_checkpoint_with_different_approval_cannot_read_existing_resource(

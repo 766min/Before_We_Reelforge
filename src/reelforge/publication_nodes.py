@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from adapters import resources, videos
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
-from ports.publisher import Publisher
+from ports.publisher import PostResult, Publisher, storable_permalink
 
 from .contracts.publication import Approval, PublicationRequest, VideoRef
 from .graph import Update
@@ -136,6 +136,14 @@ class BookingNode:
                 return {"publication": "FAILED"}
             raise ManualRequiredError("기존 예약 의도를 확인해야 합니다.")
 
+        def before_create() -> None:
+            _approved_video(s, request, approval)
+            if self.can_share(s) is not True:
+                raise FatalError(
+                    "업로드 중 공유 조건이 바뀌었습니다. 게시물을 예약하지 않았습니다."
+                )
+            resources.extend(claim)
+
         try:
             if not videos.can_book(request):
                 raise FatalError("저장된 승인으로 예약할 수 없습니다.")
@@ -154,16 +162,26 @@ class BookingNode:
                 sent = resources.mark_sent(claim)
                 videos.save_publication(request, "UNKNOWN")
                 resources.extend(claim)
-                return self._send(path, due, request, sent)
+                return self._send(path, due, request, sent, before_create)
         finally:
             resources.release(claim)
 
     def _send(
-        self, path: Path, due: datetime, request: PublicationRequest, sent: resources.Sent
+        self,
+        path: Path,
+        due: datetime,
+        request: PublicationRequest,
+        sent: resources.Sent,
+        before_create: Callable[[], None],
     ) -> Update:
         try:
             post_id = self.publisher.schedule(
-                path, request.video_sha256, request.caption, request.channel_id, due
+                path,
+                request.video_sha256,
+                request.caption,
+                request.channel_id,
+                due,
+                before_create=before_create,
             )
             if not isinstance(post_id, str) or not re.fullmatch(r"\S+", post_id):
                 raise ManualRequiredError("Buffer 예약 ID를 확인할 수 없습니다.")
@@ -207,23 +225,11 @@ class PublicationResultNode:
 
     def __call__(self, s: State) -> Update:
         request, _ = _approved_request(s)
-        entry = _ledger(request)
-        resource = read_booking(s)
-        if (
-            entry is None
-            or not entry.buffer_post_id
-            or entry.buffer_post_id != s.get("buffer_post_id")
-            or resource is None
-            or resource.status != "DONE"
-            or resource.external_id != entry.buffer_post_id
-        ):
-            raise ManualRequiredError(
-                "조회할 Buffer 게시물과 승인 기록의 연결을 확인할 수 없습니다."
-            )
+        entry, resource = _confirmed_booking(s, request)
         if entry.status == "PUBLISHED":
-            return _result_update(entry, request)
+            return {**_result_update(entry, request), "verification_ref": resource.operation_key}
         try:
-            result = self.publisher.result(entry.buffer_post_id)
+            result = self.publisher.result(s["buffer_post_id"])
         except ManualRequiredError:
             videos.save_publication(request, "UNKNOWN")
             raise
@@ -232,20 +238,40 @@ class PublicationResultNode:
                 request,
                 result.status,
                 published_at=result.published_at if result.status == "PUBLISHED" else None,
-                permalink=_storable_permalink(result.url) if result.status == "PUBLISHED" else None,
+                permalink=storable_permalink(result.url) if result.status == "PUBLISHED" else None,
             )
+        if entry.status == "PUBLISHED":
+            return {**_result_update(entry, request), "verification_ref": resource.operation_key}
         return _result_update(entry, request)
 
 
-def _storable_permalink(url: str | None) -> str | None:
-    """PostgreSQL에 기록할 수 없는 링크는 게시 결과와 따로 처리한다."""
-    if url is None or "\x00" in url or not re.fullmatch(r"https://\S+", url):
-        return None
+def _confirmed_booking(
+    s: State, request: PublicationRequest
+) -> tuple[videos.Publication, resources.Record]:
+    entry = _ledger(request)
+    resource = read_booking(s)
+    if (
+        entry is None
+        or not entry.buffer_post_id
+        or entry.buffer_post_id != s.get("buffer_post_id")
+        or resource is None
+        or resource.status != "DONE"
+        or resource.external_id != entry.buffer_post_id
+    ):
+        raise ManualRequiredError("조회할 Buffer 게시물과 승인 기록의 연결을 확인할 수 없습니다.")
+    return entry, resource
+
+
+def read_confirmed_publication(s: State) -> PostResult:
+    """F01에서 동일한 승인과 게시물로 V01이 확인한 원장을 다시 읽는다."""
     try:
-        url.encode("utf-8")
-    except UnicodeEncodeError:
-        return None
-    return url
+        request, _ = _approved_request(s)
+    except FatalError:
+        raise ManualRequiredError("V01이 확인한 게시 승인과 현재 값이 다릅니다.") from None
+    entry, resource = _confirmed_booking(s, request)
+    if entry.status != "PUBLISHED" or resource.operation_key != s.get("verification_ref"):
+        raise ManualRequiredError("V01이 확인한 게시 기록을 찾을 수 없습니다.")
+    return PostResult("PUBLISHED", entry.permalink, entry.published_at)
 
 
 def _result_update(entry: videos.Publication, request: PublicationRequest) -> Update:
