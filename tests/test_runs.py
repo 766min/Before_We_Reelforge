@@ -3,6 +3,7 @@
 import os
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from multiprocessing import get_context
 from time import monotonic, sleep
 from typing import Any, cast
@@ -10,7 +11,7 @@ from typing import Any, cast
 import pytest
 from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 
-from adapters import migrate
+from adapters import migrate, run_records
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
@@ -21,12 +22,39 @@ from reelforge.state import Input, State
 pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 
 
+@contextmanager
+def reviewable(run_id: str) -> Iterator[None]:
+    """영상 검수를 남길 때 가리키는 검수자와 콘티. test_graph의 가짜 노드가 쓰는 이름이다."""
+    run_records.set_status(run_id, "DRAFT")
+    with connect() as conn:
+        conn.execute("insert into users (user_id, email, google_sub) values ('u1', 'u1@x.y', 'u1')")
+        conn.execute(
+            "insert into storyboard_candidates (candidate_id, run_id, speaker_id)"
+            " select id, %s, id from unnest(array['a', 'b', 'c', 'm']) id",
+            (run_id,),
+        )
+        conn.execute(
+            "insert into storyboard_versions (candidate_id, version, content_sha256, status,"
+            " til_version) select candidate_id, version, %s, 'RESERVED', 'til@1'"
+            " from storyboard_candidates, generate_series(1, 3) version where run_id = %s",
+            ("c" * 64, run_id),
+        )
+    yield
+    with connect() as conn:
+        for table in ("review_records", "videos"):
+            conn.execute(f"delete from {table} where run_id = %s", (run_id,))
+        conn.execute("delete from storyboard_versions where candidate_id in ('a', 'b', 'c', 'm')")
+        conn.execute("delete from storyboard_candidates where run_id = %s", (run_id,))
+        conn.execute("delete from users where user_id = 'u1'")
+
+
 @pytest.fixture
 def run_id(made_runs: list[str]) -> Iterator[str]:
     migrate.run()
     name = "bef66_" + os.urandom(4).hex()
     made_runs += [name, name + "_other"]
-    yield name
+    with reviewable(name):
+        yield name
     for each in (name, name + "_other"):
         with open_run(each) as saver:
             saver.delete_thread(each)
