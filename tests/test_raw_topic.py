@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from adapters import migrate, uploads
+from adapters import migrate, uploads, users
 from adapters.db import connect
 from adapters.uploads import NewFile, Source
 from common.exceptions import FatalError, ManualRequiredError
@@ -154,3 +154,166 @@ def test_forbidding_an_uploaded_file_stops_the_next_read(world: World) -> None:
         with connect() as conn:
             conn.execute("delete from uploaded_files where uploaded_by = %s", (me,))
             conn.execute("delete from users where user_id = %s", (me,))
+
+
+def default_load(world: World) -> LoadTopic:
+    return LoadTopic(
+        world,  # type: ignore[arg-type]  # 쓰는 함수만 있다
+        category={"volume": "docker"}.__getitem__,
+    )
+
+
+def test_default_contributor_reads_name_and_normalizes_whitespace(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+
+    def fake_name_of(user_id: str) -> str | None:
+        seen.append(user_id)
+        return "  서인   개발자  "
+
+    monkeypatch.setattr(users, "name_of", fake_name_of)
+    (raw,) = default_load(world)(state("upload/S01@r1")).sources
+    assert seen == ["user-1"]
+    assert raw.contributor == "서인 개발자"
+
+
+def test_missing_contributor_name_stops_before_reading_any(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names: dict[str, str | None] = {"user-1": "첫번째", "user-2": None}
+    monkeypatch.setattr(users, "name_of", names.get)
+    with pytest.raises(
+        ManualRequiredError, match="원문 작성자의 이름이 등록되지 않았습니다"
+    ) as err:
+        default_load(world)(state("upload/S01@r1", "upload/S02@r1"))
+    assert "user-2" not in str(err.value)
+    assert world.opened == []
+
+
+@pytest.mark.parametrize("bad", ["a@b.co", "user@example.com", "팀원 user@example.com"])
+def test_email_in_contributor_name_is_blocked_without_leaking(
+    world: World, monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    monkeypatch.setattr(users, "name_of", lambda user_id: bad)
+    with pytest.raises(ManualRequiredError, match="작성자 이름에 쓸 수 없는 값이 있습니다") as err:
+        default_load(world)(state("upload/S01@r1"))
+    assert bad not in str(err.value)
+    assert world.opened == []
+
+
+@pytest.mark.parametrize(
+    "bad", ["user@example.com", "", "   ", "가", "가" * 21, "서인\x00", "서인\x1b"]
+)
+def test_custom_contributor_is_also_validated_before_reading(world: World, bad: str) -> None:
+    loader = LoadTopic(
+        world,  # type: ignore[arg-type]  # 쓰는 함수만 있다
+        category={"volume": "docker"}.__getitem__,
+        contributor=lambda user_id: bad,
+    )
+    with pytest.raises(ManualRequiredError, match="작성자 이름에 쓸 수 없는 값이 있습니다") as err:
+        loader(state("upload/S01@r1"))
+    if bad.strip():
+        assert bad not in str(err.value)
+    assert world.opened == []
+
+
+@pytest.mark.parametrize("blank_user", ["", "   "])
+def test_name_of_blank_user_id_returns_none_without_db(
+    monkeypatch: pytest.MonkeyPatch, blank_user: str
+) -> None:
+    monkeypatch.setattr(users, "connect", lambda: pytest.fail("DB를 열면 안 된다"))
+    assert users.name_of(blank_user) is None
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+def test_users_name_of_and_load_topic_contributor_with_real_db(world: World) -> None:
+    """실제 users.name만 읽어 작성자에 넣고 이메일은 읽지도 내보내지도 않는다."""
+    me = "user-" + os.urandom(4).hex()
+    email = f"{me}@example.com"
+    nickname = f"별명{os.urandom(3).hex()}"
+    file = NewFile("til.md", f"{me} 본문".encode(), "ALLOWED")
+    migrate.run()
+    assert users.name_of(f"missing-{me}") is None
+    assert users.name_of("   ") is None
+    with connect() as conn:
+        conn.execute(
+            "insert into users (user_id, email, google_sub) values (%s, %s, %s)",
+            (me, email, me),
+        )
+    try:
+        first = uploads.add(f"{me}-1", me, [file])[0]
+        assert first
+        uploads.saved(first, f"{me}-file")
+        ref = f"upload/{first.source_id}@{first.revision}"
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(uploads, "find", REAL_FIND)
+            assert users.name_of(me) is None
+            with pytest.raises(
+                ManualRequiredError, match="원문 작성자의 이름이 등록되지 않았습니다"
+            ) as err:
+                default_load(world)(state(ref))
+            assert email not in str(err.value)
+            assert me not in str(err.value)
+            assert world.opened == []
+
+            assert users.set_role(me, "USER") is True
+            assert users.set_name(me, nickname) is True
+            assert users.name_of(me) == nickname
+            topic = default_load(world)(state(ref))
+            (raw,) = topic.sources
+            assert raw.contributor == nickname
+            assert email not in topic.model_dump_json()
+    finally:
+        with connect() as conn:
+            conn.execute("delete from uploaded_files where uploaded_by = %s", (me,))
+            conn.execute("delete from role_changes where user_id = %s", (me,))
+            conn.execute("delete from users where user_id = %s", (me,))
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+def test_legacy_invalid_name_blocks_then_recovers_after_fix(world: World) -> None:
+    """기존에 잘못 저장된 이메일형 이름은 차단하고, 관리자 정정 후에만 정제를 재개한다."""
+    me = "user-" + os.urandom(4).hex()
+    admin = "admin-" + os.urandom(4).hex()
+    email = f"{me}@example.com"
+    legacy_name = f"{os.urandom(3).hex()}@a.co"
+    nickname = f"별명{os.urandom(3).hex()}"
+    file = NewFile("til.md", f"{me} 본문".encode(), "ALLOWED")
+    migrate.run()
+    with connect() as conn:
+        conn.execute(
+            "insert into users (user_id, email, role, google_sub, name)"
+            " values (%s, %s, 'USER', %s, %s)",
+            (me, email, me, legacy_name),
+        )
+        conn.execute(
+            "insert into users (user_id, email, role, google_sub) values (%s, %s, 'ADMIN', %s)",
+            (admin, f"{admin}@example.com", admin),
+        )
+    try:
+        first = uploads.add(f"{me}-1", me, [file])[0]
+        assert first
+        uploads.saved(first, f"{me}-file")
+        ref = f"upload/{first.source_id}@{first.revision}"
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(uploads, "find", REAL_FIND)
+            with pytest.raises(
+                ManualRequiredError, match="작성자 이름에 쓸 수 없는 값이 있습니다"
+            ) as err:
+                default_load(world)(state(ref))
+            assert legacy_name not in str(err.value)
+            assert email not in str(err.value)
+            assert world.opened == []
+
+            assert users.fix_invalid_name(me, nickname, admin_id=admin) is True
+            topic = default_load(world)(state(ref))
+            (raw,) = topic.sources
+            assert raw.contributor == nickname
+            serialized = topic.model_dump_json()
+            assert legacy_name not in serialized
+            assert email not in serialized
+    finally:
+        with connect() as conn:
+            conn.execute("delete from uploaded_files where uploaded_by = %s", (me,))
+            conn.execute("delete from users where user_id in (%s, %s)", (me, admin))

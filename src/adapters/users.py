@@ -26,6 +26,7 @@ EMAIL = (
 )
 MIN_PASSWORD, MAX_PASSWORD = 10, 128
 MIN_NAME, MAX_NAME = 2, 20
+EMAIL_LIKE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 SESSION_HOURS = 12
 
 
@@ -59,10 +60,10 @@ def _token_hash(token: str) -> str:
 
 
 def clean_name(name: str) -> str:
-    """공백을 정리한 이름. TIL 문서에 그대로 들어가므로 보이지 않는 문자는 받지 않는다."""
+    """공백을 정리한 이름. TIL 문서에 들어가므로 제어문자·이메일 형태는 받지 않는다."""
     # 맥에서는 같은 한글이 자음과 모음으로 나뉘어 올 수 있어, 합쳐야 중복을 찾는다
     name = normalize("NFC", " ".join(name.split()))
-    if not MIN_NAME <= len(name) <= MAX_NAME or not name.isprintable():
+    if not MIN_NAME <= len(name) <= MAX_NAME or not name.isprintable() or EMAIL_LIKE.search(name):
         raise ValueError("쓸 수 없는 이름입니다.")
     return name
 
@@ -179,6 +180,7 @@ def set_name(user_id: str, name: str) -> bool:
     승인 전에 받으면 모르는 사람이 팀원의 이름을 먼저 차지하고, 바꾸게 하면 비운 이름을 다른
     사람이 써서 전에 만든 정제본의 작성자와 구분할 수 없다.
     """
+    name = clean_name(name)
     with connect() as conn:
         try:
             changed = conn.execute(
@@ -189,6 +191,55 @@ def set_name(user_id: str, name: str) -> bool:
         except UniqueViolation:
             raise NameTaken from None
         return changed.rowcount == 1
+
+
+def fix_invalid_name(user_id: str, name: str, *, admin_id: str | None = None) -> bool:
+    """규칙에 맞지 않는 기존 이름만 관리자가 새 이름으로 고친다.
+
+    정상 이름이 이미 있거나 미등록이면 False를 돌려줘 기존 작성자 식별을 보존한다.
+    admin_id는 요청한 관리자다. 명령으로 고칠 때만 비운다.
+    """
+    name = clean_name(name)
+    with connect() as conn:
+        if admin_id is None:
+            rows = conn.execute(
+                "select user_id, role, name from users where user_id = %s for update",
+                (user_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "select user_id, role, name from users"
+                " where role = 'ADMIN' or user_id in (%s, %s) order by user_id for update",
+                (user_id, admin_id),
+            ).fetchall()
+        found = {row[0]: row[1:] for row in rows}
+        if admin_id is not None and found.get(admin_id, (None,))[0] != "ADMIN":
+            raise NotAdmin
+        if user_id not in found:
+            return False
+        _, current_name = found[user_id]
+        if current_name is None:
+            return False
+        try:
+            clean_name(current_name)
+        except ValueError:
+            pass
+        else:
+            return False
+        try:
+            conn.execute("update users set name = %s where user_id = %s", (name, user_id))
+        except UniqueViolation:
+            raise NameTaken from None
+        return True
+
+
+def name_of(user_id: str) -> str | None:
+    """계정의 이름(별명)만 조회한다. 없거나 비어 있으면 None이다. 이메일은 읽지 않는다."""
+    if not user_id or not user_id.strip():
+        return None
+    with connect() as conn:
+        row = conn.execute("select name from users where user_id = %s", (user_id,)).fetchone()
+    return row[0] if row and row[0] is not None else None
 
 
 def logout(token: str) -> None:
@@ -266,12 +317,19 @@ def set_password(user_id: str, password: str) -> bool:
 
 
 def _main() -> None:
-    parser = argparse.ArgumentParser(description="가입한 계정의 역할이나 비밀번호를 바꾼다.")
+    parser = argparse.ArgumentParser(
+        description="가입한 계정의 역할, 비밀번호 또는 부적합한 이름을 바꾼다."
+    )
     parser.add_argument("email", help="가입한 이메일")
     # 함께 받으면 하나만 바뀌고 실패할 수 있다
     change = parser.add_mutually_exclusive_group(required=True)
     change.add_argument("--role", choices=["USER", "ADMIN"], help="USER는 팀원, ADMIN은 팀장")
     change.add_argument("--password", action="store_true", help="비밀번호를 새로 입력받는다")
+    change.add_argument(
+        "--fix-name",
+        dest="fix_name",
+        help="규칙에 맞지 않는 기존 이름(별명)을 새 이름으로 고친다",
+    )
     args = parser.parse_args()
     user = next((user for user in everyone() if user["email"] == args.email.lower()), None)
     if user is None:
@@ -281,6 +339,9 @@ def _main() -> None:
         if args.role:
             code = None if user["verified"] else getpass("본인에게 받은 확인 코드: ")
             set_role(user["user_id"], args.role, code=code)
+        elif args.fix_name is not None:
+            if not fix_invalid_name(user["user_id"], args.fix_name):
+                raise SystemExit("고칠 수 없는 이름 상태입니다. 이미 정상 이름이거나 미등록입니다.")
         else:
             password = getpass("새 비밀번호: ")
             if password != getpass("한 번 더: "):
@@ -289,7 +350,9 @@ def _main() -> None:
                 raise SystemExit("구글로 가입한 계정이라 비밀번호가 없습니다.")
     except NotVerified:
         raise SystemExit("확인 코드가 틀렸습니다.") from None
-    except FatalError as error:
+    except NameTaken:
+        raise SystemExit("다른 사람이 쓰는 이름입니다. 다른 이름을 적어 주세요.") from None
+    except (FatalError, ValueError) as error:
         raise SystemExit(str(error)) from None
     print("바꿨습니다.")
 
