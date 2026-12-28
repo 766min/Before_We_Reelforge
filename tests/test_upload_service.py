@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -10,9 +11,10 @@ import pytest
 
 from adapters import migrate, resources, uploads
 from adapters.db import connect
-from adapters.resources import DocumentType
+from adapters.resources import DocumentType, Record
+from adapters.resources import Status as LedgerStatus
 from adapters.uploads import NOT_MARKDOWN, NOT_SAVED, NewFile, Result, Source
-from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.files import DocumentKind, FileStore, Sharing, VideoFolder
 from reelforge.raw_topic import REF, LoadTopic
 from reelforge.state import State
@@ -144,6 +146,7 @@ class _Harness:
     failed_calls: list[Source] = field(default_factory=list)
     save_raw_calls: list[dict[str, Any]] = field(default_factory=list)
     save_raw_side_effects: dict[str, str | BaseException] = field(default_factory=dict)
+    ledger: dict[str, Record] = field(default_factory=dict)
     register_calls: list[tuple[str, str, list[NewFile]]] = field(default_factory=list)
     file_names: list[str] = field(default_factory=list)
     _file_id_by_target: dict[tuple[str, int], str] = field(default_factory=dict)
@@ -220,6 +223,7 @@ class _Harness:
             mark_failed=self.mark_failed,
             read_results=self.read_results,
             save_raw=self.save_raw,
+            read_record=self.ledger.get,
         )
 
 
@@ -328,9 +332,29 @@ def test_retry_previously_failed_upload_finishes_saving() -> None:
     assert outcome.saved_refs == ("upload/S01@r1",)
 
 
-@pytest.mark.parametrize("error_cls", [RetryableError, FatalError])
-def test_partial_failure_marks_failed_and_continues_batch(
-    error_cls: type[RetryableError] | type[FatalError],
+def _record(status: LedgerStatus, *, in_progress: bool = False) -> Record:
+    return Record(
+        "drive:til_raw:upload/S01:v1", status, "file-x", None, "raw-folder", "0" * 64, in_progress
+    )
+
+
+@pytest.mark.parametrize("error_cls", [RetryableError, FatalError, ManualRequiredError])
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        pytest.param(None, "FAILED", id="등록 전 실패"),
+        pytest.param(_record("PENDING"), "FAILED", id="보내지 않았거나 확실히 거절됨"),
+        pytest.param(_record("PENDING", in_progress=True), "PENDING", id="다른 쪽이 진행 중"),
+        pytest.param(_record("SENT"), "PENDING", id="보낸 결과를 모름"),
+        pytest.param(_record("UNKNOWN"), "PENDING", id="사람이 확인해야 함"),
+        pytest.param(_record("DONE"), "PENDING", id="저장했지만 확인 실패"),
+    ],
+)
+def test_failure_is_confirmed_only_by_ledger_and_batch_continues(
+    error_cls: type[ReelforgeError],
+    record: Record | None,
+    expected: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     first_bytes = "실패 파일".encode()
     second_bytes = "성공 파일".encode()
@@ -338,6 +362,8 @@ def test_partial_failure_marks_failed_and_continues_batch(
     second = _make_source("S02", second_bytes, file_number=2)
     harness = _Harness([first, second])
     harness.save_raw_side_effects["upload/S01"] = error_cls("sensitive detail")
+    if record:
+        harness.ledger[record.operation_key] = record
 
     outcome = harness.service().upload(
         "up-1",
@@ -348,30 +374,13 @@ def test_partial_failure_marks_failed_and_continues_batch(
         ],
     )
 
-    assert harness.failed_calls == [first]
+    assert harness.failed_calls == ([first] if expected == "FAILED" else [])
     assert harness.saved_calls == [(second, "file-1")]
-    assert outcome.results == (
-        Result(1, "first.md", "FAILED", NOT_SAVED),
-        Result(2, "second.md", "SAVED", None),
-    )
-    assert outcome.sources == (
-        replace(first, status="FAILED", drive_file_id=None),
-        replace(second, status="SAVED", drive_file_id="file-1"),
-    )
+    assert [result.status for result in outcome.results] == [expected, "SAVED"]
+    assert [src and src.status for src in outcome.sources] == [expected, "SAVED"]
     assert outcome.saved_refs == ("upload/S02@r1",)
-
-
-def test_manual_required_error_propagates_without_marking_failed() -> None:
-    content = "확인 필요".encode()
-    source = _make_source("S01", content)
-    harness = _Harness([source])
-    harness.save_raw_side_effects["upload/S01"] = ManualRequiredError("결과 불명")
-
-    with pytest.raises(ManualRequiredError, match="결과 불명"):
-        harness.service().upload("up-1", "user-1", [NewFile("til.md", content, "ALLOWED")])
-
-    assert harness.failed_calls == []
-    assert harness.saved_calls == []
+    assert error_cls.__name__ in caplog.text
+    assert "sensitive detail" not in caplog.text
 
 
 @pytest.mark.parametrize("content", [b"", b"   \n\t  ", b"\xff\xfe"])
@@ -510,15 +519,15 @@ def test_db_backed_upload_service_end_to_end() -> None:
         topic = loader(state)
         assert topic.sources[0].body == f"{user_id} first"
 
-        # 2. Failed save followed by retry finishes with a single Drive file ID
+        # 2. Lost response followed by retry finishes with a single Drive file ID
         retry_file = NewFile("retry.md", f"{user_id} retry".encode(), "ALLOWED")
         store.save_errors.append(RetryableError("transient"))
         outcome_fail = service.upload(f"{user_id}-2", user_id, [retry_file])
         (failed_src,) = outcome_fail.sources
         assert failed_src is not None
         track(failed_src)
-        assert failed_src.status == "FAILED" and failed_src.drive_file_id is None
-        assert outcome_fail.results == (Result(1, "retry.md", "FAILED", NOT_SAVED),)
+        assert failed_src.status == "PENDING" and failed_src.drive_file_id is None
+        assert outcome_fail.results == (Result(1, "retry.md", "PENDING", None),)
         assert outcome_fail.saved_refs == ()
         retry_key = resources.operation_key(
             "drive", "til_raw", f"{failed_src.source_namespace}/{failed_src.source_id}", 1
@@ -568,3 +577,88 @@ def test_db_backed_upload_service_end_to_end() -> None:
                 )
             conn.execute("delete from uploaded_files where uploaded_by = %s", (user_id,))
             conn.execute("delete from users where user_id = %s", (user_id,))
+
+
+@pytest.fixture
+def db_user() -> Iterator[str]:
+    migrate.run()
+    user_id = "user-" + os.urandom(4).hex()
+    with connect() as conn:
+        conn.execute(
+            "insert into users (user_id, email, google_sub) values (%s, %s, %s)",
+            (user_id, f"{user_id}@example.com", user_id),
+        )
+    yield user_id
+    with connect() as conn:
+        conn.execute("delete from external_resources where parent_id = %s", (f"raw-{user_id}",))
+        conn.execute("delete from uploaded_files where uploaded_by = %s", (user_id,))
+        conn.execute("delete from users where user_id = %s", (user_id,))
+
+
+def _expire_claims(folder_id: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            "update external_resources set claim_expires_at = clock_timestamp()"
+            " - interval '1 second' where parent_id = %s and claimed_by is not null",
+            (folder_id,),
+        )
+
+
+@needs_db
+def test_db_rejection_after_lost_response_stays_unconfirmed(db_user: str) -> None:
+    store = FakeFileStore()
+    service = UploadService(files=store, folder_id=f"raw-{db_user}")
+    batch = [NewFile("til.md", f"{db_user} lost".encode(), "ALLOWED")]
+    pending = (Result(1, "til.md", "PENDING", None),)
+
+    store.save_errors = [RetryableError("응답 유실")]
+    assert service.upload(f"{db_user}-1", db_user, batch).results == pending
+    # 앞선 요청을 맡은 시간이 남아 있으면 보내지 않는다
+    assert service.upload(f"{db_user}-1", db_user, batch).results == pending
+    assert store.save_calls == 1
+
+    _expire_claims(service.folder_id)
+    store.save_errors = [FatalError("거절")]
+    assert service.upload(f"{db_user}-1", db_user, batch).results == pending
+    assert store.save_calls == 2
+
+    outcome = service.upload(f"{db_user}-1", db_user, batch)
+    assert outcome.results == (Result(1, "til.md", "SAVED", None),)
+    assert len(store.files) == 1
+
+
+@needs_db
+def test_db_first_rejection_is_failed_and_can_be_retried(db_user: str) -> None:
+    store = FakeFileStore()
+    service = UploadService(files=store, folder_id=f"raw-{db_user}")
+    batch = [NewFile("til.md", f"{db_user} rejected".encode(), "ALLOWED")]
+
+    store.save_errors = [FatalError("거절")]
+    outcome = service.upload(f"{db_user}-1", db_user, batch)
+    assert outcome.results == (Result(1, "til.md", "FAILED", NOT_SAVED),)
+
+    outcome = service.upload(f"{db_user}-1", db_user, batch)
+    assert outcome.results == (Result(1, "til.md", "SAVED", None),)
+
+
+@needs_db
+def test_db_manual_check_keeps_other_files_going(db_user: str) -> None:
+    store = FakeFileStore()
+    service = UploadService(files=store, folder_id=f"raw-{db_user}")
+    batch = [
+        NewFile("unknown.md", f"{db_user} unknown".encode(), "ALLOWED"),
+        NewFile("ok.md", f"{db_user} ok".encode(), "ALLOWED"),
+    ]
+    expected = (Result(1, "unknown.md", "PENDING", None), Result(2, "ok.md", "SAVED", None))
+
+    store.save_errors = [ManualRequiredError("결과 불명")]
+    outcome = service.upload(f"{db_user}-1", db_user, batch)
+    assert outcome.results == expected
+    first = outcome.sources[0]
+    assert first is not None
+    key = resources.operation_key("drive", "til_raw", f"upload/{first.source_id}", 1)
+    record = resources.read(key)
+    assert record is not None and record.status == "UNKNOWN"
+
+    assert service.upload(f"{db_user}-1", db_user, batch).results == expected
+    assert store.save_calls == 2

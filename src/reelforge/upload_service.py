@@ -1,17 +1,21 @@
 """TIL 업로드 등록, 원문 Drive 저장, 저장 결과 기록을 하나로 잇는다."""
 
+import logging
 import re
+import traceback
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol
 
-from adapters import save_once, uploads
-from adapters.resources import DocumentType
+from adapters import resources, save_once, uploads
+from adapters.resources import DocumentType, Record
 from adapters.uploads import NewFile, Source
-from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from common.exceptions import FatalError, ReelforgeError
 from ports.files import DocumentKind, FileStore
 
 from .raw_topic import REF
+
+logger = logging.getLogger(__name__)
 
 _NON_BLANK_TOKEN = re.compile(r"\S+")
 _REVISION = re.compile(r"r([1-9][0-9]*)")
@@ -58,7 +62,10 @@ def _is_valid_markdown(content: bytes) -> bool:
 
 @dataclass(frozen=True)
 class UploadOutcome:
-    """업로드 한 번의 파일별 결과와 최신 원문 정보."""
+    """업로드 한 번의 파일별 결과와 등록할 때 읽은 원문 정보.
+
+    sources의 공유 여부는 그 뒤에 바뀔 수 있다. 외부로 보내기 전에는 uploads.find로 다시 읽는다.
+    """
 
     upload_id: str
     results: tuple[uploads.Result, ...]
@@ -66,7 +73,7 @@ class UploadOutcome:
 
     @property
     def saved_refs(self) -> tuple[str, ...]:
-        """저장이 끝난 원문 참조를 중복 없이 입력 순서대로 돌려준다."""
+        """저장이 끝난 원문 참조를 중복 없이 입력 순서대로 돌려준다. 공유 허용 목록이 아니다."""
         return tuple(
             dict.fromkeys(
                 source_ref(src)
@@ -87,9 +94,19 @@ class UploadService:
     mark_failed: Callable[[Source], None] = uploads.failed
     read_results: Callable[[str, str], list[uploads.Result]] = uploads.results
     save_raw: SaveRawDocument = save_once.save_document
+    read_record: Callable[[str], Record | None] = resources.read
+
+    def _surely_not_saved(self, source: Source, version: int) -> bool:
+        """예외 종류만으로는 앞선 요청이나 다른 쪽이 저장했는지 알 수 없어 작업 기록을 본다."""
+        target_id = f"{source.source_namespace}/{source.source_id}"
+        record = self.read_record(resources.operation_key("drive", "til_raw", target_id, version))
+        return record is None or (record.status == "PENDING" and not record.in_progress)
 
     def upload(self, upload_id: str, user_id: str, files: Sequence[NewFile]) -> UploadOutcome:
-        """업로드 묶음을 등록하고 아직 저장하지 않은 원문을 Drive에 저장한다."""
+        """업로드 묶음을 등록하고 아직 저장하지 않은 원문을 Drive에 저장한다.
+
+        하나가 실패해도 나머지는 저장한다. 저장됐는지 모르면 FAILED로 적지 않는다.
+        """
         if (
             not _NON_BLANK_TOKEN.fullmatch(self.folder_id)
             or not _NON_BLANK_TOKEN.fullmatch(upload_id)
@@ -131,12 +148,17 @@ class UploadService:
                     version=version,
                     run_id=None,
                 )
-            except (RetryableError, FatalError):
-                self.mark_failed(source)
-                outcomes_by_key[key] = replace(source, status="FAILED", drive_file_id=None)
+            except ReelforgeError as error:
+                # 예외 문구에는 비공개 자료가 섞일 수 있어 종류와 코드 위치만 남긴다
+                where = "".join(traceback.format_tb(error.__traceback__))
+                logger.error(
+                    "원문 저장 실패: %s %s\n%s", source.source_id, type(error).__name__, where
+                )
+                if self._surely_not_saved(source, version):
+                    self.mark_failed(source)
+                    source = replace(source, status="FAILED", drive_file_id=None)
+                outcomes_by_key[key] = source
                 continue
-            except ManualRequiredError:
-                raise
             self.mark_saved(source, file_id)
             outcomes_by_key[key] = replace(source, status="SAVED", drive_file_id=file_id)
 
