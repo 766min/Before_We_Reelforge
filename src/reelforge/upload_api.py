@@ -54,6 +54,8 @@ def upload_router(files: FileStore) -> APIRouter:
 
         sharing은 올리는 사람이 직접 확인했을 때만 ALLOWED나 FORBIDDEN이다.
         """
+        if not user.name:  # 정제본에 작성자로 들어간다. 화면도 이름을 먼저 묻는다
+            raise HTTPException(403, "이름을 먼저 정해 주세요.")
         # 설정이 없거나 받을 수 없는 파일이 있으면 하나도 등록하지 않는다
         folder_id = require("DRIVE_TIL_RAW_FOLDER_ID")
         if len(file) > MAX_FILES:

@@ -47,11 +47,13 @@ class World:
         self.name = name
         self.drive = Drive()
 
-    def client(self, person: str = "me", role: Role | None = "USER") -> TestClient:
+    def client(
+        self, person: str = "me", role: Role | None = "USER", name: str | None = "이름"
+    ) -> TestClient:
         app = FastAPI()
         register_exception_handlers(app)
         app.include_router(upload_router(cast(FileStore, self.drive)))
-        user = User(f"{self.name}-{person}", "x", role, verify_code=None, name=None)
+        user = User(f"{self.name}-{person}", "x", role, verify_code=None, name=name)
         app.dependency_overrides[auth.logged_in] = lambda: user
         return TestClient(app)
 
@@ -204,9 +206,13 @@ def test_approved_people_can_upload(world: World, role: Role) -> None:
     assert world.rows("uploaded_by") == [(f"{world.name}-me",)]
 
 
-def test_waiting_person_cannot_upload(world: World) -> None:
-    assert world.send(("a.md", "글"), client=world.client(role=None)).status_code == 403
-    assert world.rows("file_name") == []
+@pytest.mark.parametrize(("role", "name"), [(None, None), ("USER", None), ("ADMIN", None)])
+def test_person_without_role_or_name_cannot_upload(
+    world: World, role: Role | None, name: str | None
+) -> None:
+    answer = world.send(("a.md", "글"), client=world.client(role=role, name=name))
+    assert answer.status_code == 403
+    assert world.rows("file_name") == [] and world.drive.stored == {}
 
 
 def test_upload_id_of_another_person_shows_nothing(world: World) -> None:
