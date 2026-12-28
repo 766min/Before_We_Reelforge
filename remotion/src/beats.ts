@@ -1,6 +1,8 @@
 import type { Scene } from "./props";
 
-export const STEP = 15; // 한 단계를 보여 주는 가장 짧은 시간. 이만큼도 안 되는 장면은 video.py가 먼저 막는다
+export const RISE = 8; // 글이 떠오르는 시간
+const READ = 15; // 다 떠오른 글을 보여 주는 가장 짧은 시간
+export const STEP = RISE + READ; // 한 단계의 가장 짧은 시간. 이만큼도 안 되는 장면은 video.py가 먼저 막는다
 
 /** 장면의 내용을 몇 단계로 나눠 언제 보여 줄지. 말이 바뀌는 때에 맞춘다. */
 export const beatsOf = (scene: Scene): number[] => {
@@ -25,12 +27,12 @@ const beatsInSpeech = ({ visual, captions }: Scene): number[] => {
   return beats;
 };
 
-/** 단계의 결과("없어짐")를 보여 주는 때. 그 단계의 마지막 말과 함께 나온다. */
+/** 단계의 결과("없어짐")를 보여 주는 때. 그 단계의 마지막 말과 함께 나오되, 읽을 시간은 남긴다. */
 export const resultOf = (scene: Scene, step: number): number => {
   const beats = beatsOf(scene);
   const end = beats[step + 1] ?? scene.frames;
   const last = scene.captions.findLast(({ from }) => from < end)?.from ?? 0;
-  return Math.max(last, beats[step] + Math.min(12, (end - beats[step]) / 2));
+  return Math.min(Math.max(last, beats[step] + 12), end - STEP);
 };
 
 /** 콘티가 강조하라고 한 일이 벌어지는 때. 카메라와 화자가 여기에 반응한다. */
@@ -69,8 +71,8 @@ export const shotsOf = (scene: Scene): Shot[] => {
 
 const TITLE = 51; // 첫 장면에서 제목만 크게 보여 주는 시간
 
-/** 첫 장면의 제목이 사라지는 때. 첫 단계도 0.5초는 보이게 둘째 단계보다 먼저 비켜 준다. */
+/** 첫 장면의 제목이 사라지는 때. 첫 단계와 그 결과를 읽을 시간은 남긴다. */
 export const titleEnd = (scene: Scene): number => {
   const next = beatsOf(scene)[1] ?? scene.frames;
-  return Math.min(TITLE, shotsOf(scene)[0].to, Math.max(next - 15, next / 2));
+  return Math.min(TITLE, shotsOf(scene)[0].to, next - READ);
 };

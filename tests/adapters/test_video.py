@@ -29,7 +29,7 @@ SCENES: list[dict[str, Any]] = [
     {"visual_type": "title_card", "visual": {}},
     {
         "visual_type": "diagram",
-        "visual": {"kind": "flow", "steps": ["하나", "둘"], "highlight_steps": [2]},
+        "visual": {"kind": "flow", "steps": ["하나"], "highlight_steps": [1]},
     },
     {
         "visual_type": "code",
@@ -501,17 +501,32 @@ def test_scene_too_short_to_show_is_rejected() -> None:
         make(board, voice(board, 2.0, 0.01, 1.5))
 
 
-def test_flow_needs_half_a_second_for_each_step(monkeypatch: pytest.MonkeyPatch) -> None:
-    # 1.1초에 쉬는 시간을 더하면 45장이라 세 단계까지 보여 줄 수 있다
-    for steps, fits in ((3, True), (4, False)):
-        visual = {"kind": "flow", "steps": ["단계"] * steps, "highlight_steps": [1]}
-        monkeypatch.setitem(SCENES[1], "visual", visual)
-        board = storyboard()
-        if fits:
-            assert make(board, voice(board, 2.0, 1.1, 1.5))["scenes"][1]["frames"] == 45
-            continue
-        with pytest.raises(FatalError, match="2번째 장면이 짧아 4단계를"):
-            make(board, voice(board, 2.0, 1.1, 1.5))
+@pytest.mark.parametrize(
+    ("visual", "seconds", "fits"),
+    [
+        # 쉬는 시간까지 46장이면 두 단계가 23장씩 나온다
+        ({"kind": "flow", "steps": ["가: 나", "다"], "highlight_steps": [1]}, 1.13, True),
+        ({"kind": "flow", "steps": ["가: 나", "다"], "highlight_steps": [1]}, 1.1, False),
+        (
+            {
+                **{"kind": "comparison", "left": "가: 나", "right": "다: 라"},
+                **{"difference": "마", "highlight": "both"},
+            },
+            1.1,
+            False,
+        ),
+    ],
+)
+def test_every_step_needs_time_to_be_read(
+    monkeypatch: pytest.MonkeyPatch, visual: dict[str, Any], seconds: float, fits: bool
+) -> None:
+    monkeypatch.setitem(SCENES[1], "visual", visual)
+    board = storyboard()
+    if fits:
+        assert make(board, voice(board, 2.0, seconds, 1.5))["scenes"][1]["frames"] == 46
+    else:
+        with pytest.raises(FatalError, match="2번째 장면이 짧아 2단계를"):
+            make(board, voice(board, 2.0, seconds, 1.5))
 
 
 def test_time_lost_in_subtraction_does_not_add_a_frame() -> None:

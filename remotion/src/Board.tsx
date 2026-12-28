@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { interpolate, useCurrentFrame } from "remotion";
-import { beatsOf, resultOf } from "./beats";
+import { beatsOf, resultOf, RISE } from "./beats";
 import { Code } from "./Code";
 import { Fit, keepOptions } from "./Fit";
 import type { Scene, VideoProps } from "./props";
@@ -17,7 +17,7 @@ const split = (text: string) => {
 /** 튀지 않고 조용히 떠오른다. */
 const Rise = ({ from, children }: { from: number; children: ReactNode }) => {
   const frame = useCurrentFrame();
-  const shown = interpolate(frame, [from, from + 8], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
+  const shown = interpolate(frame, [from, from + RISE], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
   return <div style={{ opacity: shown, transform: `translateY(${(1 - shown) * 18}px)` }}>{children}</div>;
 };
 
@@ -34,7 +34,7 @@ const Flow = ({ steps, on, beats, results, theme }: { steps: string[]; on: numbe
   const { name, result } = split(steps[now]);
   const strong = on.includes(now + 1) ? theme.accent : theme.ink;
   return (
-    <Rise key={now} from={now ? beats[now] : -8}>
+    <Rise key={now} from={now ? beats[now] : -RISE}>
       <Line size={result ? 62 : 96} color={result ? theme.ink : strong}>
         {name}
       </Line>
