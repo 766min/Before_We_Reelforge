@@ -136,7 +136,9 @@ docker compose exec db psql -U postgres -d reelforge -c "select status, buffer_p
 부르는 쪽이 지킬 것:
 - 영상 검수의 답은 다시 만든 영상이 State를 덮기 전에 저장합니다. `answers`에는 어느 영상에 답했는지가 없어 나중에 채울 수 없습니다.
 - `review_round`에는 `answers`에서 `H02` 답만 센 순번을 넣습니다. State의 `review_round`는 `H00`과 `CONFIRM`의 답도 셉니다.
-- 예약하기 직전에 `approved()`를 확인합니다. 승인한 뒤 영상, 문구, 채널, 게시 시각이 바뀌었으면 거짓입니다. 예약한 뒤 `save_publication()`에서 막히면 이미 늦습니다.
+- 실행 하나에 영상 ID는 하나이고, 버전은 1부터 빠짐없이 올립니다. 콘티는 같은 실행의 것이어야 합니다.
+- 예약할 때는 먼저 [`external_resources`](schema.md#콘티-저장과-수정)에 작업을 맡고(`resources.claim`), 보내기 직전에 `can_book()`을 확인합니다. 승인한 뒤 영상, 문구, 채널, 게시 시각이 바뀌었거나 이미 예약을 시도했으면 거짓입니다. `can_book()`만으로는 동시에 두 번 예약하는 것을 막지 못합니다. 예약한 뒤 `save_publication()`에서 막히면 이미 늦습니다.
+- 게시를 확인한 뒤 다시 불분명해져도 `PUBLISHED`를 되돌리지 않습니다. 이때 무엇을 더 남길지는 아직 정하지 않았습니다.
 - 한 실행에서 두 번째 예약은 기록하지 않습니다. 게시가 실패한 뒤 다시 예약할지는 [아직 정하지 않았습니다](storyboard/flow-nodes-state.md#아직-안-정한-것).
 
 ## 표를 추가하거나 바꾸기
