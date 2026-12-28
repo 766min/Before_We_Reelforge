@@ -93,6 +93,21 @@ test("답을 못 받으면 다시 보내지 않고 지금 상태를 확인한다
   expect(sent.length).toBe(1);
 });
 
+test.each([0, 503])("승인 응답이 %i이고 다른 탭이 예약해도 내 답은 미확인이다", async (code) => {
+  const sent = server({
+    "GET /auth/me": [[200, MEMBER]],
+    "GET /reviews": [[200, [review(asked("q:0"))]]],
+    "POST /reviews/r": [[code]],
+    "GET /reviews/r": [[200, review(null, { status: "SCHEDULED" })]],
+  });
+  render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
+  await approve();
+  expect((await screen.findByRole("alert")).textContent).toMatch(/내 답이 저장됐는지 확인/);
+  expect(screen.getByRole("status").textContent).toBe("");
+  expect(sent).toHaveLength(1);
+});
+
 test("상태도 확인하지 못하면 목록을 다시 불러오기 전에는 보낼 수 없다", async () => {
   server({
     "GET /auth/me": [[200, MEMBER]],

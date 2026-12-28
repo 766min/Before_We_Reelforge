@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from langgraph.checkpoint.postgres import PostgresSaver
 from test_graph import VIDEO, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 from test_runs import reviewable  # type: ignore[import-not-found]
 
@@ -198,6 +199,32 @@ def test_approval_rechecks_the_preview(
     site.login("ADMIN")
     assert site.send("redo_video", feedback="파일 오류").json()["request"]["request_id"] != request
     assert "M03" in site.run.calls and "S01" not in site.run.calls
+
+
+@needs_db
+def test_pending_answer_is_not_an_approval(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = Site(run_id, tmp_path / "v.mp4")
+    asked = site.request()["request_id"]
+    original = PostgresSaver.put
+    failed = Event()
+
+    def fail_after_answer(self: PostgresSaver, config: Any, checkpoint: Any, *rest: Any) -> Any:
+        if checkpoint["channel_values"].get("answers"):
+            failed.set()
+            raise OSError("checkpoint interrupted")
+        return original(self, config, checkpoint, *rest)
+
+    monkeypatch.setattr(PostgresSaver, "put", fail_after_answer)
+    response = site.send("approve")
+    assert failed.is_set()
+    with open_run(run_id) as saver:
+        graph = site.run.app.builder.compile(checkpointer=saver)
+        latest = graph.get_state({"configurable": {"thread_id": run_id}})
+        saved = graph.get_state(latest.config)
+    assert latest.values.get("answers") and not saved.values.get("answers")
+    assert response.status_code == 409 or response.json()["request"]["request_id"] == asked
 
 
 @needs_db

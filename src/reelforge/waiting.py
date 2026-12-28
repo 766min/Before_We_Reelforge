@@ -160,7 +160,10 @@ class Waiting:
             logger.error("%s에 답한 뒤 멈춤: %s %s\n%s", self.stage, run_id, kind, where)
 
     def _read(self, saver: BaseCheckpointSaver[Any], run_id: str) -> StateSnapshot:
-        snapshot = self.build(saver).get_state({"configurable": {"thread_id": run_id}})
+        graph = self.build(saver)
+        latest = graph.get_state({"configurable": {"thread_id": run_id}})
+        # 저장 전의 임시 답이 섞이지 않게 체크포인트 번호를 지정한다 (runs._stopped).
+        snapshot = graph.get_state(latest.config) if latest.values else latest
         if snapshot.values.get("run_id") != run_id:
             raise HTTPException(404, "없는 작업이에요.")
         return snapshot

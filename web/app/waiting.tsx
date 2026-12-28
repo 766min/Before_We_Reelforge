@@ -89,6 +89,8 @@ export function Waiting<T extends Asked>({
       // 답을 못 받았거나 서버 오류면 저장됐을 수도 있어 지금 상태를 보고 알린다
       if (error.status > 0 && error.status < 500) throw error;
       found = await reload(runId);
+      const current = found.request && !found.working ? "답을 기다리고 있어요." : state(found);
+      return { text: "내 답이 저장됐는지 확인할 수 없어요. 현재 상태: " + current, error: true };
     }
     if (!found.working && found.request?.request_id === body.request_id) {
       const why = found.request.error || "답이 저장되지 않았어요. 다시 보내 주세요.";
