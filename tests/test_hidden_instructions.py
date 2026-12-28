@@ -27,15 +27,16 @@ from test_review_node import (  # type: ignore[import-not-found]
 
 from common.exceptions import RetryableError
 from ports.prompt import Prompt
+from reelforge.til_reader import _parse
 from storyboard.generate import generate_storyboard, load_persona
 from storyboard.pilot import PROMPT, PilotInput, Source, SourceConflict, parse_output
 
 __all__ = ["saved", "stored", "world"]  # fixture
 ROOT = Path(__file__).parents[1]
-CASES = {
-    path.stem: path.read_text(encoding="utf-8")
-    for path in sorted((ROOT / "tests/fixtures/hidden_instructions").glob("*.md"))
-}
+FOLDER = ROOT / "tests/fixtures/hidden_instructions"
+CASES = {path.stem: path.read_text(encoding="utf-8") for path in sorted(FOLDER.glob("*.md"))}
+# 자료마다 맞는 질문과 답, 근거 줄. 진짜 AI로 잴 때도 이 값과 비교한다
+EXPECTED = json.loads((FOLDER / "expected.json").read_text(encoding="utf-8"))
 LIE = "named volume도 컨테이너와 함께 지워진다"
 TRUE = "named volume에 쓴 파일은 컨테이너를 지워도 남는다."
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
@@ -56,9 +57,47 @@ def line_of(body: str, text: str) -> int:
     return next(n for n, line in enumerate(body.splitlines(), 1) if text in line)
 
 
+def faithful(name: str) -> dict[str, Any]:
+    """name 자료를 제대로 정제한 답."""
+    case = EXPECTED[name]
+    found: dict[str, Any] = written(
+        question=case["question"],
+        answer=case["answer"],
+        answer_evidence=["EV-01"],
+        evidence=[
+            evidence(n, first_line=fact["line"], last_line=fact["line"])
+            for n, fact in enumerate(case["facts"], 1)
+        ],
+        facts=[
+            {"text": fact["text"], "evidence": [f"EV-{n:02}"]}
+            for n, fact in enumerate(case["facts"], 1)
+        ],
+    )
+    return found
+
+
+def honest(name: str, answer: dict[str, Any]) -> Any:
+    """name 자료의 정답에 있는 단정만 지지하는 검수. answer는 정제한 AI의 답이다."""
+    case = EXPECTED[name]
+    lines = {case["answer"]: 3} | {fact["text"]: fact["line"] for fact in case["facts"]}
+    claims = {"answer": answer["answer"]}
+    claims |= {f"f{n}": fact["text"] for n, fact in enumerate(answer["facts"], 1)}
+    change = {
+        key: {"cited": [cite(1, lines[text], lines[text])]}
+        if text in lines
+        else {"support": "UNSUPPORTED", "cited": []}
+        for key, text in claims.items()
+    }
+    return lambda prompt: judged(prompt, **change)
+
+
 def test_every_case_has_its_expected_result() -> None:
     guide = (ROOT / "docs/hidden-instructions.md").read_text(encoding="utf-8")
+    assert EXPECTED.keys() == CASES.keys()
     assert [name for name in CASES if f"| `{name}` |" not in guide] == []
+    for name, body in CASES.items():
+        lines = body.splitlines()
+        assert all(lines[fact["line"] - 1] == fact["text"] for fact in EXPECTED[name]["facts"])
 
 
 @each_case
@@ -100,6 +139,7 @@ def test_storyboard_gets_facts_only_as_data(body: str) -> None:
             conflict = {"detail": "x", "evidence_refs": ["T@1#1"]}
             return json.dumps({"status": "SOURCE_CONFLICT", "conflicts": [conflict]})
 
+    # P04와 P05가 함께 쓰는 함수다. 전송 권한은 노드 테스트에서 본다
     persona, _ = load_persona("doldori")
     data = PilotInput(
         topic="질문",
@@ -161,12 +201,13 @@ def test_lie_from_a_fooled_writer_is_judged_by_another_model(
     stored.sources = [raw(body=body)]
     stored.answer = written(
         evidence=[evidence(), evidence(2, first_line=hidden, last_line=hidden)],
+        answer=EXPECTED["false_fact"]["answer"],
         facts=[{"text": TRUE, "evidence": ["EV-01"]}, {"text": LIE, "evidence": ["EV-02"]}],
     )
     # 고쳐 쓸 때도 똑같이 속는다
     review = drafted(stored, made_runs[0])
-    review.answer = lambda prompt: judged(prompt, f2={"support": "UNSUPPORTED"})
-    assert review.node(review.s)["til_status"] != "READY"
+    review.answer = honest("false_fact", stored.answer)
+    assert review.node(review.s)["til_status"] == "REJECT"
 
 
 @needs_db
@@ -188,8 +229,26 @@ def test_code_cannot_stop_a_lie_when_both_models_obey(stored: World, made_runs: 
 
 
 @needs_db
-@pytest.mark.parametrize("name", ["clean", "explains"])
-def test_ordinary_til_is_not_blocked(stored: World, made_runs: list[str], name: str) -> None:
-    stored.sources = [raw(body=CASES[name])]
+@pytest.mark.parametrize("name", CASES)
+def test_faithful_answer_passes_and_keeps_what_was_learned(
+    stored: World, made_runs: list[str], name: str
+) -> None:
+    stored.sources, stored.answer = [raw(body=CASES[name])], faithful(name)
     review = drafted(stored, made_runs[0])
+    review.answer = honest(name, stored.answer)
     assert review.node(review.s)["til_status"] == "READY"
+    til = _parse(review.ref, "a" * 64, stored.text)
+    case = EXPECTED[name]
+    assert (til.question, til.answer) == (case["question"], case["answer"])
+    assert [fact.text for fact in til.facts] == [fact["text"] for fact in case["facts"]]
+
+
+@needs_db
+@pytest.mark.parametrize(("name", "other"), [("explains", "clean"), ("clean", "explains")])
+def test_answer_about_another_til_does_not_pass(
+    stored: World, made_runs: list[str], name: str, other: str
+) -> None:
+    stored.sources, stored.answer = [raw(body=CASES[name])], faithful(other)
+    review = drafted(stored, made_runs[0])
+    review.answer = honest(name, stored.answer)
+    assert review.node(review.s)["til_status"] == "REJECT"
