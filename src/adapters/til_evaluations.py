@@ -9,10 +9,11 @@ from typing import Any, Literal, Self
 from psycopg import Connection
 from pydantic import model_validator
 
-from common.exceptions import FatalError
+from common.exceptions import FatalError, ManualRequiredError
 from reelforge.contracts.base import Identifier, Sha256
 from reelforge.contracts.documents import DocumentRef
 
+from .resources import operation_key
 from .settings import LOCK_TIMEOUT
 
 
@@ -53,9 +54,27 @@ COLUMNS = tuple(TilEvaluation.model_fields)
 
 
 def save(conn: Connection[tuple[Any, ...]], record: TilEvaluation) -> None:
-    """같은 evaluation_id로 같은 내용이 있으면 그대로 두고, 내용이 다르면 거절한다."""
+    """같은 evaluation_id로 같은 내용이 있으면 그대로 두고, 내용이 다르면 거절한다.
+
+    Drive에 저장을 마친 바로 그 파일의 평가만 받는다. 기록이 다르면 ManualRequiredError다.
+    """
     values = record.model_dump()
     conn.execute(LOCK_TIMEOUT)
+    # content_hash는 저장한 파일의 해시다. document_versions.content_sha256은 발급용이라 다르다
+    stored = conn.execute(
+        "select 1 from document_versions v"
+        " join external_resources r on r.external_id = v.drive_file_id"
+        " where v.document_id = %s and v.version = %s and v.status = 'STORED'"
+        " and r.operation_key = %s and r.status = 'DONE' and r.content_hash = %s for share",
+        (
+            record.document_id,
+            record.version,
+            operation_key("drive", "til_normalized", record.document_id, record.version),
+            record.sha256,
+        ),
+    ).fetchone()
+    if stored is None:
+        raise ManualRequiredError(f"Drive에 저장을 마친 파일의 평가가 아닙니다: {record.key}")
     if record.compared_evaluation_id is not None:
         before = read(conn, record.compared_evaluation_id)
         if (

@@ -9,10 +9,10 @@ import psycopg
 import pytest
 from pydantic import ValidationError
 
-from adapters import migrate, run_records, til_evaluations
+from adapters import migrate, resources, run_records, til_evaluations
 from adapters.db import connect
 from adapters.til_evaluations import TilEvaluation
-from common.exceptions import FatalError
+from common.exceptions import FatalError, ManualRequiredError
 from reelforge.contracts.documents import DocumentRef
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
@@ -37,19 +37,34 @@ def run_id(made_runs: list[str]) -> Iterator[str]:
         for name in documents:
             conn.execute("insert into document_registry values (%s, %s, 'T', 3)", (name, name))
             for version in (1, 2, 3):
+                file_id = f"{name}-{version}"
                 conn.execute(
-                    "insert into document_versions values (%s, %s, 'x', 'RESERVED')",
-                    (name, version),
+                    "insert into document_versions values (%s, %s, 'x', 'STORED', %s)",
+                    (name, version, file_id),
+                )
+                conn.execute(
+                    "insert into external_resources (resource_id, provider, resource_type,"
+                    " operation_key, status, external_id, content_hash, version)"
+                    " values (%s, 'drive', 'til_normalized', %s, 'DONE', %s, %s, %s)",
+                    (file_id, work_key(name, version), file_id, "a" * 64, version),
                 )
     yield run_id
     with connect() as conn:
         conn.execute("delete from til_evaluations where run_id = any(%s)", (runs,))
+        conn.execute(
+            "delete from external_resources where operation_key = any(%s)",
+            ([work_key(name, version) for name in documents for version in (1, 2, 3)],),
+        )
         for table in ("document_versions", "document_registry"):
             conn.execute(f"delete from {table} where document_id = any(%s)", (documents,))
 
 
 def document(run: str) -> str:
     return f"TIL-{run.replace('-', '').upper()}-001"
+
+
+def work_key(document_id: str, version: int) -> str:
+    return resources.operation_key("drive", "til_normalized", document_id, version)
 
 
 def record(run: str, name: str = "ev-1", **change: Any) -> TilEvaluation:
@@ -108,10 +123,32 @@ def test_same_record_is_kept_once(run_id: str) -> None:
 def test_other_content_with_the_same_id_is_refused(run_id: str, change: dict[str, Any]) -> None:
     first = record(run_id)
     save(first)
-    with pytest.raises(FatalError):
+    with pytest.raises((FatalError, ManualRequiredError)):
         save(record(run_id, **change))
     with connect() as conn:
         assert til_evaluations.read(conn, first.evaluation_id) == first
+
+
+@needs_db
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "update document_versions set status = 'RESERVED', drive_file_id = null"
+        " where document_id = %(name)s and version = 1",
+        "update external_resources set status = 'UNKNOWN' where operation_key = %(key)s",
+        "update external_resources set external_id = 'other-file' where operation_key = %(key)s",
+        "update external_resources set content_hash = repeat('b', 64)"
+        " where operation_key = %(key)s",
+        "delete from external_resources where operation_key = %(key)s",
+    ],
+)
+def test_only_a_stored_file_can_be_evaluated(run_id: str, broken: str) -> None:
+    name = document(run_id)
+    with connect() as conn:
+        conn.execute(broken, {"name": name, "key": work_key(name, 1)})
+    with pytest.raises(ManualRequiredError, match="저장을 마친 파일"):
+        save(record(run_id))
+    assert rows(run_id) == 0
 
 
 @needs_db
@@ -144,7 +181,7 @@ def test_same_time_still_has_one_latest(run_id: str) -> None:
     "change", [{"run_id": "no-such-run"}, {"document_id": "TIL-NONE-001"}, {"version": 4}]
 )
 def test_run_and_document_version_must_exist(run_id: str, change: dict[str, Any]) -> None:
-    with pytest.raises(FatalError):
+    with pytest.raises((FatalError, ManualRequiredError)):
         save(record(run_id, **change))
     row = record(run_id).model_dump() | change
     refused_by_db(row, psycopg.errors.ForeignKeyViolation)
