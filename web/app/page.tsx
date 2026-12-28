@@ -5,6 +5,7 @@ import { type Account, api, ApiError, type Me, type Notice, ROLES } from "./api"
 import { Login } from "./login";
 import { Members } from "./members";
 import { AskName } from "./name";
+import { Uploads } from "./uploads";
 
 // 구글 로그인에 실패하면 서버가 /?error=이름 으로 돌려보낸다 (auth.py)
 const GOOGLE_ERRORS: Record<string, string> = {
@@ -21,6 +22,7 @@ export default function Page() {
   const [accounts, setAccounts] = useState<Account[]>();
   const [notice, setNotice] = useState<Notice>();
   const [busy, setBusy] = useState(false);
+  const [managing, setManaging] = useState(true); // 팀장이 팀원 관리와 TIL 올리기 중에 고른 화면
 
   /** 로그인한 사람에게 맞는 화면을 연다. */
   async function enter(): Promise<Me | null> {
@@ -147,14 +149,21 @@ export default function Page() {
           />
         )}
         {me?.role && !me.name && <AskName run={run} reopen={reopen} />}
-        {me?.name && me.role === "USER" && (
-          <section className="panel narrow field center">
-            <h1>로그인했어요</h1>
-            <p>TIL 올리기와 영상 확인 화면은 준비하고 있어요.</p>
-          </section>
-        )}
         {me?.name && me.role === "ADMIN" && (
+          <nav className="row">
+            <button aria-pressed={managing} onClick={() => setManaging(true)}>
+              팀원 관리
+            </button>
+            <button aria-pressed={!managing} onClick={() => setManaging(false)}>
+              TIL 올리기
+            </button>
+          </nav>
+        )}
+        {me?.name && me.role === "ADMIN" && managing && (
           <Members me={me} accounts={accounts} busy={busy} run={run} refresh={refresh} />
+        )}
+        {me?.name && (me.role === "USER" || (me.role === "ADMIN" && !managing)) && (
+          <Uploads run={run} />
         )}
       </main>
     </>

@@ -138,7 +138,9 @@ test("저장됐는지 모르는데 목록도 못 불러오면 목록을 불러�
 });
 
 async function saveName() {
-  fireEvent.change(await screen.findByLabelText(/이름/), { target: { value: "새 사람" } });
+  const name = await screen.findByLabelText(/이름/);
+  expect(screen.queryByLabelText("TIL 파일")).toBeNull(); // 이름을 정해야 다음 화면이 열린다
+  fireEvent.change(name, { target: { value: "새 사람" } });
   await press("저장하고 계속하기");
 }
 
@@ -155,7 +157,7 @@ test.each([
   });
   render(<Page />);
   await saveName();
-  await screen.findByText("로그인했어요");
+  await screen.findByLabelText("TIL 파일");
   expect(screen.getByRole("alert").textContent).toBe("");
   expect(count("PUT /auth/me/name")).toBe(1);
 });
@@ -168,7 +170,7 @@ test("이름을 저장한 뒤 확인만 실패하면 다시 저장하지 않는�
   render(<Page />);
   await saveName();
   await press("다시 확인하기");
-  await screen.findByText("로그인했어요");
+  await screen.findByLabelText("TIL 파일");
   expect(count("PUT /auth/me/name")).toBe(1);
 });
 
