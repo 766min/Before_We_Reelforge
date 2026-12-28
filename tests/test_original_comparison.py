@@ -22,6 +22,7 @@ from reelforge.original_comparison import (
 FACT = "The probe returned 200."
 CONDITION = "Only on port 80."
 GOOD = FACT + "\n" + CONDITION
+INVENTED = GOOD + "\nThe probe also returned 200 on port 443."
 
 
 def digest(text: str) -> str:
@@ -76,29 +77,45 @@ def approve(data: InputSet, request: Request) -> Clearance:
 
 def fake(request: Request) -> Verdict:
     assert request.originals == (FACT, CONDITION)
+    finding, first_line = {
+        GOOD: ("preserved", 1),
+        FACT: ("omission", 1),
+        CONDITION: ("omission", 1),
+        INVENTED: ("error", 3),
+    }.get(request.first, ("unknown", 1))
     return Verdict(
         request.comparison_id,
         request.rule_version,
-        {GOOD: "preserved", FACT: "omission", GOOD + " Always.": "error"}.get(
-            request.first, "unknown"
-        ),
+        finding,
         (1, 1),
-        1,
+        first_line,
     )
 
 
 @pytest.mark.parametrize(
-    ("text", "passed"), [(GOOD, True), (FACT, False), (GOOD + " Always.", False), ("?", None)]
+    ("text", "finding", "passed", "line"),
+    [
+        pytest.param(GOOD, "preserved", True, 1, id="both-sources-retained"),
+        pytest.param(FACT, "omission", False, 1, id="second-source-condition-omitted"),
+        pytest.param(CONDITION, "omission", False, 1, id="first-source-fact-omitted"),
+        pytest.param(INVENTED, "error", False, 3, id="invented-port-condition"),
+        pytest.param("?", "unknown", None, 1, id="judge-abstained"),
+    ],
 )
-def test_comparison(text: str, passed: bool | None) -> None:
+def test_comparison(text: str, finding: str, passed: bool | None, line: int) -> None:
     data = sample(text)
     result = compare_originals(data, shared_now, approve, fake)
     assert result is not None
     assert result.comparison.comparison_passed is passed
     assert result.comparison.sources == tuple(o.source for o in data.originals)
+    assert result.refs == tuple(o.ref for o in data.originals)
     assert result.comparison.key == data.first.key
     assert result.comparison.sha256 == digest(text)
     assert result.verdict.comparison_id == result.comparison.comparison_id
+    assert result.verdict.rule_version == result.comparison.rule_version == "original-v1"
+    assert result.verdict.finding == finding
+    assert result.verdict.source_lines == (1, 1)
+    assert result.verdict.first_line == line
     assert FACT not in repr(result) + repr(data)
 
 
@@ -154,6 +171,19 @@ def test_no_send() -> None:
     ai.assert_not_called()
 
 
+@pytest.mark.parametrize("sharing", [False, None], ids=["denied", "unknown"])
+@pytest.mark.parametrize("target", ["second-original", "first-til"])
+def test_unconfirmed_current_sharing_never_sends(sharing: bool | None, target: str) -> None:
+    data = sample()
+    unchecked = data.originals[1].source if target == "second-original" else data.first
+    read_sharing = Mock(side_effect=lambda file: sharing if file == unchecked else True)
+    judge = Mock()
+
+    assert compare_originals(data, read_sharing, approve, judge) is None
+    read_sharing.assert_any_call(unchecked)
+    judge.assert_not_called()
+
+
 def test_replay_and_failure() -> None:
     data = sample()
     old = compare_originals(data, shared_now, approve, fake)
@@ -179,20 +209,22 @@ def test_replay_and_failure() -> None:
 
 
 @pytest.mark.parametrize(
-    ("text", "version"), [(GOOD, 1), (GOOD, 2), (FACT, 1), (GOOD + " Always.", 1), ("?", 1)]
+    ("text", "version"),
+    [(GOOD, 1), (GOOD, 2), (FACT, 1), (INVENTED, 1), ("?", 1), (None, 1)],
 )
-def test_adoption_branch(text: str, version: int, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_adoption_branch(text: str | None, version: int, monkeypatch: pytest.MonkeyPatch) -> None:
     from test_adoption_node import assess, normal  # type: ignore[import-not-found]
 
     from adapters import adoptions
     from reelforge import adoption_node as node
 
-    data = sample(text)
+    data = sample(GOOD if text is None else text)
     # A lower version can still be RESERVED when this one is first STORED.
     data = replace(data, first=data.first.model_copy(update={"version": version}))
-    result = compare_originals(data, shared_now, approve, fake)
-    assert result
-    assert result.comparison.version == version
+    judge = Mock(side_effect=TimeoutError(FACT)) if text is None else fake
+    result = compare_originals(data, shared_now, approve, judge)
+    assert (result is None) == (text is None)
+    comparison = result.comparison if result else None
     ref = data.first
     evidence = replace(
         normal(ref.document_id),
@@ -204,7 +236,7 @@ def test_adoption_branch(text: str, version: int, monkeypatch: pytest.MonkeyPatc
         sources=tuple(
             node.SharedSource(source=o.source, sharing="ALLOWED") for o in data.originals
         ),
-        comparison=result.comparison,
+        comparison=comparison,
     )
     monkeypatch.setattr(node, "_db", lambda: nullcontext(None))
     monkeypatch.setattr(adoptions, "history", lambda conn, ref: [])
@@ -219,10 +251,50 @@ def test_adoption_branch(text: str, version: int, monkeypatch: pytest.MonkeyPatc
             ref,
             evaluated_sha256=ref.sha256,
             first=ref,
-            comparison=result.comparison,
+            comparison=comparison,
         )
-    wrong = result.comparison.model_copy(update={"sha256": "0" * 64})
-    assert node._blocked("run-1", ref, replace(evidence, comparison=wrong))
+    if comparison is not None:
+        wrong = comparison.model_copy(update={"sha256": "0" * 64})
+        assert node._blocked("run-1", ref, replace(evidence, comparison=wrong))
+
+
+def test_later_til_cannot_replace_first_stored_comparison() -> None:
+    from test_adoption_node import assess, normal
+
+    from reelforge import adoption_node as node
+
+    data = sample()
+    # Version 1 can be reserved while version 2 is the first saved TIL.
+    first = data.first.model_copy(update={"version": 2})
+    # Keep bytes identical so only the version (not the hash) distinguishes the two files.
+    current = first.model_copy(update={"version": 3, "drive_file_id": "later-file"})
+    first_result = compare_originals(replace(data, first=first), shared_now, approve, fake)
+    later_result = compare_originals(replace(data, first=current), shared_now, approve, fake)
+    assert first_result is not None and later_result is not None
+    assert first_result.comparison.key == first.key
+    assert later_result.comparison.key == current.key
+
+    evidence = replace(
+        normal(current.document_id),
+        assessment=assess(current.key),
+        current=current,
+        first=first,
+        written_refs=(current.key, current.fact(1)),
+        evaluated_sha256=current.sha256,
+        sources=tuple(
+            node.SharedSource(source=o.source, sharing="ALLOWED") for o in data.originals
+        ),
+        comparison=first_result.comparison,
+        previous=node.PreviousTil(evaluation_id="ev-first", release="CLEAR"),
+        revision=node.RevisionComparison(
+            evaluation_id="ev-1", compared_evaluation_id="ev-first", adopted=True
+        ),
+    )
+    assert not node._blocked("run-1", current, evidence)
+    assert (
+        node._blocked("run-1", current, replace(evidence, comparison=later_result.comparison))
+        == "원문 비교 기록이 다른 원문이나 정제본의 것입니다."
+    )
 
 
 @pytest.mark.parametrize("scenario", ["rewrap", "original", "first", "revoked"])
