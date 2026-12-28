@@ -217,7 +217,7 @@ def review_recorded(s: State) -> bool:
     """
     said = _video_answers(s)
     saved = videos.reviews(s["run_id"])
-    if len(said) - len(saved) not in (0, 1) or not all(map(_same_review, saved, said)):
+    if len(said) - len(saved) not in (0, 1) or not _same_reviews(s, saved, said):
         raise ManualRequiredError(f"영상 검수의 기록이 저장된 답과 다릅니다: {s['run_id']}")
     if len(saved) == len(said):
         return True
@@ -231,13 +231,24 @@ def _video_answers(s: State) -> list[HumanAnswer]:
     return [each for each in s.get("answers", []) if each["stage"] == "H02"]
 
 
-def _same_review(saved: videos.Review, said: HumanAnswer) -> bool:
-    return (saved.decision, saved.reviewer_id, saved.reviewed_at, saved.reason) == (
-        said["decision"],
-        said["answered_by"],
-        datetime.fromisoformat(said["answered_at"]),
-        _reason(said),
-    ) and (saved.request is None or saved.request.digest() == said["target"])
+def _same_reviews(s: State, saved: list[videos.Review], said: list[HumanAnswer]) -> bool:
+    version = 1
+    for number, (row, each) in enumerate(zip(saved, said, strict=False), 1):
+        expected = videos.Review(
+            s["run_id"],
+            number,
+            s["video_id"],
+            version,
+            cast(videos.Decision, each["decision"]),
+            each["answered_by"],
+            datetime.fromisoformat(each["answered_at"]),
+            _reason(each),
+            row.request,
+        )
+        if row != expected or (row.request and row.request.digest() != each["target"]):
+            return False
+        version += each["decision"] in ("redo_video", "edit_conti")  # 반려하면 새로 만든다
+    return True
 
 
 def _reason(said: HumanAnswer) -> str | None:
