@@ -596,6 +596,51 @@ def test_order_of_the_read_sources_does_not_matter(
 
 
 @needs_db
+@pytest.mark.parametrize("sharing", ["ALLOWED", "FORBIDDEN"])
+@pytest.mark.parametrize("when", ["resume", "writing"])
+def test_run_keeps_the_name_it_started_with(
+    saved: World, made_runs: list[str], monkeypatch: pytest.MonkeyPatch, when: str, sharing: str
+) -> None:
+    """이름만 바뀌면 처음 이름으로 이어 가고, 공유까지 금지됐으면 이름과 상관없이 멈춘다."""
+    s = state(saved, made_runs[0])
+    renamed = [raw(contributor="새 이름", sharing=sharing)]
+    if when == "writing":
+        saved.after_ask = lambda: setattr(saved, "sources", renamed)
+    else:
+        with monkeypatch.context() as patch:
+            failed = RetryableError("저장 실패")
+            patch.setattr(
+                refine_node, "save_document", lambda *a, **k: (_ for _ in ()).throw(failed)
+            )
+            with pytest.raises(RetryableError):
+                saved.node(s)
+        saved.sources = renamed
+    if sharing == "FORBIDDEN":
+        for _ in range(2):
+            with pytest.raises(ManualRequiredError, match="공유가 허용되지"):
+                saved.node(s)
+        assert len(saved.asked) == 1 and not saved.drive
+        return
+    first = saved.node(s)
+    assert saved.node(s) == first
+    assert len(saved.asked) == len(saved.drive) == versions(made_runs[0]) == 1
+    assert 'contributors: ["작성자1"]' in saved.text
+
+
+@needs_db
+def test_draft_kept_before_names_were_recorded_still_resumes(
+    saved: World, made_runs: list[str]
+) -> None:
+    s = state(saved, made_runs[0])
+    first = saved.node(s)
+    (path,) = saved.folder.iterdir()
+    local = json.loads(path.read_text(encoding="utf-8"))
+    local.pop("contributors", None)
+    path.write_text(json.dumps(local), encoding="utf-8")
+    assert saved.node(s) == first and len(saved.asked) == 1
+
+
+@needs_db
 def test_finished_draft_is_checked_again(saved: World, made_runs: list[str]) -> None:
     s = state(saved, made_runs[0])
     saved.node(s)
