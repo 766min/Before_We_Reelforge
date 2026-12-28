@@ -4,6 +4,17 @@ import { api, ApiError, type Run } from "./api";
 export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> }) {
   const [joining, setJoining] = useState(false);
 
+  const [needsCode, setNeedsCode] = useState(false);
+
+  function requestCode(form: HTMLFormElement) {
+    const email = form.elements.namedItem("email") as HTMLInputElement;
+    if (!email.reportValidity()) return;
+    run(async () => {
+      await api("POST", "/auth/email-code", { email: email.value });
+      return { text: "인증 메일을 보냈어요. 10분 안에 가장 최근 코드를 입력해 주세요." };
+    });
+  }
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const body = Object.fromEntries(new FormData(event.currentTarget));
@@ -16,9 +27,15 @@ export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> 
           joined = true;
           setJoining(false);
         }
-        await api("POST", "/auth/login", body);
+        await api("POST", "/auth/login", {
+          email: body.email, password: body.password, email_code: joined ? undefined : body.email_code,
+        });
       } catch (error) {
         if (!(error instanceof ApiError)) throw error;
+        if (!joining && error.status === 403) {
+          setNeedsCode(true);
+          return { text: error.message, error: true };
+        }
         if (joined) {
           throw new ApiError(error.status, "가입은 됐지만 로그인하지 못했어요. 다시 로그인해 주세요.");
         }
@@ -73,6 +90,17 @@ export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> 
           />
           {joining && <small id="password-rule">10자 이상으로 정해 주세요.</small>}
         </div>
+        {(joining || needsCode) && (
+          <div className="field">
+            <button type="button" onClick={(event) => requestCode(event.currentTarget.form!)}>
+              이메일 인증 코드 받기
+            </button>
+            <label htmlFor="email_code">이메일 인증 코드</label>
+            <input id="email_code" name="email_code" required pattern="[a-f0-9]{32}"
+              maxLength={32} autoComplete="one-time-code" spellCheck={false} />
+            <small>메일로 받은 32자리 코드를 입력해 주세요.</small>
+          </div>
+        )}
         <button className="primary">{joining ? "가입하고 시작하기" : "로그인"}</button>
       </form>
       {/* next/link를 쓰면 누르기 전에 미리 불러 로그인용 쿠키가 바뀔 수 있다 */}
@@ -81,7 +109,7 @@ export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> 
       </a>
       <p className="center">
         {joining ? "이미 가입했나요?" : "처음인가요?"}{" "}
-        <button type="button" className="link" onClick={() => run(async () => setJoining(!joining))}>
+        <button type="button" className="link" onClick={() => run(async () => { setNeedsCode(false); setJoining(!joining); })}>
           {joining ? "로그인" : "가입하기"}
         </button>
       </p>

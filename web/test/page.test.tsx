@@ -63,6 +63,7 @@ test("가입한 뒤 로그인만 실패하면 다시 가입하지 않는다", as
   await press("가입하기");
   await screen.findByRole("button", { name: "가입하고 시작하기" });
   fillIn();
+  fireEvent.change(screen.getByLabelText("이메일 인증 코드"), { target: { value: "a".repeat(32) } });
   await press("가입하고 시작하기");
   await screen.findByText(/가입은 됐지만/);
   await press("로그인");
@@ -76,6 +77,7 @@ test("가입됐는지 모르면 먼저 로그인해 보게 한다", async () => 
   await press("가입하기");
   await screen.findByRole("button", { name: "가입하고 시작하기" });
   fillIn();
+  fireEvent.change(screen.getByLabelText("이메일 인증 코드"), { target: { value: "a".repeat(32) } });
   await press("가입하고 시작하기");
   await screen.findByText(/가입됐는지 확인하지 못했어요/);
   screen.getByRole("button", { name: "로그인" });
@@ -141,4 +143,23 @@ test("주소에 모르는 오류 이름이 있어도 로그인 화면을 연다"
   server({ "GET /auth/me": [[401]] });
   render(<Page />);
   await screen.findByLabelText("비밀번호");
+});
+
+
+test("기존 계정은 메일 인증을 마친 뒤 로그인한다", async () => {
+  const count = server({
+    "GET /auth/me": [[401], [200, WAITING]],
+    "POST /auth/login": [[403, { detail: "인증 필요" }], [204]],
+    "POST /auth/email-code": [[204]],
+  });
+  render(<Page />);
+  await screen.findByLabelText("이메일");
+  fillIn();
+  await press("로그인");
+  await press("이메일 인증 코드 받기");
+  await screen.findByText(/인증 메일을 보냈어요/);
+  fireEvent.change(screen.getByLabelText("이메일 인증 코드"), { target: { value: "a".repeat(32) } });
+  await press("로그인");
+  await screen.findByText("승인을 기다리고 있어요");
+  expect(count("POST /auth/email-code")).toBe(1);
 });
