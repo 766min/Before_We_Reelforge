@@ -20,11 +20,24 @@ def test_app_connects_login_and_error_answers(monkeypatch: pytest.MonkeyPatch) -
     assert response.headers["location"] == "/?error=unavailable"
 
 
-def test_large_body_is_refused_before_it_is_read() -> None:
+@pytest.mark.parametrize(
+    ("path", "headers", "status"),
+    [
+        ("/uploads", {"Content-Length": str(MAX_BODY + 1)}, 413),
+        ("/uploads", {"Content-Length": str(MAX_BODY)}, 401),  # 크기는 통과하고 로그인에서 막힌다
+        ("/uploads", {}, 411),
+        ("/uploads", {"Transfer-Encoding": "chunked"}, 411),
+        ("/auth/login", {"Transfer-Encoding": "chunked"}, 411),
+    ],
+)
+def test_body_of_unknown_or_large_size_is_refused(
+    path: str, headers: dict[str, str], status: int
+) -> None:
     client = TestClient(app)
-    for headers in ({"Content-Length": str(MAX_BODY + 1)}, {"Transfer-Encoding": "chunked"}):
-        assert client.post("/uploads", headers=headers).status_code == 413
-    assert client.post("/uploads", headers={"Content-Length": str(MAX_BODY)}).status_code != 413
+    request = client.build_request("POST", path)
+    del request.headers["Content-Length"]  # httpx가 스스로 적는다
+    request.headers.update(headers)
+    assert client.send(request).status_code == status
 
 
 @pytest.mark.skipif("CI" not in os.environ, reason="화면을 만들어야 한다 (npm run build)")

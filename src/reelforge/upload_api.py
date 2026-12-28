@@ -30,9 +30,11 @@ MAX_BODY = MAX_FILES * MAX_BYTES + 1_000_000  # 파일 이름과 다른 칸의 �
 async def limit_body(
     request: Request, call_next: Callable[[Request], Awaitable[Response]]
 ) -> Response:
-    """본문을 받아 임시 파일로 쓰기 전에 거른다. 크기를 적지 않은 요청도 받지 않는다."""
-    size = int(request.headers.get("content-length", 0))
-    if size > MAX_BODY or "transfer-encoding" in request.headers:
+    """본문을 받아 임시 파일로 쓰기 전에 거른다. 크기를 미리 알 수 없는 요청도 받지 않는다."""
+    size = request.headers.get("content-length")
+    if "transfer-encoding" in request.headers or (size is None and request.url.path == "/uploads"):
+        return JSONResponse({"detail": "크기를 알 수 없는 요청은 받지 않아요."}, 411)
+    if int(size or 0) > MAX_BODY:
         return JSONResponse({"detail": "한 번에 올리는 파일이 너무 커요."}, 413)
     return await call_next(request)
 
