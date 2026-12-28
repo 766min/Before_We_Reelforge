@@ -95,6 +95,22 @@ def save(conn: Connection[tuple[Any, ...]], record: TilEvaluation) -> None:
         raise FatalError(f"같은 평가 ID가 다른 내용으로 저장돼 있습니다: {record.key}")
 
 
+def stored_between(
+    conn: Connection[tuple[Any, ...]], before: DocumentRef, after: DocumentRef
+) -> bool:
+    """두 판 사이에 저장을 마친 판이 있는가. 있으면 before는 바로 앞 판이 아니다.
+
+    저장 중인 판은 잠가서, 이 트랜잭션이 끝난 뒤에야 저장을 마칠 수 있다.
+    """
+    conn.execute(LOCK_TIMEOUT)
+    rows = conn.execute(
+        "select status from document_versions"
+        " where document_id = %s and version > %s and version < %s for share",
+        (after.document_id, before.version, after.version),
+    ).fetchall()
+    return ("STORED",) in rows
+
+
 def read(conn: Connection[tuple[Any, ...]], evaluation_id: str) -> TilEvaluation | None:
     return _first(conn, "evaluation_id = %s", evaluation_id)
 
