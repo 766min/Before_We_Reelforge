@@ -1,10 +1,13 @@
 """업로드 결과와 공유 여부 저장. docs/schema.md 7절의 업로드 사례를 따른다. DB는 CI에만 있다."""
 
 import os
+import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
+import psycopg
 import pytest
 
 from adapters import learning_topics, migrate
@@ -17,6 +20,7 @@ from adapters.uploads import (
     Source,
     SourceNotFound,
     UploadConflict,
+    _update,
     add,
     assign_topic,
     failed,
@@ -566,3 +570,128 @@ def test_topics_upload_retry_non_md_revision_and_assign(me: str) -> None:
     assert topic_changes(cursor2) == []
     assign_topic(other, first.source_id, existing.topic_id, is_admin=True)
     assert {tid for _, tid in topic_changes(cursor2)} == {existing.topic_id, second.topic_id}
+
+
+def test_topic_changes_serializes_insert_and_commit_order(me: str) -> None:
+    with connect() as conn:
+        topic_a = learning_topics.create(conn, f"{me} 직렬화 질문 A", "docker")
+        topic_b = learning_topics.create(conn, f"{me} 직렬화 질문 B", "testing")
+    s1 = upload(me, 1, replace(md(me, body="하나"), topic_id=topic_a.topic_id))
+    s2 = upload(me, 2, replace(md(me, body="둘"), topic_id=topic_b.topic_id))
+    base = max((cid for cid, _ in topic_changes()), default=0)
+
+    errors: list[BaseException] = []
+
+    def save_second() -> None:
+        try:
+            saved(s2, f"{me}-f2")
+        except BaseException as error:  # pragma: no cover - assertion reports failure below
+            errors.append(error)
+
+    url = os.environ["DATABASE_URL"]
+    worker: threading.Thread | None = None
+    with (
+        psycopg.connect(url, autocommit=False) as conn1,
+        psycopg.connect(url, autocommit=True) as watcher,
+    ):
+        try:
+            _update(conn1, s1, "SAVED", f"{me}-f1", None)
+            worker = threading.Thread(target=save_second)
+            worker.start()
+            deadline = time.monotonic() + 5.0
+            waiting = False
+            while time.monotonic() < deadline:
+                row = watcher.execute(
+                    "select 1 from pg_locks l join pg_class c on c.oid = l.relation"
+                    " where c.relname = 'learning_topic_changes' and not l.granted"
+                ).fetchone()
+                if row is not None:
+                    waiting = True
+                    break
+                time.sleep(0.01)
+            assert waiting, "두 번째 트랜잭션이 learning_topic_changes 잠금을 기다리지 않았습니다."
+            assert topic_changes(after=base) == []
+            conn1.commit()
+        finally:
+            if (
+                not conn1.closed
+                and conn1.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+            ):
+                conn1.rollback()
+            if worker is not None:
+                worker.join(timeout=10)
+                assert not worker.is_alive()
+    assert not errors
+    rows = topic_changes(after=base)
+    assert [tid for _, tid in rows] == [topic_a.topic_id, topic_b.topic_id]
+    id1, id2 = rows[0][0], rows[1][0]
+    assert id1 < id2
+    assert topic_changes(after=id1) == [(id2, topic_b.topic_id)]
+
+
+def test_assign_topic_syncs_duplicates_and_guards_retry(me: str) -> None:
+    other = f"{me}-other"
+    with connect() as conn:
+        topic_a = learning_topics.create(conn, f"{me} 이동 질문 A", "docker")
+        topic_b = learning_topics.create(conn, f"{me} 이동 질문 B", "testing")
+    f1 = replace(md(me, sharing="ALLOWED", body="공유 원문"), topic_id=topic_a.topic_id)
+    f2 = replace(md(me, sharing="UNKNOWN", body="공유 원문"), topic_id=topic_a.topic_id)
+    s1 = upload(me, 1, f1)
+    assert upload(me, 2, f2, by=other) == s1
+    r2_file = replace(md(me, sharing="ALLOWED", body="공유 수정"), revises=s1.source_id)
+    r2 = upload(me, 3, r2_file)
+    assert upload(me, 4, r2_file) == r2
+
+    assign_topic(me, s1.source_id, topic_b.topic_id)
+    with connect() as conn:
+        rows = conn.execute(
+            "select upload_id, topic_id from uploaded_files where upload_id = any(%s)"
+            " order by upload_id",
+            ([f"{me}-1", f"{me}-2", f"{me}-3", f"{me}-4"],),
+        ).fetchall()
+    assert rows == [
+        (f"{me}-1", topic_b.topic_id),
+        (f"{me}-2", topic_b.topic_id),
+        (f"{me}-3", topic_b.topic_id),
+        (f"{me}-4", topic_b.topic_id),
+    ]
+
+    with pytest.raises(UploadConflict):
+        add(f"{me}-2", other, [replace(f2, sharing="FORBIDDEN")])
+    with pytest.raises(UploadConflict):
+        add(f"{me}-1", me, [replace(f1, sharing="FORBIDDEN")])
+    current = find(s1.source_namespace, s1.source_id, s1.revision)
+    assert current and current.sharing == "ALLOWED"
+
+    # 수정판 참조 행(U4)은 이동 후 동일 재시도가 성공한다
+    retried_r2 = upload(me, 4, r2_file)
+    assert retried_r2.revision == "r2" and retried_r2.topic_id == topic_b.topic_id
+
+    # 새 질문(topic_b)으로 바로잡아 재시도하면 성공하고 변경 이력에도 남는다
+    after_move = max((cid for cid, _ in topic_changes()), default=0)
+    updated = upload(
+        me,
+        2,
+        replace(f2, topic_id=topic_b.topic_id, sharing="FORBIDDEN"),
+        by=other,
+    )
+    assert updated.source_id == s1.source_id
+    assert updated.topic_id == topic_b.topic_id
+    assert updated.sharing == "FORBIDDEN"
+    assert [tid for _, tid in topic_changes(after=after_move)] == [topic_b.topic_id]
+
+    # DB의 참조 행이 원문보다 예전 질문으로 어긋나 있어도 재시도에서 _share 전에 막는다
+    g1 = replace(md(me, sharing="ALLOWED", body="어긋난 원문"), topic_id=topic_a.topic_id)
+    g2 = replace(md(me, sharing="UNKNOWN", body="어긋난 원문"), topic_id=topic_a.topic_id)
+    s2 = upload(me, 5, g1)
+    assert upload(me, 6, g2, by=other) == s2
+    assign_topic(me, s2.source_id, topic_b.topic_id)
+    with connect() as conn:
+        conn.execute(
+            "update uploaded_files set topic_id = %s where upload_id = %s",
+            (topic_a.topic_id, f"{me}-6"),
+        )
+    with pytest.raises(UploadConflict, match="이미 등록된 원문의 질문과 다릅니다"):
+        add(f"{me}-6", other, [replace(g2, sharing="FORBIDDEN")])
+    after_guard = find(s2.source_namespace, s2.source_id, s2.revision)
+    assert after_guard and after_guard.sharing == "ALLOWED"

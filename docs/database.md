@@ -111,8 +111,8 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
 | `originals` | 고친 파일을 올릴 때 고를 본인 원문 목록을 최근 것부터 보여 줄 때. 이름·판본과 연결된 `topic_id`는 가장 최근 판본의 값이며, 같은 시각이면 원문 번호가 큰 것부터 돌려줍니다 |
 | `latest_for_topic` | 학습 질문(`topic_id`)에 속한 원문별 최신 판본 목록을 읽을 때. 금지·실패 행도 포함하므로 호출부가 이후 조건을 확인합니다 |
 | `latest_for_source` | 원문 하나의 최신 판본을 찾을 때 |
-| `topic_changes` | `change_id` 이후에 추가·공유 변경·저장 상태 변경·연결 변경이 일어난 `topic_id`를 순서대로 읽을 때 |
-| `assign_topic` | 기존 원문의 모든 판본에 등록된 학습 질문을 연결하거나 다른 질문으로 옮길 때. 소유자 또는 관리자(`is_admin=True`)만 허용하며 변경 전·후 `topic_id`를 `learning_topic_changes`에 남깁니다 |
+| `topic_changes` | `change_id` 이후에 추가·공유 변경·저장 상태 변경·연결 변경이 일어난 `topic_id`를 순서대로 읽을 때. `learning_topic_changes` 기록은 트랜잭션의 마지막 쓰기에서 표 잠금(`SHARE ROW EXCLUSIVE`)으로 직렬화하므로 높은 `change_id`가 낮은 ID보다 먼저 커밋되지 않습니다 |
+| `assign_topic` | 기존 원문의 모든 판본과 같은 바이트를 가리키는 중복 참조 행에 등록된 학습 질문을 연결하거나 다른 질문으로 옮길 때. 소유자 또는 관리자(`is_admin=True`)만 허용하며 변경 전·후 `topic_id`를 `learning_topic_changes`에 남깁니다 |
 
 - 원문 번호는 `upload`, `S01`, `r1` 모양으로 발급합니다. 내용이 같은 파일을 다시 올리면 새 번호를 만들지 않고 처음 줄을 가리킵니다.
 - 응답을 받지 못해 다시 부를 때는 같은 `upload_id`를 씁니다. 줄이 늘지 않습니다. 다른 사람이나 다른 파일, 다른 수정 대상, 다른 질문에 쓰면 거절합니다. 이미 다른 원문으로 등록한 내용을 수정본으로 올리거나 같은 바이트를 다른 질문으로 올려도 거절합니다. 모두 `UploadConflict`이고 새 줄이 남지 않으며, `POST /uploads`는 저장 장애(500)와 구분해 409로 답합니다.

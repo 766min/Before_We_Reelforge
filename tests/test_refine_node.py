@@ -21,8 +21,17 @@ from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge import refine_node
 from reelforge.contracts.adoption import AdoptionSource
-from reelforge.contracts.documents import SourceRef
+from reelforge.contracts.documents import DocumentRef, SourceRef
 from reelforge.contracts.preflight import RefinementBatch, TransmissionCheck
+from reelforge.evaluation.domain import (
+    EvaluationEvent,
+    EvaluationFindings,
+    Evidence,
+    Finding,
+    FindingLocation,
+    ImprovementRequest,
+    TilIdentity,
+)
 from reelforge.refine_node import CATEGORIES, RawSource, RawTopic, RefineModel, RefineNode
 from reelforge.state import State
 
@@ -979,3 +988,73 @@ def test_registered_question_matching_answer_is_saved(saved: World, made_runs: l
     saved.answer = written(question=saved.question)
     saved.node(state(saved, made_runs[0]))
     assert saved.question in saved.text
+
+
+def test_basis_keeps_legacy_hash_when_question_is_none(world: World) -> None:
+    s = state(world)
+    base_topic = RawTopic(category="docker", sources=tuple(world.sources))
+    sources = [item.model_dump(exclude={"sharing", "body"}) for item in world.sources]
+    legacy = refine_node._hash([s["run_id"], s["topic_id"], "docker", sources])
+    assert refine_node._basis(s, base_topic) == legacy
+    q1 = RawTopic(category="docker", sources=tuple(world.sources), question="Docker 질문")
+    q2 = RawTopic(category="docker", sources=tuple(world.sources), question="다른 질문")
+    assert refine_node._basis(s, q1) != legacy
+    assert refine_node._basis(s, q2) != legacy
+    assert refine_node._basis(s, q1) != refine_node._basis(s, q2)
+
+
+@needs_db
+def test_legacy_saved_draft_resumes_and_revises_without_extra_ai_calls(
+    saved: World, made_runs: list[str]
+) -> None:
+    s = state(saved, made_runs[0])
+    refine_node.open_folder(saved.folder, s["run_id"])
+    sources = [item.model_dump(exclude={"sharing", "body"}) for item in saved.sources]
+    legacy_basis = refine_node._hash([s["run_id"], s["topic_id"], saved.category, sources])
+    legacy_local = {
+        "basis": legacy_basis,
+        "created_at": "2026-12-20",
+        "written": written(),
+        "revised": None,
+    }
+    refine_node.write_private(saved.folder / f"{s['run_id']}.json", json.dumps(legacy_local))
+
+    first = saved.node(s)
+    assert len(saved.asked) == 0
+    assert len(saved.drive) == versions(made_runs[0]) == 1
+    assert saved.node(s) == first
+    assert len(saved.asked) == 0
+    assert len(saved.drive) == versions(made_runs[0]) == 1
+
+    doc_id, version_str = first["draft_ref"].split("@")
+    ref = DocumentRef(document_id=doc_id, version=int(version_str))
+    target = TilIdentity(run_id=s["run_id"], til_version=ref.key, rubric_version="r1")
+    found = EvaluationFindings(
+        event=EvaluationEvent(target=target, evaluation_id="eval-1", evaluator="judge"),
+        evidence=(Evidence(target=target, ref=f"{ref.key}#1", text="근거"),),
+        findings=(
+            Finding(
+                finding_id="f-1",
+                location=FindingLocation(field="answer"),
+                error_type="MISSING_DETAIL",
+                severity="MINOR",
+                description="설명을 보강한다.",
+                suggestion="답변에 조건을 적는다.",
+                evidence_refs=(f"{ref.key}#1",),
+            ),
+        ),
+        requests=(
+            ImprovementRequest(
+                request_id="req-1",
+                finding_id="f-1",
+                instruction="답변을 보완한다.",
+                required=True,
+            ),
+        ),
+    )
+    saved.revised = written(answer="고친 답이다.")
+    revised_ref = saved.node.revise(
+        s, ref, found, may_send=lambda text: None, unchanged=lambda: None
+    )
+    assert revised_ref.document_id == ref.document_id and revised_ref.version == 2
+    assert len(saved.asked) == 1

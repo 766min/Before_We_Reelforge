@@ -53,8 +53,12 @@ const press = async (name: string) => fireEvent.click(await screen.findByRole("b
 async function pick(...names: string[]) {
   const files = names.map((name) => new File(["글"], name));
   fireEvent.change(await screen.findByLabelText("TIL 파일"), { target: { files } });
+  await screen.findAllByRole("option", { name: /Docker 질문/ });
+  await vi.waitFor(() => expect(screen.getByRole("main").inert).toBeFalsy());
   for (let index = 0; index < names.length; index++) {
-    fireEvent.change(screen.getAllByLabelText("기존 질문")[index], { target: { value: "topic-1" } });
+    const select = screen.getAllByLabelText("기존 질문")[index] as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "topic-1" } });
+    expect(select.value).toBe("topic-1");
   }
 }
 // jsdom은 시험에서 넣은 파일을 필수 칸 검사에서 보지 못해 버튼 대신 폼을 바로 보낸다
@@ -114,6 +118,7 @@ test.each([
 ])("%s 파일은 보내지 않고 알린다", async (_, files) => {
   const sent = open("USER");
   fireEvent.change(await screen.findByLabelText("TIL 파일"), { target: { files } });
+  await vi.waitFor(() => expect(screen.getByRole("main").inert).toBeFalsy());
   await upload();
   await screen.findByText("한 번에 20개, 파일마다 1MB까지 올릴 수 있어요.");
   expect(sent).toHaveLength(0);
@@ -196,6 +201,7 @@ test("수정판은 본인 원문 ID만 보내고 질문 입력을 생략한다",
   originalRows = [{ source_id: "S01", file_name: "mine.md", revision: "r1", topic_id: "topic-1" }];
   const sent = open("USER", [200, [row(1, "revised.md", "SAVED")]]);
   await pick("revised.md");
+  await screen.findByRole("option", { name: /S01 · mine\.md/ });
   fireEvent.change(screen.getByLabelText("수정판으로 올리기"), { target: { value: "S01" } });
   expect(screen.queryByLabelText("기존 질문")).toBeNull();
   await upload();
@@ -208,6 +214,8 @@ test("미연결 원문은 다시 올리지 않고 본인 목록에서 질문만 
   originalRows = [{ source_id: "S01", file_name: "mine.md", revision: "r1", topic_id: null }];
   const sent = open("USER");
   const select = await screen.findByLabelText("S01 · mine.md");
+  await screen.findByRole("option", { name: /Docker 질문/ });
+  await vi.waitFor(() => expect(screen.getByRole("main").inert).toBeFalsy());
   fireEvent.change(select, { target: { value: "topic-1" } });
   await screen.findByText("원문에 질문을 연결했어요.");
   expect(screen.queryByLabelText("S01 · mine.md")).toBeNull();
@@ -216,9 +224,10 @@ test("미연결 원문은 다시 올리지 않고 본인 목록에서 질문만 
 
 test("409 충돌 응답은 서버 안내를 그대로 보여 준다", async () => {
   const detail = "이미 다른 원문으로 등록한 파일이에요.";
-  open("USER", [409, { detail }]);
+  const sent = open("USER", [409, { detail }]);
   await pick("a.md");
   await upload();
+  await vi.waitFor(() => expect(sent).toHaveLength(1));
   await screen.findByText(detail);
   expect(screen.queryByText(/두 번 저장되지 않아요/)).toBeNull();
 });

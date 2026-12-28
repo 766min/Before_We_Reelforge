@@ -5,6 +5,7 @@ add → Drive 저장 → saved, failed, unsaved 중 하나를 부른다.
 """
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from hashlib import sha256
@@ -137,15 +138,25 @@ def add(upload_id: str, user_id: str, files: list[NewFile]) -> list[Source | Non
             ).fetchall()
             if [row[0] for row in rows] != chosen:
                 raise UploadConflict("같은 업로드 ID의 질문을 바꿀 수 없습니다.")
+            for (file, _), topic_id in zip(decided, chosen, strict=True):
+                if file.sha256 is None:
+                    continue
+                first = _same(conn, file)
+                if first is not None and first.topic_id != topic_id:
+                    raise UploadConflict("이미 등록된 원문의 질문과 다릅니다.")
+        changed_topics: list[str] = []
         if not earlier:
             for number, ((file, decided_by), topic_id) in enumerate(
                 zip(decided, chosen, strict=True), start=1
             ):
-                _insert(conn, upload_id, number, user_id, file, decided_by, topic_id)
+                if changed := _insert(conn, upload_id, number, user_id, file, decided_by, topic_id):
+                    changed_topics.append(changed)
         for file, decided_by in decided:
-            _share(conn, decided_by, file)
+            changed_topics.extend(_share(conn, decided_by, file))
         # 같은 파일이 두 번 있으면 뒤의 결정이 앞의 원문도 바꾸므로 모두 반영한 뒤에 읽는다
-        return [_same(conn, file) for file in files]
+        sources = [_same(conn, file) for file in files]
+        _record_changes(conn, changed_topics)
+        return sources
 
 
 def saved(source: Source, drive_file_id: str) -> None:
@@ -225,7 +236,7 @@ def topic_changes(after: int = 0) -> list[tuple[int, str]]:
 
 
 def assign_topic(actor_id: str, source_id: str, topic_id: str, *, is_admin: bool = False) -> None:
-    """소유자나 관리자가 원문의 모든 판본을 지정한 학습 질문으로 연결하거나 옮긴다."""
+    """소유자나 관리자가 원문의 모든 판본과 참조 행을 지정한 학습 질문으로 연결하거나 옮긴다."""
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
         conn.execute("lock table uploaded_files in share row exclusive mode")
@@ -237,22 +248,27 @@ def assign_topic(actor_id: str, source_id: str, topic_id: str, *, is_admin: bool
         ).fetchall()
         if not rows or (not is_admin and any(row[0] != actor_id for row in rows)):
             raise SourceNotFound("연결할 원문을 찾을 수 없습니다.")
+        target = (
+            "(source_namespace = %s and source_id = %s)"
+            " or (original_upload_id, original_file_number) in ("
+            "select upload_id, file_number from uploaded_files"
+            " where source_namespace = %s and source_id = %s)"
+        )
+        params = (NAMESPACE, source_id, NAMESPACE, source_id)
         previous = {
             str(row[0])
             for row in conn.execute(
-                "select distinct topic_id from uploaded_files where source_namespace = %s"
-                " and source_id = %s and topic_id is not null",
-                (NAMESPACE, source_id),
+                f"select distinct topic_id from uploaded_files where ({target})"
+                " and topic_id is not null",
+                params,
             ).fetchall()
         }
         conn.execute(
-            "update uploaded_files set topic_id = %s"
-            " where source_namespace = %s and source_id = %s",
-            (topic_id, NAMESPACE, source_id),
+            f"update uploaded_files set topic_id = %s where {target}",
+            (topic_id, *params),
         )
         if previous != {topic_id}:
-            for changed in sorted(previous | {topic_id}):
-                conn.execute("insert into learning_topic_changes(topic_id) values (%s)", (changed,))
+            _record_changes(conn, sorted(previous | {topic_id}))
 
 
 def results(upload_id: str, user_id: str) -> list[Result]:
@@ -370,7 +386,7 @@ def _insert(
     file: NewFile,
     decided_by: str,
     topic_id: str | None,
-) -> None:
+) -> str | None:
     status: Status = "PENDING"
     first = _same(conn, file)
     source: tuple[str | None, ...] = (None, None, None)
@@ -412,18 +428,17 @@ def _insert(
             topic_id,
         ),
     )
-    if source[1] is not None and topic_id is not None:
-        conn.execute("insert into learning_topic_changes(topic_id) values (%s)", (topic_id,))
+    return topic_id if source[1] is not None else None
 
 
-def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> None:
+def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> list[str]:
     """직접 확인한 값만 처음 행에 반영한다. 금지는 다시 올려서 풀 수 없다.
 
     다른 사람이 허용한 것을 처음 올린 사람이 다시 허용하면 확인한 사람을 바꾼다. preflight가 처음
     올린 사람의 확인만 인정한다.
     """
     if file.sha256 is None:
-        return
+        return []
     changed = conn.execute(
         "update uploaded_files set sharing = %s, sharing_decided_by = %s,"
         " sharing_decided_at = now()"
@@ -443,7 +458,7 @@ def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> No
             user_id,
         ),
     ).fetchall()
-    _changes(conn, changed)
+    topics = [str(row[0]) for row in changed if row[0] is not None]
     if file.sharing == "FORBIDDEN":
         changed = conn.execute(
             "update uploaded_files later set sharing = 'FORBIDDEN', sharing_decided_by = %s,"
@@ -456,7 +471,8 @@ def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> No
             " and later.sharing <> 'FORBIDDEN' returning later.topic_id",
             (user_id, NAMESPACE, file.sha256),
         ).fetchall()
-        _changes(conn, changed)
+        topics.extend(str(row[0]) for row in changed if row[0] is not None)
+    return topics
 
 
 def _finish(source: Source, status: Status, drive_file_id: str | None, reason: str | None) -> int:
@@ -484,12 +500,18 @@ def _update(
         " and (status <> 'SAVED' or drive_file_id = %s) returning topic_id",
         (status, drive_file_id, reason, *key, *key, drive_file_id),
     ).fetchall()
-    _changes(conn, changed)
+    _record_changes(conn, [str(row[0]) for row in changed if row[0] is not None])
     return len(changed)
 
 
-def _changes(conn: Connection[tuple[Any, ...]], rows: list[tuple[Any, ...]]) -> None:
-    for topic_id in dict.fromkeys(str(row[0]) for row in rows if row[0] is not None):
+def _record_changes(conn: Connection[tuple[Any, ...]], topic_ids: Iterable[str]) -> None:
+    """변경 ID 발급과 커밋 순서를 직렬화한다. 항상 트랜잭션의 마지막 쓰기로 부른다."""
+    unique = list(dict.fromkeys(topic_ids))
+    if not unique:
+        return
+    # identity 순번은 커밋 순서를 보장하지 않아 표 잠금으로 낮은 ID가 먼저 커밋되게 한다
+    conn.execute("lock table learning_topic_changes in share row exclusive mode")
+    for topic_id in unique:
         conn.execute("insert into learning_topic_changes(topic_id) values (%s)", (topic_id,))
 
 
