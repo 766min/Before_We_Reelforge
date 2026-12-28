@@ -156,7 +156,7 @@ P02의 READY는 자료 판정이고 채택이 아니다. P04로 가기 직전에
 - request_id는 실행 ID, 문서 ID와 버전, 평가 ID, 파일 해시, 근거 해시, review_round를 합친 값이다. 늦게 온 답, 두 번 보낸 답, 이전 평가나 근거를 보고 한 답은 받지 않는다.
 - 관리자의 답은 answers에 남는다. `save_adoption`은 그 답의 target을 채택 ID로, answered_at을 결정 시각으로 쓴다. 기록한 직후 오류가 나 다시 불려도 같은 기록이 된다.
 - `save_adoption`은 저장하기 직전에 근거를 다시 읽는다. 지금 조건을 통과하는지뿐 아니라 평가 ID, 파일 해시, 근거 해시가 확인했던 값과 같은지도 대조한다. 하나라도 다르면 저장하지 않고 RetryableError를 낸다. 실행 상태는 FAILED이고, 이어서 실행하면 ADOPT의 확인부터 다시 돌아 바뀐 내용으로 판단한다.
-- 채택 결정 테이블은 [SQL 파일](../../src/adapters/migrations/0005_til_adoptions.sql)로 만들고, 저장·조회는 [채택 기록 코드](../../src/adapters/adoptions.py)가 맡는다. `check_adoption`과 `save_adoption`은 [채택 노드](../../src/reelforge/adoption_node.py)의 `check`와 `save`다. 근거를 읽는 `read` 함수는 밖에서 받는다. TIL 평가는 [평가 기록 코드](../../src/adapters/til_evaluations.py)로 저장하고 읽는다. 원문 비교([#99](https://github.com/766min/Before_We_Reelforge/issues/99)) 기록을 저장하는 테이블이 아직 없어 실제 `read`는 없고, 테스트에서만 가짜 근거로 그래프와 이었다. 비교 기록이 없으면 언제나 관리자에게 묻는다.
+- 채택 결정 테이블은 [SQL 파일](../../src/adapters/migrations/0005_til_adoptions.sql)로 만들고, 저장·조회는 [채택 기록 코드](../../src/adapters/adoptions.py)가 맡는다. `check_adoption`과 `save_adoption`은 [채택 노드](../../src/reelforge/adoption_node.py)의 `check`와 `save`다. 근거를 읽는 `read`는 [근거 조회 코드](../../src/reelforge/adoption_evidence.py)이고, [조립 코드](../../src/reelforge/pipeline.py)가 A01·P01·P02와 함께 그래프에 잇는다. P04부터는 아직 잇지 않아 채택한 뒤 멈춘다. TIL 평가는 [평가 기록 코드](../../src/adapters/til_evaluations.py)로 저장하고 읽는다. 원문 비교([#99](https://github.com/766min/Before_We_Reelforge/issues/99)) 기록을 저장하는 테이블이 아직 없어 비교 결과는 언제나 없음으로 읽는다. 비교 기록이 없으면 언제나 관리자에게 묻는다.
 
 **basis_sha256에 넣는 값** — 확인할 때 읽은 근거가 그대로인지 가리는 값이다. `check_adoption`과 `save_adoption`이 같은 방법으로 계산한다. 이름은 `OriginalComparison`과 `schema.md`를 따른다.
 
@@ -267,7 +267,7 @@ answer(run_id, reply, build, notifier)
 proceed(run_id, build, notifier)
 ~~~
 
-- `proceed`는 멈춘 노드를 처음부터 다시 돌린다. 외부에 쓰던 중에 꺼졌을 수 있으므로 S01·S02·B01은 `external_resources` 기록으로 중복을 막아야 한다. 오류 없이 꺼졌거나 RetryableError로 멈춘 실행만 이어 간다. ManualRequiredError면 사람이 확인하고, FatalError와 알 수 없는 오류면 원인을 고칠 때까지 다시 돌리지 않는다. 원인을 고친 뒤 다시 여는 기능은 아직 없다. `build`는 저장된 `config_rev`의 설정으로 그래프를 만들어야 하며, 이 확인은 호출하는 코드를 연결할 때 넣는다.
+- `proceed`는 멈춘 노드를 처음부터 다시 돌린다. 외부에 쓰던 중에 꺼졌을 수 있으므로 S01·S02·B01은 `external_resources` 기록으로 중복을 막아야 한다. 오류 없이 꺼졌거나 RetryableError로 멈춘 실행만 이어 간다. ManualRequiredError면 사람이 확인하고, FatalError와 알 수 없는 오류면 원인을 고칠 때까지 다시 돌리지 않는다. 원인을 고친 뒤 다시 여는 기능은 아직 없다. `build`는 저장된 `config_rev`의 설정으로 그래프를 만들어야 한다. 조립 코드가 그래프에 적은 버전을 `start`, `answer`, `proceed`가 그래프를 돌리기 전에 저장된 값과 대조하고, 다르면 FatalError로 막는다. 기다리던 요청과 저장된 답은 그대로 남아 맞는 설정으로 이어 갈 수 있다.
 
 - V01은 예약 유지 중 다음 조회 시각까지 중단하고 스케줄러가 재개한다. 확인된 게시 또는 조회 한도 도달 후 반환한다. 미확인 예약을 B01로 되돌리지 않는다. X01은 미게시·활성 예약 부재·정리 권한을 모두 확인한 경우만 cleanup_verified를 참으로 설정한다.
 - 입력 부재, 미채택, 폐기 시 END로 현재 실행을 마치고 사유를 보존한다. VERIFY_TIL과 CHECK_INPUT도 END로 마치되 next_action을 남긴다. CHECK_INPUT은 자료를 확인한 뒤 새 키를 담은 expected를 P04나 P05의 결과로 넣고(`update_state(..., as_node="P05")`) 이어서 실행하면 E01부터 다시 평가한다. VERIFY_TIL 뒤의 재개 지점은 미결정이다. 집계 예외는 실행을 중단해 조사하고 누락된 평가를 복구한 뒤 재개한다. 기술 재시도와 내용 수정은 별도 집계한다.
