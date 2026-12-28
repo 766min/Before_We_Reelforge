@@ -524,6 +524,18 @@ def test_production_can_be_registered_over_an_unapproved_text(
     assert get_prompt_source().get(NAME).text == PROMPT
 
 
+def test_empty_label_resumes_the_saved_bundled_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REELFORGE_PROMPT_LABEL", "")
+    first, template, production = prompts.start_pilot_prompt()
+    assert first.source_id == "bundled"
+    assert first.version == f"local-{first.ref.content_sha256[:12]}"
+    saved = json.loads(json.dumps(asdict(first.ref)))
+
+    resumed = prompts.resume_pilot_prompt(saved, template, started_in_production=production)
+
+    assert resumed == first
+
+
 def test_resume_before_first_board_uses_starting_prompt(
     server: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -598,6 +610,60 @@ def test_invalid_pilot_ref_stops_before_lookup(
     monkeypatch.setattr(prompts, "_source_for_label", lambda _: pytest.fail("조회하면 안 됨"))
     with pytest.raises(FatalError):
         prompts.resume_pilot_prompt(ref | invalid, TEMPLATE_VERSION, started_in_production=False)
+
+
+@pytest.mark.parametrize(
+    ("label", "invalid_version"),
+    [
+        pytest.param("", "malformed-persisted-version", id="bundled-malformed"),
+        pytest.param("", "local-" + "a" * 11, id="bundled-short-hash"),
+        pytest.param("", "local-" + "a" * 13, id="bundled-long-hash"),
+        pytest.param("dev", "malformed-persisted-version", id="remote-malformed"),
+        pytest.param("dev", "0", id="remote-zero"),
+        pytest.param("dev", "03", id="remote-leading-zero"),
+        pytest.param("dev", "1" * 21, id="remote-too-long"),
+        pytest.param("dev", "٣", id="remote-unicode-digit"),
+        pytest.param("dev", "1٣", id="remote-mixed-digits"),
+    ],
+)
+def test_invalid_saved_version_is_not_exposed(
+    label: str, invalid_version: str, monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    _use(monkeypatch, server.url, label)
+    first, template, production = prompts.start_pilot_prompt()
+    requests_at_start = server.requests.copy()
+    saved = asdict(first.ref) | {"version": invalid_version}
+
+    with pytest.raises(FatalError) as caught:
+        prompts.resume_pilot_prompt(saved, template, started_in_production=production)
+
+    assert str(caught.value) == "저장된 콘티 프롬프트 버전 형식이 잘못됐습니다."
+    assert server.requests == requests_at_start
+
+
+@pytest.mark.parametrize("initial_version", [1, 3, 10**19])
+def test_retrying_a_failed_resume_still_requests_the_pinned_version(
+    initial_version: int, monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    _use(monkeypatch, server.url, "dev")
+    server.versions[initial_version], server.label_version = "글", initial_version
+    first, template, production = prompts.start_pilot_prompt()
+    saved = json.loads(json.dumps(asdict(first.ref)))
+    server.versions[4], server.label_version = "새 라벨의 글", 4
+    server.get_status = 503
+
+    with pytest.raises(RetryableError):
+        prompts.resume_pilot_prompt(saved, template, started_in_production=production)
+
+    server.get_status = 200
+    resumed = prompts.resume_pilot_prompt(saved, template, started_in_production=production)
+    assert resumed == first
+    assert server.methods == ["GET"] * 3
+    assert [parse_qs(urlsplit(path).query) for _, path, _ in server.requests] == [
+        {"label": ["dev"]},
+        {"version": [str(initial_version)]},
+        {"version": [str(initial_version)]},
+    ]
 
 
 def test_trial_pilot_cannot_resume_in_production(
