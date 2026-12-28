@@ -10,8 +10,8 @@ export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> 
     const email = form.elements.namedItem("email") as HTMLInputElement;
     if (!email.reportValidity()) return;
     run(async () => {
-      await api("POST", "/auth/email-code", { email: email.value });
-      return { text: "인증 메일을 보냈어요. 10분 안에 가장 최근 코드를 입력해 주세요." };
+      const sent = await api<{ mail_number: string }>("POST", "/auth/email-code", { email: email.value });
+      return { text: `인증 메일을 보냈어요. 10분 안에 메일 번호가 ${sent.mail_number}인 메일의 코드를 입력해 주세요.` };
     });
   }
 

@@ -85,7 +85,7 @@ def test_new_account_waits_until_an_admin_approves(email: str) -> None:
     with _client() as admin, _client() as member:
         body = {"email": email.upper(), "password": PASSWORD}
         with patch.object(signup_mail, "deliver") as mail:
-            assert member.post("/auth/email-code", json={"email": email}).status_code == 204
+            assert member.post("/auth/email-code", json={"email": email}).status_code == 200
             body["email_code"] = mail.call_args.args[1]
             wrong = body | {"email": "other-" + email}
             assert member.post("/auth/signup", json=wrong).status_code == 400
@@ -508,6 +508,8 @@ def test_signup_mail_uses_tls_and_one_recipient(monkeypatch: pytest.MonkeyPatch)
         assert sent.kwargs["to_addrs"] == ["member@example.org"]
         assert "a" * 32 in sent.args[0].get_content()
         assert "a" * 32 not in sent.args[0]["Subject"]
+        number = signup_mail.mail_number("a" * 32)
+        assert number in sent.args[0]["Subject"] and number in sent.args[0].get_content()
         server.send_message.side_effect = OSError("private provider error")
         with pytest.raises(RetryableError) as caught:
             signup_mail.deliver("member@example.org", "b" * 32)
@@ -531,7 +533,7 @@ def test_old_account_needs_mail_even_with_admin_role(email: str) -> None:
     with _client() as client, patch.object(signup_mail, "deliver") as mail:
         assert _login(client, email) == 403
         assert client.get("/admin/users").status_code == 401
-        assert client.post("/auth/email-code", json={"email": email}).status_code == 204
+        assert client.post("/auth/email-code", json={"email": email}).status_code == 200
         body = {"email": email, "password": PASSWORD, "email_code": mail.call_args.args[1]}
         assert client.post("/auth/login", json=body).status_code == 204
         assert client.get("/admin/users").status_code == 200
@@ -579,3 +581,30 @@ def test_delivered_code_survives_uncertain_status(email: str) -> None:
         with pytest.raises(RetryableError):
             signup_mail.issue(email)
     assert users.signup(email, PASSWORD, mail.call_args.args[1])
+
+
+@needs_db
+def test_overlapping_mail_requests_can_be_told_apart(email: str) -> None:
+    """먼저 요청한 메일이 나중에 도착해도 어느 코드가 최신인지 알 수 있어야 한다."""
+    client = _client()
+    codes: list[str] = []
+    answers: list[Any] = []
+
+    def ask() -> None:
+        answers.append(client.post("/auth/email-code", json={"email": email}))
+
+    def deliver(_: str, code: str) -> None:
+        codes.append(code)
+        if len(codes) == 1:  # 첫 메일을 보내는 동안 두 번째 요청이 먼저 끝난다
+            with ThreadPoolExecutor(1) as pool:
+                pool.submit(ask).result()
+
+    with patch.object(signup_mail, "deliver", side_effect=deliver):
+        ask()
+    old, new = codes
+    newest, first = answers
+    assert newest.json() == {"mail_number": signup_mail.mail_number(new)}
+    assert first.status_code == 409 and "최근" in first.json()["detail"]
+    with pytest.raises(users.InvalidEmailCode):
+        users.signup(email, PASSWORD, old)
+    assert users.signup(email, PASSWORD, new)

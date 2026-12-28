@@ -205,14 +205,14 @@ test("기존 계정은 메일 인증을 마친 뒤 로그인한다", async () =>
   const count = server({
     "GET /auth/me": [[401], [200, WAITING]],
     "POST /auth/login": [[403, { detail: "인증 필요" }], [204]],
-    "POST /auth/email-code": [[204]],
+    "POST /auth/email-code": [[200, { mail_number: "AB12" }]],
   });
   render(<Page />);
   await screen.findByLabelText("이메일");
   fillIn();
   await press("로그인");
   await press("이메일 인증 코드 받기");
-  await screen.findByText(/인증 메일을 보냈어요/);
+  await screen.findByText(/메일 번호가 AB12인 메일/);
   fireEvent.change(screen.getByLabelText("이메일 인증 코드"), { target: { value: "a".repeat(32) } });
   await press("로그인");
   await screen.findByText("승인을 기다리고 있어요");

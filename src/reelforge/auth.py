@@ -90,10 +90,15 @@ def _limit(request: Request, action: str, email: str = "") -> None:
         raise HTTPException(429, "잠시 후 다시 시도해 주세요.", headers={"Retry-After": "600"})
 
 
-@router.post("/auth/email-code", status_code=204)
-def send_code(body: MailRequest, request: Request) -> None:
+@router.post("/auth/email-code")
+def send_code(body: MailRequest, request: Request) -> dict[str, str]:
     _limit(request, "mail", body.email)
-    signup_mail.issue(body.email)
+    try:
+        return {"mail_number": signup_mail.issue(body.email)}
+    except signup_mail.Superseded:
+        raise HTTPException(
+            409, "더 최근에 요청한 인증 메일이 있어요. 가장 최근 메일의 코드를 입력해 주세요."
+        ) from None
 
 
 @router.post("/auth/signup", status_code=204)
