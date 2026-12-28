@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -193,9 +194,22 @@ async def _read(client: Client[Any], tool: str, arguments: dict[str, Any]) -> di
     return data
 
 
+def publishing_channel() -> str:
+    """동기 그래프에서 호출한다. 호출 스레드에 이벤트 루프가 있어도 조회할 수 있다."""
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(asyncio.run, checked_channel_id()).result()
+
+
 async def check() -> str:
+    await checked_channel_id()
+    return "business"
+
+
+async def checked_channel_id() -> str:
     """채널이 자동 게시할 수 있는 Instagram인지, 게시물을 조회할 수 있는지 본다. 읽기만 한다."""
     channel_id = require("BUFFER_CHANNEL_ID")
+    if not channel_id or any(c.isspace() for c in channel_id):
+        raise FatalError("BUFFER_CHANNEL_ID를 확인하세요.")
     organization_id = require("BUFFER_ORGANIZATION_ID")
     client = connect()
     try:
@@ -221,7 +235,9 @@ async def check() -> str:
         raise FatalError("Instagram 연결이 정상인지 확인되지 않습니다. Buffer에서 다시 연결하세요.")
     if channel.get("type") != "business":
         raise FatalError("비즈니스 계정으로 확인되지 않아 자동 게시할 수 없습니다.")
-    return "business"
+    if "id" in channel and channel["id"] != channel_id:
+        raise FatalError("조회한 채널이 BUFFER_CHANNEL_ID와 다릅니다.")
+    return channel_id
 
 
 def main() -> None:
