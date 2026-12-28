@@ -1,11 +1,12 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { api, ApiError, type Notice, type Run } from "./api";
 
 type Decision = "approve" | "reject";
-/** 답을 기다리는 TIL 확인 요청(H00). 이름과 뜻은 graph.py의 check_til을 따른다. */
-export type Asked = { request_id: string; reason: string; normalized_ref: string };
-/** 비교할 본문. 원문 여러 개를 모아 정제본 하나를 쓸 수 있다. */
-export type Texts = { originals: { name: string; text: string }[]; refined: string };
+// 답을 기다리는 TIL 확인 요청(H00). 두 값은 adoption_view.py가 준다
+type Asked = { run_id: string; request_id: string; reason: string; normalized_ref: string };
+type Texts = { request_id: string; originals: { name: string; text: string }[]; refined: string };
+
+const PATH = "/admin/til-adoptions";
 
 const DECISIONS: Record<Decision, string> = { approve: "승인하기", reject: "반려하기" };
 // 답한 뒤의 실행 상태(graph.py의 run_status)마다 보여 줄 말. 없는 상태는 멈춘 것으로 알린다
@@ -17,29 +18,70 @@ const DONE: Record<Decision, Record<string, string>> = {
   reject: { DISCARDED: "반려했어요. 이 작업은 끝났어요." },
 };
 
-/** 정제한 TIL 하나를 써도 되는지 답한다. 요청이 바뀌면 request_id를 key로 줘서 새로 그린다. */
-export function Adoption({
-  runId,
-  asked,
-  texts,
-  run,
-}: {
-  runId: string;
-  asked: Asked;
-  texts?: Texts | null; // undefined는 불러오는 중, null은 불러오지 못한 상태
-  run: Run;
-}) {
+export function Adoptions({ busy, run }: { busy: boolean; run: Run }) {
+  // undefined는 아직 불러오지 못한 상태, null은 서버에 붙이지 않은 상태
+  const [rows, setRows] = useState<Asked[] | null>();
+
+  const load = () =>
+    run(async () => {
+      setRows(undefined); // 결과를 모르는 답도 최신 목록에서 다시 확인하게 지우고 새로 그린다
+      try {
+        setRows(await api<Asked[]>("GET", PATH));
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 404)) throw error;
+        setRows(null);
+      }
+    });
+  useEffect(() => {
+    load();
+  }, []);
+
+  return (
+    <section className="panel stack">
+      <div className="field">
+        <h1>TIL 확인</h1>
+        <p>자동으로 정하지 못한 정제본을 원문과 비교해서 쓸지 정해요.</p>
+      </div>
+      {rows === null && <p>아직 서버에 연결되지 않아 쓸 수 없어요.</p>}
+      {rows === undefined && (
+        <p>{busy ? "목록을 불러오고 있어요." : "목록을 불러오지 못했어요."}</p>
+      )}
+      {rows?.length === 0 && <p>확인할 TIL이 없어요.</p>}
+      {rows?.map((asked) => <Adoption key={asked.request_id} asked={asked} run={run} />)}
+      {rows !== null && <button onClick={load}>목록 다시 불러오기</button>}
+    </section>
+  );
+}
+
+function Adoption({ asked, run }: { asked: Asked; run: Run }) {
+  const path = `${PATH}/${encodeURIComponent(asked.run_id)}`;
+  // undefined는 아직 열지 않은 상태, null은 불러오지 못한 상태
+  const [texts, setTexts] = useState<Texts | null>();
   const [decision, setDecision] = useState<Decision>();
   const [feedback, setFeedback] = useState("");
   const [closed, setClosed] = useState(""); // 같은 요청에 다시 답할 수 없게 된 이유
 
+  function end(text: string, error = false): Notice {
+    setClosed(text);
+    return { text, error };
+  }
+
+  const open = () =>
+    run(async () => {
+      try {
+        const found = await api<Texts>("GET", `${path}/texts`);
+        if (found.request_id !== asked.request_id) {
+          return end("내용이 바뀐 요청이에요. 목록을 다시 불러와 주세요.", true);
+        }
+        setTexts(found);
+      } catch (error) {
+        setTexts(null);
+        throw error;
+      }
+    });
+
   async function send(decision: Decision): Promise<Notice> {
-    const end = (text: string, error = false) => {
-      setClosed(text);
-      return { text, error };
-    };
     const body = { request_id: asked.request_id, decision, feedback };
-    const path = `/admin/til-adoptions/${encodeURIComponent(runId)}`;
     try {
       const { run_status } = await api<{ run_status: string }>("POST", path, body);
       const text = DONE[decision][run_status];
@@ -74,8 +116,16 @@ export function Adoption({
         <h2>{asked.normalized_ref}</h2>
         <p>{asked.reason}</p>
       </div>
-      {texts === undefined && <p>본문을 불러오고 있어요.</p>}
-      {texts === null && <p>본문을 불러오지 못했어요. 내용을 보기 전에는 승인할 수 없어요.</p>}
+      {!texts && (
+        <div className="row">
+          <span className="email">
+            {texts === null && "본문을 불러오지 못했어요. "}본문을 봐야 승인할 수 있어요.
+          </span>
+          <button type="button" onClick={open}>
+            원문과 정제본 보기
+          </button>
+        </div>
+      )}
       {texts && (
         <div className="boards">
           <section className="board field" aria-label="원문">
