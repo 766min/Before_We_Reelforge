@@ -1129,6 +1129,23 @@ def test_sources_changed_during_the_improvement_stop_it(
 
 
 @needs_db
+@pytest.mark.parametrize("asked", [0, 1, 2, 3])
+def test_contributor_renamed_during_the_review_keeps_the_first_name(
+    weak: Review, asked: int
+) -> None:
+    def rename() -> None:
+        if len(weak.asked) == asked:
+            weak.world.sources = [raw(contributor="새 이름")]
+
+    rename()
+    weak.after_ask = rename
+    assert weak.node(weak.s)["til_status"] == "READY"
+    assert len(weak.asked) == 3 and len(weak.world.drive) == 2
+    for file in weak.world.drive.values():
+        assert 'contributors: ["작성자1"]' in file["content"].decode()
+
+
+@needs_db
 def test_sources_revoked_while_rewriting_save_no_new_version(weak: Review) -> None:
     def change() -> None:
         weak.world.sources = [raw(sharing="FORBIDDEN")]

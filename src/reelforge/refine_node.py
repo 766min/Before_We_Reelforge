@@ -211,6 +211,8 @@ class _Local(_Json):
     created_at: str
     written: _Written
     revised: _Revised | None = None
+    # source_refs 값마다 초안을 쓸 때의 작성자 이름. 이 값이 없던 때의 파일은 비어 있다
+    contributors: dict[str, str] = {}
 
 
 PROMPT = """\
@@ -283,7 +285,7 @@ class RefineNode:
         if not re.fullmatch(documents.TOPIC_ID, s["topic_id"]):
             raise FatalError("주제 ID의 형식을 확인하세요.")
         open_folder(self.folder, s["run_id"])
-        topic = read_sources(self.load, s)
+        topic = self.read(s)
         local = self._write(s, topic)
         if not local.written.facts:
             raise ManualRequiredError("원문에서 확인된 사실을 찾지 못했습니다.")
@@ -309,7 +311,7 @@ class RefineNode:
             예외를 낸다. 원문은 P01과 같이 check로 따로 검사한다.
         unchanged: 새 판을 저장하기 전에 부른다. 평가한 초안이나 원문이 바뀌었으면 예외를 낸다.
         """
-        topic = read_sources(self.load, s)
+        topic = self.read(s)
         first = read_private(self._path(s, None), _Local, "초안")
         if first is None or first.basis != _basis(s, topic):
             raise ManualRequiredError("고칠 초안이 없거나 지금과 다른 원문으로 쓴 초안입니다.")
@@ -326,6 +328,17 @@ class RefineNode:
         unchanged()
         return self._save(s, topic, local)
 
+    def read(self, s: State) -> RawTopic:
+        """원문과 공유 결정은 지금 값이고, 작성자 이름은 이 실행이 초안을 쓸 때의 값이다."""
+        topic = read_sources(self.load, s)
+        first = read_private(self._path(s, None), _Local, "초안")
+        names = first.contributors if first else {}
+        sources = tuple(
+            raw.model_copy(update={"contributor": names.get(raw.requested, raw.contributor)})
+            for raw in topic.sources
+        )
+        return topic.model_copy(update={"sources": sources})
+
     def _write(self, s: State, topic: RawTopic, rewrite: _Rewrite | None = None) -> _Local:
         """앞서 돌다가 멈춘 이 실행의 글이 있으면 AI를 다시 부르지 않고 그것을 쓴다."""
         revised = rewrite.revised if rewrite else None
@@ -341,7 +354,7 @@ class RefineNode:
         return local
 
     def _recheck(self, s: State, local: _Local) -> None:
-        if _basis(s, read_sources(self.load, s)) != local.basis:
+        if _basis(s, self.read(s)) != local.basis:
             raise ManualRequiredError("정제하는 사이에 원문이 바뀌었습니다.")
 
     def _ask(self, s: State, topic: RawTopic, rewrite: _Rewrite | None) -> _Local:
@@ -369,6 +382,7 @@ class RefineNode:
             created_at=f"{datetime.now(KST):%Y-%m-%d}",
             written=written,
             revised=rewrite.revised if rewrite else None,
+            contributors={raw.requested: raw.contributor for raw in topic.sources},
         )
 
     def _path(self, s: State, revised: _Revised | None) -> Path:
