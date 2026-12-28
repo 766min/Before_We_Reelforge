@@ -96,7 +96,7 @@ class AdoptionEvidenceReader:
         record = self.read_evaluation(ref)
         if record is None:
             return None
-        current, content = self._read_stored_til(ref)
+        current, content = self._read_stored_til(ref, record.sha256)
         try:
             markdown_text = content.decode("utf-8")
             parsed = _parse_markdown(markdown_text)
@@ -122,7 +122,13 @@ class AdoptionEvidenceReader:
             revision=revision,
         )
 
-    def _read_stored_til(self, ref: DocumentRef) -> tuple[StoredTil, bytes]:
+    def _read_stored_til(
+        self, ref: DocumentRef, evaluated_sha256: str | None = None
+    ) -> tuple[StoredTil, bytes]:
+        """저장한 해시와 다르면 멈춘다. 평가 해시를 받으면 파일 대신 그 값을 대조한다.
+
+        지금 판은 평가 해시를 넘긴다. 파일이 바뀐 것은 AdoptionNode가 BLOCK으로 막는다.
+        """
         issued = self.read_document(ref.document_id, ref.version)
         if not issued or issued.status != "STORED" or not issued.drive_file_id:
             raise ManualRequiredError(f"저장한 정제본의 문서 기록이 맞지 않습니다: {ref.key}")
@@ -142,13 +148,15 @@ class AdoptionEvidenceReader:
             name=_file_name(ref),
             file_id=issued.drive_file_id,
         )
-        current = StoredTil(
+        stored = StoredTil(
             document_id=ref.document_id,
             version=ref.version,
             drive_file_id=issued.drive_file_id,
             sha256=sha256(content).hexdigest(),
         )
-        return current, content
+        if work.content_hash != (evaluated_sha256 or stored.sha256):
+            raise ManualRequiredError(f"저장한 정제본의 해시가 기록과 다릅니다: {ref.key}")
+        return stored, content
 
     def _read_first(self, ref: DocumentRef, current: StoredTil) -> StoredTil:
         first_issued = self.read_first_stored(ref.document_id)
@@ -198,18 +206,20 @@ class AdoptionEvidenceReader:
         if ref.version == first.version:
             return None, None
         prev_issued = self.read_previous_stored(ref.document_id, ref.version)
-        prev_eval = (
-            self.read_evaluation(
-                DocumentRef(document_id=ref.document_id, version=prev_issued.version)
-            )
-            if prev_issued
-            else None
-        )
-        previous = (
-            PreviousTil(evaluation_id=prev_eval.evaluation_id, release=prev_eval.release)
-            if prev_eval
-            else None
-        )
+        previous = None
+        if prev_issued:
+            prev_ref = DocumentRef(document_id=ref.document_id, version=prev_issued.version)
+            if prev_eval := self.read_evaluation(prev_ref):
+                stored = (
+                    first
+                    if prev_ref.version == first.version
+                    else self._read_stored_til(prev_ref)[0]
+                )
+                if prev_eval.sha256 != stored.sha256:
+                    raise ManualRequiredError(f"평가한 이전 판의 파일이 다릅니다: {prev_ref.key}")
+                previous = PreviousTil(
+                    evaluation_id=prev_eval.evaluation_id, release=prev_eval.release
+                )
         revision = (
             RevisionComparison(
                 evaluation_id=record.evaluation_id,

@@ -1066,6 +1066,85 @@ def test_v1_reevaluated_after_v2_comparison_blocks_adopt(ledger: InMemoryLedger)
     assert "P04" not in run.calls
 
 
+def _third_version_run(ledger: InMemoryLedger, after_p02: Callable[[], None]) -> HandoffRun:
+    """run-1이 v1을, run-2가 v2와 이를 고친 v3를 만든다. 최초판과 직전판이 다르다."""
+    ledger.add_source(1, BODY_1)
+    first = _draft_payload(answer="이름이 붙은 볼륨만 남는다.")
+    earlier = _build_handoff(ledger, write_draft=lambda prompt: first).start()
+    assert earlier.state["til_adoption"] == "ADOPTED"
+    fixed = _draft_payload(
+        answer="이름이 붙은 볼륨의 파일은 남는다.",
+        facts=[{"text": "named volume 파일은 남는다.", "evidence": ["EV-01"]}],
+    )
+
+    def write(prompt: str) -> dict[str, Any]:
+        return fixed if refine_node.REVISE in prompt else _draft_payload()
+
+    def judge(prompt: str) -> dict[str, Any]:
+        if "컨테이너 내부 파일은 삭제 시 사라진다." in prompt and not prompt.startswith(
+            review_node.COMPARE
+        ):
+            return _judged(prompt, f1={"support": "MISSING", "cited": []})
+        return _default_judge(prompt)
+
+    return _build_handoff(
+        ledger, write_draft=write, judge_draft=judge, after_p02=after_p02, run_id="run-2"
+    )
+
+
+def test_third_version_is_adopted_when_every_record_matches(ledger: InMemoryLedger) -> None:
+    run = _third_version_run(ledger, lambda: None).start()
+    assert run.state["normalized_ref"] == "TIL-DOC-001@3"
+    assert run.state["til_adoption"] == "ADOPTED"
+    assert run.calls.count("P04") == 1
+    evidence = ledger.evidence_reader()("run-2", DocumentRef(document_id="TIL-DOC-001", version=3))
+    assert evidence and evidence.previous
+    assert evidence.first.version == 1
+    assert ledger.evaluations[evidence.previous.evaluation_id].version == 2
+
+
+@pytest.mark.parametrize(
+    ("version", "changed"),
+    [
+        (1, "file"),
+        (1, "ledger"),
+        (2, "file"),
+        (2, "ledger"),
+        (2, "evaluation"),
+        (3, "file"),
+        (3, "ledger"),
+        (3, "evaluation"),
+    ],
+)
+def test_any_version_changed_after_p02_never_reaches_p04(
+    ledger: InMemoryLedger, version: int, changed: str
+) -> None:
+    def change() -> None:
+        issued = ledger.versions["TIL-DOC-001", version]
+        assert issued.drive_file_id
+        if changed == "file":
+            ledger.drive[issued.drive_file_id]["content"] += b"\nextra"
+        elif changed == "ledger":
+            ledger.works[f"drive:til_normalized:TIL-DOC-001:v{version}"]["content_hash"] = "0" * 64
+        else:
+            for key, record in ledger.evaluations.items():
+                if record.version == version:
+                    ledger.evaluations[key] = record.model_copy(update={"sha256": "0" * 64})
+
+    run = _third_version_run(ledger, change)
+    if (version, changed) == (3, "file"):
+        run.start()
+        assert run.status == "HELD"
+        assert run.state["til_reason"] == "평가한 뒤 파일이 바뀌었습니다."
+    else:
+        with pytest.raises(ManualRequiredError, match=f"TIL-DOC-001@{version}"):
+            run.start()
+        assert run.status == "MANUAL_REQUIRED"
+    assert run.calls.count("ADOPT_CHECK") == 1
+    assert "ADOPT_SAVE" not in run.calls
+    assert "P04" not in run.calls
+
+
 def test_mismatched_written_refs_in_markdown_blocks_adopt(ledger: InMemoryLedger) -> None:
     ledger.add_source(1, BODY_1)
 
