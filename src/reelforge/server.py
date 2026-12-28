@@ -1,22 +1,79 @@
-"""웹 서버. 화면과 로그인, 가입 승인 API를 켠다."""
+"""웹 서버. 화면과 로그인, 가입 승인, TIL 올리기 API를 켠다."""
 
 import logging
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
+from starlette.middleware.base import RequestResponseEndpoint
 
+from adapters.drive import DriveFiles
+from common.config import optional
 from common.exception_handlers import register_exception_handlers
 from common.logger import setup_logging
 
 from . import auth
+from .upload_api import limit_body, upload_router
 
 logger = logging.getLogger(__name__)
 WEB = Path(__file__).parents[2] / "web" / "out"
 
-app = FastAPI()
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 register_exception_handlers(app)
+app.middleware("http")(limit_body)
+
+
+def _origin() -> str:
+    origin = optional("APP_ORIGIN", "http://localhost:8080").rstrip("/").lower()
+    url = urlsplit(origin)
+    local = url.hostname in ("localhost", "127.0.0.1", "::1")
+    if (
+        not url.hostname
+        or url.username is not None
+        or "*" in origin
+        or origin != f"{url.scheme}://{url.netloc}"
+        or not (url.scheme == "https" or (local and url.scheme == "http"))
+    ):
+        raise ValueError("APP_ORIGIN에는 서비스의 HTTPS 주소를 지정하세요.")
+    return origin
+
+
+ORIGIN = _origin()
+
+
+# 나중에 붙인 것이 먼저 돈다. 크기로 거절한 답에도 보안 헤더가 붙게 limit_body 뒤에 둔다
+@app.middleware("http")
+async def protect(request: Request, call_next: RequestResponseEndpoint) -> Response:
+    hosts = request.headers.getlist("host")
+    origins = request.headers.getlist("origin")
+    if len(hosts) != 1 or hosts[0].lower() != urlsplit(ORIGIN).netloc:
+        response = Response(status_code=400)
+    elif origins and origins != [ORIGIN]:
+        response = Response(status_code=403)
+    elif (
+        request.method not in ("GET", "HEAD")
+        and request.headers.get("sec-fetch-site") == "cross-site"
+    ):
+        response = Response(status_code=403)
+    else:
+        response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
+    )
+    if ORIGIN.startswith("https://"):
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    if request.url.path.startswith(("/auth/", "/admin/")):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 app.include_router(auth.router)
+app.include_router(upload_router(DriveFiles()))
 # schedule_router는 정제 작업이 생기면 붙인다. 먼저 붙이면 하지 않은 회차도 실행한 것으로 남는다
 # 화면을 만들지 않아도 API는 쓸 수 있다. API 주소를 먼저 찾고, 없을 때만 화면 파일을 찾는다
 if WEB.is_dir():

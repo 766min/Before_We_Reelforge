@@ -2,7 +2,7 @@ services:
   db:
     image: postgres:16
     environment:
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
       POSTGRES_DB: reelforge
     ports:
       - "127.0.0.1:5442:5432"
@@ -25,7 +25,8 @@ services:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: postgresql://postgres:postgres@db:5432/reelforge
+      DATABASE_URL: postgresql://postgres@db:5432/reelforge
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
       MCP_SERVER_URL: http://mcp:8000/mcp
     volumes:
       - logs:/app/logs

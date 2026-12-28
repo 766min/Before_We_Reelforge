@@ -55,6 +55,7 @@ test("팀원은 본 영상을 한국 시각으로 승인한다", async () => {
     "POST /reviews/r": [[200, review(null, { status: "SCHEDULED" })]],
   });
   render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
   await approve();
   expect((await screen.findByRole("status")).textContent).toMatch(/예약했어요/);
   expect(sent).toEqual([
@@ -70,6 +71,7 @@ test("서버가 답을 받지 않으면 이유를 보여 주고 쓰던 값을 �
     "POST /reviews/r": [[200, review(asked("q:0", { error: "미래 시각이어야 합니다." }))]],
   });
   render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
   await approve();
   await screen.findByText("미래 시각이어야 합니다.");
   expect(screen.getByLabelText<HTMLInputElement>(/게시 시각/).value).toBe("2099-12-25T09:00");
@@ -83,6 +85,7 @@ test("답을 못 받으면 다시 보내지 않고 지금 상태를 확인한다
     "GET /reviews/r": [[200, review(asked("q:0"), { working: true })]],
   });
   render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
   await approve();
   await screen.findByRole("button", { name: "지금 상태 보기" });
   expect(screen.queryByRole("button", { name: "승인하기" })).toBeNull();
@@ -97,6 +100,7 @@ test("상태도 확인하지 못하면 목록을 다시 불러오기 전에는 �
     "GET /reviews/r": [[503]],
   });
   render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
   await approve();
   await screen.findByText("목록을 불러오지 못했어요.");
   expect(screen.queryByRole("button", { name: "승인하기" })).toBeNull();
@@ -110,6 +114,7 @@ test("그사이 영상이 바뀌면 새 영상을 보여 주고 앞에 쓴 답�
     "GET /reviews/r": [[200, review(asked("new:1"))]],
   });
   render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
   await approve();
   await screen.findByText("내용이 바뀐 영상이에요.");
   await screen.findByText("new:1 글");
@@ -144,6 +149,7 @@ test("영상을 볼 수 없거나 품질 검사에 걸리면 승인할 수 없�
     ],
   });
   const { container } = render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
   await screen.findByText("q:0 글");
   const buttons = screen.getAllByRole<HTMLButtonElement>("button", { name: "승인하기" });
   expect(buttons.map((button) => button.disabled)).toEqual([false, true]);
@@ -154,5 +160,6 @@ test("영상을 볼 수 없거나 품질 검사에 걸리면 승인할 수 없�
 test("서버에 붙이지 않은 기능은 그렇다고 알린다", async () => {
   server({ "GET /auth/me": [[200, MEMBER]], "GET /reviews": [[404, { detail: "Not Found" }]] });
   render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
   await screen.findByText("아직 서버에 연결되지 않아 쓸 수 없어요.");
 });

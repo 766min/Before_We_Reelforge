@@ -570,6 +570,8 @@ class Pilot:
         with open_run(self.run_id) as saver:
             saver.delete_thread(self.run_id)
         with connect() as conn:
+            for table in ("review_records", "videos"):
+                conn.execute(f"delete from {table} where run_id = %s", (self.run_id,))
             for table in ("evaluations", "evaluation_requests", "versions", "candidates"):
                 conn.execute(
                     f"delete from storyboard_{table} where candidate_id like %s",

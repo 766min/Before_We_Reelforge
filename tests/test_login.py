@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from time import monotonic, sleep
 from typing import Any
 from unicodedata import normalize
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -14,7 +15,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from adapters import google_login, migrate, users
+from adapters import google_login, migrate, signup_mail, users
 from adapters.db import connect
 from adapters.google_login import GoogleUser
 from common.exception_handlers import register_exception_handlers
@@ -65,7 +66,9 @@ def _login(client: TestClient, email: str, password: str = PASSWORD) -> int:
 
 def _join(email: str, role: users.Role | None = None) -> str:
     """가입하고 역할을 정한 계정의 ID."""
-    assert users.signup(email, PASSWORD)
+    with patch.object(signup_mail, "deliver") as mail:
+        signup_mail.issue(email)
+        assert users.signup(email, PASSWORD, mail.call_args.args[1])
     user_id: str = next(u["user_id"] for u in users.everyone() if u["email"] == email)
     if role:
         with connect() as conn:
@@ -81,7 +84,15 @@ def test_new_account_waits_until_an_admin_approves(email: str) -> None:
     admin_id = _join("boss-" + email, "ADMIN")
     with _client() as admin, _client() as member:
         body = {"email": email.upper(), "password": PASSWORD}
-        assert member.post("/auth/signup", json=body).status_code == 204
+        with patch.object(signup_mail, "deliver") as mail:
+            assert member.post("/auth/email-code", json={"email": email}).status_code == 200
+            body["email_code"] = mail.call_args.args[1]
+            wrong = body | {"email": "other-" + email}
+            assert member.post("/auth/signup", json=wrong).status_code == 400
+            assert member.post("/auth/signup", json=body).status_code == 204
+            assert member.post("/auth/signup", json=body).status_code == 400
+            signup_mail.issue(email)
+            body["email_code"] = mail.call_args.args[1]
         assert member.post("/auth/signup", json=body | {"email": email}).status_code == 409
         assert _login(member, email) == 204
         me = member.get("/auth/me").json()
@@ -93,7 +104,7 @@ def test_new_account_waits_until_an_admin_approves(email: str) -> None:
         mine = f"/admin/users/{me['user_id']}"
         assert member.put(mine, json={"role": "ADMIN"}).status_code == 403
         assert _login(admin, "boss-" + email) == 204
-        # 이메일 주인인지 모르므로 본인에게 받은 코드가 있어야 하고, 목록에는 코드가 없다
+        # 관리자 승인용 코드는 가입 메일 코드와 별개이고 목록에 없다
         code = me.pop("verify_code")
         assert code and me | {"verified": False} in admin.get("/admin/users").json()
         for wrong in ({}, {"code": "wrong"}):
@@ -352,6 +363,7 @@ def test_google_callback_needs_the_browser_that_started(monkeypatch: pytest.Monk
 def test_google_trouble_returns_to_the_login_screen(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    monkeypatch.setattr(signup_mail, "allowed", lambda *args: True)
     private = "비공개 문구"
 
     def broken(*_: str) -> None:
@@ -439,3 +451,160 @@ def test_command_makes_the_first_admin(
     assert not any(
         value in output.out + output.err for value in ("another-password", user.verify_code)
     )
+
+
+def test_hidden_docs() -> None:
+    from reelforge.server import ORIGIN, app
+
+    with TestClient(app, base_url=ORIGIN) as client:
+        for path in ("/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"):
+            assert client.get(path).status_code == 404
+
+
+def test_throttle_before_password_work() -> None:
+    body = {"email": "test@example.org", "password": PASSWORD}
+    client = _client()
+    with (
+        patch.object(signup_mail, "allowed", return_value=False),
+        patch.object(users, "_hash") as costly,
+    ):
+        assert client.post("/auth/login", json=body).status_code == 429
+        body["email_code"] = "a" * 32
+        assert client.post("/auth/signup", json=body).status_code == 429
+        costly.assert_not_called()
+
+
+@needs_db
+def test_limit_and_expiration(email: str) -> None:
+    for _ in range(3):
+        assert signup_mail.allowed("mail", email, email)
+    assert not signup_mail.allowed("mail", "other", email.upper())
+    with patch.object(signup_mail, "deliver") as mail:
+        signup_mail.issue(email)
+    with connect() as conn:
+        conn.execute(
+            "update signup_codes set expires_at=now() where email_hash=%s",
+            (signup_mail.digest(email),),
+        )
+    with pytest.raises(users.InvalidEmailCode):
+        users.signup(email, PASSWORD, mail.call_args.args[1])
+
+
+def test_signup_mail_uses_tls_and_one_recipient(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key, value in {
+        "SMTP_HOST": "smtp.example.org",
+        "SMTP_USER": "test",
+        "SMTP_PASSWORD": "dummy",
+        "SMTP_PORT": "465",
+        "SMTP_FROM": "sender@example.org",
+    }.items():
+        monkeypatch.setenv(key, value)
+    with patch("adapters.signup_mail.smtplib.SMTP_SSL") as smtp:
+        signup_mail.deliver("member@example.org", "a" * 32)
+        assert smtp.call_args.kwargs["context"].check_hostname
+        server = smtp.return_value.__enter__.return_value
+        server.login.assert_called_once()
+        sent = server.send_message.call_args
+        assert sent.kwargs["to_addrs"] == ["member@example.org"]
+        assert "a" * 32 in sent.args[0].get_content()
+        assert "a" * 32 not in sent.args[0]["Subject"]
+        number = signup_mail.mail_number("a" * 32)
+        assert number in sent.args[0]["Subject"] and number in sent.args[0].get_content()
+        server.send_message.side_effect = OSError("private provider error")
+        with pytest.raises(RetryableError) as caught:
+            signup_mail.deliver("member@example.org", "b" * 32)
+        assert "private provider error" not in str(caught.value)
+
+
+def test_no_mail_without_single_valid_address() -> None:
+    client = _client()
+    for email in ("a@example.org,b@example.org", "a@example.org\nBcc: b@example.org"):
+        assert client.post("/auth/email-code", json={"email": email}).status_code == 422
+
+
+@needs_db
+def test_old_account_needs_mail_even_with_admin_role(email: str) -> None:
+    user_id = _join(email, "ADMIN")
+    token = users.login(email, PASSWORD)
+    assert token
+    with connect() as conn:
+        conn.execute("update users set email_verified=false where user_id=%s", (user_id,))
+    assert users.find(token) is None
+    with _client() as client, patch.object(signup_mail, "deliver") as mail:
+        assert _login(client, email) == 403
+        assert client.get("/admin/users").status_code == 401
+        assert client.post("/auth/email-code", json={"email": email}).status_code == 200
+        body = {"email": email, "password": PASSWORD, "email_code": mail.call_args.args[1]}
+        assert client.post("/auth/login", json=body).status_code == 204
+        assert client.get("/admin/users").status_code == 200
+
+
+def test_mail_not_sent_when_commit_fails() -> None:
+    with patch.object(signup_mail, "connect") as db, patch.object(signup_mail, "deliver") as send:
+        db.return_value.__exit__.side_effect = RetryableError("commit failed")
+        with pytest.raises(RetryableError):
+            signup_mail.issue("member@example.org")
+        send.assert_not_called()
+
+
+@needs_db
+def test_mail_ack_lost_and_resend(email: str) -> None:
+    def status() -> str:
+        with connect() as conn:
+            row = conn.execute(
+                "select delivery from signup_codes where email_hash=%s",
+                (signup_mail.digest(email),),
+            ).fetchone()
+            assert row
+            return str(row[0])
+
+    def lose_ack(recipient: str, code: str) -> None:
+        assert status() == "pending"
+        raise RetryableError("no reply")
+
+    with patch.object(signup_mail, "deliver", side_effect=lose_ack) as send:
+        with pytest.raises(RetryableError):
+            signup_mail.issue(email)
+        first = send.call_args.args[1]
+    assert status() == "unknown"
+    with patch.object(signup_mail, "deliver") as resend:
+        signup_mail.issue(email)
+    assert status() == "accepted"
+    with pytest.raises(users.InvalidEmailCode):
+        users.signup(email, PASSWORD, first)
+    assert users.signup(email, PASSWORD, resend.call_args.args[1])
+
+
+@needs_db
+def test_delivered_code_survives_uncertain_status(email: str) -> None:
+    with patch.object(signup_mail, "deliver", side_effect=RetryableError("lost")) as mail:
+        with pytest.raises(RetryableError):
+            signup_mail.issue(email)
+    assert users.signup(email, PASSWORD, mail.call_args.args[1])
+
+
+@needs_db
+def test_overlapping_mail_requests_can_be_told_apart(email: str) -> None:
+    """먼저 요청한 메일이 나중에 도착해도 어느 코드가 최신인지 알 수 있어야 한다."""
+    client = _client()
+    codes: list[str] = []
+    answers: list[Any] = []
+
+    def ask() -> None:
+        answers.append(client.post("/auth/email-code", json={"email": email}))
+
+    def deliver(_: str, code: str) -> None:
+        codes.append(code)
+        if len(codes) == 1:  # 첫 메일을 보내는 동안 두 번째 요청이 먼저 끝난다
+            with ThreadPoolExecutor(1) as pool:
+                pool.submit(ask).result()
+
+    with patch.object(signup_mail, "deliver", side_effect=deliver):
+        ask()
+    old, new = codes
+    newest, first = answers
+    assert newest.json() == {"mail_number": signup_mail.mail_number(new)}
+    assert first.status_code == 409 and "메일 번호" in first.json()["detail"]
+    with pytest.raises(users.InvalidEmailCode):
+        users.signup(email, PASSWORD, old)
+    assert users.signup(email, PASSWORD, new)

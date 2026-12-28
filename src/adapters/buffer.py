@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from fastmcp.client.auth import BearerAuth
 from adapters.mcp_call import call, is_id, read_approved, run
 from common.config import require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
-from ports.publisher import PostResult
+from ports.publisher import BeforeCreate, PostResult
 
 # 계정 전체 권한의 키를 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://mcp.buffer.com/mcp"
@@ -28,7 +29,14 @@ class BufferPublisher:
     """ports.publisher.Publisher를 Buffer MCP로 채운다."""
 
     def schedule(
-        self, video: Path, sha256: str, caption: str, channel_id: str, publish_at: datetime
+        self,
+        video: Path,
+        sha256: str,
+        caption: str,
+        channel_id: str,
+        publish_at: datetime,
+        *,
+        before_create: BeforeCreate | None = None,
     ) -> str:
         if publish_at.tzinfo is None or publish_at <= datetime.now(UTC):
             raise FatalError("게시 시각은 시간대가 있는 미래 시각이어야 합니다.")
@@ -41,8 +49,15 @@ class BufferPublisher:
             if existing := await _find_post(client, channel_id, caption, due):
                 # 영상까지 같은지는 Buffer에서 알 수 없어 이 예약을 그대로 쓰지 않는다
                 raise ManualRequiredError(f"같은 문구와 시각의 게시물이 이미 있습니다: {existing}")
-            asset_id = await _upload(client, video.name, content)
+            organization_id = require("BUFFER_ORGANIZATION_ID")
+            await _before_write(client, channel_id, organization_id)
+            asset_id = await _upload(client, video.name, content, organization_id)
+            await _before_write(client, channel_id, organization_id)
             try:
+                create_started = False
+                if before_create is not None:
+                    before_create()
+                create_started = True
                 post = await call(
                     client,
                     "create_post",
@@ -60,7 +75,8 @@ class BufferPublisher:
                 if is_id(post.get("id")):
                     return str(post["id"])
             except ManualRequiredError:
-                pass
+                if not create_started:
+                    raise
             # 다시 보내지 않고 조회만 한다. 그사이 다른 실행이 같은 예약을 만들었을 수 있어,
             # 이번에 올린 영상(자산 ID)이 붙은 게시물만 내 예약으로 본다
             try:
@@ -144,13 +160,13 @@ async def _find_post(
     return str(found[0])
 
 
-async def _upload(client: Client[Any], name: str, content: bytes) -> str:
+async def _upload(client: Client[Any], name: str, content: bytes, organization_id: str) -> str:
     """영상을 올리고 자산 ID를 돌려준다. 아직 게시물이 없어 실패하면 다시 해도 된다."""
     asset = await call(
         client,
         "upload_asset",
         {
-            "organizationId": require("BUFFER_ORGANIZATION_ID"),
+            "organizationId": organization_id,
             "file": {"name": name, "size": len(content)},
         },
     )
@@ -193,9 +209,22 @@ async def _read(client: Client[Any], tool: str, arguments: dict[str, Any]) -> di
     return data
 
 
+def publishing_channel() -> str:
+    """동기 그래프에서 호출한다. 호출 스레드에 이벤트 루프가 있어도 조회할 수 있다."""
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(asyncio.run, checked_channel_id()).result()
+
+
 async def check() -> str:
+    await checked_channel_id()
+    return "business"
+
+
+async def checked_channel_id() -> str:
     """채널이 자동 게시할 수 있는 Instagram인지, 게시물을 조회할 수 있는지 본다. 읽기만 한다."""
     channel_id = require("BUFFER_CHANNEL_ID")
+    if not channel_id or any(c.isspace() for c in channel_id):
+        raise FatalError("BUFFER_CHANNEL_ID를 확인하세요.")
     organization_id = require("BUFFER_ORGANIZATION_ID")
     client = connect()
     try:
@@ -214,6 +243,15 @@ async def check() -> str:
     # 게시물이 없으면 빈 목록이 온다. 목록 자체가 없으면 조회한 것으로 보지 않는다
     if not isinstance(posts.get("edges"), list):
         raise FatalError("Buffer list_posts 응답에 게시물 목록이 없어 확인할 수 없습니다.")
+    _verify_channel(channel, channel_id, organization_id)
+    return channel_id
+
+
+def _verify_channel(channel: dict[str, Any], channel_id: str, organization_id: str) -> None:
+    if channel.get("id") != channel_id or channel.get("organizationId") != organization_id:
+        raise FatalError(
+            "BUFFER_CHANNEL_ID와 조직을 확인할 수 없습니다. 대상을 바꾸면 다시 승인하세요."
+        )
     # 값이 없거나 모르는 값이면 게시할 수 있다고 보지 않는다
     if channel.get("service") != "instagram":
         raise FatalError("BUFFER_CHANNEL_ID가 Instagram 채널이 아닙니다.")
@@ -221,7 +259,16 @@ async def check() -> str:
         raise FatalError("Instagram 연결이 정상인지 확인되지 않습니다. Buffer에서 다시 연결하세요.")
     if channel.get("type") != "business":
         raise FatalError("비즈니스 계정으로 확인되지 않아 자동 게시할 수 없습니다.")
-    return "business"
+
+
+async def _before_write(client: Client[Any], approved: str, organization_id: str) -> None:
+    channel = await call(client, "get_channel", {"channelId": approved})
+    if (
+        require("BUFFER_CHANNEL_ID") != approved
+        or require("BUFFER_ORGANIZATION_ID") != organization_id
+    ):
+        raise FatalError("게시 대상이 달라졌습니다. 다시 승인하세요.")
+    _verify_channel(channel, approved, organization_id)
 
 
 def main() -> None:

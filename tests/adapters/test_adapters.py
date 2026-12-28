@@ -92,7 +92,7 @@ def test_llm_error(
         def invoke(self, prompt: str) -> None:
             raise error
 
-    monkeypatch.setattr("adapters.llm.get_llm", lambda tier: BrokenModel())
+    monkeypatch.setattr("adapters.llm.get_llm", lambda tier, project: BrokenModel())
     generator: TextGenerator = LangChainGenerator()
     with pytest.raises(expected) as caught:
         generator.generate("질문")

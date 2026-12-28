@@ -199,7 +199,9 @@ def test_0012_keeps_accounts_and_logins(
         conn.execute("insert into login_sessions values ('t', 'u1', '2030-01-01T00:00:00Z')")
     accounts, logins = rows("select * from users"), rows("select * from login_sessions")
     assert new in migrate.run()
-    assert rows("select * from users") == [(*account, None) for account in accounts]
+    assert rows("select * from users order by user_id") == [
+        (*account, None, True) for account in sorted(accounts)
+    ]
     assert rows("select * from login_sessions") == logins
 
 
@@ -295,3 +297,41 @@ def test_missing_files_stop_before_connecting(
     with pytest.raises(FatalError, match="SQL 파일이 없습니다") as caught:
         migrate.run()
     assert all((name in str(caught.value)) == (name not in left) for name in REQUIRED)
+
+
+@needs_db
+def test_0013_expires_only_password_sessions(
+    empty_db: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new = "0013_auth_limits.sql"
+    run_before(new, tmp_path, monkeypatch)
+    with connect() as conn:
+        conn.execute(
+            "insert into users (user_id, email, google_sub, password_hash) values"
+            " ('g', 'g@a.test', 'sub', null), ('p', 'p@a.test', null, 'dummy')"
+        )
+        conn.execute("insert into login_sessions values ('a', 'g', now()), ('b', 'p', now())")
+        conn.execute("update users set name='team', role='ADMIN' where user_id='p'")
+    assert new in migrate.run()
+    assert rows("select name, role from users where user_id='p'") == [("team", "ADMIN")]
+    assert rows("select user_id from login_sessions") == [("g",)]
+    assert rows("select user_id, email_verified from users order by user_id") == [
+        ("g", True),
+        ("p", False),
+    ]
+
+
+@needs_db
+def test_0013_stops_before_invalidating_unsupported_accounts(
+    empty_db: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_before("0013_auth_limits.sql", tmp_path, monkeypatch)
+    with connect() as conn:
+        conn.execute(
+            "insert into users (user_id,email,password_hash) values ('p','a,b@a.test','dummy')"
+        )
+        conn.execute("insert into login_sessions values ('t','p',now())")
+    with pytest.raises(FatalError, match="0013"):
+        migrate.run()
+    assert rows("select user_id from login_sessions") == [("p",)]
+    assert "signup_codes" not in tables()

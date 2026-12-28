@@ -1,9 +1,13 @@
 """게시 서비스에 바라는 것: 승인된 영상을 예약하고 결과를 알려 준다."""
 
+import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
+
+type BeforeCreate = Callable[[], None]
 
 
 @dataclass(frozen=True)
@@ -16,12 +20,32 @@ class PostResult:
 
 class Publisher(Protocol):
     def schedule(
-        self, video: Path, sha256: str, caption: str, channel_id: str, publish_at: datetime
+        self,
+        video: Path,
+        sha256: str,
+        caption: str,
+        channel_id: str,
+        publish_at: datetime,
+        *,
+        before_create: BeforeCreate | None = None,
     ) -> str:
         """예약하고 게시물 ID를 돌려준다.
 
+        before_create는 업로드를 마치고 게시물을 만들기 직전에 부른다.
+        이 함수가 실패하면 게시물을 만들지 않고 어댑터의 오류 규칙에 따라 실패를 알린다.
         ManualRequiredError면 이미 예약됐을 수 있다. 사람이 확인하기 전에 다시 부르지 않는다.
         """
         ...
 
     def result(self, post_id: str) -> PostResult: ...
+
+
+def storable_permalink(url: str | None) -> str | None:
+    """PostgreSQL에 기록할 수 없는 링크는 게시 결과와 따로 처리한다."""
+    if url is None or "\x00" in url or not re.fullmatch(r"https://\S+", url):
+        return None
+    try:
+        url.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return url

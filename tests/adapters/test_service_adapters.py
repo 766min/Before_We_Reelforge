@@ -2175,6 +2175,21 @@ class FakeBuffer:
         self.upload_url = "https://uploads.buffer.com/secret-fake"
         self.upload_reply = httpx.Response(200, json={"id": "asset", "status": "ready"})
         server = FastMCP("fake-buffer")
+        monkeypatch.setenv("BUFFER_CHANNEL_ID", "channel-fake")
+        self.channel: dict[str, Any] = {
+            "id": "channel-fake",
+            "organizationId": "organization-fake",
+            "service": "instagram",
+            "type": "business",
+            "isDisconnected": False,
+            "isLocked": False,
+        }
+        self.after_upload: dict[str, Any] = {}
+
+        @server.tool()
+        def get_channel(channelId: str) -> str:
+            assert channelId == "channel-fake"
+            return json.dumps(self.channel | (self.after_upload if self.uploaded else {}))
 
         @server.tool()
         def list_posts(
@@ -2243,6 +2258,34 @@ def _schedule(video: Path, when: datetime | None = None) -> str:
     publisher: Publisher = buffer.BufferPublisher()
     when = when or datetime(2999, 1, 1, 9, tzinfo=UTC)
     return publisher.schedule(video, SHA, "문구", "channel-fake", when)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"isLocked": True}, {"isDisconnected": True}, {"id": "other"}, {"organizationId": "other"}],
+)
+@pytest.mark.parametrize("after_upload", [False, True])
+def test_channel_change_stops_post(
+    monkeypatch: pytest.MonkeyPatch, video: Path, change: dict[str, Any], after_upload: bool
+) -> None:
+    fake = FakeBuffer(monkeypatch)
+    if after_upload:
+        fake.after_upload = change
+    else:
+        fake.channel.update(change)
+    with pytest.raises(FatalError):
+        _schedule(video)
+    assert len(fake.uploaded) == int(after_upload)
+    assert fake.created == 0
+
+
+def test_config_change_requires_new_approval(monkeypatch: pytest.MonkeyPatch, video: Path) -> None:
+    fake = FakeBuffer(monkeypatch)
+    monkeypatch.setenv("BUFFER_CHANNEL_ID", "changed")
+    with pytest.raises(FatalError, match="다시 승인"):
+        _schedule(video)
+    assert fake.uploaded == []
+    assert fake.created == 0
 
 
 def test_approved_video_is_scheduled(monkeypatch: pytest.MonkeyPatch, video: Path) -> None:

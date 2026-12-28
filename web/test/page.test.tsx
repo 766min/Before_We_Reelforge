@@ -64,6 +64,7 @@ test("가입한 뒤 로그인만 실패하면 다시 가입하지 않는다", as
   await press("가입하기");
   await screen.findByRole("button", { name: "가입하고 시작하기" });
   fillIn();
+  fireEvent.change(screen.getByLabelText("이메일 인증 코드"), { target: { value: "a".repeat(32) } });
   await press("가입하고 시작하기");
   await screen.findByText(/가입은 됐지만/);
   await press("로그인");
@@ -77,6 +78,7 @@ test("가입됐는지 모르면 먼저 로그인해 보게 한다", async () => 
   await press("가입하기");
   await screen.findByRole("button", { name: "가입하고 시작하기" });
   fillIn();
+  fireEvent.change(screen.getByLabelText("이메일 인증 코드"), { target: { value: "a".repeat(32) } });
   await press("가입하고 시작하기");
   await screen.findByText(/가입됐는지 확인하지 못했어요/);
   screen.getByRole("button", { name: "로그인" });
@@ -138,7 +140,9 @@ test("저장됐는지 모르는데 목록도 못 불러오면 목록을 불러�
 });
 
 async function saveName() {
-  fireEvent.change(await screen.findByLabelText(/이름/), { target: { value: "새 사람" } });
+  const name = await screen.findByLabelText(/이름/);
+  expect(screen.queryByLabelText("TIL 파일")).toBeNull(); // 이름을 정해야 다음 화면이 열린다
+  fireEvent.change(name, { target: { value: "새 사람" } });
   await press("저장하고 계속하기");
 }
 
@@ -156,6 +160,8 @@ test.each([
   });
   render(<Page />);
   await saveName();
+  await screen.findByLabelText("TIL 파일");
+  await press("영상 확인");
   await screen.findByText("확인할 영상이 없어요.");
   expect(screen.getByRole("alert").textContent).toBe("");
   expect(count("PUT /auth/me/name")).toBe(1);
@@ -170,6 +176,8 @@ test("이름을 저장한 뒤 확인만 실패하면 다시 저장하지 않는�
   render(<Page />);
   await saveName();
   await press("다시 확인하기");
+  await screen.findByLabelText("TIL 파일");
+  await press("영상 확인");
   await screen.findByText("확인할 영상이 없어요.");
   expect(count("PUT /auth/me/name")).toBe(1);
 });
@@ -196,4 +204,52 @@ test("주소에 모르는 오류 이름이 있어도 로그인 화면을 연다"
   server({ "GET /auth/me": [[401]] });
   render(<Page />);
   await screen.findByLabelText("비밀번호");
+});
+
+
+test("기존 계정은 메일 인증을 마친 뒤 로그인한다", async () => {
+  const count = server({
+    "GET /auth/me": [[401], [200, WAITING]],
+    "POST /auth/login": [[403, { detail: "인증 필요" }], [204]],
+    "POST /auth/email-code": [[200, { mail_number: "AB12" }]],
+  });
+  render(<Page />);
+  await screen.findByLabelText("이메일");
+  fillIn();
+  await press("로그인");
+  await press("이메일 인증 코드 받기");
+  await screen.findByText(/메일 번호가 AB12인 메일/);
+  fireEvent.change(screen.getByLabelText("이메일 인증 코드"), { target: { value: "a".repeat(32) } });
+  await press("로그인");
+  await screen.findByText("승인을 기다리고 있어요");
+  expect(count("POST /auth/email-code")).toBe(1);
+});
+
+test("코드를 틀려도 메일 번호가 남고, 다시 요청하거나 주소를 바꾸면 이전 번호를 지운다", async () => {
+  server({
+    "GET /auth/me": [[401]],
+    "POST /auth/login": [[403, { detail: "인증 필요" }], [403, { detail: "코드가 달라요" }]],
+    "POST /auth/email-code": [
+      [200, { mail_number: "AB12" }],
+      [409, { detail: "번호를 모르면 코드를 다시 받아 주세요" }], // 다른 화면의 요청이 먼저 끝났다
+      [200, { mail_number: "CD34" }],
+    ],
+  });
+  render(<Page />);
+  await screen.findByLabelText("이메일");
+  fillIn();
+  await press("로그인");
+  await press("이메일 인증 코드 받기");
+  await screen.findByText(/메일 번호가 AB12인 메일/);
+  fireEvent.change(screen.getByLabelText("이메일 인증 코드"), { target: { value: "b".repeat(32) } });
+  await press("로그인");
+  await screen.findByText("코드가 달라요");
+  screen.getByText(/메일 번호가 AB12인 메일/);
+  await press("이메일 인증 코드 받기");
+  await screen.findByText(/코드를 다시 받아 주세요/);
+  expect(screen.queryByText(/AB12/)).toBeNull();
+  await press("이메일 인증 코드 받기");
+  await screen.findByText(/메일 번호가 CD34인 메일/);
+  fireEvent.change(screen.getByLabelText("이메일"), { target: { value: "other@b.test" } });
+  expect(screen.queryByText(/CD34/)).toBeNull();
 });

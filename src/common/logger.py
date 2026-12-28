@@ -30,7 +30,9 @@ _NOISY = ("httpcore", "httpx", "openai", "urllib3")
 def mask(text: str) -> str:
     """키, 토큰, 이메일, 휴대폰 번호를 ***로 바꾼다."""
     for key, value in os.environ.items():
-        if key.endswith(_SECRET_SUFFIXES) and len(value) >= 8:
+        if key in {"PGPASSWORD", "SMTP_USER", "SMTP_FROM"} and value:
+            text = text.replace(value, "***")
+        elif key.endswith(_SECRET_SUFFIXES) and len(value) >= 8:
             text = text.replace(value, "***")
     for pattern in _PATTERNS:
         text = pattern.sub(r"\1***", text)
