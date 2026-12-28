@@ -8,6 +8,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from adapters import videos
 from adapters.buffer import publishing_channel
 from adapters.video import choose_background, make_timeline, make_video
 from common.exceptions import FatalError, ManualRequiredError
@@ -114,7 +115,7 @@ class RenderNode(_Producing):
         self._check_production(s)  # 그리는 사이에 금지됐을 수 있다
         if self.check_channel() != channel_id:
             raise ManualRequiredError("렌더링 중 게시 채널이 변경됐습니다. 다시 확인하세요.")
-        return RenderOutput(
+        output = RenderOutput(
             video_id=f"{s['run_id']}-video",
             video_version=version,
             preview_ref=str(made.path),
@@ -122,7 +123,18 @@ class RenderNode(_Producing):
             qc=True,
             channel_id=channel_id,
             publish_at="",
-        ).model_dump()
+        )
+        videos.add_video(
+            videos.Video(
+                s["run_id"],
+                output.video_id,
+                output.video_version,
+                selected["candidate_id"],
+                selected["revision"],
+                output.preview_sha256,
+            )
+        )
+        return output.model_dump()
 
 
 def video_nodes(voice: VoiceNode, *, load_til: Callable[[State], AdoptedTil]) -> dict[str, Node]:
