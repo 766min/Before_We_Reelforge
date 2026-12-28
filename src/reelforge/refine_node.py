@@ -63,6 +63,8 @@ CONFIRMATIONS = {
     "initial_hypothesis": "초기 가설",
     "unverified": "미확인",
 }
+# 본문 끝에 붙이는 근거 표시. 콘티가 읽는 글에서는 지운다
+MARKS = re.compile(r"\s*\[EV-\d+(?:\s*,\s*EV-\d+)*\]")
 UNCONFIRMED = {"initial_hypothesis", "unverified"}
 # 초안에서 P02와 콘티가 읽는 부분
 HANDOFF = "## 콘티 인계용 공통 학습 자료"
@@ -216,7 +218,12 @@ PROMPT = """\
   근거만으로는 쓰지 않고 unverified에 남긴다. 확인된 사실이 없으면 빈 목록으로 둔다.
 - 본문의 주장 끝에는 [EV-01]처럼 근거를 붙인다. answer와 facts의 text에는 붙이지 않는다.
 - visual_requirement는 화면에서 비교해 확인할 차이 한 문장이다. 장면, 자막, 화자는 쓰지 않는다.
-- 다른 질문에 속하는 내용은 지우지 말고 changes에 "분리"로 남긴다.
+- 원문에 질문이 여러 개면 근거가 가장 분명하고 한두 문장으로 답할 수 있는 질문 하나만 고른다.
+  원문이 여러 개면 함께 답할 수 있는 질문을 고른다. question에 여러 물음을 묶지 않는다.
+- answer, facts와 본문에는 그 질문에 답하는 데 필요한 것만 쓴다. 다른 질문에 속하는 내용은 지우지
+  말고 질문마다 changes에 "분리"로 남기고 after에 분리 대기 사유를 쓴다.
+- check_kind의 "원문에서 실제 비교한 조건"은 원문에 그 조건을 바꿔 비교한 기록이 있을 때만 쓴다.
+- evidence의 observation에는 인용한 줄에 있는 내용만 쓴다.
 - 개인정보, 비밀키, 내부 링크는 옮기지 않는다. 제목(#), 표, 코드 블록, HTML도 쓰지 않는다.
 
 ## 출력 형식(JSON Schema)
@@ -563,7 +570,24 @@ def _check_evidence(written: _Written, topic: RawTopic) -> _Written:
         claims.append(written.answer_evidence)
     if any(confirmed.isdisjoint(evidence) for evidence in claims):
         raise ValueError("가설이나 미확인 근거만 있는 사실입니다")
-    return written.model_copy(update={"evidence": evidence})
+    return written.model_copy(
+        update={
+            "evidence": evidence,
+            "question": _unmarked(written.question),
+            "answer": _unmarked(written.answer),
+            "visual_requirement": _unmarked(written.visual_requirement),
+            "facts": tuple(
+                fact.model_copy(update={"text": _unmarked(fact.text)}) for fact in written.facts
+            ),
+        }
+    )
+
+
+def _unmarked(text: str) -> str:
+    text = MARKS.sub("", text).strip()
+    if not text:
+        raise ValueError("근거 표시뿐인 글이 있습니다")
+    return text
 
 
 def _line(text: str) -> str:

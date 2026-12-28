@@ -373,6 +373,9 @@ def test_open_folder_is_refused(world: World) -> None:
         {"facts": [{"text": "사실", "evidence": ["EV-02"]}]},
         {"facts": [{"text": " ", "evidence": ["EV-01"]}]},
         {"reason": "없는 근거 [EV-09]"},
+        {"answer": "없는 근거 [EV-09]"},
+        {"answer": " [EV-01] [EV-01, EV-01]"},  # 표시를 지우면 남는 글이 없다
+        {"facts": [{"text": "[EV-01]", "evidence": ["EV-01"]}]},
         {"title": "제어\x7f문자"},
         {"document_id": "TIL-DOC-001"},
         {"status": "READY"},
@@ -398,6 +401,26 @@ def test_blank_edges_of_the_evidence_are_dropped(
     saved.answer = written(evidence=[evidence(first_line=first, last_line=last)])
     saved.node(state(saved, made_runs[0]))
     assert f"| EV-01 | S01@r1 {kept} |" in saved.text
+
+
+@needs_db
+def test_evidence_marks_stay_out_of_what_the_storyboard_reads(
+    saved: World, made_runs: list[str]
+) -> None:
+    saved.answer = written(
+        evidence=[evidence(), evidence(2)],
+        question="무엇이 남을까? [EV-01]",
+        answer="[EV-01] 볼륨은 남는다 [EV-01, EV-02]. 나머지는 [EV-01][EV-02] 사라진다.[EV-02]",
+        visual_requirement="차이를 비교한다. [EV-02]",
+        facts=[{"text": "`arr[0]`은 남는다. [EV-01]", "evidence": ["EV-01"]}],
+    )
+    saved.node(state(saved, made_runs[0]))
+    handoff = saved.text.split("\n## 콘티 인계용 공통 학습 자료\n")[1].split("\n## ")[0]
+    assert "[EV-" not in handoff and "- topic · 무엇이 남을까?\n" in handoff
+    assert "- answer · 볼륨은 남는다. 나머지는 사라진다.\n" in handoff
+    assert "- visual_requirement · 차이를 비교한다.\n" in handoff
+    assert "| `arr[0]`은 남는다. | EV-01 |" in handoff
+    assert "내용 [EV-01]" in saved.text  # 본문의 근거 표시는 남는다
 
 
 @pytest.mark.parametrize("kind", ["initial_hypothesis", "unverified"])
