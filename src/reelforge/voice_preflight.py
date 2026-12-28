@@ -4,6 +4,7 @@
 연결된 TIL 공유 허용 여부, 비어 있지 않은 대사, 민감 정보·공유 금지 표시를 새로 확인한다.
 """
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -13,6 +14,10 @@ from ports.storyboards import StoredStoryboard
 
 from .contracts.preflight import TransmissionCheck
 from .preflight import is_safe_text
+
+
+def _is_identifier(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"\S+", value) is not None
 
 
 def _board_sharing_ok(
@@ -25,7 +30,11 @@ def _board_sharing_ok(
     if check_til is None:
         return False
     board = read_board(target_id, version)
-    if board is None or (board.candidate_id, board.version) != (target_id, version):
+    if (
+        board is None
+        or type(board.version) is not int
+        or (board.candidate_id, board.version) != (target_id, version)
+    ):
         return False
     if board.status != "STORED" or not board.drive_file_id or not board.drive_file_id.strip():
         return False
@@ -58,9 +67,15 @@ class VoicePreflight:
         """이번 음성 합성 전송에 대한 구조화된 검사 결과(TransmissionCheck)를 돌려준다."""
         resolved_service = self.service if service is None else service
         resolved_project = self.project if project is None else project
-        destination_ok = (resolved_service, resolved_project) in self.destinations
-        sharing_ok = destination_ok and _board_sharing_ok(
-            target_id, version, self.read_board, self.check_til
+        valid_destination = _is_identifier(resolved_service) and _is_identifier(resolved_project)
+        valid_target = _is_identifier(target_id) and type(version) is int and version >= 1
+        destination_ok = (
+            valid_destination and (resolved_service, resolved_project) in self.destinations
+        )
+        sharing_ok = (
+            destination_ok
+            and valid_target
+            and _board_sharing_ok(target_id, version, self.read_board, self.check_til)
         )
         fields_ok = isinstance(text, str) and bool(text.strip())
         allowed_fields: tuple[str, ...] = ("narration",) if fields_ok else ()

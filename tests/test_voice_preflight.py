@@ -190,8 +190,8 @@ def test_env_secret_in_narration_is_blocked(monkeypatch: pytest.MonkeyPatch) -> 
     assert secret not in (decision.reason or "")
 
 
-@pytest.mark.parametrize("blank", ["", "   ", "\n\t"])
-def test_blank_narration_is_blocked(blank: str) -> None:
+@pytest.mark.parametrize("blank", ["", "   ", "\n\t", None, 123, b"narration"])
+def test_blank_or_non_str_narration_is_blocked(blank: Any) -> None:
     guard = _guard()
     decision = guard.check(blank, target_id=BOARD_ID, version=1)
     assert decision.allowed is False
@@ -221,6 +221,69 @@ def test_disallowed_destination_is_blocked(
     assert guard("정상 대사입니다.", target_id=BOARD_ID, version=1) is False
 
 
+def test_default_destination_does_not_bypass_allowlist() -> None:
+    guard = VoicePreflight(
+        destinations=frozenset({DEST}),
+        read_board=lambda candidate_id, version: _stored_board(
+            candidate_id=candidate_id, version=version
+        ),
+        check_til=lambda _: True,
+    )
+    decision = guard.check("정상 대사입니다.", target_id=BOARD_ID, version=1)
+    assert decision.allowed is False
+    assert decision.sharing_ok is False
+    assert decision.reason == "SHARING_UNVERIFIED"
+
+
+@pytest.mark.parametrize(
+    ("target_id", "version", "service", "project"),
+    [
+        ("", 1, DEST[0], DEST[1]),
+        ("   ", 1, DEST[0], DEST[1]),
+        ("secret target", 1, DEST[0], DEST[1]),
+        ("secret\n", 1, DEST[0], DEST[1]),
+        (BOARD_ID, 0, DEST[0], DEST[1]),
+        (BOARD_ID, -1, DEST[0], DEST[1]),
+        (BOARD_ID, True, DEST[0], DEST[1]),
+        (BOARD_ID, 1, "", DEST[1]),
+        (BOARD_ID, 1, "bad svc", DEST[1]),
+        (BOARD_ID, 1, DEST[0], ""),
+        (BOARD_ID, 1, DEST[0], "bad prj"),
+    ],
+)
+def test_invalid_target_or_destination_skips_lookup_and_hides_input(
+    target_id: str,
+    version: Any,
+    service: str,
+    project: str,
+) -> None:
+    called = False
+
+    def fail_lookup(*_args: Any) -> Any:
+        nonlocal called
+        called = True
+        raise AssertionError("유효하지 않은 입력으로 저장소나 TIL 조회를 호출하면 안 됩니다")
+
+    guard = VoicePreflight(
+        destinations=frozenset({DEST, (service, project)}),
+        read_board=fail_lookup,
+        check_til=fail_lookup,
+        service=DEST[0],
+        project=DEST[1],
+    )
+    with pytest.raises(ValidationError) as error:
+        guard.check(
+            "정상 대사입니다.",
+            target_id=target_id,
+            version=version,
+            service=service,
+            project=project,
+        )
+    assert called is False
+    for secret_part in ("secret target", "secret\n", "bad svc", "bad prj"):
+        assert secret_part not in str(error.value)
+
+
 def test_check_override_destination_is_validated() -> None:
     guard = _guard(destinations=frozenset({DEST}))
     blocked = guard.check(
@@ -239,11 +302,14 @@ def test_check_override_destination_is_validated() -> None:
         _guard(missing_board=True),
         _guard(board=_stored_board(status="RESERVED")),
         _guard(board=_stored_board(status="STORED", drive_file_id=None)),
+        _guard(board=_stored_board(status="STORED", drive_file_id="   ")),
         _guard(board=_stored_board(release="UNKNOWN")),
         _guard(board=_stored_board(release="BLOCK")),
         _guard(board=_stored_board(candidate_id="other-id")),
         _guard(board=_stored_board(version=2)),
+        _guard(board=_stored_board(version=cast(Any, True))),
         _guard(board=_stored_board(til_version="")),
+        _guard(board=_stored_board(til_version="   ")),
         _guard(check_til=None),
         _guard(check_til=lambda _: None),
         _guard(check_til=lambda _: False),
@@ -260,6 +326,15 @@ def test_invalid_board_or_til_state_fails_closed(guard: VoicePreflight) -> None:
     assert narration not in (decision.reason or "")
 
 
+def test_check_til_lookup_error_propagates() -> None:
+    def boom(_til_version: str) -> bool:
+        raise RuntimeError("db unavailable")
+
+    guard = _guard(check_til=boom)
+    with pytest.raises(RuntimeError, match="db unavailable"):
+        guard.check("정상 대사입니다.", target_id=BOARD_ID, version=1)
+
+
 # ---- VoiceNode + PG16 통합 시험 ----
 
 
@@ -270,6 +345,7 @@ def _setup_pg_board(
     run_id = "run-" + os.urandom(4).hex()
     run_records.set_status(run_id, "DRAFT")
     candidate_id = f"{run_id}-ieum"
+    file_id = f"file-{run_id}"
     key = f"{candidate_id}@1"
     saved = board(lines=lines, run_id=run_id)
     storyboards.reserve(
@@ -280,7 +356,7 @@ def _setup_pg_board(
         technical_retry_count=0,
         after_evaluation=False,
     )
-    storyboards.mark_stored(candidate_id, 1, "file-1")
+    storyboards.mark_stored(candidate_id, 1, file_id)
     with connect() as conn:
         conn.execute(
             "update storyboard_versions set release = 'CLEAR'"
@@ -288,6 +364,7 @@ def _setup_pg_board(
             (candidate_id,),
         )
     world = World(tmp_path / "videos", saved)
+    world.file_id = file_id
     world.row = storyboards.read(candidate_id, 1)
     s = state(
         run_id=run_id,
@@ -301,7 +378,7 @@ def _setup_pg_board(
                 "evaluation_id": "ev-1",
             }
         },
-        candidates={key: "file-1"},
+        candidates={key: file_id},
     )
     return world, dict(s), candidate_id, run_id
 
