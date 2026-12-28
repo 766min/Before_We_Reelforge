@@ -354,6 +354,14 @@ def test_blocked_release_is_not_ready(review: Review, monkeypatch: pytest.Monkey
     assert (review.kept[0].decision, review.kept[0].release) == ("READY", "BLOCK")
 
 
+@needs_db
+def test_blank_edges_of_a_citation_are_dropped(review: Review) -> None:
+    review.answer = lambda prompt: judged(prompt, answer={"cited": [cite(1, 2, 3)]})
+    assert review.node(review.s)["til_status"] == "READY"
+    claims = json.loads(_local(review).read_text(encoding="utf-8"))["verdict"]["claims"]
+    assert claims[0]["cited"] == [cite(1, 3, 3)]
+
+
 def _drop(a: dict[str, Any]) -> None:
     a["claims"].pop()
 
@@ -387,7 +395,7 @@ def _other(**change: Any) -> Callable[[dict[str, Any]], None]:
         _cited(cite(0)),
         _cited(cite(1, 4, 3)),
         _cited(cite(1, 3, 9)),
-        _cited(cite(1, 2, 3)),
+        _cited(cite(1, 2, 2)),  # 빈 줄뿐이다
         _other(support="SUPPORTED"),
         _other(draft_line=9999),
         _other(draft_line=2),  # 빈 줄

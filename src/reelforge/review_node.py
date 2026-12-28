@@ -34,6 +34,7 @@ from .refine_node import (
     RECORDS,
     RawTopic,
     RefineModel,
+    Span,
     _basis,
     _hash,
     _Json,
@@ -47,6 +48,7 @@ from .refine_node import (
     read_private,
     read_sources,
     read_stored,
+    trim,
     write_private,
 )
 from .state import State
@@ -77,16 +79,10 @@ class MayReview(Protocol):
     ) -> Clearance: ...
 
 
-class _Cited(_Json):
-    source: Version  # 입력의 원문 번호
-    first_line: Version
-    last_line: Version
-
-
 class _Finding(_Json):
     basis: Literal["DOCUMENT", "EXECUTION", "EXPERIENCE", "INFERENCE"]
     support: Literal["SUPPORTED", "UNSUPPORTED", "MISSING", "CONFLICT"]
-    cited: tuple[_Cited, ...]
+    cited: tuple[Span, ...]
 
 
 class _Judged(_Finding):
@@ -393,7 +389,7 @@ def _require(ok: bool) -> None:
         raise ValueError("초안의 형식이 다릅니다")
 
 
-def _check(verdict: _Verdict, draft: _Draft, topic: RawTopic) -> None:
+def _check(verdict: _Verdict, draft: _Draft, topic: RawTopic) -> _Verdict:
     """빠뜨리거나 지어낸 판정이 없는지 본다. 오류 문구에는 AI가 쓴 값을 넣지 않는다."""
     if sorted(c.item for c in verdict.claims) != sorted(draft.items):
         raise ValueError("판정할 단정이 빠졌거나 더 있습니다")
@@ -402,8 +398,15 @@ def _check(verdict: _Verdict, draft: _Draft, topic: RawTopic) -> None:
     for other in verdict.others:
         if other.draft_line > len(draft.lines) or not draft.lines[other.draft_line - 1].strip():
             raise ValueError("초안에 없는 줄입니다")
-    for at in (at for c in (*verdict.claims, *verdict.others) for at in c.cited):
-        cited(topic, at.source, at.first_line, at.last_line)
+
+    def trimmed[T: _Finding](found: tuple[T, ...]) -> tuple[T, ...]:
+        return tuple(
+            c.model_copy(update={"cited": tuple(trim(topic, at) for at in c.cited)}) for c in found
+        )
+
+    return verdict.model_copy(
+        update={"claims": trimmed(verdict.claims), "others": trimmed(verdict.others)}
+    )
 
 
 def _assess(

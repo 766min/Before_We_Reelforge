@@ -113,11 +113,14 @@ class _Json(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid", hide_input_in_errors=True)
 
 
-class _Evidence(_Json):
-    evidence_id: _EvidenceId
+class Span(_Json):
     source: Version  # 입력의 원문 번호
     first_line: Version
     last_line: Version
+
+
+class _Evidence(Span):
+    evidence_id: _EvidenceId
     confirmation_types: Annotated[
         tuple[
             Literal[
@@ -429,6 +432,19 @@ def cited(topic: RawTopic, source: int, first_line: int, last_line: int) -> str:
     return "\n".join(lines[first_line - 1 : last_line])
 
 
+def trim[T: Span](topic: RawTopic, at: T) -> T:
+    """AI가 적은 줄 범위의 앞뒤에서 빈 줄을 뺀다."""
+    if at.source > len(topic.sources):
+        raise ValueError("없는 원문입니다")
+    lines = topic.sources[at.source - 1].body.splitlines()
+    if not at.first_line <= at.last_line <= len(lines):
+        raise ValueError("원문에 없는 줄입니다")
+    filled = [n for n in range(at.first_line, at.last_line + 1) if lines[n - 1].strip()]
+    if not filled:
+        raise ValueError("빈 줄을 근거로 썼습니다")
+    return at.model_copy(update={"first_line": filled[0], "last_line": filled[-1]})
+
+
 def check_passed(check: TransmissionCheck, fields: set[str], started: datetime) -> bool:
     return (
         check.allowed
@@ -454,13 +470,13 @@ def batch_passed(
     )
 
 
-def parse_answer[T: BaseModel](
-    kind: type[T], answer: str, check: Callable[[T], object], what: str
-) -> T:
-    """check는 형식 밖의 규칙을 보고, 원문이 섞이지 않은 문구로 ValueError를 낸다."""
+def parse_answer[T: BaseModel](kind: type[T], answer: str, check: Callable[[T], T], what: str) -> T:
+    """check는 형식 밖의 규칙을 보고 표기만 다듬은 값을 돌려준다.
+
+    규칙에 어긋나면 원문이 섞이지 않은 문구로 ValueError를 낸다.
+    """
     try:
-        written = kind.model_validate_json(answer)
-        check(written)
+        return check(kind.model_validate_json(answer))
     except ValidationError as error:
         # 원래 오류와 AI가 지어낸 항목 이름에는 원문 내용이 들어 있을 수 있다
         found = {
@@ -470,7 +486,6 @@ def parse_answer[T: BaseModel](
         raise RetryableError(f"{what} 형식 오류: {sorted(found)}") from None
     except ValueError as error:
         raise RetryableError(f"{what} 근거 오류: {error}") from None
-    return written
 
 
 def _file_name(ref: DocumentRef) -> str:
@@ -529,7 +544,7 @@ def _hash(value: object) -> str:
     return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def _check_evidence(written: _Written, topic: RawTopic) -> None:
+def _check_evidence(written: _Written, topic: RawTopic) -> _Written:
     """근거가 가리키는 줄이 있는지만 본다. 그 줄이 주장을 정말 뒷받침하는지는 P02가 본다."""
     ids = [e.evidence_id for e in written.evidence]
     if ids != [f"EV-{n:02}" for n in range(1, len(ids) + 1)]:
@@ -538,8 +553,7 @@ def _check_evidence(written: _Written, topic: RawTopic) -> None:
         raise ValueError("없는 근거를 가리킵니다")
     if {e.source for e in written.evidence} != set(range(1, len(topic.sources) + 1)):
         raise ValueError("쓰지 않았거나 없는 원문이 있습니다")
-    for e in written.evidence:
-        cited(topic, e.source, e.first_line, e.last_line)
+    evidence = tuple(trim(topic, e) for e in written.evidence)
     confirmed = {
         e.evidence_id for e in written.evidence if UNCONFIRMED.isdisjoint(e.confirmation_types)
     }
@@ -549,6 +563,7 @@ def _check_evidence(written: _Written, topic: RawTopic) -> None:
         claims.append(written.answer_evidence)
     if any(confirmed.isdisjoint(evidence) for evidence in claims):
         raise ValueError("가설이나 미확인 근거만 있는 사실입니다")
+    return written.model_copy(update={"evidence": evidence})
 
 
 def _line(text: str) -> str:

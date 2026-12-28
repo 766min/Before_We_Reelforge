@@ -363,8 +363,7 @@ def test_open_folder_is_refused(world: World) -> None:
         {"evidence": [evidence(last_line=5)]},
         {"evidence": [evidence(first_line=4, last_line=3)]},
         {"evidence": [evidence(first_line=0)]},
-        {"evidence": [evidence(first_line=2)]},  # 빈 줄
-        {"evidence": [evidence(first_line=1, last_line=2)]},
+        {"evidence": [evidence(first_line=2, last_line=2)]},  # 빈 줄뿐이다
         {"evidence": [evidence(source=2)]},
         {"evidence": [evidence(2)]},
         {"evidence": [evidence(), evidence()]},
@@ -386,6 +385,19 @@ def test_bad_answers_are_not_kept(world: World, change: dict[str, Any]) -> None:
         world.node(state(world))
     assert len(world.asked) == 1 and not list(world.folder.iterdir())
     assert "비밀문장" not in str(caught.value)
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("first", "last", "kept"), [(2, 5, "3~4행"), (1, 2, "1~1행"), (3, 6, "3~6행"), (1, 7, "1~6행")]
+)
+def test_blank_edges_of_the_evidence_are_dropped(
+    saved: World, made_runs: list[str], first: int, last: int, kept: str
+) -> None:
+    saved.sources = [raw(body="하나\n\n셋\n넷\n \n여섯\n\n")]
+    saved.answer = written(evidence=[evidence(first_line=first, last_line=last)])
+    saved.node(state(saved, made_runs[0]))
+    assert f"| EV-01 | S01@r1 {kept} |" in saved.text
 
 
 @pytest.mark.parametrize("kind", ["initial_hypothesis", "unverified"])
