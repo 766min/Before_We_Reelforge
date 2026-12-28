@@ -83,6 +83,12 @@ def judged(prompt: str, **change: Any) -> dict[str, Any]:
     return {"claims": claims, "others": [], "answers_one_question": True}
 
 
+def numbers(prompt: str, text: str) -> list[int]:
+    """보낸 초안에서 이 글이 있는 줄 번호."""
+    lines = json.loads(prompt.split("## 입력\n\n")[1])["draft"]
+    return [int(line.split(": ")[0]) for line in lines if text in line]
+
+
 @dataclass
 class Review:
     """P02의 가짜 바깥. world는 P01과 함께 쓰는 원문과 Drive다."""
@@ -328,8 +334,7 @@ def test_one_weak_claim_decides(review: Review, change: dict[str, Any], status: 
 @needs_db
 def test_wrong_claim_outside_the_facts_also_rejects(review: Review) -> None:
     def answer(prompt: str) -> Any:
-        lines = json.loads(prompt.split("## 입력\n\n")[1])["draft"]
-        number = next(n for n, line in enumerate(lines, 1) if "| EV-01 |" in line)
+        number = numbers(prompt, "| EV-01 |")[0]
         other = {"draft_line": number, "basis": "EXECUTION", "support": "UNSUPPORTED", "cited": []}
         return judged(prompt) | {"others": [other]}
 
@@ -360,6 +365,32 @@ def test_blank_edges_of_a_citation_are_dropped(review: Review) -> None:
     assert review.node(review.s)["til_status"] == "READY"
     claims = json.loads(_local(review).read_text(encoding="utf-8"))["verdict"]["claims"]
     assert claims[0]["cited"] == [cite(1, 3, 3)]
+
+
+@needs_db
+def test_record_lines_are_neither_sent_nor_judged(review: Review) -> None:
+    review.node(review.s)
+    (prompt,) = review.asked
+    for hidden in ("주제 ID(topic_id)", "학습일 ·", "한 줄 답 ·", "자료 유형 ·", "P01·P02 처리"):
+        assert hidden in review.file["content"].decode() and not numbers(prompt, hidden)
+    # 분류처럼 보여도 원문과 다를 수 있는 단정은 그대로 판정한다
+    body = review.file["content"].decode().split("---\n", 2)[2].strip("\n").split("\n")
+    for shown in ("- 구분 ·", "| EV-01 | S01@r1", "# 팀 통합 TIL", "## 질문 ·", "- answer ·"):
+        (number,) = numbers(prompt, shown)
+        assert body[number - 1].startswith(shown)
+    records = body.index(refine_node.RECORDS) + 1
+    review.world.folder.joinpath(_local(review).name).unlink()
+    for number in (5, records, records + 2, len(body)):
+        spoil = _other(draft_line=number)
+
+        def answer(prompt: str, spoil: Callable[[dict[str, Any]], None] = spoil) -> Any:
+            found = judged(prompt)
+            spoil(found)
+            return found
+
+        review.answer = answer
+        with pytest.raises(RetryableError):
+            review.node(review.s)
 
 
 def _drop(a: dict[str, Any]) -> None:
@@ -399,6 +430,7 @@ def _other(**change: Any) -> Callable[[dict[str, Any]], None]:
         _other(support="SUPPORTED"),
         _other(draft_line=9999),
         _other(draft_line=2),  # 빈 줄
+        _other(draft_line=5),  # 보내지 않은 주제 ID 줄
         _other(cited=[cite(1, 9, 9)]),
         lambda a: a.update(answers_one_question="yes"),
         lambda a: a.update(비밀문장=1),
