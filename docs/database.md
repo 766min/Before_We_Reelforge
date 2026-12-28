@@ -138,7 +138,7 @@ docker compose exec db psql -U postgres -d reelforge -c "select status, buffer_p
 - `review_round`에는 `answers`에서 `H02` 답만 센 순번을 넣습니다. State의 `review_round`는 `H00`과 `CONFIRM`의 답도 셉니다.
 - 실행 하나에 영상 ID는 하나이고, 버전은 1부터 빠짐없이 올립니다. 콘티는 같은 실행의 것이어야 합니다.
 - 콘티가 `STORED`이고 `CLEAR`인지는 [제작하기 전에](schema.md#콘티와-평가) 확인합니다. `add_video()`는 이미 만든 영상을 남기는 것이라 두 값을 보지 않습니다.
-- 예약할 때는 아래 순서를 지킵니다. 승인한 뒤 영상, 문구, 채널, 게시 시각이 바뀌었거나 이미 예약을 시도했으면 `can_book()`이 거짓입니다.
+- 예약할 때는 아래 순서를 지킵니다. 승인한 뒤 영상, 문구, 채널, 게시 시각이 바뀌었거나 저장한 승인 해시가 다르거나, 이미 예약을 시도했으면 `can_book()`이 거짓입니다.
   1. `resources.claim("buffer", "post", request.digest(), 1, content_hash=request.digest(), run_id=request.run_id)`로 [`external_resources`](schema.md#콘티-저장과-수정)에 작업을 맡습니다. 같은 승인으로 동시에 온 요청은 하나만 맡습니다.
   2. `can_book()`을 확인합니다.
   3. `save_publication(request, "UNKNOWN")`을 먼저 남깁니다. 여기서 승인을 다시 확인합니다. 보낸 뒤 결과를 적기 전에 멈춰도 다시 승인받아 또 예약하지 않습니다.

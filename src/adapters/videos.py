@@ -253,9 +253,14 @@ def _approved_round(conn: Connection[tuple[Any, ...]], request: PublicationReque
     last = _reviews(conn, request.run_id)[-1:]
     made = _videos(conn, request.run_id)
     # 승인한 뒤 영상을 다시 만들었으면 옛 영상의 승인을 쓰지 않는다
-    if last and last[0].request == request and made[-1].version == request.video_version:
-        return last[0].review_round
-    return None
+    if not (last and last[0].request == request and made[-1].version == request.video_version):
+        return None
+    # 복원이나 채워 넣기로 저장한 해시만 다를 수 있다. 예약한 뒤 publications의 외래키에서 알면 늦다
+    same = conn.execute(
+        "select 1 from review_records where (run_id, review_round, approval_digest) = (%s, %s, %s)",
+        (request.run_id, last[0].review_round, request.digest()),
+    ).rowcount
+    return last[0].review_round if same else None
 
 
 def _publication(conn: Connection[tuple[Any, ...]], run_id: str) -> Publication | None:

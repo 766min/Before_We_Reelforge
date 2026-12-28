@@ -198,6 +198,19 @@ def test_anything_changed_after_approval_needs_a_new_one(run: str, changed: dict
     assert publication(run) is None
 
 
+def test_approval_with_another_saved_digest_cannot_be_booked(run: str) -> None:
+    video = made(run)
+    add_review(answer(video, 1))
+    with connect() as conn:  # 복원이나 손으로 채워 저장한 해시만 다른 경우
+        conn.execute(
+            "update review_records set approval_digest = %s where run_id = %s", ("a" * 64, run)
+        )
+    assert not can_book(asked(video))
+    with pytest.raises(FatalError, match="다시 승인"):
+        save_publication(asked(video), "UNKNOWN")
+    assert publication(run) is None
+
+
 def test_old_approval_is_not_used(run: str) -> None:
     video = made(run)
     assert not can_book(asked(video))
