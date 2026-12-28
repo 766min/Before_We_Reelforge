@@ -7,7 +7,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 from typing import Any, cast
 
 import pytest
@@ -431,9 +433,6 @@ def _build_harness(
             project=EVAL_DEST[1],
         ),
         approved_destinations=APPROVED,
-        find_source=ledger.find_source,
-        read_document=ledger.read_document,
-        read_resource=ledger.read_resource,
         allow_decider=allow_decider,
     )
     return PipelineHarness(
@@ -468,10 +467,10 @@ def test_model_from_env_reads_tera_and_sol_with_trace_none_by_default(
     monkeypatch.setenv("LLM_PROVIDER", "openai")
     monkeypatch.setenv("LLM_MODEL_TERA", "tera-v1")
     monkeypatch.setenv("LLM_MODEL_SOL", "sol-v1")
-    calls: list[tuple[str, Step | None]] = []
+    calls: list[tuple[str, str, Step | None]] = []
 
-    def fake_make_llm(tier: str, *, trace: Step | None = None) -> ScriptedLLM:
-        calls.append((tier, trace))
+    def fake_make_llm(tier: str, *, project: str, trace: Step | None = None) -> ScriptedLLM:
+        calls.append((tier, project, trace))
         return ScriptedLLM(lambda prompt: f"{tier}-reply")
 
     tera = model_from_env("TERA", project="til-author", make_llm=fake_make_llm)
@@ -479,7 +478,7 @@ def test_model_from_env_reads_tera_and_sol_with_trace_none_by_default(
 
     assert (tera.service, tera.project, tera.model_name) == ("openai", "til-author", "tera-v1")
     assert (sol.service, sol.project, sol.model_name) == ("openai", "til-eval", "sol-v1")
-    assert calls == [("TERA", None), ("SOL", None)]
+    assert calls == [("TERA", "til-author", None), ("SOL", "til-eval", None)]
 
 
 def test_model_from_env_forwards_explicit_trace(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -487,12 +486,47 @@ def test_model_from_env_forwards_explicit_trace(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("LLM_MODEL_TERA", "tera-v1")
     seen: list[tuple[str, Step | None]] = []
 
-    def fake_make_llm(tier: str, *, trace: Step | None = None) -> ScriptedLLM:
+    def fake_make_llm(tier: str, *, project: str, trace: Step | None = None) -> ScriptedLLM:
         seen.append((tier, trace))
         return ScriptedLLM(lambda prompt: "{}")
 
     model_from_env("TERA", project="til-author", trace="refine-til", make_llm=fake_make_llm)
     assert seen == [("TERA", "refine-til")]
+
+
+def test_model_from_env_sends_the_checked_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    """허용 목록과 대조한 프로젝트가 실제 요청에 실리고, 서버가 거절하면 멈춘다."""
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("LLM_API_KEY", "fake-value-1234")
+    monkeypatch.setenv("LLM_MODEL_TERA", "tera-v1")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "other-project")
+    seen: list[str | None] = []
+
+    class WrongProject(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            seen.append(self.headers["OpenAI-Project"])
+            self.send_error(401)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), WrongProject) as server:
+        Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+        binding = model_from_env("TERA", project="til-author")
+        with pytest.raises(FatalError):
+            binding.llm.generate("질문")
+        server.shutdown()
+    assert seen == ["til-author"]
+
+
+def test_model_from_env_stops_when_project_cannot_be_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("LLM_API_KEY", "fake-value-1234")
+    monkeypatch.setenv("LLM_MODEL_TERA", "tera-v1")
+    with pytest.raises(FatalError, match="프로젝트를 지정할 수 없는"):
+        model_from_env("TERA", project="til-author")
 
 
 @pytest.mark.parametrize("missing", ["LLM_PROVIDER", "LLM_MODEL_TERA"])
@@ -521,7 +555,7 @@ def test_model_from_env_rejects_blank_or_whitespace(
         monkeypatch.setenv(field_name, bad)
     called = False
 
-    def fake_make_llm(tier: str, *, trace: Step | None = None) -> ScriptedLLM:
+    def fake_make_llm(tier: str, *, project: str, trace: Step | None = None) -> ScriptedLLM:
         nonlocal called
         called = True
         return ScriptedLLM(str)
@@ -621,10 +655,10 @@ def test_build_til_nodes_from_env_uses_tera_and_sol_defaults(
     monkeypatch.setenv("LLM_PROVIDER", "openai")
     monkeypatch.setenv("LLM_MODEL_TERA", "tera-v1")
     monkeypatch.setenv("LLM_MODEL_SOL", "sol-v1")
-    calls: list[tuple[str, Step | None]] = []
+    calls: list[tuple[str, str, Step | None]] = []
 
-    def fake_make_llm(tier: str, *, trace: Step | None = None) -> ScriptedLLM:
-        calls.append((tier, trace))
+    def fake_make_llm(tier: str, *, project: str, trace: Step | None = None) -> ScriptedLLM:
+        calls.append((tier, project, trace))
         return ScriptedLLM(lambda prompt: "{}")
 
     nodes = build_til_nodes_from_env(
@@ -639,7 +673,7 @@ def test_build_til_nodes_from_env_uses_tera_and_sol_defaults(
         make_llm=fake_make_llm,
     )
 
-    assert calls == [("TERA", None), ("SOL", None)]
+    assert calls == [("TERA", "til-author", None), ("SOL", "til-eval", None)]
     assert (nodes.refine.model.service, nodes.refine.model.project) == AUTHOR_DEST
     assert (nodes.review.model.service, nodes.review.model.project) == EVAL_DEST
     assert (nodes.review.author, nodes.review.evaluator) == ("tera-v1", "sol-v1")

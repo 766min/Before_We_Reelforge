@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Literal
 
 from adapters import documents, resources, uploads
-from adapters.documents import Issued
 from adapters.llm import LangChainGenerator
 from adapters.tracing import Step
 from adapters.uploads import Source
@@ -69,7 +68,9 @@ def model_from_env(
     trace: Step | None = None,
     make_llm: Callable[..., TextGenerator] = LangChainGenerator,
 ) -> ModelBinding:
-    """LangChainGenerator(tier, trace=trace)와 같은 환경변수에서 ModelBinding을 만든다.
+    """LangChainGenerator와 같은 환경변수에서 ModelBinding을 만든다.
+
+    project는 허용 목록과 대조할 이름이면서 요청에 실제로 싣는 프로젝트 ID다.
 
     trace 기본값은 None이라 Langfuse 기록을 암묵적으로 켜지 않는다.
     """
@@ -78,7 +79,7 @@ def model_from_env(
     model_name = require(f"LLM_MODEL_{tier}")
     _require_token(service, "AI 제공자")
     _require_token(model_name, "AI 모델 이름")
-    llm = make_llm(tier, trace=trace)
+    llm = make_llm(tier, project=project, trace=trace)
     return ModelBinding(llm=llm, model_name=model_name, service=service, project=project)
 
 
@@ -92,9 +93,6 @@ def build_til_nodes(
     author: ModelBinding,
     evaluator: ModelBinding,
     approved_destinations: frozenset[tuple[str, str]],
-    find_source: Callable[[str, str, str], Source | None] = uploads.find,
-    read_document: Callable[[str, int], Issued | None] = documents.read,
-    read_resource: Callable[[str], resources.Record | None] = resources.read,
     allow_decider: Callable[[Source], bool] | None = None,
 ) -> TilNodes:
     """LoadTopic + TilPreflight + RefineNode + ReviewNode를 한 번에 조립한다.
@@ -102,8 +100,8 @@ def build_til_nodes(
     allow_decider를 생략하면 TilPreflight의 기본값(올린 사람과 결정한 사람이 같은 경우만 허용)을
     그대로 쓴다.
 
-    주의: LoadTopic은 주입한 find_source가 아니라 uploads.find를 직접 부른다. 시험이나 대체
-    환경에서 custom find_source를 넘길 때는 uploads.find도 같은 원문 저장소를 보도록 맞춰야 한다.
+    LoadTopic과 ReviewNode가 기록을 adapters에서 직접 읽으므로 전송 검사의 조회처도 바꿀 수 없게
+    같은 함수로 고정한다. 다르면 읽은 원문이 아닌 기록의 승인으로 보낼 수 있다.
     """
     _require_token(drafts_folder_id, "정제본 Drive 폴더 ID")
     for role, binding in (("작성", author), ("평가", evaluator)):
@@ -122,16 +120,16 @@ def build_til_nodes(
     if allow_decider is None:
         preflight = TilPreflight(
             destinations=approved_destinations,
-            find_source=find_source,
-            read_document=read_document,
-            read_resource=read_resource,
+            find_source=uploads.find,
+            read_document=documents.read,
+            read_resource=resources.read,
         )
     else:
         preflight = TilPreflight(
             destinations=approved_destinations,
-            find_source=find_source,
-            read_document=read_document,
-            read_resource=read_resource,
+            find_source=uploads.find,
+            read_document=documents.read,
+            read_resource=resources.read,
             allow_decider=allow_decider,
         )
     refine = RefineNode(
@@ -168,9 +166,6 @@ def build_til_nodes_from_env(
     author_trace: Step | None = None,
     evaluator_trace: Step | None = None,
     make_llm: Callable[..., TextGenerator] = LangChainGenerator,
-    find_source: Callable[[str, str, str], Source | None] = uploads.find,
-    read_document: Callable[[str, int], Issued | None] = documents.read,
-    read_resource: Callable[[str], resources.Record | None] = resources.read,
     allow_decider: Callable[[Source], bool] | None = None,
 ) -> TilNodes:
     """아키텍처 기본 배정(P01=TERA, P02=SOL)으로 환경변수에서 모델을 만들어 조립한다."""
@@ -189,8 +184,5 @@ def build_til_nodes_from_env(
         author=author,
         evaluator=evaluator,
         approved_destinations=approved_destinations,
-        find_source=find_source,
-        read_document=read_document,
-        read_resource=read_resource,
         allow_decider=allow_decider,
     )
