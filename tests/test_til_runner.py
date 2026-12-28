@@ -19,12 +19,13 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Interrupt, StateSnapshot
 from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+from test_runs import reply, reviewable  # type: ignore[import-not-found]
 
 from adapters import migrate, run_records, settings
 from adapters.checkpoint import open_run
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.notifier import Notifier
-from reelforge import runs, schedule
+from reelforge import recovery, runs, schedule
 from reelforge.graph import RunStatus, run_status
 from reelforge.intake_node import make_dedup_key
 from reelforge.runs import Build, Graph
@@ -41,6 +42,7 @@ from reelforge.til_runner import (
     batch_dedup_key,
     is_run_recorded,
     lookup_recorded_run,
+    resume_recorded_run,
 )
 
 
@@ -682,27 +684,6 @@ def test_recorded_batch_is_skipped_on_next_db_run(made_runs: list[str]) -> None:
     assert run.calls == calls
 
 
-def _event(
-    status: run_records.EventStatus,
-    *,
-    node: str = "P01",
-    error: str | None = None,
-) -> run_records.Event:
-    now = datetime.now(UTC)
-    return run_records.Event(
-        node=node,
-        status=status,
-        answer_no=None,
-        target=None,
-        decision=None,
-        actor=None,
-        answered_at=None,
-        error=error,
-        notice_key=None,
-        created_at=now,
-    )
-
-
 def _record(run_id: str, status: str) -> run_records.RunRecord:
     now = datetime.now(UTC)
     return run_records.RunRecord(run_id, run_id, status, now, now)
@@ -719,17 +700,17 @@ def test_lookup_recorded_run_skips_db_for_blank_or_invalid_id(
         raise AssertionError("DB should not be called for an invalid run_id")
 
     monkeypatch.setattr(run_records, "get_run", fail)
-    monkeypatch.setattr(run_records, "read", fail)
-    assert lookup_recorded_run(run_id) is None
+    monkeypatch.setattr(recovery, "inspect_saved_run", fail)
+    assert lookup_recorded_run(run_id, _unused_build) is None
 
 
 def test_lookup_recorded_run_returns_none_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail_read(run_id: str) -> list[run_records.Event]:
-        raise AssertionError("events should not be read when the run does not exist")
+    def fail_inspect(run_id: str, build: Build) -> recovery.RecoveryPlan:
+        raise AssertionError("checkpoint should only be read for FAILED runs")
 
     monkeypatch.setattr(run_records, "get_run", lambda run_id: None)
-    monkeypatch.setattr(run_records, "read", fail_read)
-    assert lookup_recorded_run("run-missing") is None
+    monkeypatch.setattr(recovery, "inspect_saved_run", fail_inspect)
+    assert lookup_recorded_run("run-missing", _unused_build) is None
 
 
 @pytest.mark.parametrize(
@@ -751,41 +732,29 @@ def test_lookup_recorded_run_returns_none_when_missing(monkeypatch: pytest.Monke
 def test_lookup_recorded_run_marks_non_failed_statuses_not_recoverable(
     monkeypatch: pytest.MonkeyPatch, status: RunStatus
 ) -> None:
-    def fail_read(run_id: str) -> list[run_records.Event]:
-        raise AssertionError("events should not be read for non-FAILED runs")
+    def fail_inspect(run_id: str, build: Build) -> recovery.RecoveryPlan:
+        raise AssertionError("checkpoint should only be read for FAILED runs")
 
     monkeypatch.setattr(run_records, "get_run", lambda run_id: _record(run_id, status))
-    monkeypatch.setattr(run_records, "read", fail_read)
-    assert lookup_recorded_run("run-1") == ExistingRun("run-1", status, recoverable=False)
+    monkeypatch.setattr(recovery, "inspect_saved_run", fail_inspect)
+    assert lookup_recorded_run("run-1", _unused_build) == ExistingRun(
+        "run-1", status, recoverable=False
+    )
 
 
-@pytest.mark.parametrize(
-    ("events", "expected"),
-    [
-        ([_event("STARTED"), _event("FAILED", error="RetryableError")], True),
-        (
-            [
-                _event("STARTED"),
-                _event("FAILED", error="RetryableError"),
-                _event("NOTIFIED", node="P01"),
-            ],
-            True,
-        ),
-        ([_event("FAILED", error="RetryableError"), _event("STARTED")], False),
-        ([_event("FAILED", error="FatalError")], False),
-        ([_event("FAILED", error="ManualRequiredError")], False),
-        ([_event("UNKNOWN")], False),
-        ([], False),
-    ],
-)
-def test_lookup_recorded_run_checks_latest_non_notified_event(
-    monkeypatch: pytest.MonkeyPatch,
-    events: list[run_records.Event],
-    expected: bool,
+@pytest.mark.parametrize("action", ["RESUME", "MANUAL", "VERIFY_POST", "ANSWER", "COMPLETE"])
+def test_lookup_recorded_run_follows_the_recovery_plan(
+    monkeypatch: pytest.MonkeyPatch, action: recovery.Action
 ) -> None:
+    def inspect(run_id: str, build: Build) -> recovery.RecoveryPlan:
+        assert (run_id, build) == ("run-1", _unused_build)
+        return recovery.RecoveryPlan(action, "P01", "")
+
     monkeypatch.setattr(run_records, "get_run", lambda run_id: _record(run_id, "FAILED"))
-    monkeypatch.setattr(run_records, "read", lambda run_id: events)
-    assert lookup_recorded_run("run-1") == ExistingRun("run-1", "FAILED", recoverable=expected)
+    monkeypatch.setattr(recovery, "inspect_saved_run", inspect)
+    assert lookup_recorded_run("run-1", _unused_build) == ExistingRun(
+        "run-1", "FAILED", recoverable=action == "RESUME"
+    )
 
 
 @pytest.mark.parametrize("status", ["DRAFT", "PENDING_APPROVAL", "PUBLISHED", "MANUAL_REQUIRED"])
@@ -809,7 +778,7 @@ def test_existing_non_recoverable_run_is_skipped_with_id_and_status(status: RunS
         build=_unused_build,
         notifier=QUIET,
         config_rev="cfg-1",
-        find_existing=lambda run_id: ExistingRun(existing_id, status, recoverable=False),
+        find_existing=lambda run_id, build: ExistingRun(existing_id, status, recoverable=False),
         start_run=start,
         proceed_run=proceed,
     )()
@@ -857,7 +826,7 @@ def test_recoverable_run_reports_needs_recovery_or_resumes() -> None:
         build=_unused_build,
         notifier=QUIET,
         config_rev="cfg-1",
-        find_existing=lambda run_id: ExistingRun(existing_id, "FAILED", recoverable=True),
+        find_existing=lambda run_id, build: ExistingRun(existing_id, "FAILED", recoverable=True),
         start_run=start,
     )()
     assert waiting_summary.outcomes == (
@@ -877,7 +846,7 @@ def test_recoverable_run_reports_needs_recovery_or_resumes() -> None:
         build=_unused_build,
         notifier=QUIET,
         config_rev="cfg-1",
-        find_existing=lambda run_id: ExistingRun(existing_id, "FAILED", recoverable=True),
+        find_existing=lambda run_id, build: ExistingRun(existing_id, "FAILED", recoverable=True),
         start_run=start,
         proceed_run=proceed,
     )()
@@ -933,7 +902,7 @@ def test_proceed_failure_is_isolated_and_hides_secrets(caplog: pytest.LogCapture
             build=_unused_build,
             notifier=QUIET,
             config_rev="cfg-1",
-            find_existing=existing.get,
+            find_existing=lambda run_id, build: existing.get(run_id),
             start_run=start,
             proceed_run=proceed,
         )()
@@ -1046,7 +1015,7 @@ def test_retryable_failure_is_flagged_and_resumed_without_duplicate_effects(
         )
         assert side_effects == {"topic-retry": 1, "topic-ok": 1}
 
-        resumed = scan((batch_1_rev, batch_2, batch_3), proceed_run=runs.proceed)
+        resumed = scan((batch_1_rev, batch_2, batch_3), proceed_run=resume_recorded_run)
         assert (
             resumed.started_count,
             resumed.resumed_count,
@@ -1111,7 +1080,7 @@ def test_non_recoverable_failures_are_not_retried_on_real_db(made_runs: list[str
 
     def spy_proceed(run_id: str, build: Build, notifier: Notifier) -> StateSnapshot:
         proceed_calls.append(run_id)
-        return runs.proceed(run_id, build, notifier)
+        return resume_recorded_run(run_id, build, notifier)
 
     try:
         first = TilBatchRunner(
@@ -1156,5 +1125,99 @@ def test_non_recoverable_failures_are_not_retried_on_real_db(made_runs: list[str
         )
     finally:
         for rid in (manual_id, fatal_id):
+            with open_run(rid) as saver:
+                saver.delete_thread(rid)
+
+
+UNCERTAIN: dict[str, dict[str, Any]] = {
+    "B01": {},
+    "V01": {},
+    # 예약이 게시되지 않은 것이 확인돼야 정리 단계로 간다
+    "C01": {
+        "V01": lambda s: {"publication": "FAILED"},
+        "X01": lambda s: {"publication": "FAILED", "cleanup_verified": True},
+    },
+}
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+@pytest.mark.parametrize("raced", [False, True], ids=["before-lookup", "after-lookup"])
+@pytest.mark.parametrize("stage", list(UNCERTAIN))
+def test_uncertain_external_steps_are_never_resumed_by_a_scan(
+    made_runs: list[str], stage: str, raced: bool
+) -> None:
+    """raced면 P01의 일시 오류로 진단한 직후, 재개하기 전에 다른 곳에서 stage까지 진행한다."""
+    migrate.run()
+    config_rev = "cfg-uncertain-" + os.urandom(4).hex()
+    batch = TopicBatch("topic-stuck", ("upload/S01@r1",))
+    other = TopicBatch("topic-next", ("upload/S02@r1",))
+    run_id = batch_dedup_key(batch.topic_id, batch.source_refs, config_rev)[:32]
+    other_id = batch_dedup_key(other.topic_id, other.source_refs, config_rev)[:32]
+    made_runs.extend((run_id, other_id))
+    fail_p01 = raced
+    proceeded: list[str] = []
+
+    def p01(s: State) -> dict[str, str]:
+        nonlocal fail_p01
+        if fail_p01:
+            fail_p01 = False
+            raise RetryableError("임시 오류")
+        return {"draft_ref": "draft"}
+
+    def stop(s: State) -> dict[str, str]:
+        raise RetryableError("응답을 받지 못함")
+
+    run = Run((80, 59, 58), **{**UNCERTAIN[stage], "P01": p01, stage: stop})
+
+    def build(saver: BaseCheckpointSaver[Any]) -> Graph:
+        return cast(Graph, run.app.builder.compile(checkpointer=saver))
+
+    def approve(waiting: StateSnapshot) -> None:
+        with pytest.raises(RetryableError):
+            runs.answer(run_id, reply(waiting, decision="approve"), build, QUIET)
+
+    def proceed(run_id: str, build: Build, notifier: Notifier) -> StateSnapshot:
+        proceeded.append(run_id)
+        if raced:
+            approve(runs.proceed(run_id, build, notifier))
+        return resume_recorded_run(run_id, build, notifier)
+
+    def saved() -> StateSnapshot:
+        with open_run(run_id) as saver:
+            return build(saver).get_state({"configurable": {"thread_id": run_id}})
+
+    scan = TilBatchRunner(
+        discover=lambda: (batch, other),
+        build=build,
+        notifier=QUIET,
+        config_rev=config_rev,
+        find_existing=lookup_recorded_run,
+        proceed_run=proceed,
+    )
+    try:
+        first = scan().outcomes[0]
+        assert first.status == ("FAILED" if raced else "STARTED")
+        with reviewable(run_id):
+            # reviewable이 DRAFT로 덮어쓴 상태를 실제로 멈춘 상태로 되돌린다
+            run_records.set_status(run_id, "FAILED" if raced else "PENDING_APPROVAL")
+            if raced:
+                late = scan().outcomes
+                assert (late[0].run_id, late[0].status) == (run_id, "FAILED")
+                assert late[0].error_type == "ManualRequiredError"
+                assert late[1].run_id == other_id  # 막힌 배치가 다음 배치를 막지 않는다
+            else:
+                approve(saved())
+            before, events = saved(), run_records.read(run_id)
+            assert run.calls.count(stage) == 1
+            for _ in range(2):
+                again = scan().outcomes
+                assert (again[0].status, again[0].run_id) == ("SKIPPED", run_id)
+                assert (again[0].run_status, again[0].needs_recovery) == ("FAILED", False)
+                assert (again[1].status, again[1].run_id) == ("SKIPPED", other_id)
+            assert proceeded == ([run_id] if raced else [])
+            assert run.calls.count(stage) == 1
+            assert (saved(), run_records.read(run_id)) == (before, events)
+    finally:
+        for rid in (run_id, other_id):
             with open_run(rid) as saver:
                 saver.delete_thread(rid)

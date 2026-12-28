@@ -9,10 +9,10 @@ from typing import Literal, Protocol, cast
 from langgraph.types import StateSnapshot
 
 from adapters import documents, run_records
-from common.exceptions import FatalError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.notifier import Notifier
 
-from . import runs
+from . import recovery, runs
 from .graph import RunStatus, run_status
 from .intake_node import make_dedup_key
 from .runs import Build
@@ -129,7 +129,7 @@ def _never_started(dedup_key: str) -> bool:
     return False
 
 
-def _no_existing(run_id: str) -> ExistingRun | None:
+def _no_existing(run_id: str, build: Build) -> ExistingRun | None:
     return None
 
 
@@ -138,7 +138,7 @@ def is_run_recorded(dedup_key: str) -> bool:
 
     존재 여부만 돌려주므로 일시 오류로 중단된 실행을 구분하거나 복구 대상에 올리지 않는다.
     상태 확인과 복구를 분리하려면 TilBatchRunner에 find_existing=lookup_recorded_run을,
-    자동 재개까지 연결하려면 proceed_run=runs.proceed를 함께 준다.
+    자동 재개까지 연결하려면 proceed_run=resume_recorded_run을 함께 준다.
     """
     if not dedup_key or not dedup_key.strip():
         return False
@@ -148,30 +148,38 @@ def is_run_recorded(dedup_key: str) -> bool:
     return run_records.exists(run_id)
 
 
-def lookup_recorded_run(run_id: str) -> ExistingRun | None:
-    """실행 ID로 DB의 현재 상태와 일시 오류 복구 가능 여부를 조회한다.
+def lookup_recorded_run(run_id: str, build: Build) -> ExistingRun | None:
+    """실행 ID로 DB의 현재 상태와 자동으로 재개해도 되는지를 조회한다.
 
     빈 값이나 형식이 틀린 ID는 DB를 조회하지 않고 None을 돌려준다.
-    workflow_runs.status가 FAILED이고 알림(NOTIFIED)을 제외한 마지막 실행 이벤트가
-    RetryableError로 실패한 경우에만 recoverable=True로 표시한다.
+    상태가 FAILED이고 recovery가 저장된 체크포인트를 RESUME으로 판정할 때만 recoverable=True다.
+    예약(B01), 게시 확인(V01), 정리(C01)처럼 MANUAL이나 VERIFY_POST인 단계는 재개하지 않는다.
     """
     if not run_id or not run_id.strip() or not _RUN_ID.fullmatch(run_id):
         return None
     record = run_records.get_run(run_id)
     if record is None:
         return None
-    recoverable = False
-    if record.status == "FAILED":
-        events = run_records.read(run_id)
-        latest = next((event for event in reversed(events) if event.status != "NOTIFIED"), None)
-        recoverable = (
-            latest is not None and latest.status == "FAILED" and latest.error == "RetryableError"
-        )
     return ExistingRun(
         run_id=record.run_id,
         status=cast(RunStatus, record.status),
-        recoverable=recoverable,
+        recoverable=record.status == "FAILED"
+        and recovery.inspect_saved_run(run_id, build).action == "RESUME",
     )
+
+
+def resume_recorded_run(run_id: str, build: Build, notifier: Notifier) -> StateSnapshot:
+    """lookup_recorded_run과 같은 조건을 실행 잠금 안에서 다시 확인하고 runs.proceed로 이어 간다.
+
+    조회한 뒤 다른 곳에서 진행해 조건이 달라졌으면 단계를 돌리지 않고 ManualRequiredError를 낸다.
+    """
+
+    def check(snapshot: StateSnapshot) -> None:
+        plan = recovery.plan_recovery(snapshot, run_records.read(run_id))
+        if run_status(snapshot) != "FAILED" or plan.action != "RESUME":
+            raise ManualRequiredError(f"자동으로 이어 갈 수 없는 실행입니다: {run_id}")
+
+    return runs.proceed(run_id, build, notifier, check=check)
 
 
 def _run_id_from_key(batch: TopicBatch, dedup_key: str) -> str:
@@ -184,8 +192,9 @@ class TilBatchRunner:
     """ScanSchedule이 호출할 진입점. 배치 하나가 실패해도 나머지 배치는 계속 시작한다.
 
     중복 생성 방지와 기존 실행의 상태 확인·복구를 분리하려면 find_existing=lookup_recorded_run을
-    연결하고, 일시 오류로 멈춘 실행을 같은 체크포인트에서 재개하려면 proceed_run=runs.proceed를
-    함께 준다. proceed_run을 생략하면 복구 대상은 SKIPPED(needs_recovery=True)로 남긴다.
+    연결하고, 일시 오류로 멈춘 실행을 같은 체크포인트에서 재개하려면
+    proceed_run=resume_recorded_run을 함께 준다. runs.proceed를 바로 주면 예약이나
+    정리 단계도 다시 돈다. 생략하면 복구 대상은 SKIPPED(needs_recovery=True)로 남긴다.
     is_already_started=is_run_recorded는 기존 호환용 단순 존재 확인이다.
     """
 
@@ -194,7 +203,7 @@ class TilBatchRunner:
     notifier: Notifier
     config_rev: str
     is_already_started: Callable[[str], bool] = _never_started
-    find_existing: Callable[[str], ExistingRun | None] = _no_existing
+    find_existing: Callable[[str, Build], ExistingRun | None] = _no_existing
     new_run_id: Callable[[TopicBatch, str], str] = _run_id_from_key
     start_run: StartRun = runs.start
     proceed_run: ProceedRun | None = None
@@ -223,7 +232,7 @@ class TilBatchRunner:
                 new_id = self.new_run_id(batch, dedup_key)
                 if not _RUN_ID.fullmatch(new_id):
                     raise FatalError("실행 ID(run_id) 형식을 확인하세요.")
-                existing = self.find_existing(new_id)
+                existing = self.find_existing(new_id, self.build)
             if existing is not None:
                 seen_keys.add(dedup_key)
                 if existing.recoverable and self.proceed_run is not None:
