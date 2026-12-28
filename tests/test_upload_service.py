@@ -750,6 +750,26 @@ def test_db_unsaved_waits_for_another_claim(db_user: str) -> None:
 
 
 @needs_db
+def test_db_unsaved_waits_for_the_first_claim(db_user: str) -> None:
+    source, key = _registered(db_user)
+    with ThreadPoolExecutor(1) as pool:
+        with connect() as conn:
+            # 다른 요청이 작업을 처음 등록하는 중이고 아직 커밋하지 않아 행이 보이지 않는다
+            conn.execute(
+                "insert into external_resources (resource_id, provider, resource_type,"
+                " operation_key, status, claimed_by, claim_expires_at, parent_id, content_hash,"
+                " version) values (%s, 'drive', 'til_raw', %s, 'PENDING', 'other',"
+                " clock_timestamp() + interval '10 minutes', %s, %s, 1)",
+                (f"first-{db_user}", key, f"raw-{db_user}", source.sha256),
+            )
+            late = pool.submit(uploads.unsaved, source, key)
+            with pytest.raises(FutureTimeout):
+                late.result(timeout=0.5)
+        late.result(timeout=5)
+    assert uploads.results(f"{db_user}-1", db_user) == [Result(1, "til.md", "PENDING", None)]
+
+
+@needs_db
 @pytest.mark.parametrize("error_cls", [RetryableError, FatalError, ManualRequiredError])
 def test_db_late_error_returns_the_save_finished_by_another_request(
     db_user: str, error_cls: type[ReelforgeError]
