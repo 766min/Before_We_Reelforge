@@ -107,7 +107,8 @@ class StoryboardNode:
     P04는 세 편을 동시에 쓰므로 넘기는 것은 여러 스레드에서 써도 되어야 한다.
 
     speakers: P04는 일반 화자 세 명, P05는 MASTER.
-    load_til: 채택, 공유 여부, 파일 해시를 다시 확인하고 정제본을 읽는다. 노드가 돌 때마다 부른다.
+    load_til: 채택, 공유 여부, 파일 해시를 다시 확인하고 정제본을 읽는다.
+        노드를 시작할 때와 화자별 AI 전송 직전(재시도 포함)에 부른다.
     folder: AI가 쓴 콘티를 DB와 Drive보다 먼저 남기는 폴더. 서버를 다시 켜도 남아 있어야
         하고, 승인 전 콘티라 다른 사용자가 들어올 수 없어야 한다 (0700).
     save_body: 콘티 JSON을 Drive에 저장하고 파일 ID를 돌려준다. 다시 불러도 파일은 하나다.
@@ -165,7 +166,7 @@ class StoryboardNode:
         prompt = self.load_prompt(s) if None in written.values() else None
         with ThreadPoolExecutor(len(plans)) as pool:
             writing = {
-                id_: pool.submit(self._write, s["run_id"], til, plan, prompt)
+                id_: pool.submit(self._write, s, til, plan, prompt)
                 for id_, plan in plans.items()
                 if isinstance(plan, _Job)
             }
@@ -347,16 +348,16 @@ class StoryboardNode:
             for finding in found.findings
         ]
 
-    def _write(self, run_id: str, til: AdoptedTil, job: _Job, prompt: Prompt | None) -> _Saved:
+    def _write(self, state: State, til: AdoptedTil, job: _Job, prompt: Prompt | None) -> _Saved:
         """서버 폴더 → DB 등록 → Drive → DB에 파일 ID 순서로 남긴다 (docs/schema.md 1절)."""
         if isinstance(job.write, _Local):
             local = job.write
         else:
             assert prompt  # 새로 쓸 콘티가 있으면 __call__에서 읽었다
-            local = self._ask(run_id, til, job.version, job.basis, job.write, prompt)
+            local = self._ask(state, til, job.version, job.basis, job.write, prompt)
         row = self.store.reserve(
             local.storyboard,
-            run_id=run_id,
+            run_id=state["run_id"],
             til=til.ref,
             facts=[fact.ref for fact in til.facts],
             technical_retry_count=local.technical_retry_count,
@@ -370,7 +371,7 @@ class StoryboardNode:
 
     def _ask(
         self,
-        run_id: str,
+        state: State,
         til: AdoptedTil,
         version: int,
         basis: str,
@@ -378,14 +379,21 @@ class StoryboardNode:
         prompt: Prompt,
     ) -> _Local:
         old = data.revision
+        run_id = state["run_id"]
 
         def allowed(text: str) -> bool:
-            return self.may_send(
+            permitted = self.may_send(
                 text,
                 purpose="REVISE_STORYBOARD" if old else "GENERATE_STORYBOARD",
                 target_id=old.candidate_id if old else til.ref.document_id,
                 version=old.previous_version if old else til.ref.version,
             )
+            if permitted is not True:
+                return False
+            # 화자별 재시도 사이에도 공유가 철회되거나 채택 근거가 바뀔 수 있다.
+            if self.load_til(state) != til:
+                raise ManualRequiredError(f"전송 직전에 채택본이 바뀌었습니다: {til.ref.key}")
+            return True
 
         draft = generate_storyboard(
             data,

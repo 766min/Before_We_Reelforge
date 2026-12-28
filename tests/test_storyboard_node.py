@@ -322,7 +322,7 @@ def test_only_the_failed_storyboard_is_revised(run_id: str) -> None:
         "feedback": found_in(f"{name}@1"),
     }
     assert world.checks[-1] == ("REVISE_STORYBOARD", name, 1)
-    assert world.loads == 2  # 다시 올 때도 채택과 공유를 확인한다
+    assert world.loads == 6  # 노드 진입 두 번, 최초 세 편과 수정 한 편 전송 직전
     assert counts(run_id) == [0, 1, 0]
 
 
@@ -440,7 +440,7 @@ def test_master_writes_from_the_til_only(run_id: str) -> None:
     first = world.asked("ieum")[0]
     assert world.asked("master") == [first | {"persona": _persona("master")[0].model_dump()}]
     assert world.checks[-1] == ("GENERATE_STORYBOARD", "TIL-DOC-001", 1)
-    assert world.loads == 2  # 마스터를 부를 때도 채택과 공유를 확인한다
+    assert world.loads == 6  # 노드 진입 두 번, 일반 세 편과 마스터 한 편 전송 직전
     row = storyboards.read(f"{run_id}-master", 1)
     assert row and (row.status, row.til_version) == ("STORED", REF.key)
 
@@ -840,6 +840,30 @@ def test_wrong_til_is_not_sent(til: AdoptedTil, reason: str) -> None:
     with pytest.raises(ManualRequiredError, match=reason):
         world.node(state())
     assert not world.inputs
+
+
+def test_changed_hash_before_sending_stops_all_speakers() -> None:
+    world = World(SimpleNamespace(last_version=lambda _: 0))
+
+    def change(text: str, **kwargs: Any) -> bool:
+        world.til = replace(TIL, sha256="b" * 64)
+        return True
+
+    world.node = replace(world.node, may_send=change)
+    with pytest.raises(ManualRequiredError, match="전송 직전"):
+        world.node(state())
+    assert not world.inputs
+
+
+def test_retry_checks_the_adopted_til_again() -> None:
+    world = World(SimpleNamespace(last_version=lambda _: 0))
+    world.node = replace(world.node, speakers=MASTER)
+    world.replies["master"] = [RetryableError("일시 오류")]
+    world.meet = lambda: setattr(world, "til", replace(TIL, answer="바뀐 답"))
+    with pytest.raises(ManualRequiredError, match="전송 직전"):
+        world.node(state())
+    assert len(world.inputs) == 1
+    assert len(world.checks) == 2
 
 
 def test_one_empty_persona_stops_all_three(monkeypatch: pytest.MonkeyPatch) -> None:
