@@ -1,0 +1,570 @@
+"""TIL 업로드 서비스의 단위 시험과 DB 통합 시험."""
+
+import hashlib
+import os
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from adapters import migrate, resources, uploads
+from adapters.db import connect
+from adapters.resources import DocumentType
+from adapters.uploads import NOT_MARKDOWN, NOT_SAVED, NewFile, Result, Source
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from ports.files import DocumentKind, FileStore, Sharing, VideoFolder
+from reelforge.raw_topic import REF, LoadTopic
+from reelforge.state import State
+from reelforge.upload_service import UploadService, _revision_number, source_ref
+
+needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+
+
+class FakeFileStore(FileStore):
+    """원문 저장과 조회만 흉내 내는 메모리 저장소."""
+
+    def __init__(self) -> None:
+        self.files: dict[str, dict[str, Any]] = {}
+        self.save_errors: list[BaseException] = []
+        self.save_calls: int = 0
+        self.check_calls: int = 0
+        self.next_index: int = 1
+
+    def read_til(self, file_id: str, sha256: str, sharing: Sharing) -> str:
+        if sharing != "ALLOWED":
+            raise ManualRequiredError("공유가 허용되지 않았습니다.")
+        item = self.files.get(file_id)
+        if item is None:
+            raise ManualRequiredError("파일이 없습니다.")
+        content: bytes = item["content"]
+        if hashlib.sha256(content).hexdigest() != sha256:
+            raise ManualRequiredError("내용이 바뀌었습니다.")
+        return content.decode("utf-8")
+
+    def new_file_id(self) -> str:
+        file_id = f"drive-file-{self.next_index}"
+        self.next_index += 1
+        return file_id
+
+    def save_document(
+        self,
+        content: bytes,
+        sha256: str,
+        *,
+        kind: DocumentKind,
+        folder_id: str,
+        name: str,
+        file_id: str,
+    ) -> None:
+        self.save_calls += 1
+        if self.save_errors:
+            raise self.save_errors.pop(0)
+        item = {
+            "content": content,
+            "sha256": sha256,
+            "kind": kind,
+            "folder_id": folder_id,
+            "name": name,
+            "file_id": file_id,
+        }
+        existing = self.files.get(file_id)
+        if existing is not None and existing != item:
+            raise ManualRequiredError("다른 내용의 파일이 이미 있습니다.")
+        self.files[file_id] = item
+
+    def check_document(
+        self, sha256: str, *, kind: DocumentKind, folder_id: str, name: str, file_id: str
+    ) -> None:
+        self.check_calls += 1
+        item = self.files.get(file_id)
+        expected = {
+            "sha256": sha256,
+            "kind": kind,
+            "folder_id": folder_id,
+            "name": name,
+            "file_id": file_id,
+        }
+        if item is None:
+            raise ManualRequiredError("파일이 없습니다.")
+        actual = {key: item[key] for key in expected}
+        if actual != expected:
+            raise ManualRequiredError("파일 정보가 다릅니다.")
+
+    def read_document(
+        self, *, kind: DocumentKind, folder_id: str, name: str, file_id: str
+    ) -> bytes:
+        raise NotImplementedError
+
+    def save_video(self, video: Path, sha256: str, run_id: str, version: int) -> str:
+        raise NotImplementedError
+
+    def move_video(
+        self, file_id: str, sha256: str, run_id: str, version: int, folder: VideoFolder
+    ) -> None:
+        raise NotImplementedError
+
+    def trash_video(self, file_id: str, sha256: str, run_id: str, version: int) -> None:
+        raise NotImplementedError
+
+
+def _make_source(
+    source_id: str,
+    content: bytes,
+    *,
+    upload_id: str = "up-1",
+    file_number: int = 1,
+    status: str = "PENDING",
+    drive_file_id: str | None = None,
+    sharing: Sharing = "ALLOWED",
+    revision: str = "r1",
+    namespace: str = "upload",
+    uploaded_by: str = "user-1",
+) -> Source:
+    return Source(
+        source_namespace=namespace,
+        source_id=source_id,
+        revision=revision,
+        upload_id=upload_id,
+        file_number=file_number,
+        sha256=hashlib.sha256(content).hexdigest(),
+        status=status,  # type: ignore[arg-type]
+        drive_file_id=drive_file_id,
+        sharing=sharing,
+        sharing_decided_at=None,
+        uploaded_by=uploaded_by,
+    )
+
+
+@dataclass
+class _Harness:
+    registered: list[Source | None]
+    files: FakeFileStore = field(default_factory=FakeFileStore)
+    saved_calls: list[tuple[Source, str]] = field(default_factory=list)
+    failed_calls: list[Source] = field(default_factory=list)
+    save_raw_calls: list[dict[str, Any]] = field(default_factory=list)
+    save_raw_side_effects: dict[str, str | BaseException] = field(default_factory=dict)
+    register_calls: list[tuple[str, str, list[NewFile]]] = field(default_factory=list)
+    file_names: list[str] = field(default_factory=list)
+    _file_id_by_target: dict[tuple[str, int], str] = field(default_factory=dict)
+
+    def register(self, upload_id: str, user_id: str, batch: list[NewFile]) -> list[Source | None]:
+        self.register_calls.append((upload_id, user_id, batch))
+        self.file_names = [item.name for item in batch]
+        return list(self.registered)
+
+    def save_raw(
+        self,
+        files: FileStore,
+        content: bytes,
+        *,
+        kind: DocumentKind,
+        folder_id: str,
+        name: str,
+        resource_type: DocumentType,
+        target_id: str,
+        version: int,
+        run_id: str | None = None,
+    ) -> str:
+        assert files is self.files
+        self.save_raw_calls.append(
+            {
+                "content": content,
+                "kind": kind,
+                "folder_id": folder_id,
+                "name": name,
+                "resource_type": resource_type,
+                "target_id": target_id,
+                "version": version,
+                "run_id": run_id,
+            }
+        )
+        effect = self.save_raw_side_effects.get(target_id)
+        if isinstance(effect, BaseException):
+            raise effect
+        if isinstance(effect, str):
+            return effect
+        return self._file_id_by_target.setdefault(
+            (target_id, version), f"file-{len(self._file_id_by_target) + 1}"
+        )
+
+    def mark_saved(self, source: Source, file_id: str) -> None:
+        self.saved_calls.append((source, file_id))
+
+    def mark_failed(self, source: Source) -> None:
+        self.failed_calls.append(source)
+
+    def read_results(self, upload_id: str, user_id: str) -> list[Result]:
+        saved_ids = {s.source_id for s, _ in self.saved_calls}
+        failed_ids = {s.source_id for s in self.failed_calls}
+        out: list[Result] = []
+        for idx, (name, source) in enumerate(zip(self.file_names, self.registered, strict=True), 1):
+            if source is None:
+                out.append(Result(idx, name, "FAILED", NOT_MARKDOWN))
+            elif source.source_id in saved_ids or (
+                source.status == "SAVED" and source.drive_file_id
+            ):
+                out.append(Result(idx, name, "SAVED", None))
+            elif source.source_id in failed_ids or source.status == "FAILED":
+                out.append(Result(idx, name, "FAILED", NOT_SAVED))
+            else:
+                out.append(Result(idx, name, "PENDING", None))
+        return out
+
+    def service(self, folder_id: str = "raw-folder") -> UploadService:
+        return UploadService(
+            files=self.files,
+            folder_id=folder_id,
+            register=self.register,
+            mark_saved=self.mark_saved,
+            mark_failed=self.mark_failed,
+            read_results=self.read_results,
+            save_raw=self.save_raw,
+        )
+
+
+def test_mixed_batch_saves_only_markdown_with_safe_names() -> None:
+    first_bytes = "첫 번째 TIL".encode()
+    second_bytes = "두 번째 TIL".encode()
+    first = _make_source("S01", first_bytes, file_number=1)
+    second = _make_source("S02", second_bytes, file_number=3)
+    harness = _Harness([first, None, second])
+
+    outcome = harness.service().upload(
+        "up-1",
+        "user-1",
+        [
+            NewFile("../../secret.md", first_bytes, "ALLOWED"),
+            NewFile("notes.pdf", b"%PDF", "ALLOWED"),
+            NewFile("til 2.MD", second_bytes, "ALLOWED"),
+        ],
+    )
+
+    assert harness.save_raw_calls == [
+        {
+            "content": first_bytes,
+            "kind": "text/markdown",
+            "folder_id": "raw-folder",
+            "name": "S01-r1.md",
+            "resource_type": "til_raw",
+            "target_id": "upload/S01",
+            "version": 1,
+            "run_id": None,
+        },
+        {
+            "content": second_bytes,
+            "kind": "text/markdown",
+            "folder_id": "raw-folder",
+            "name": "S02-r1.md",
+            "resource_type": "til_raw",
+            "target_id": "upload/S02",
+            "version": 1,
+            "run_id": None,
+        },
+    ]
+    assert harness.saved_calls == [(first, "file-1"), (second, "file-2")]
+    assert harness.failed_calls == []
+    assert outcome.upload_id == "up-1"
+    assert outcome.results == (
+        Result(1, "../../secret.md", "SAVED", None),
+        Result(2, "notes.pdf", "FAILED", NOT_MARKDOWN),
+        Result(3, "til 2.MD", "SAVED", None),
+    )
+    assert outcome.sources == (
+        replace(first, status="SAVED", drive_file_id="file-1"),
+        None,
+        replace(second, status="SAVED", drive_file_id="file-2"),
+    )
+    assert outcome.saved_refs == ("upload/S01@r1", "upload/S02@r1")
+    assert all(REF.fullmatch(ref) for ref in outcome.saved_refs)
+
+
+def test_duplicate_files_in_same_batch_save_once() -> None:
+    content = "중복 내용".encode()
+    shared = _make_source("S01", content, file_number=1, sharing="FORBIDDEN")
+    harness = _Harness([shared, shared])
+
+    outcome = harness.service().upload(
+        "up-1",
+        "user-1",
+        [NewFile("a.md", content, "ALLOWED"), NewFile("b.md", content, "FORBIDDEN")],
+    )
+
+    assert len(harness.save_raw_calls) == 1
+    assert harness.saved_calls == [(shared, "file-1")]
+    saved_source = replace(shared, status="SAVED", drive_file_id="file-1")
+    assert outcome.sources == (saved_source, saved_source)
+    assert outcome.saved_refs == ("upload/S01@r1",)
+    assert all(src is not None and src.sharing == "FORBIDDEN" for src in outcome.sources)
+
+
+def test_reupload_already_saved_skips_drive_save() -> None:
+    content = "이미 저장된 내용".encode()
+    saved = _make_source(
+        "S01", content, status="SAVED", drive_file_id="existing-file", sharing="FORBIDDEN"
+    )
+    harness = _Harness([saved])
+
+    outcome = harness.service().upload("up-2", "user-2", [NewFile("til.md", content, "ALLOWED")])
+
+    assert harness.save_raw_calls == []
+    assert harness.saved_calls == []
+    assert harness.failed_calls == []
+    assert outcome.sources == (saved,)
+    assert outcome.saved_refs == ("upload/S01@r1",)
+
+
+def test_retry_previously_failed_upload_finishes_saving() -> None:
+    content = "재시도 본문".encode()
+    failed_src = _make_source("S01", content, status="FAILED", drive_file_id=None)
+    harness = _Harness([failed_src])
+
+    outcome = harness.service().upload("up-2", "user-1", [NewFile("til.md", content, "ALLOWED")])
+
+    assert len(harness.save_raw_calls) == 1
+    assert harness.saved_calls == [(failed_src, "file-1")]
+    assert harness.failed_calls == []
+    assert outcome.sources == (replace(failed_src, status="SAVED", drive_file_id="file-1"),)
+    assert outcome.saved_refs == ("upload/S01@r1",)
+
+
+@pytest.mark.parametrize("error_cls", [RetryableError, FatalError])
+def test_partial_failure_marks_failed_and_continues_batch(
+    error_cls: type[RetryableError] | type[FatalError],
+) -> None:
+    first_bytes = "실패 파일".encode()
+    second_bytes = "성공 파일".encode()
+    first = _make_source("S01", first_bytes, file_number=1)
+    second = _make_source("S02", second_bytes, file_number=2)
+    harness = _Harness([first, second])
+    harness.save_raw_side_effects["upload/S01"] = error_cls("sensitive detail")
+
+    outcome = harness.service().upload(
+        "up-1",
+        "user-1",
+        [
+            NewFile("first.md", first_bytes, "ALLOWED"),
+            NewFile("second.md", second_bytes, "ALLOWED"),
+        ],
+    )
+
+    assert harness.failed_calls == [first]
+    assert harness.saved_calls == [(second, "file-1")]
+    assert outcome.results == (
+        Result(1, "first.md", "FAILED", NOT_SAVED),
+        Result(2, "second.md", "SAVED", None),
+    )
+    assert outcome.sources == (
+        replace(first, status="FAILED", drive_file_id=None),
+        replace(second, status="SAVED", drive_file_id="file-1"),
+    )
+    assert outcome.saved_refs == ("upload/S02@r1",)
+
+
+def test_manual_required_error_propagates_without_marking_failed() -> None:
+    content = "확인 필요".encode()
+    source = _make_source("S01", content)
+    harness = _Harness([source])
+    harness.save_raw_side_effects["upload/S01"] = ManualRequiredError("결과 불명")
+
+    with pytest.raises(ManualRequiredError, match="결과 불명"):
+        harness.service().upload("up-1", "user-1", [NewFile("til.md", content, "ALLOWED")])
+
+    assert harness.failed_calls == []
+    assert harness.saved_calls == []
+
+
+@pytest.mark.parametrize("content", [b"", b"   \n\t  ", b"\xff\xfe"])
+def test_blank_or_invalid_utf8_markdown_marks_failed_without_drive(content: bytes) -> None:
+    source = _make_source("S01", content)
+    harness = _Harness([source, source])
+
+    outcome = harness.service().upload(
+        "up-1",
+        "user-1",
+        [NewFile("bad.md", content, "ALLOWED"), NewFile("bad-dup.md", content, "ALLOWED")],
+    )
+
+    assert harness.save_raw_calls == []
+    assert harness.saved_calls == []
+    assert harness.failed_calls == [source]
+    failed_source = replace(source, status="FAILED", drive_file_id=None)
+    assert outcome.sources == (failed_source, failed_source)
+    assert outcome.saved_refs == ()
+
+
+@pytest.mark.parametrize("sharing", ["FORBIDDEN", "UNKNOWN"])
+def test_forbidden_and_unknown_markdown_still_saved_with_sharing_preserved(
+    sharing: Sharing,
+) -> None:
+    content = f"{sharing} 원문".encode()
+    source = _make_source("S01", content, sharing=sharing)
+    harness = _Harness([source])
+
+    outcome = harness.service().upload("up-1", "user-1", [NewFile("private.md", content, sharing)])
+
+    assert len(harness.save_raw_calls) == 1
+    assert harness.saved_calls == [(source, "file-1")]
+    assert outcome.sources == (replace(source, status="SAVED", drive_file_id="file-1"),)
+    assert outcome.sources[0] is not None
+    assert outcome.sources[0].sharing == sharing
+
+
+@pytest.mark.parametrize(
+    ("folder_id", "upload_id", "user_id", "files"),
+    [
+        ("", "up-1", "user-1", [NewFile("a.md", b"ok", "ALLOWED")]),
+        ("bad folder", "up-1", "user-1", [NewFile("a.md", b"ok", "ALLOWED")]),
+        ("raw-folder", "", "user-1", [NewFile("a.md", b"ok", "ALLOWED")]),
+        ("raw-folder", "bad id", "user-1", [NewFile("a.md", b"ok", "ALLOWED")]),
+        ("raw-folder", "up-1", "", [NewFile("a.md", b"ok", "ALLOWED")]),
+        ("raw-folder", "up-1", "bad user", [NewFile("a.md", b"ok", "ALLOWED")]),
+        ("raw-folder", "up-1", "user-1", []),
+    ],
+)
+def test_invalid_upload_arguments_raise_fatal(
+    folder_id: str, upload_id: str, user_id: str, files: list[NewFile]
+) -> None:
+    harness = _Harness([])
+    with pytest.raises(FatalError):
+        harness.service(folder_id=folder_id).upload(upload_id, user_id, files)
+    assert harness.register_calls == []
+
+
+def test_register_length_mismatch_raises_fatal() -> None:
+    harness = _Harness([])
+    with pytest.raises(FatalError, match="원문 수"):
+        harness.service().upload("up-1", "user-1", [NewFile("a.md", b"ok", "ALLOWED")])
+
+
+@pytest.mark.parametrize("bad_revision", ["", "1", "r0", "r01", "v1", "r1\n"])
+def test_invalid_revision_raises_fatal(bad_revision: str) -> None:
+    with pytest.raises(FatalError, match="리비전"):
+        _revision_number(bad_revision)
+
+
+def test_invalid_source_ref_raises_fatal_without_marking_failed() -> None:
+    bad = _make_source("S1", b"ok")
+    with pytest.raises(FatalError, match="형식"):
+        source_ref(bad)
+    harness = _Harness([bad])
+    with pytest.raises(FatalError, match="형식"):
+        harness.service().upload("up-1", "user-1", [NewFile("a.md", b"ok", "ALLOWED")])
+    assert harness.save_raw_calls == []
+    assert harness.failed_calls == []
+
+
+@needs_db
+def test_db_backed_upload_service_end_to_end() -> None:
+    migrate.run()
+    user_id = "user-" + os.urandom(4).hex()
+    folder_id = f"raw-{user_id}"
+    store = FakeFileStore()
+    service = UploadService(files=store, folder_id=folder_id)
+    created_keys: list[str] = []
+
+    def track(src: Source | None) -> None:
+        if src is not None:
+            key = resources.operation_key(
+                "drive", "til_raw", f"{src.source_namespace}/{src.source_id}", 1
+            )
+            if key not in created_keys:
+                created_keys.append(key)
+
+    with connect() as conn:
+        conn.execute(
+            "insert into users (user_id, email, google_sub) values (%s, %s, %s)",
+            (user_id, f"{user_id}@example.com", user_id),
+        )
+    try:
+        first_file = NewFile("../untrusted.md", f"{user_id} first".encode(), "ALLOWED")
+        pdf_file = NewFile("ignored.pdf", b"%PDF", "ALLOWED")
+        outcome1 = service.upload(f"{user_id}-1", user_id, [first_file, pdf_file])
+        src1, pdf_src = outcome1.sources
+        assert src1 is not None and pdf_src is None
+        track(src1)
+        assert src1.status == "SAVED" and src1.drive_file_id is not None
+        assert outcome1.results == (
+            Result(1, "../untrusted.md", "SAVED", None),
+            Result(2, "ignored.pdf", "FAILED", NOT_MARKDOWN),
+        )
+        ref1 = source_ref(src1)
+        assert outcome1.saved_refs == (ref1,)
+        assert REF.fullmatch(ref1)
+        assert store.files[src1.drive_file_id]["name"] == f"{src1.source_id}-{src1.revision}.md"
+        assert store.files[src1.drive_file_id]["folder_id"] == folder_id
+        assert len(store.files) == 1
+
+        loader = LoadTopic(
+            store,
+            category=lambda _: "backend",
+            contributor=lambda uid: f"nick-{uid}",
+        )
+        state: State = {
+            "run_id": "run-1",
+            "dedup_key": "run-1",
+            "config_rev": "1",
+            "topic_id": "topic-1",
+            "source_refs": [ref1],
+        }
+        topic = loader(state)
+        assert topic.sources[0].body == f"{user_id} first"
+
+        # 2. Failed save followed by retry finishes with a single Drive file ID
+        retry_file = NewFile("retry.md", f"{user_id} retry".encode(), "ALLOWED")
+        store.save_errors.append(RetryableError("transient"))
+        outcome_fail = service.upload(f"{user_id}-2", user_id, [retry_file])
+        (failed_src,) = outcome_fail.sources
+        assert failed_src is not None
+        track(failed_src)
+        assert failed_src.status == "FAILED" and failed_src.drive_file_id is None
+        assert outcome_fail.results == (Result(1, "retry.md", "FAILED", NOT_SAVED),)
+        assert outcome_fail.saved_refs == ()
+        retry_key = resources.operation_key(
+            "drive", "til_raw", f"{failed_src.source_namespace}/{failed_src.source_id}", 1
+        )
+        rec_before = resources.read(retry_key)
+        assert rec_before is not None and rec_before.status == "SENT"
+        assert rec_before.external_id is not None
+
+        with connect() as conn:
+            conn.execute(
+                "update external_resources set claim_expires_at = clock_timestamp()"
+                " - interval '1 second' where operation_key = %s",
+                (retry_key,),
+            )
+        outcome_retry = service.upload(f"{user_id}-3", user_id, [retry_file])
+        (retried_src,) = outcome_retry.sources
+        assert retried_src is not None
+        assert retried_src.status == "SAVED"
+        assert retried_src.drive_file_id == rec_before.external_id
+        assert outcome_retry.results == (Result(1, "retry.md", "SAVED", None),)
+        assert uploads.results(f"{user_id}-2", user_id) == [Result(1, "retry.md", "SAVED", None)]
+        assert len(store.files) == 2
+
+        # 3. Re-uploading with FORBIDDEN then ALLOWED never lifts the ban or re-saves
+        saves_before = store.save_calls
+        outcome_forbid = service.upload(
+            f"{user_id}-4", user_id, [replace(first_file, sharing="FORBIDDEN")]
+        )
+        outcome_allow = service.upload(
+            f"{user_id}-5", user_id, [replace(first_file, sharing="ALLOWED")]
+        )
+        assert store.save_calls == saves_before
+        assert outcome_forbid.sources[0] is not None
+        assert outcome_forbid.sources[0].sharing == "FORBIDDEN"
+        assert outcome_allow.sources[0] is not None
+        assert outcome_allow.sources[0].sharing == "FORBIDDEN"
+        found = uploads.find(src1.source_namespace, src1.source_id, src1.revision)
+        assert found is not None and found.sharing == "FORBIDDEN"
+        with pytest.raises(ManualRequiredError, match="공유가 허용되지"):
+            loader(state)
+    finally:
+        with connect() as conn:
+            if created_keys:
+                conn.execute(
+                    "delete from external_resources where operation_key = any(%s)",
+                    (created_keys,),
+                )
+            conn.execute("delete from uploaded_files where uploaded_by = %s", (user_id,))
+            conn.execute("delete from users where user_id = %s", (user_id,))
