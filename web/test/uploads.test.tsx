@@ -73,6 +73,31 @@ test("직접 확인하지 않으면 공유 여부를 모르는 것으로 보낸�
   expect(sent.map((form) => form.get("sharing"))).toEqual(["UNKNOWN", "UNKNOWN", "FORBIDDEN"]);
 });
 
+test("다른 파일을 고르면 다시 확인해야 한다", async () => {
+  const sent = open("USER", [0], [0], [0]);
+  await pick("a.md");
+  confirm();
+  for (let n = 1; n <= 3; n++) {
+    await upload();
+    await vi.waitFor(() => expect(sent).toHaveLength(n));
+    await vi.waitFor(() => expect(screen.getByRole("main").inert).toBeFalsy());
+    if (n === 1) await pick("b.md");
+    if (n === 2) confirm();
+  }
+  expect(sent.map((form) => form.get("sharing"))).toEqual(["ALLOWED", "UNKNOWN", "ALLOWED"]);
+});
+
+test.each([
+  ["너무 많은", Array.from({ length: 21 }, (_, n) => new File(["글"], `${n}.md`))],
+  ["너무 큰", [new File(["a".repeat(1_000_001)], "큰.md")]],
+])("%s 파일은 보내지 않고 알린다", async (_, files) => {
+  const sent = open("USER");
+  fireEvent.change(await screen.findByLabelText("TIL 파일"), { target: { files } });
+  await upload();
+  await screen.findByText("한 번에 20개, 파일마다 1MB까지 올릴 수 있어요.");
+  expect(sent).toHaveLength(0);
+});
+
 test("답을 못 받으면 같은 업로드로 다시 보내고, 파일을 바꾸면 새 업로드가 된다", async () => {
   const sent = open("USER", [0], [500], [200, [row(1, "a.md", "SAVED")]], [
     200,

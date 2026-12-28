@@ -25,6 +25,10 @@ export function Uploads({ run }: { run: Run }) {
     body.set("sharing", !confirmed ? "UNKNOWN" : allowed ? "ALLOWED" : "FORBIDDEN");
     for (const file of picked.files) body.append("file", file);
     run(async () => {
+      // 서버도 거절하지만, 너무 크면 다 받기 전에 끊어서 이유가 화면에 오지 못할 수 있다
+      if (picked.files.length > 20 || picked.files.some((file) => file.size > 1_000_000)) {
+        throw new ApiError(413, "한 번에 20개, 파일마다 1MB까지 올릴 수 있어요.");
+      }
       try {
         setResults(await api<Result[]>("POST", "/uploads", body));
       } catch (error) {
@@ -103,9 +107,10 @@ export function Uploads({ run }: { run: Run }) {
           accept=".md"
           multiple
           required
-          onChange={(event) =>
-            setPicked({ id: crypto.randomUUID(), files: [...(event.target.files ?? [])] })
-          }
+          onChange={(event) => {
+            setPicked({ id: crypto.randomUUID(), files: [...(event.target.files ?? [])] });
+            setConfirmed(false); // 앞에 고른 파일을 확인한 것이다
+          }}
         />
       </div>
       <fieldset className="field">
