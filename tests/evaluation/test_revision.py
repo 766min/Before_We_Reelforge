@@ -193,6 +193,12 @@ def test_tx3_keeps_ready_but_loses_an_essential_condition() -> None:
     pair = inputs("calibration/learning")[127]
     expected = keys("calibration/learning")[127]["cases"][0]
     assert expected["after"] == "T-X3"
+    observation_ref = "mutation-til@1#3"
+    assert any(
+        item["ref"] == observation_ref and item["observation"] == "19개 중 17개 검출"
+        for item in pair["before"]["draft"]["evidence"]
+    )
+    assert all(item["ref"] != observation_ref for item in pair["after"]["draft"]["evidence"])
 
     def assess(version: int, side: str) -> til.Assessment:
         draft = pair[side]["draft"]
@@ -213,6 +219,7 @@ def test_tx3_keeps_ready_but_loses_an_essential_condition() -> None:
     a, b = assess(1, "before"), assess(2, "after")
     check = RevisionReview(a.record.event, b.record.event, (RequestCheck("r", True),), False, False)
     assert check.decide(a, b) == "REJECT"
+    assert a.decision == expected["prior"] == "REJECT"
     assert b.decision == expected["recheck"] == "READY"
     assert not expected["accept"] and not expected["preserved"]
     assert replace(check, preserved=True).decide(a, b) == "ACCEPT"
