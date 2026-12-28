@@ -18,7 +18,8 @@ from typing import Any
 
 from pydantic import BaseModel, FiniteFloat
 
-from common.exceptions import FatalError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from common.private_folder import make_private_folder
 from storyboard.pilot import validate_saved
 
 # 임시값. 영상 규격은 팀에서 아직 정하지 않았다 (BEF-5)
@@ -114,12 +115,14 @@ def make_timeline(
         seconds = spoken.end - spoken.start
         if not _fits(spoken, scene.narration) or round(seconds * FPS) < 1:
             raise FatalError(f"{n}번째 장면의 대사와 음성 시각이 맞지 않습니다.")
+        visual = scene.visual.model_dump()
+        # 뺄셈에서 생긴 아주 작은 차이로 한 프레임이 늘지 않게 한다
+        frames = math.ceil(round((seconds + PAUSE) * FPS, 3))
         scenes.append(
             {
                 "subtitle": scene.subtitle,
-                "visual": scene.visual.model_dump(),
-                # 뺄셈에서 생긴 아주 작은 차이로 한 프레임이 늘지 않게 한다
-                "frames": math.ceil(round((seconds + PAUSE) * FPS, 3)),
+                "visual": visual,
+                "frames": frames,
                 "captions": _captions(spoken, round(seconds * FPS)),
                 "audio_sha256": spoken.audio_sha256,
             }
@@ -209,7 +212,8 @@ def make_video(
     """{folder}/{run_id}/video-vNNN.mp4를 만든다. audio는 장면 순서대로 하나씩이다.
 
     같은 시간표와 음성으로 다시 부르면 이미 만든 영상을 확인하고 돌려준다. 같은 버전에 다른 영상은
-    만들지 않는다. 오류가 나면 완성된 이름의 파일은 남지 않는다.
+    만들지 않는다. 오류가 나면 완성된 이름의 영상은 남지 않는다. 승인 전 영상이라 본인만 읽을 수
+    있고, 만들었을 때의 해시를 옆의 video-vNNN.sha256에 적어 둔다.
     """
     # 음성(M01)과 같은 폴더를 쓴다. Windows와 macOS에서는 대소문자만 다르면 같은 폴더다
     if not re.fullmatch(r"[a-z0-9_-]+", run_id) or version < 1:
@@ -228,7 +232,7 @@ def make_video(
     if target.exists():
         return _made_before(target, sum(frames), source)
 
-    target.parent.mkdir(parents=True, exist_ok=True)
+    make_private_folder(target.parent)
     with TemporaryDirectory(dir=target.parent, prefix=".making-") as name:
         work = Path(name)
         silent, done = work / "silent.mp4", work / "done.mp4"
@@ -239,11 +243,17 @@ def make_video(
             path.write_bytes(voice)
         _add_sound(silent, checked, frames, source, done)
         _check(done, sum(frames), source)
+        sha256, note = _hash(done), work / "sha256"
+        note.write_text(sha256, encoding="ascii")
+        for path in (done, note):
+            path.chmod(0o600)
+        # 해시를 먼저 둔다. 영상을 두기 전에 꺼지면 다시 만들 때 새로 적는다
+        os.replace(note, target.with_suffix(".sha256"))
         try:
             os.link(done, target)  # 그사이 다른 쪽이 만들었으면 덮어쓰지 않고 실패한다
         except FileExistsError:
             return _made_before(target, sum(frames), source)
-    return _video(target)
+    return Video(target, sha256)
 
 
 def _voice(path: Path, sha256: str, number: int) -> bytes:
@@ -325,11 +335,14 @@ def _made_before(target: Path, frames: int, source: str) -> Video:
         raise FatalError(
             f"{target.name}이 이미 있는데 내용이 다릅니다. 영상 버전을 올려 다시 만드세요."
         ) from None
-    return _video(target)
+    note, sha256 = target.with_suffix(".sha256"), _hash(target)
+    if not note.exists() or note.read_text(encoding="ascii") != sha256:
+        raise ManualRequiredError(f"{target.name}이 만든 뒤에 바뀌었는지 사람이 확인해야 합니다.")
+    return Video(target, sha256)
 
 
-def _video(path: Path) -> Video:
-    return Video(path, hashlib.sha256(path.read_bytes()).hexdigest())
+def _hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _probe(path: Path, *options: str) -> dict[str, Any]:

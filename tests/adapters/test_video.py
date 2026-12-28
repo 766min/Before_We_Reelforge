@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,12 @@ import pytest
 
 from adapters import video
 from adapters.video import BACKGROUNDS, Video, choose_background, make_timeline, make_video
-from common.exceptions import FatalError, ReelforgeError, RetryableError
+from common.exceptions import (
+    FatalError,
+    ManualRequiredError,
+    ReelforgeError,
+    RetryableError,
+)
 from storyboard.pilot import Storyboard, to_saved
 
 SECRET = "비공개 대사"
@@ -147,7 +153,7 @@ class Tools:
         streams = [{**picture, **self.picture}, {**sound, **self.sound}]
         return {
             "streams": streams if self.streams is None else self.streams,
-            "format": {"tags": {"comment": path.read_bytes().decode()}},
+            "format": {"tags": {"comment": path.read_bytes().decode().split("|")[0]}},
         }
 
     def count(self, name: str) -> int:
@@ -180,7 +186,7 @@ def test_video_is_saved_where_the_next_step_reads_it(
 
     assert made.path == tmp_path / "videos" / "run-1" / "video-v002.mp4"
     assert made.sha256 == hashlib.sha256(made.path.read_bytes()).hexdigest()
-    assert files(tmp_path / "videos") == ["video-v002.mp4"]
+    assert files(tmp_path / "videos") == ["video-v002.mp4", "video-v002.sha256"]
 
 
 def test_each_scene_lasts_as_long_as_its_voice(
@@ -259,7 +265,7 @@ def test_voice_changed_while_rendering_is_not_used(
     tools.while_rendering = lambda: audio[1].write_bytes(b"other voice")
     make_video(timeline(), audio, "run-1", 1, tmp_path / "videos")
     assert tools.mixed == [b"silent", b"1.wav", b"2.wav", b"3.wav"]
-    assert files(tmp_path / "videos") == ["video-v001.mp4"]
+    assert files(tmp_path / "videos") == ["video-v001.mp4", "video-v001.sha256"]
 
 
 @pytest.mark.parametrize(
@@ -330,6 +336,44 @@ def test_running_again_returns_the_same_video(
     first = make_video(timeline(), audio, "run-1", 1, tmp_path)
     assert make_video(timeline(), audio, "run-1", 1, tmp_path) == first
     assert tools.count("node") == 1
+
+
+def _edit_video(made: Path) -> None:
+    made.write_bytes(made.read_bytes() + b"|other")  # 규격과 적어 둔 출처는 그대로다
+
+
+def _lose_hash(made: Path) -> None:
+    made.with_suffix(".sha256").unlink()
+
+
+@pytest.mark.parametrize("change", [_edit_video, _lose_hash])
+def test_video_changed_after_it_was_made_is_not_used(
+    tools: Tools, audio: list[Path], tmp_path: Path, change: Callable[[Path], None]
+) -> None:
+    change(make_video(timeline(), audio, "run-1", 1, tmp_path).path)
+    with pytest.raises(ManualRequiredError, match="사람이 확인"):
+        make_video(timeline(), audio, "run-1", 1, tmp_path)
+    assert tools.count("node") == 1
+
+
+def test_stopping_just_before_the_video_is_placed_can_be_continued(
+    tools: Tools, audio: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def stop(done: Path, target: Path) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(os, "link", stop)
+        make_video(timeline("다른 대사다."), audio, "run-1", 1, tmp_path)
+    made = make_video(timeline(), audio, "run-1", 1, tmp_path)
+    assert make_video(timeline(), audio, "run-1", 1, tmp_path) == made
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows는 폴더의 ACL을 따른다")
+def test_unapproved_video_is_private(tools: Tools, audio: list[Path], tmp_path: Path) -> None:
+    made = make_video(timeline(), audio, "run-1", 1, tmp_path / "videos").path
+    assert {path.stat().st_mode & 0o777 for path in made.parent.iterdir()} == {0o600}
+    assert made.parent.stat().st_mode & 0o777 == 0o700
 
 
 def test_other_content_does_not_replace_a_video(
