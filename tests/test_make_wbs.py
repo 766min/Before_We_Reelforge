@@ -6,25 +6,22 @@ from make_wbs import linked, page, prerequisites, progress
 
 
 @pytest.mark.parametrize(
-    ("body", "expected"),
+    ("text", "expected"),
     [
-        ("P1 · 선행 이슈 t/r#14, t/r#16<br><br>완료 기준 #99", ([14, 16], [])),
+        ("선행 이슈 #14, #16<br><br>완료 기준 #99", [([14, 16], "")]),
+        ("## 선행 이슈\n\n* [BEF-28](<https://x/a>): 일부만\n\n## 참고\n#5", [([34], "일부만")]),
+        ("## 선행 이슈\n\nBEF-65. 화면(#45)이 쓴다.\n", [([109], "화면(#45)이 쓴다.")]),
         (
-            "## 선행 이슈\n\n* [BEF-28](<https://x/BEF-28/a>): #34 전부는 아님\n\n## 참고\n#5",
-            ([34], []),
+            "## 선행 이슈\n\n* 766min/Before_We_Reelforge#34: 정의 확정. #34 전체는 아니다.\n"
+            "* PR #81",
+            [([34], "정의 확정. #34 전체는 아니다."), ([], "PR #81")],
         ),
-        ("## 선행 이슈\n\nBEF-65. 화면(#45)이 이것을 쓴다.\n", ([109], [])),
-        ("## 선행 이슈\n\n없음 (#34와 병렬)", ([], ["없음"])),
-        ("## 선행 이슈\n\n팀 스키마 확정", ([], ["팀 스키마 확정"])),
-        (
-            "## 선행 이슈\n\n* t/r#34: 계약\n* 비교 기능: 등록. 뒤에\n* PR #81",
-            ([34], ["비교 기능: 등록", "PR #81"]),
-        ),
-        ("## 목적", ([], ["적혀 있지 않음"])),
+        ("## 선행 이슈\n\n없음 (#34와 병렬)", [([], "없음")]),
+        ("## 목적", [([], "적혀 있지 않음")]),
     ],
 )
-def test_prerequisites(body: str, expected: tuple[list[int], list[str]]) -> None:
-    assert prerequisites(body, {5, 14, 16, 34, 45, 99, 109}) == expected
+def test_prerequisites(text: str, expected: list[tuple[list[int], str]]) -> None:
+    assert prerequisites(text, {5, 14, 16, 34, 45, 99, 109}) == expected
 
 
 def test_page_marks_missing_owner_and_unknown_number() -> None:

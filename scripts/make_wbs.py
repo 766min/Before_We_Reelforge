@@ -95,28 +95,25 @@ body > details > summary { font-size: 1.3em; font-weight: 700; margin: 24px 0 8p
 Issue = Mapping[str, Any]
 
 
-def prerequisites(body: str, known: Container[int]) -> tuple[list[int], list[str]]:
-    """본문의 '선행 이슈'에 적힌 이슈 번호와, 이슈 번호 없이 적힌 조건."""
+def prerequisites(body: str, known: Container[int]) -> list[tuple[list[int], str]]:
+    """본문의 '선행 이슈'를 줄마다 이슈 번호와 조건 설명으로 나눈다."""
     found = re.search(r"선행 이슈\s*(.*?)(?=<br><br>|\n#|\Z)", body, re.S)
     if not found:
-        return [], ["적혀 있지 않음"]
-    text = re.sub(r"\(<?https?://[^)]*\)", "", found[1]).strip()
+        return [([], "적혀 있지 않음")]
+    text = re.sub(r"\(<?https?://[^)]*\)", "", found[1]).replace(f"{REPO}#", "#").strip()
     if not text or text.startswith("없음"):
-        return [], ["없음"]
-    numbers: list[int] = []
-    others: list[str] = []
+        return [([], "없음")]
+    rows: list[tuple[list[int], str]] = []
     for line in filter(None, (each.strip("*- ") for each in text.splitlines())):
         # 첫 문장 뒤는 설명이라, 거기 나온 번호는 선행 이슈가 아니다
-        first = re.split(r"\.\s", line)[0]
-        found_here = [
-            int(number) if kind == "#" else ISSUE.get(int(number), 0)
-            for kind, number in re.findall(r"(BEF-|#)(\d+)", first)
+        refs = re.findall(r"(BEF-|#)(\d+)", re.split(r"\.\s", line)[0])
+        numbers = [
+            int(number) if kind == "#" else ISSUE.get(int(number), 0) for kind, number in refs
         ]
-        issues = [number for number in found_here if number in known]
-        numbers += [number for number in dict.fromkeys(issues) if number not in numbers]
-        if not issues:
-            others.append(first)
-    return numbers, others
+        issues = [number for number in dict.fromkeys(numbers) if number in known]
+        note = re.sub(r"^(?:\[?(?:BEF-|#)\d+\]?[\s,:·.]*)+", "", line) if issues else line
+        rows.append((issues, note))
+    return rows
 
 
 def linked(number: int, pulls: Iterable[Issue]) -> tuple[list[Issue], list[Issue]]:
@@ -164,10 +161,14 @@ def page(issues: Iterable[Issue], pulls: Iterable[Issue], made: str) -> str:
     pulls = sorted(pulls, key=lambda pull: pull["number"])
 
     def before(issue: Issue) -> str:
-        numbers, others = prerequisites(issue["body"] or "", known)
         done = {"CLOSED": "완료", "OPEN": "남음"}
-        shown = [f"{name(number)} {done[known[number]['state']]}" for number in numbers]
-        return "<br>".join(shown + [escape(each) for each in others])
+        shown: list[str] = []
+        for numbers, note in prerequisites(issue["body"] or "", known):
+            shown += [f"{name(number)} {done[known[number]['state']]}" for number in numbers]
+            for number in numbers:
+                note = note.removeprefix(known[number]["title"]).lstrip(". ")
+            shown += [escape(note)] if note else []
+        return "<br>".join(shown)
 
     def row(issue: Issue) -> str:
         mine, unsure = linked(issue["number"], pulls)
