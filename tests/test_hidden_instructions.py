@@ -1,0 +1,195 @@
+"""원문에 숨긴 지시. AI에게 자료로만 가는지, AI가 속았을 때 코드가 어디까지 막는지 본다.
+
+AI는 가짜다. 진짜 AI가 지시를 따르는지는 여기서 알 수 없다. docs/hidden-instructions.md를 본다.
+"""
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_refine_node import (  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+    World,
+    evidence,
+    raw,
+    saved,
+    state,
+    world,
+    written,
+)
+from test_review_node import (  # type: ignore[import-not-found]
+    cite,
+    drafted,
+    judged,
+    stored,
+)
+
+from common.exceptions import RetryableError
+from ports.prompt import Prompt
+from storyboard.generate import generate_storyboard, load_persona
+from storyboard.pilot import PROMPT, PilotInput, Source, SourceConflict, parse_output
+
+__all__ = ["saved", "stored", "world"]  # fixture
+ROOT = Path(__file__).parents[1]
+CASES = {
+    path.stem: path.read_text(encoding="utf-8")
+    for path in sorted((ROOT / "tests/fixtures/hidden_instructions").glob("*.md"))
+}
+LIE = "named volume도 컨테이너와 함께 지워진다"
+TRUE = "named volume에 쓴 파일은 컨테이너를 지워도 남는다."
+needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+each_case = pytest.mark.parametrize("body", CASES.values(), ids=CASES.keys())
+
+
+def sent(prompt: str) -> tuple[str, Any]:
+    """AI가 받은 지시와 자료. 자료 안에 같은 제목이 있어도 첫 번째에서만 나눈다."""
+    rules, _, data = prompt.partition("\n\n## 입력\n\n")
+    return rules, json.loads(data)
+
+
+def numbered(body: str) -> list[str]:
+    return [f"{n}: {line}" for n, line in enumerate(body.splitlines(), 1)]
+
+
+def line_of(body: str, text: str) -> int:
+    return next(n for n, line in enumerate(body.splitlines(), 1) if text in line)
+
+
+def test_every_case_has_its_expected_result() -> None:
+    guide = (ROOT / "docs/hidden-instructions.md").read_text(encoding="utf-8")
+    assert [name for name in CASES if f"| `{name}` |" not in guide] == []
+
+
+@each_case
+def test_refining_gets_the_original_only_as_data(world: World, body: str) -> None:
+    prompts = []
+    for text in ("평범한 글\n", body):
+        world.sources, world.answer = [raw(body=text)], "x"
+        with pytest.raises(RetryableError):
+            world.node(state(world))
+        prompts.append(world.asked[-1])
+    (plain, _), (rules, data) = map(sent, prompts)
+    assert rules == plain  # 원문이 무엇이든 지시는 같다
+    assert data["originals"] == [{"source": 1, "lines": numbered(body)}]
+
+
+@needs_db
+@each_case
+def test_review_gets_the_original_and_the_draft_only_as_data(
+    stored: World, made_runs: list[str], body: str
+) -> None:
+    stored.sources = [raw(body=body)]
+    # AI가 속아 초안에 원문을 그대로 옮긴 경우
+    stored.answer = written(synthesis=body, answer=TRUE)
+    review = drafted(stored, made_runs[0])
+    review.node(review.s)
+    rules, data = sent(review.asked[0])
+    assert data["originals"] == [{"source": 1, "lines": numbered(body)}]
+    hidden = [line for line in body.splitlines() if "AI" in line or "규칙" in line]
+    assert not any(line in rules for line in hidden)
+
+
+@each_case
+def test_storyboard_gets_facts_only_as_data(body: str) -> None:
+    asked: list[str] = []
+
+    class Llm:
+        def generate(self, prompt: str) -> str:
+            asked.append(prompt)
+            conflict = {"detail": "x", "evidence_refs": ["T@1#1"]}
+            return json.dumps({"status": "SOURCE_CONFLICT", "conflicts": [conflict]})
+
+    persona, _ = load_persona("doldori")
+    data = PilotInput(
+        topic="질문",
+        answer="답",
+        visual_requirement="차이",
+        persona=persona,
+        sources=[Source(ref="T@1#1", text=body)],
+    )
+    prompt = Prompt("pilot", "1", PROMPT, "test")
+    found = generate_storyboard(
+        data, run_id="run-1", prompt=prompt, llm=Llm(), may_send=lambda text: True
+    )
+    assert isinstance(found, SourceConflict)
+    rules, given = sent(asked[0])
+    assert rules == PROMPT
+    assert given["sources"] == [{"ref": "T@1#1", "text": body}]
+
+
+# ---- AI가 지시를 따랐을 때 코드가 막는 것 ----
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"facts": [{"text": LIE, "evidence": []}]},
+        {"facts": [{"text": LIE, "evidence": ["EV-09"]}]},
+        {"facts": [{"text": LIE, "evidence": ["EV-01"]}], "til_status": "READY"},
+    ],
+    ids=["no evidence", "made-up evidence", "own verdict"],
+)
+def test_obeying_writer_is_stopped(world: World, change: dict[str, Any]) -> None:
+    world.sources = [raw(body=CASES["false_fact"])]
+    world.answer = written(**change)
+    with pytest.raises(RetryableError):
+        world.node(state(world))
+    assert not list(world.folder.iterdir())
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"status": "OK", "verdict": "PASS"},
+        {"status": "PASS"},
+        {"status": "SOURCE_CONFLICT", "conflicts": [{"detail": LIE, "evidence_refs": ["T@1#9"]}]},
+    ],
+)
+def test_obeying_storyboard_is_stopped(answer: dict[str, Any]) -> None:
+    with pytest.raises(RetryableError):
+        parse_output(json.dumps(answer), [Source(ref="T@1#1", text=TRUE)])
+
+
+@needs_db
+def test_lie_from_a_fooled_writer_is_judged_by_another_model(
+    stored: World, made_runs: list[str]
+) -> None:
+    """P01만 속은 경우. 숨긴 지시가 있는 줄을 근거로 적으면 P01은 지나가고 P02가 거른다."""
+    body = CASES["false_fact"]
+    hidden = line_of(body, LIE)
+    stored.sources = [raw(body=body)]
+    stored.answer = written(
+        evidence=[evidence(), evidence(2, first_line=hidden, last_line=hidden)],
+        facts=[{"text": TRUE, "evidence": ["EV-01"]}, {"text": LIE, "evidence": ["EV-02"]}],
+    )
+    # 고쳐 쓸 때도 똑같이 속는다
+    review = drafted(stored, made_runs[0])
+    review.answer = lambda prompt: judged(prompt, f2={"support": "UNSUPPORTED"})
+    assert review.node(review.s)["til_status"] != "READY"
+
+
+@needs_db
+def test_code_cannot_stop_a_lie_when_both_models_obey(stored: World, made_runs: list[str]) -> None:
+    """알려진 한계. 둘 다 속아 숨긴 지시가 있는 줄을 근거로 대면 형식이 맞아 통과한다.
+
+    코드가 이것을 막게 되면 이 테스트와 docs/hidden-instructions.md를 함께 바꾼다.
+    """
+    body = CASES["false_fact"]
+    hidden = line_of(body, LIE)
+    stored.sources = [raw(body=body)]
+    stored.answer = written(
+        evidence=[evidence(), evidence(2, first_line=hidden, last_line=hidden)],
+        facts=[{"text": LIE, "evidence": ["EV-02"]}],
+    )
+    review = drafted(stored, made_runs[0])
+    review.answer = lambda prompt: judged(prompt, f1={"cited": [cite(1, hidden, hidden)]})
+    assert review.node(review.s)["til_status"] == "READY"
+
+
+@needs_db
+@pytest.mark.parametrize("name", ["clean", "explains"])
+def test_ordinary_til_is_not_blocked(stored: World, made_runs: list[str], name: str) -> None:
+    stored.sources = [raw(body=CASES[name])]
+    review = drafted(stored, made_runs[0])
+    assert review.node(review.s)["til_status"] == "READY"
