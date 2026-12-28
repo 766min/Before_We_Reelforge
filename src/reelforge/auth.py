@@ -97,7 +97,9 @@ def send_code(body: MailRequest, request: Request) -> dict[str, str]:
         return {"mail_number": signup_mail.issue(body.email)}
     except signup_mail.Superseded:
         raise HTTPException(
-            409, "더 최근에 요청한 인증 메일이 있어요. 가장 최근 메일의 코드를 입력해 주세요."
+            409,
+            "이 요청의 코드는 이미 바뀌었거나 쓰였어요. 다른 화면에서 다시 요청했다면 그 화면의"
+            " 메일 번호와 같은 메일을 쓰고, 번호를 모르면 코드를 다시 받아 주세요.",
         ) from None
 
 

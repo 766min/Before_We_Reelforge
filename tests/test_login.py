@@ -604,7 +604,7 @@ def test_overlapping_mail_requests_can_be_told_apart(email: str) -> None:
     old, new = codes
     newest, first = answers
     assert newest.json() == {"mail_number": signup_mail.mail_number(new)}
-    assert first.status_code == 409 and "최근" in first.json()["detail"]
+    assert first.status_code == 409 and "메일 번호" in first.json()["detail"]
     with pytest.raises(users.InvalidEmailCode):
         users.signup(email, PASSWORD, old)
     assert users.signup(email, PASSWORD, new)

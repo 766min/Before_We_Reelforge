@@ -5,13 +5,17 @@ export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> 
   const [joining, setJoining] = useState(false);
 
   const [needsCode, setNeedsCode] = useState(false);
+  const [mailNumber, setMailNumber] = useState("");
 
   function requestCode(form: HTMLFormElement) {
     const email = form.elements.namedItem("email") as HTMLInputElement;
     if (!email.reportValidity()) return;
+    const address = email.value;
     run(async () => {
-      const sent = await api<{ mail_number: string }>("POST", "/auth/email-code", { email: email.value });
-      return { text: `인증 메일을 보냈어요. 10분 안에 메일 번호가 ${sent.mail_number}인 메일의 코드를 입력해 주세요.` };
+      setMailNumber(""); // 다시 요청하면 실패해도 이전 코드는 쓸 수 없다
+      const sent = await api<{ mail_number: string }>("POST", "/auth/email-code", { email: address });
+      if (email.value === address) setMailNumber(sent.mail_number);
+      return { text: "인증 메일을 보냈어요. 10분 안에 코드를 입력해 주세요." };
     });
   }
 
@@ -72,6 +76,7 @@ export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> 
             type="email"
             required
             maxLength={254}
+            onChange={() => setMailNumber("")}
             autoComplete="username"
           />
         </div>
@@ -97,8 +102,13 @@ export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> 
             </button>
             <label htmlFor="email_code">이메일 인증 코드</label>
             <input id="email_code" name="email_code" required pattern="[a-f0-9]{32}"
-              maxLength={32} autoComplete="one-time-code" spellCheck={false} />
-            <small>메일로 받은 32자리 코드를 입력해 주세요.</small>
+              maxLength={32} autoComplete="one-time-code" spellCheck={false}
+              aria-describedby="code-rule" />
+            <small id="code-rule">
+              {mailNumber
+                ? `메일 번호가 ${mailNumber}인 메일의 32자리 코드를 입력해 주세요.`
+                : "메일로 받은 32자리 코드를 입력해 주세요."}
+            </small>
           </div>
         )}
         <button className="primary">{joining ? "가입하고 시작하기" : "로그인"}</button>
