@@ -210,17 +210,46 @@ def _record_answers(run_id: str, answers: list[HumanAnswer]) -> None:
         logger.warning("사람의 답을 남기지 못함: 실행 ID %s", run_id, exc_info=True)
 
 
-def _record_review(s: State) -> None:
-    """마지막 영상 검수의 답을 그 영상과 함께 남긴다. 이미 남겼으면 그대로 둔다.
+def review_recorded(s: State) -> bool:
+    """영상 검수의 답이 모두 DB에 남았는지. 마지막 답 하나만 없으면 False고, 다시 열면 남긴다.
 
-    어느 영상인지는 State에만 있어, 영상이 바뀐 뒤에는 남기지 않고 멈춘다.
+    남은 기록이 답과 다르거나 지금 State로 채울 수 없으면 ManualRequiredError를 낸다.
     """
-    said = [each for each in s.get("answers", []) if each["stage"] == "H02"]
-    if not said or len(videos.reviews(s["run_id"])) >= len(said):
+    said = _video_answers(s)
+    saved = videos.reviews(s["run_id"])
+    if len(said) - len(saved) not in (0, 1) or not all(map(_same_review, saved, said)):
+        raise ManualRequiredError(f"영상 검수의 기록이 저장된 답과 다릅니다: {s['run_id']}")
+    if len(saved) == len(said):
+        return True
+    # 어느 영상인지는 State에만 있어, 영상이 바뀐 뒤에는 채울 수 없다
+    if approval_digest(s) != said[-1]["target"]:
+        raise ManualRequiredError(f"영상 검수의 답이 지금 영상의 것이 아닙니다: {s['run_id']}")
+    return False
+
+
+def _video_answers(s: State) -> list[HumanAnswer]:
+    return [each for each in s.get("answers", []) if each["stage"] == "H02"]
+
+
+def _same_review(saved: videos.Review, said: HumanAnswer) -> bool:
+    return (saved.decision, saved.reviewer_id, saved.reviewed_at, saved.reason) == (
+        said["decision"],
+        said["answered_by"],
+        datetime.fromisoformat(said["answered_at"]),
+        _reason(said),
+    ) and (saved.request is None or saved.request.digest() == said["target"])
+
+
+def _reason(said: HumanAnswer) -> str | None:
+    return (said["feedback"] or "").strip() or None
+
+
+def _record_review(s: State) -> None:
+    """마지막 영상 검수의 답을 그 영상과 함께 남긴다. 이미 남겼으면 그대로 둔다."""
+    if review_recorded(s):
         return
+    said = _video_answers(s)
     last = said[-1]
-    if approval_digest(s) != last["target"]:
-        raise FatalError(f"영상 검수의 답이 지금 영상의 것이 아닙니다: {s['run_id']}")
     # 콘티 수정을 고르면 선정이 비워지고 closed_selections로 옮겨진다
     row = s["results"][s["selected_id"] or s["closed_selections"][-1]["selected_id"]]
     video = videos.Video(
@@ -254,7 +283,7 @@ def _record_review(s: State) -> None:
             cast(videos.Decision, last["decision"]),
             last["answered_by"],
             datetime.fromisoformat(last["answered_at"]),
-            (last["feedback"] or "").strip() or None,
+            _reason(last),
             request,
         )
     )
