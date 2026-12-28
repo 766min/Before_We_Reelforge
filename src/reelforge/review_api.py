@@ -82,8 +82,14 @@ def review_router(build: runs.Build, notifier: Notifier) -> APIRouter:
 
     @router.get("")
     def waiting() -> list[dict[str, Any]]:
+        found = []
         with run_views.open_to_read() as saver:
-            return [view(saver, run_id) for run_id in run_views.with_status("PENDING_APPROVAL")]
+            for run_id in run_views.with_status("PENDING_APPROVAL"):
+                try:
+                    found.append(view(saver, run_id))
+                except HTTPException:  # 저장된 실행이 없는 기록 하나가 목록을 막지 않게 한다
+                    logger.warning("목록에서 뺀 실행: %s", run_id)
+        return found
 
     @router.get("/{run_id}")
     def one(run_id: str) -> dict[str, Any]:
@@ -126,7 +132,16 @@ def review_router(build: runs.Build, notifier: Notifier) -> APIRouter:
         work.start()
         work.join(WAIT_SECONDS)
         with run_views.open_to_read() as saver:
-            return view(saver, run_id)
+            found = view(saver, run_id)
+            answers = read(saver, run_id).values.get("answers", [])
+        # 두 사람이 함께 답하면 하나만 들어간다. 버려진 답을 처리하고 있다고 알리면 안 된다
+        said = next((each for each in reversed(answers) if each["stage"] == "H02"), None)
+        mine = said and (said["answered_by"], said["decision"]) == (user.user_id, body.decision)
+        asked = found["request"]
+        unchanged = asked and asked["request_id"] == body.request_id
+        if not work.is_alive() and not mine and (found["working"] or not unchanged):
+            raise HTTPException(409, "다른 사람이 먼저 답해서 이 답은 저장하지 않았어요.")
+        return found
 
     return router
 

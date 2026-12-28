@@ -4,7 +4,7 @@ import os
 from collections.abc import Iterator
 from hashlib import sha256
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from typing import Any
 
 import pytest
@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from test_graph import VIDEO, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 
-from adapters import migrate
+from adapters import migrate, run_records
 from adapters.checkpoint import open_run
 from adapters.users import Role, User
 from common.exception_handlers import register_exception_handlers
@@ -182,6 +182,44 @@ def test_long_work_goes_on_after_the_reply(
         if not (found := site.client.get(site.url).json())["working"]:
             break
     assert (found["status"], found["request"]) == ("FAILED", None)
+
+
+@needs_db
+def test_loser_of_two_answers_is_told(run_id: str, tmp_path: Path) -> None:
+    saving, go = Event(), Event()
+
+    def save(s: Any) -> Any:
+        saving.set()
+        assert go.wait(20)
+        return {"drive_file_id": "drive"}
+
+    site = Site(run_id, tmp_path / "v.mp4", S01=save)
+    asked = site.request()["request_id"]
+    with open_run(run_id):  # 먼저 답한 사람이 실행을 잡고 있다
+        assert site.send("approve").status_code == 409
+    assert site.run.calls == []
+    first = Thread(target=site.send, args=("approve",))
+    first.start()
+    try:
+        assert saving.wait(20)
+        site.app.dependency_overrides[current_user] = lambda: User("u2", "u2@x", "ADMIN", None)
+        body = {"request_id": asked, "decision": "discard", "feedback": "이유"}
+        assert site.client.post(site.url, json=body).status_code == 409
+    finally:
+        go.set()
+        first.join()
+
+
+@needs_db
+def test_record_without_a_saved_run_does_not_hide_the_others(
+    run_id: str, made_runs: list[str], tmp_path: Path
+) -> None:
+    site = Site(run_id, tmp_path / "v.mp4")
+    made_runs.append(run_id + "_lost")
+    run_records.set_status(run_id + "_lost", "PENDING_APPROVAL")
+    found = site.client.get("/reviews")
+    assert found.status_code == 200
+    assert run_id in [row["run_id"] for row in found.json()]
 
 
 @needs_db
