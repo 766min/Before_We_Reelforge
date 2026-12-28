@@ -51,4 +51,4 @@ uv run python -m adapters.buffer
 
 예약 응답을 받지 못하면 다시 보내지 않고 게시물 목록만 한 번 조회합니다. 이번에 올린 영상의 자산 ID까지 같은 예약만 내 예약으로 봅니다. 자산 ID를 확인할 수 없으면 `ManualRequiredError`를 냅니다. 문구, 채널, 시각의 승인 여부(`approval_digest`)는 부르는 쪽이 예약 직전에 확인합니다.
 
-`result`는 게시된 뒤 실제 게시 시각(`published_at`)도 돌려줍니다. Buffer가 준 `sentAt`만 쓰고, 값이 없거나 읽을 수 없으면 `None`입니다. 이때도 상태는 `PUBLISHED`입니다. 예약 시각이나 조회한 시각으로 대신 채우지 않습니다.
+`result`는 요청한 것과 다른 게시물이 오면 `ManualRequiredError`를 냅니다. 게시된 뒤에는 실제 게시 시각(`published_at`)도 돌려줍니다. Buffer가 준 `sentAt`만 쓰고, 값이 없거나 읽을 수 없으면 `None`입니다. 이때도 상태는 `PUBLISHED`입니다. 예약 시각이나 조회한 시각으로 대신 채우지 않습니다.
