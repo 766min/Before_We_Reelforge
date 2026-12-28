@@ -2399,6 +2399,16 @@ def test_post_result(monkeypatch: pytest.MonkeyPatch, status: str, expected: Pos
     assert buffer.BufferPublisher().result("post-1") == expected
 
 
+@pytest.mark.parametrize("post_id", ["post-2", None])
+def test_result_of_another_post_needs_a_person(
+    monkeypatch: pytest.MonkeyPatch, post_id: str | None
+) -> None:
+    fake = FakeBuffer(monkeypatch)
+    fake.posts = [{"id": post_id, "status": "sent"}]
+    with pytest.raises(ManualRequiredError, match="다른 게시물"):
+        buffer.BufferPublisher().result("post-1")
+
+
 @pytest.mark.parametrize(
     ("sent_at", "expected"),
     [
