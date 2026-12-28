@@ -11,6 +11,16 @@
 5. `REVALIDATE_CLEANUP_BEFORE_RESUMING` covers C01 and its `CONFIRM` request. A `not_done` answer resumes directly at C01. Keep the run in manual handling even if the `CONFIRM` task saved that answer and stopped before the next checkpoint, leaving no visible next step or unanswered request. Before resuming, recheck publication, active reservations, and the exact target, ownership and storage evidence under the cleanup guards.
 6. `RUN_HELD_FOR_REVIEW` covers terminal graph state held for missing input, TIL verification or a blocked gate. Resolve the indicated condition before continuing the run.
 7. `RETENTION_EFFECT_UNVERIFIED` can be returned after the graph has finished, including after publication. `retention_event` points to the exact unresolved file intent. Reconcile the file operation and retain the saved publication outcome.
+8. For a terminal H02 discard, `inspect_recovery` requires a trusted, read-only `review_recorded(state)` callback to confirm the saved H02 answers against the review ledger for the run and its video revisions. An exact match allows `COMPLETE`. Otherwise the plan requires manual handling.
+
+   | Reason | What to check |
+   | --- | --- |
+   | `VIDEO_REVIEW_LOOKUP_REQUIRED` | Connect a trusted review-ledger comparison. |
+   | `VIDEO_REVIEW_NOT_RECORDED` | Reconcile the missing review record with the saved discard answer before treating the run as complete. |
+   | `VIDEO_REVIEW_UNVERIFIED` | Check the saved review evidence and the database connection. A comparison conflict or an interrupted lookup can both require manual confirmation. |
+   | `VIDEO_REVIEW_LOOKUP_FAILED` | Restore access to the review evidence or check its format before inspecting again. |
+
+   This inspection only reads evidence. On this implementation base, opening a terminal run through `runs.proceed` does not backfill its H02 review record.
 
 ## Process retention
 
@@ -37,5 +47,5 @@ An unresolved intent holds all file effects on its target. For older events with
 
 ## Remaining integration
 
-- The worker requires a trusted source for prior video revisions, final review/discard decisions, and exact publication and reservation evidence. The video, review, and publication persistence proposed in [#177](https://github.com/766min/Before_We_Reelforge/pull/177) is pending on the implementation base. A current checkpoint cannot recover evidence for a previous video overwritten by a remake.
+- The worker requires a trusted source for prior video revisions, final review/discard decisions, and exact publication and reservation evidence. The video, review, and publication tables and adapter are available through [#177](https://github.com/766min/Before_We_Reelforge/pull/177). Callers must wire the authoritative evidence for their operation. A remake replaces the current checkpoint's video data, so use the durable ledger for previous revisions.
 - The scheduler or operator must supply candidates, an authorized reminder route, a persisted exact-version trash confirmation, and a storage guard. Drive automation stays gated until the deployment can enforce exclusive ownership and restrict outside changes. The new entry points can be exercised with isolated adapters. Production graph and scheduler wiring, old-version records, and live-account checks remain tracked in #108 and the associated integration work.
