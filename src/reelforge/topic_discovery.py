@@ -3,7 +3,9 @@
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
+
+from psycopg import Connection
 
 from adapters import documents, uploads
 from adapters.db import connect
@@ -62,18 +64,22 @@ def _is_valid_source(source: Source) -> bool:
     )
 
 
+def _changed_topics_in(conn: Connection[tuple[Any, ...]]) -> list[tuple[str, int]]:
+    rows = conn.execute(
+        "select c.topic_id, max(c.change_id) as latest_change_id"
+        " from learning_topic_changes c"
+        " left join learning_topic_discoveries d on d.topic_id = c.topic_id"
+        " group by c.topic_id, d.completed_change_id"
+        " having max(c.change_id) > coalesce(d.completed_change_id, 0)"
+        " order by max(c.change_id), c.topic_id"
+    ).fetchall()
+    return [(str(topic_id), int(change_id)) for topic_id, change_id in rows]
+
+
 def changed_topics() -> list[tuple[str, int]]:
     """완료 커서(completed_change_id)보다 큰 변경이 있는 질문과 최신 change_id를 읽는다."""
     with connect() as conn:
-        rows = conn.execute(
-            "select c.topic_id, max(c.change_id) as latest_change_id"
-            " from learning_topic_changes c"
-            " left join learning_topic_discoveries d on d.topic_id = c.topic_id"
-            " group by c.topic_id, d.completed_change_id"
-            " having max(c.change_id) > coalesce(d.completed_change_id, 0)"
-            " order by max(c.change_id), c.topic_id"
-        ).fetchall()
-    return [(str(topic_id), int(change_id)) for topic_id, change_id in rows]
+        return _changed_topics_in(conn)
 
 
 def discover_topics(
@@ -86,10 +92,23 @@ def discover_topics(
     대체하지 않고 해당 원문을 제외한다. 유효한 원문이 남지 않은 주제는 empty_topics에 남기고
     빈 TopicBatch를 만들지 않는다. DB 조회 오류는 삼키지 않고 그대로 전파한다.
     """
+    if read_changed is changed_topics and read_latest is uploads.latest_for_topic:
+        # change_id와 원문별 최신 판본을 같은 읽기 스냅샷에서 읽어 경계 불일치를 막는다.
+        with connect() as conn:
+            conn.execute("set transaction isolation level repeatable read read only")
+            changed = _changed_topics_in(conn)
+            entries = [
+                (topic_id, change_id, tuple(uploads._latest_for_topic(conn, topic_id)))
+                for topic_id, change_id in changed
+            ]
+    else:
+        entries = [
+            (topic_id, change_id, tuple(read_latest(topic_id)))
+            for topic_id, change_id in read_changed()
+        ]
     topics: list[DiscoveredTopic] = []
     empty_topics: list[EmptyTopic] = []
-    for topic_id, change_id in read_changed():
-        latest = tuple(read_latest(topic_id))
+    for topic_id, change_id, latest in entries:
         valid = tuple(source for source in latest if _is_valid_source(source))
         if not valid:
             empty_topics.append(
@@ -154,7 +173,7 @@ def mark_topic_completed(
         raise FatalError("주제 ID의 형식을 확인하세요.")
     if change_id < 0:
         raise FatalError("변경 커서(change_id)는 0 이상이어야 합니다.")
-    if status is not None and status not in TERMINAL_STATUSES:
+    if status not in TERMINAL_STATUSES:
         return False
     with connect() as conn:
         conn.execute(

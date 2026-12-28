@@ -183,7 +183,9 @@ class AdoptionEvidenceReader:
                     f"등록되지 않은 원문입니다: {parsed.source_namespace}/{source_id}@{revision}"
                 )
             sharing: Sharing = (
-                found.sharing if (found.status == "SAVED" and found.drive_file_id) else "UNKNOWN"
+                found.sharing
+                if (found.deleted_at is None and found.status == "SAVED" and found.drive_file_id)
+                else "UNKNOWN"
             )
             # 권한이 확인되지 않은 사람의 허용은 확인하지 않은 것으로 본다
             if sharing == "ALLOWED" and not self.allow_decider(found):

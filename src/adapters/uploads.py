@@ -202,14 +202,18 @@ def originals(user_id: str) -> list[Original]:
 def latest_for_topic(topic_id: str) -> list[Source]:
     """원문별 최신 판본을 돌려준다. 삭제·금지·실패·대기 행도 포함하므로 호출부가 걸러서 쓴다."""
     with connect() as conn:
-        rows = conn.execute(
-            f"select {', '.join(SOURCE_COLUMNS)} from ("
-            f"select distinct on (source_id) {', '.join(SOURCE_COLUMNS)}"
-            " from uploaded_files where source_namespace = %s and source_id is not null"
-            " order by source_id, substr(revision, 2)::integer desc"
-            ") latest where topic_id = %s order by source_id",
-            (NAMESPACE, topic_id),
-        ).fetchall()
+        return _latest_for_topic(conn, topic_id)
+
+
+def _latest_for_topic(conn: Connection[tuple[Any, ...]], topic_id: str) -> list[Source]:
+    rows = conn.execute(
+        f"select {', '.join(SOURCE_COLUMNS)} from ("
+        f"select distinct on (source_id) {', '.join(SOURCE_COLUMNS)}"
+        " from uploaded_files where source_namespace = %s and source_id is not null"
+        " order by source_id, substr(revision, 2)::integer desc"
+        ") latest where topic_id = %s order by source_id",
+        (NAMESPACE, topic_id),
+    ).fetchall()
     return [Source(*row) for row in rows]
 
 
@@ -423,6 +427,8 @@ def _insert(
     if file.sha256 is None:
         status = "FAILED"
     elif first:
+        if first.deleted_at is not None:
+            raise UploadConflict("이미 삭제된 원문과 같은 내용입니다.")
         if first.topic_id != topic_id:
             raise UploadConflict("이미 등록된 원문의 질문과 다릅니다.")
         status = "SAVED" if first.status == "SAVED" else "PENDING"
@@ -472,7 +478,9 @@ def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> li
     changed = conn.execute(
         "update uploaded_files set sharing = %s, sharing_decided_by = %s,"
         " sharing_decided_at = now()"
-        " where source_namespace = %s and sha256 = %s and (sharing = any(%s)"
+        " where source_namespace = %s and sha256 = %s"
+        " and (deleted_at is null or %s = 'FORBIDDEN')"
+        " and (sharing = any(%s)"
         " or (sharing = 'ALLOWED' and %s = 'ALLOWED'"
         " and uploaded_by = %s and sharing_decided_by <> uploaded_by))"
         " returning topic_id",
@@ -481,6 +489,7 @@ def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> li
             user_id,
             NAMESPACE,
             file.sha256,
+            file.sharing,
             {"UNKNOWN": [], "ALLOWED": ["UNKNOWN"], "FORBIDDEN": ["UNKNOWN", "ALLOWED"]}[
                 file.sharing
             ],

@@ -35,6 +35,7 @@ from common.exceptions import FatalError, RetryableError
 from ports.files import Sharing
 from ports.notifier import Notifier
 from reelforge import schedule
+from reelforge.adoption_evidence import AdoptionEvidenceReader, _ParsedMarkdown
 from reelforge.graph import RunStatus, run_status
 from reelforge.pipeline import til_build
 from reelforge.refine_node import CATEGORIES
@@ -267,6 +268,22 @@ def test_mark_topic_completed_rejects_invalid_inputs() -> None:
         mark_topic_completed("Bad_Topic", 1)
     with pytest.raises(FatalError, match="변경 커서"):
         mark_topic_completed("topic-1", -1)
+    assert mark_topic_completed("topic-1", 1, None) is False
+
+
+def test_adoption_evidence_treats_deleted_source_as_unknown() -> None:
+    deleted = _source("S01", "r1", deleted_at=datetime(2026, 12, 28, tzinfo=UTC))
+    reader = AdoptionEvidenceReader(files=MemoryFiles(), find_source=lambda *_: deleted)
+    parsed = _ParsedMarkdown(
+        source_namespace="upload",
+        sources=(("S01", "r1"),),
+        question="질문",
+        answer="답",
+        conditions="조건",
+        written_refs=("v1",),
+    )
+    (shared,) = reader._read_sources(parsed)
+    assert shared.sharing == "UNKNOWN"
 
 
 def test_wiring_helper_preserves_a01_p01_and_stops_before_b01_on_re_refinement(
@@ -592,9 +609,17 @@ def test_no_fallback_on_pg16_and_unlinked_and_topic_move(pg_world: PgWorld) -> N
     found_failed = {item.batch.topic_id: item for item in discover_topics().topics}
     assert found_failed[topic_old].batch.source_refs == (f"upload/{s_keep.source_id}@r1",)
 
+    # r1은 ALLOWED, r2가 FORBIDDEN이면 r1으로 대체하지 않는다
+    s_forbid = pg_world.upload_saved(5, pg_world.md("금지 원문 r1", topic_id=topic_old))
+    pg_world.upload_saved(
+        6, pg_world.md("금지 원문 r2", sharing="FORBIDDEN", revises=s_forbid.source_id)
+    )
+    found_forbid = {item.batch.topic_id: item for item in discover_topics().topics}
+    assert found_forbid[topic_old].batch.source_refs == (f"upload/{s_keep.source_id}@r1",)
+
     # r2가 SAVED/ALLOWED된 뒤 assign_topic으로 이동하면 이전·새 질문 모두 탐지된다
     uploads.saved(r2_pend, f"{pg_world.me}-r2-saved")
-    mark_topic_completed(topic_old, found_failed[topic_old].change_id, "PUBLISHED")
+    mark_topic_completed(topic_old, found_forbid[topic_old].change_id, "PUBLISHED")
     uploads.assign_topic(pg_world.me, s_pend.source_id, topic_new)
 
     after_move = discover_topics()
@@ -619,6 +644,7 @@ def test_cursor_monotone_and_non_terminal_and_duplicate_delivery_pg16(pg_world: 
 
     # FAILED 및 대기 상태는 completed_change_id를 올리지 않는다
     for non_terminal in (
+        None,
         "FAILED",
         "DRAFT",
         "HELD",

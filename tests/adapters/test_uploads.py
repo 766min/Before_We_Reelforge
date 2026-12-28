@@ -751,6 +751,24 @@ def test_delete_source_marks_revisions_and_duplicates_records_changes_and_blocks
     with pytest.raises(SourceNotFound):
         assign_topic(me, s1.source_id, other_topic.topic_id)
 
+    # 삭제된 원문과 같은 바이트의 새 업로드는 UploadConflict이고 중복 행이 남지 않는다
+    with pytest.raises(UploadConflict):
+        add(f"{me}-6", me, [f1])
+    with connect() as conn:
+        found_dup = conn.execute(
+            "select 1 from uploaded_files where upload_id = %s", (f"{me}-6",)
+        ).fetchone()
+    assert found_dup is None
+
+    # 삭제 전 UNKNOWN 업로드의 같은 upload_id를 ALLOWED로 재시도해도 삭제 행은 바뀌지 않는다
+    u_unknown = replace(md(me, sharing="UNKNOWN", body="삭제 전 미확인"), topic_id=topic.topic_id)
+    s3 = upload(me, 7, u_unknown)
+    delete_source(me, s3.source_id)
+    cursor_before_retry = max((cid for cid, _ in topic_changes()), default=0)
+    (retried,) = add(f"{me}-7", me, [replace(u_unknown, sharing="ALLOWED")])
+    assert retried is not None and retried.deleted_at is not None and retried.sharing == "UNKNOWN"
+    assert topic_changes(after=cursor_before_retry) == []
+
     # 관리자는 다른 사용자의 원문을 삭제할 수 있다
     delete_source(other, s2.source_id, is_admin=True)
     assert originals(me) == []
