@@ -101,6 +101,29 @@ def read(document_id: str, version: int) -> Issued | None:
     return Issued(document_id, version, *row) if row else None
 
 
+def first_stored(document_id: str) -> Issued | None:
+    """실행이 달라도 저장을 마친 판 중 가장 낮은 버전을 돌려준다."""
+    with connect() as conn:
+        row = conn.execute(
+            "select version, status, drive_file_id, content_sha256 from document_versions"
+            " where document_id = %s and status = 'STORED' order by version asc limit 1",
+            (document_id,),
+        ).fetchone()
+    return Issued(document_id, *row) if row else None
+
+
+def previous_stored(document_id: str, version: int) -> Issued | None:
+    """이 버전보다 앞선 판 중 저장을 마친 가장 높은 버전을 돌려준다."""
+    with connect() as conn:
+        row = conn.execute(
+            "select version, status, drive_file_id, content_sha256 from document_versions"
+            " where document_id = %s and version < %s and status = 'STORED'"
+            " order by version desc limit 1",
+            (document_id, version),
+        ).fetchone()
+    return Issued(document_id, *row) if row else None
+
+
 def mark_stored(document_id: str, version: int, drive_file_id: str) -> None:
     """Drive에 저장한 것을 확인한 뒤 적는다. 같은 파일 ID로 다시 불러도 된다.
 
