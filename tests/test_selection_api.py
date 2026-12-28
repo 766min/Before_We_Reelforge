@@ -15,6 +15,7 @@ from adapters.checkpoint import open_run
 from adapters.users import Role, User
 from common.exception_handlers import register_exception_handlers
 from common.exceptions import RetryableError
+from reelforge import waiting
 from reelforge.auth import logged_in
 from reelforge.runs import start
 from reelforge.selection_api import selection_router
@@ -143,3 +144,34 @@ def test_someone_elses_earlier_answer_is_not_taken_for_mine(run_id: str) -> None
     assert again["request_id"] != first
     with open_run(run_id):
         assert site.send("regenerate").status_code == 409
+
+
+def test_same_user_in_two_tabs_gets_conflict(run_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    site = Site(run_id, Run((80, 80, 59)))
+    first, second = "a@1", "b@1"
+    request_id = site.request()["request_id"]
+    original = waiting.Waiting.asked
+    other: list[int] = []
+
+    def overlap(
+        self: waiting.Waiting, key: str, asked: str
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        # 먼저 연 탭이 요청을 읽은 직후, 다른 탭이 같은 계정으로 먼저 저장한다.
+        snapshot = original(self, key, asked)
+        monkeypatch.setattr(waiting.Waiting, "asked", original)
+        body = {"request_id": request_id, "decision": "select", "selected_id": first}
+        other.append(site.client.post(site.url, json=body).status_code)
+        return snapshot
+
+    monkeypatch.setattr(waiting.Waiting, "asked", overlap)
+    body = {"request_id": request_id, "decision": "select", "selected_id": second}
+    assert site.client.post(site.url, json=body).status_code == 409
+    assert other == [200]
+    assert site.run.calls.count("M01") == 1
+    with open_run(run_id) as saver:
+        state = (
+            site.run.app.builder.compile(checkpointer=saver)
+            .get_state({"configurable": {"thread_id": run_id}})
+            .values
+        )
+    assert state["answers"][-1]["target"] == first

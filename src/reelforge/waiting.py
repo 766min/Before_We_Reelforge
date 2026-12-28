@@ -7,8 +7,9 @@ import logging
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from threading import Thread
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Depends, HTTPException
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -20,7 +21,8 @@ from adapters.users import User
 from ports.notifier import Notifier
 
 from . import runs
-from .graph import run_status
+from .graph import approval_digest, run_status
+from .state import HumanAnswer, State
 
 logger = logging.getLogger(__name__)
 
@@ -79,12 +81,21 @@ class Waiting:
             raise HTTPException(409, "이미 처리했거나 내용이 바뀌었어요. 다시 확인해 주세요.")
         return request, snapshot.values
 
-    def answer(self, run_id: str, body: Reply, user: User) -> dict[str, Any]:
+    def answer(
+        self,
+        run_id: str,
+        body: Reply,
+        user: User,
+        *,
+        check: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         """답을 넣고 지금 상태를 돌려준다. 200이어도 받아들여졌는지는 request로 확인해야 한다.
 
         같은 request_id가 그대로면 답을 받지 않은 것이고, 이유가 있으면 error에 있다.
         """
-        _, before = self.asked(run_id, body.request_id)
+        request, before = self.asked(run_id, body.request_id)
+        if check:
+            check(before)
         # 보내지 않은 칸은 빼야 그래프가 정해 둔 값을 쓴다
         reply = body.model_dump(exclude_none=True) | {
             "reviewer_id": user.user_id,
@@ -99,12 +110,45 @@ class Waiting:
             after = self._read(saver, run_id).values
         # 두 사람이 함께 답하면 하나만 들어간다. 버려진 답을 처리하고 있다고 알리면 안 된다
         new = after.get("answers", [])[len(before.get("answers", [])) :]
-        mine = new and (new[0]["answered_by"], new[0]["decision"]) == (user.user_id, body.decision)
+        mine = new and self._matches(new[0], user, body, request, cast(State, before))
         request = found["request"]
         unchanged = request and request["request_id"] == body.request_id
-        if not work.is_alive() and not mine and (found["working"] or not unchanged):
+        if not mine and (new or (not work.is_alive() and (found["working"] or not unchanged))):
             raise HTTPException(409, "다른 사람이 먼저 답해서 이 답은 저장하지 않았어요.")
         return found
+
+    def _matches(
+        self,
+        saved: HumanAnswer,
+        user: User,
+        body: Reply,
+        request: dict[str, Any],
+        before: State,
+    ) -> bool:
+        # 같은 계정의 두 탭에서 같은 결정을 내려도 고른 대상과 이유는 다를 수 있다.
+        if (
+            saved["stage"] != self.stage
+            or saved["answered_by"] != user.user_id
+            or saved["decision"] != body.decision
+            or saved["feedback"] != body.feedback
+        ):
+            return False
+        if self.stage == "H01":
+            if body.decision == "reevaluate":
+                return bool(saved["target"] == request["held_id"])
+            return bool(saved["target"] == (getattr(body, "selected_id", None) or ""))
+        if body.decision == "approve":
+            # H02는 한국 시각 등으로 받은 게시 시각을 UTC 초 단위로 저장한다.
+            value = body.model_dump(exclude_none=True).get("publish_at", before["publish_at"])
+            try:
+                at = datetime.fromisoformat(value)
+                if at.tzinfo is None:
+                    return False
+                normalized = at.astimezone(UTC).replace(microsecond=0).isoformat()
+            except (ValueError, OverflowError):
+                return False
+            return saved["target"] == approval_digest({**before, "publish_at": normalized})
+        return saved["target"] == approval_digest(before)
 
     def _resume(self, run_id: str, reply: dict[str, object]) -> None:
         try:
