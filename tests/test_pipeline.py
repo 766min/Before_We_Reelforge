@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,11 +19,11 @@ from test_til_pipeline import (  # type: ignore[import-not-found]  # tests는 �
     _default_evaluator,
 )
 
-from adapters import migrate, uploads
+from adapters import adoptions, migrate, uploads
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from adapters.uploads import NewFile
-from common.exceptions import RetryableError
+from common.exceptions import FatalError, RetryableError
 from reelforge.graph import run_status
 from reelforge.intake_node import make_dedup_key
 from reelforge.pipeline import til_build
@@ -76,6 +77,13 @@ class World:
             "role": "ADMIN",
             "feedback": "확인함",
         }
+
+    def events(self) -> list[tuple[Any, ...]]:
+        with connect() as conn:
+            return conn.execute(
+                "select node, status from execution_events where run_id = %s order by event_log_id",
+                (self.first["run_id"],),
+            ).fetchall()
 
     def adoptions(self) -> list[tuple[Any, ...]]:
         with connect() as conn:
@@ -173,10 +181,59 @@ def test_approval_cannot_pass_a_source_forbidden_while_waiting(world: World) -> 
     assert world.adoptions() == []
 
 
-def test_other_settings_never_reach_ai_and_the_right_ones_can_continue(world: World) -> None:
-    with pytest.raises(RetryableError, match="설정"):
+def test_other_settings_cannot_start_a_run(world: World) -> None:
+    with pytest.raises(FatalError, match="설정"):
         start(world.first, world.build("2"), Silent())
     assert world.calls == (0, 0)
-    waiting = proceed(world.first["run_id"], world.build("1"), Silent())
+    assert world.events() == []
+    waiting = start(world.first, world.build("1"), Silent())
     assert waiting.interrupts[0].value["stage"] == "H00"
-    assert world.calls == (1, 1)
+
+
+@pytest.mark.parametrize(("decision", "kept"), [("approve", "APPROVED"), ("reject", "REJECTED")])
+def test_other_settings_do_not_consume_the_admin_answer(
+    world: World, decision: str, kept: str
+) -> None:
+    run_id = world.first["run_id"]
+    waiting = start(world.first, world.build(), Silent())
+    reply = world.reply(waiting.interrupts[0].value, decision)
+    before = world.events()
+    with pytest.raises(FatalError, match="설정"):
+        answer(run_id, reply, world.build("2"), Silent())
+    assert world.adoptions() == []
+    assert world.events() == before
+    still = proceed(run_id, world.build(), Silent())
+    assert still.interrupts == waiting.interrupts
+    assert still.values.get("answers", []) == []
+
+    # 맞는 설정이면 같은 답을 그대로 받는다
+    with suppress(RetryableError):  # 승인하면 아직 잇지 않은 P04에서 멈춘다
+        answer(run_id, reply, world.build(), Silent())
+    assert world.adoptions() == [("ADMIN", kept, "admin")]
+
+
+@pytest.mark.parametrize(("decision", "kept"), [("approve", "APPROVED"), ("reject", "REJECTED")])
+def test_other_settings_cannot_finish_an_interrupted_adoption(
+    world: World, monkeypatch: pytest.MonkeyPatch, decision: str, kept: str
+) -> None:
+    def broken(*_: object) -> None:
+        raise RetryableError("저장하기 직전에 끊김")
+
+    run_id = world.first["run_id"]
+    waiting = start(world.first, world.build(), Silent())
+    with monkeypatch.context() as patch:
+        patch.setattr(adoptions, "save", broken)
+        with pytest.raises(RetryableError, match="끊김"):
+            answer(
+                run_id,
+                world.reply(waiting.interrupts[0].value, decision),
+                world.build(),
+                Silent(),
+            )
+    with pytest.raises(FatalError, match="설정"):
+        proceed(run_id, world.build("2"), Silent())
+    assert world.adoptions() == []
+
+    with suppress(RetryableError):
+        proceed(run_id, world.build(), Silent())
+    assert world.adoptions() == [("ADMIN", kept, "admin")]
