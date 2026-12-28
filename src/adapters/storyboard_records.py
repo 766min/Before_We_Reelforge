@@ -25,6 +25,9 @@ from .storyboard_bodies import StoryboardBodies
 
 _VERSION_REF = re.compile(r"^([^@#\s]+)@([1-9][0-9]*)$")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_MARKUP = re.compile(r"[\\`*_\[\]<>#|~&]")
+_LIST_START = re.compile(r"^(\d*)([-+=.)])")
+_LANGUAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+#.-]*")
 
 
 @dataclass(frozen=True)
@@ -53,7 +56,7 @@ def render_markdown(storyboard: dict[str, Any] | SavedStoryboard) -> str:
         raise FatalError("콘티의 형식이나 해시가 맞지 않습니다.") from None
 
     lines = [
-        f"# {board.title}",
+        f"# {_plain(board.title)}",
         "",
         f"- Candidate ID: {board.candidate_id}",
         f"- Version: {board.version}",
@@ -65,7 +68,7 @@ def render_markdown(storyboard: dict[str, Any] | SavedStoryboard) -> str:
         "",
         "## Caption",
         "",
-        board.caption,
+        _plain(board.caption),
         "",
         "## Scenes",
     ]
@@ -76,9 +79,9 @@ def render_markdown(storyboard: dict[str, Any] | SavedStoryboard) -> str:
                 "",
                 f"### {scene.scene_id} ({scene.visual_type})",
                 "",
-                f"- Subtitle: {scene.subtitle}",
-                f"- Narration: {scene.narration}",
-                f"- Screen: {scene.screen}",
+                f"- Subtitle: {_plain(scene.subtitle)}",
+                f"- Narration: {_plain(scene.narration)}",
+                f"- Screen: {_plain(scene.screen)}",
                 f"- Evidence Refs: {evidence}",
             ]
         )
@@ -86,11 +89,14 @@ def render_markdown(storyboard: dict[str, Any] | SavedStoryboard) -> str:
         if isinstance(visual, CodeVisual):
             highlights = ", ".join(map(str, visual.highlight_lines))
             fence = _code_fence(visual.code)
+            language = visual.language if _LANGUAGE.fullmatch(visual.language) else ""
+            if not language:  # 울타리 뒤에 적으면 코드 블록이 깨질 수 있다
+                lines.append(f"- Language: {_plain(visual.language)}")
             lines.extend(
                 [
                     f"- Highlight Lines: {highlights}",
                     "",
-                    f"{fence}{visual.language}",
+                    f"{fence}{language}",
                     visual.code,
                     fence,
                 ]
@@ -98,14 +104,16 @@ def render_markdown(storyboard: dict[str, Any] | SavedStoryboard) -> str:
         elif isinstance(visual, FlowVisual):
             highlights = ", ".join(map(str, visual.highlight_steps))
             lines.extend(["- Visual Kind: flow", f"- Highlight Steps: {highlights}"])
-            lines.extend(f"{index}. {step}" for index, step in enumerate(visual.steps, start=1))
+            lines.extend(
+                f"{index}. {_plain(step)}" for index, step in enumerate(visual.steps, start=1)
+            )
         elif isinstance(visual, ComparisonVisual):
             lines.extend(
                 [
                     "- Visual Kind: comparison",
-                    f"- Left: {visual.left}",
-                    f"- Right: {visual.right}",
-                    f"- Difference: {visual.difference}",
+                    f"- Left: {_plain(visual.left)}",
+                    f"- Right: {_plain(visual.right)}",
+                    f"- Difference: {_plain(visual.difference)}",
                     f"- Highlight: {visual.highlight}",
                 ]
             )
@@ -214,8 +222,12 @@ class StoryboardRecords:
             "Persona": [persona_page_id],
         }
         values: Values = notion_values
+        links = (source_til_page_id, persona_page_id)
+        # Drive에 저장하는 사이에 사람이 Notion에서 고쳤을 수 있어 만들기 직전과 만든 뒤에 다시 본다
+        self._check_links(board, doc_id, doc_ver, persona_ver, links)
         notion_row = create_row(self.records, "Storyboards", values, run_id=run_id)
         notion_page_id = _page_id(notion_row, "Storyboards")
+        self._check_links(board, doc_id, doc_ver, persona_ver, links)
         _verify_markdown_link(notion_row, markdown_file_id, board.candidate_id, board.version)
         self._verify_registered(
             board=board,
@@ -254,6 +266,37 @@ class StoryboardRecords:
         if row is None:
             raise FatalError(f"Personas에서 정확한 페르소나 판본을 찾지 못했습니다: {raw}")
         return _page_id(row, "Personas")
+
+    def _check_links(
+        self,
+        board: SavedStoryboard,
+        document_id: str,
+        document_version: int,
+        persona_version: int,
+        expected: tuple[str, str],
+    ) -> None:
+        """두 관계의 판본과 페이지가 처음 찾은 그대로가 아니면 행을 확인 필요로 남긴다."""
+        try:
+            til = self.records.find(
+                "Documents", {"Document ID": document_id, "Version": document_version}
+            )
+            persona = self.records.find(
+                "Personas", {"Persona ID": board.speaker_id, "Version": persona_version}
+            )
+            same = (
+                til is not None
+                and til.get("Type") == "NORMALIZED"
+                and persona is not None
+                and (_page_id(til, "Documents"), _page_id(persona, "Personas")) == expected
+            )
+        except ManualRequiredError:  # 같은 판본의 행이 둘이 됐을 때도 여기로 온다
+            same = False
+        if not same:
+            _mark_row_unknown(board.candidate_id, board.version)
+            raise ManualRequiredError(
+                "저장하는 사이에 Source TIL이나 Persona 행이 바뀌었습니다:"
+                f" {board.candidate_id}@{board.version}"
+            )
 
     def _verify_registered(
         self,
@@ -321,6 +364,12 @@ def _drive_url(file_id: str) -> str:
     return f"https://drive.google.com/file/d/{file_id}/view"
 
 
+def _plain(text: str) -> str:
+    """AI가 쓴 글이 제목이나 목록, 코드 블록이 되지 않게 한 줄의 일반 글로 적는다."""
+    lines = [_MARKUP.sub(r"\\\g<0>", line.strip()) for line in text.strip().splitlines()]
+    return _LIST_START.sub(r"\1\\\2", "<br>".join(lines))
+
+
 def _code_fence(code: str) -> str:
     longest = max((len(run) for run in re.findall(r"`+", code)), default=0)
     return "`" * max(3, longest + 1)
@@ -371,27 +420,30 @@ def _verify_markdown_link(
     shown = notion_row.get("Drive URL")
     match = _DRIVE_LINK.fullmatch(shown) if isinstance(shown, str) else None
     if match is None or match[1] != markdown_file_id:
-        work = resources.read(
-            resources.operation_key("notion", "storyboards", candidate_id, version)
-        )
-        if (
-            work is not None
-            and work.status == "DONE"
-            and work.content_hash is not None
-            and _SHA256.fullmatch(work.content_hash)
-        ):
-            claim = resources.claim(
-                "notion",
-                "storyboards",
-                candidate_id,
-                version,
-                content_hash=work.content_hash,
-                parent_id=work.parent_id,
-            )
-            if claim.status == "DONE":
-                resources.unknown(claim)
-            else:
-                resources.release(claim)
+        _mark_row_unknown(candidate_id, version)
         raise ManualRequiredError(
             f"Storyboards의 Drive URL이 Markdown 파일과 다릅니다: {candidate_id}@{version}"
         )
+
+
+def _mark_row_unknown(candidate_id: str, version: int) -> None:
+    """만든 행을 확인 필요로 남긴다. 아직 만들지 않았으면 남길 기록이 없다."""
+    work = resources.read(resources.operation_key("notion", "storyboards", candidate_id, version))
+    if (
+        work is not None
+        and work.status == "DONE"
+        and work.content_hash is not None
+        and _SHA256.fullmatch(work.content_hash)
+    ):
+        claim = resources.claim(
+            "notion",
+            "storyboards",
+            candidate_id,
+            version,
+            content_hash=work.content_hash,
+            parent_id=work.parent_id,
+        )
+        if claim.status == "DONE":
+            resources.unknown(claim)
+        else:
+            resources.release(claim)

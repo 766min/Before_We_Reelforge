@@ -21,10 +21,18 @@ from test_storyboard_node import (  # type: ignore[import-not-found]
     three_speakers,  # noqa: F401
 )
 
-from adapters import migrate, notion, resources, run_records, storyboards
+from adapters import (
+    migrate,
+    notion,
+    resources,
+    run_records,
+    storyboard_records,
+    storyboards,
+)
 from adapters.db import connect
 from adapters.drive import DriveFiles
 from adapters.notion import NotionRecords
+from adapters.save_once import create_row, save_document
 from adapters.storyboard_bodies import StoryboardBodies
 from adapters.storyboard_records import (
     StoredStoryboardRecord,
@@ -314,6 +322,57 @@ def test_render_markdown_escapes_backticks_in_code() -> None:
     assert "````bash\n```sh\necho hi\n```\n````" in rendered
 
 
+def _rendered(**change: Any) -> str:
+    raw = json.loads(OUTPUT)
+    for name, value in change.items():
+        if name in raw:
+            raw[name] = value
+        elif name in raw["scenes"][0]:
+            raw["scenes"][0][name] = value
+        else:
+            raw["scenes"][-1]["visual"][name] = value
+    return render_markdown(
+        to_saved(
+            Storyboard.model_validate(raw),
+            candidate_id="run-1-ieum",
+            version=1,
+            speaker_id="ieum",
+            persona_version="ieum@1",
+        )
+    )
+
+
+@pytest.mark.parametrize("field", ["title", "caption", "narration", "subtitle", "screen"])
+def test_render_markdown_keeps_generated_text_as_plain_text(field: str) -> None:
+    text = "- 첫 줄 `a` <b>*굵게*</b> [글](x)\r\n\n# 가짜 제목\n```"
+    rendered = _rendered(**{field: text})
+    shown = r"\- 첫 줄 \`a\` \<b\>\*굵게\*\</b\> \[글\](x)<br><br>\# 가짜 제목<br>\`\`\`"
+    (line,) = [line for line in rendered.split("\n") if "가짜 제목" in line]
+    prefix = {"title": "# ", "caption": ""}.get(field, f"- {field.capitalize()}: ")
+    assert line == prefix + shown
+    # 줄이 늘어나지 않아 뒤의 장면과 코드 블록이 그대로다
+    assert rendered.count("\n") == _rendered().count("\n")
+
+
+def test_render_markdown_does_not_start_a_list_or_heading_from_text() -> None:
+    assert "\n1\\. 순서\n" in _rendered(caption="1. 순서")
+    assert "\n\\===\n" in _rendered(caption="===")
+
+
+@pytest.mark.parametrize("language", ["docker compose", "bash\n# 가짜 제목", "ba`sh"])
+def test_render_markdown_puts_only_a_single_token_after_the_fence(language: str) -> None:
+    rendered = _rendered(language=language)
+    code = json.loads(OUTPUT)["scenes"][-1]["visual"]["code"]
+    assert f"\n```\n{code}\n```\n" in rendered
+    assert "\n# 가짜 제목" not in rendered
+    assert "- Language: " in rendered
+
+
+def test_render_markdown_keeps_normal_language_names() -> None:
+    for language in ("bash", "c++", "c#", "objective-c", "asp.net"):
+        assert f"\n```{language}\n" in _rendered(language=language)
+
+
 def test_invalid_storyboard_never_exposes_content(monkeypatch: pytest.MonkeyPatch) -> None:
     def fail_connect() -> Any:
         pytest.fail("DB에 연결하면 안 됩니다")
@@ -578,8 +637,9 @@ def test_drive_saved_then_notion_fails_recovers_without_reupload(
 
     if mode == "lost_then_retryable":
         case.notion.lost = True
-        # Documents, Personas, create 직전 Storyboards 조회 후, create 실패 뒤 재조회에서 일시 오류
-        case.notion.query_errors = ["", "", "", '{"code":"rate_limited"}']
+        # Documents·Personas를 저장 전과 행 생성 직전에 두 번씩, Storyboards를 한 번 조회한 뒤
+        # create 실패 후 재조회에서 일시 오류
+        case.notion.query_errors = [""] * 5 + ['{"code":"rate_limited"}']
     else:
         case.notion.refusal = json.dumps({"code": mode, "retry_after_seconds": 1})
 
@@ -920,3 +980,64 @@ def test_concurrent_saves_produce_single_drive_and_notion_records(case: Case) ->
     assert len(case.drive_files("text/markdown")) == 1
     assert len(case.notion.created) == 1
     assert len(case.notion.tables["Storyboards"]) == 1
+
+
+def _changed(case: Case, change: str) -> None:
+    """저장하는 사이에 사람이 Notion에서 고친 것을 흉내 낸다."""
+    database, what = change.split(" ")
+    rows = case.notion.tables[database]
+    if what == "version":
+        rows[0]["Version"] = 9
+    elif what == "type":
+        rows[0]["Type"] = "RAW"
+    elif what == "page":
+        rows[0]["url"] = _page_url("9" * 32)
+    else:
+        rows.append(rows[0] | {"url": _page_url("9" * 32)})
+
+
+CHANGES = [
+    *("Documents version", "Documents type", "Documents page", "Documents twice"),
+    *("Personas version", "Personas page", "Personas twice"),
+]
+
+
+@needs_db
+@pytest.mark.parametrize("change", CHANGES)
+def test_link_changed_while_saving_to_drive_creates_no_row(
+    case: Case, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    def save_then_change(*args: Any, **kwargs: Any) -> str:
+        file_id = save_document(*args, **kwargs)
+        _changed(case, change)
+        return file_id
+
+    board = case.board()
+    case.reserve(board)
+    monkeypatch.setattr(storyboard_records, "save_document", save_then_change)
+    with pytest.raises(ManualRequiredError, match="바뀌었습니다"):
+        case.records.save(board)
+    assert case.notion.created == []
+    # 보낸 것이 없으므로 작업 기록도 없다. 고친 뒤 다시 부르면 이어서 한다
+    key = resources.operation_key("notion", "storyboards", case.candidate_id, 1)
+    assert resources.read(key) is None
+
+
+@needs_db
+@pytest.mark.parametrize("change", CHANGES)
+def test_link_changed_while_creating_the_row_marks_unknown(
+    case: Case, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    def create_then_change(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        row = create_row(*args, **kwargs)
+        _changed(case, change)
+        return row
+
+    board = case.board()
+    case.reserve(board)
+    monkeypatch.setattr(storyboard_records, "create_row", create_then_change)
+    with pytest.raises(ManualRequiredError, match="바뀌었습니다"):
+        case.records.save(board)
+    work = resources.read(resources.operation_key("notion", "storyboards", case.candidate_id, 1))
+    assert work is not None and work.status == "UNKNOWN"
+    assert len(case.notion.created) == 1
