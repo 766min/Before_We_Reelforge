@@ -29,11 +29,14 @@ class Drive:
     def __init__(self) -> None:
         self.stored: dict[str, tuple[str, str, bytes]] = {}
         self.fails: list[ReelforgeError] = []
+        self.while_saving: list[Callable[[], None]] = []
 
     def new_file_id(self) -> str:
         return "file-" + uuid4().hex
 
     def save_document(self, content: bytes, sha256: str, **where: Any) -> None:
+        if self.while_saving:
+            self.while_saving.pop()()
         if self.fails:
             raise self.fails.pop(0)
         self.stored[where["file_id"]] = (where["folder_id"], where["name"], content)
@@ -134,6 +137,40 @@ def test_two_people_uploading_the_same_file_share_one_original(world: World) -> 
     assert len({row[0] for row in world.rows("drive_file_id")}) == 1
 
 
+def test_request_during_a_save_is_unclear_and_follows_the_first_result(world: World) -> None:
+    upload_id, during = str(uuid4()), []
+
+    def send_again() -> None:
+        during.append(world.send(("a.md", "글"), upload_id=upload_id).json()[0]["status"])
+        during.append(world.send(("b.md", "글"), client=world.client("other")).json()[0]["status"])
+
+    world.drive.while_saving = [send_again]
+    assert world.send(("a.md", "글"), upload_id=upload_id).json()[0]["status"] == "SAVED"
+    assert during == ["PENDING", "PENDING"]
+    assert world.rows("file_name, status") == [("a.md", "SAVED"), ("b.md", "SAVED")]
+    assert len(world.drive.stored) == 1
+
+
+def test_upload_is_finished_by_sending_again_when_the_result_was_not_recorded(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def disconnected(*_: object) -> int:
+        raise RetryableError("비공개")
+
+    upload_id, files = str(uuid4()), (("a.md", "하나"), ("b.md", "둘"))
+    with monkeypatch.context() as patch:
+        patch.setattr(uploads, "_finish", disconnected)
+        answer = world.send(*files, upload_id=upload_id)
+    # Drive에는 첫 파일이 저장됐지만 결과를 적지 못했다. 화면은 5xx를 받으면 다시 보내게 한다
+    assert answer.status_code >= 500 and "비공개" not in answer.text
+    assert len(world.drive.stored) == 1
+    assert [row[0] for row in world.rows("status")] == ["PENDING", "PENDING"]
+
+    again = world.send(*files, upload_id=upload_id).json()
+    assert [one["status"] for one in again] == ["SAVED", "SAVED"]
+    assert len(world.drive.stored) == 2
+
+
 @pytest.mark.parametrize(
     ("error", "status", "reason"),
     [
@@ -231,10 +268,18 @@ def _many(world: World) -> Any:
     return world.send(*[(f"{n}.md", str(n)) for n in range(MAX_FILES + 1)])
 
 
-def _korean_encoding(world: World) -> Any:
+def _with_content(world: World, name: str, content: bytes) -> Any:
     data = {"upload_id": str(uuid4()), "sharing": "ALLOWED"}
-    parts = [("file", ("메모장.md", "한글".encode("cp949")))]
+    parts = [("file", ("먼저.md", "정상 글".encode())), ("file", (name, content))]
     return world.client().post("/uploads", data=data, files=parts)
+
+
+def _korean_encoding(world: World) -> Any:
+    return _with_content(world, "메모장.md", "한글".encode("cp949"))
+
+
+def _blank(world: World) -> Any:
+    return _with_content(world, "빈 글.md", b" \n\t")
 
 
 @pytest.mark.parametrize(
@@ -243,6 +288,7 @@ def _korean_encoding(world: World) -> Any:
         (_large, 413, "큰.md: 1MB보다 큰"),
         (_many, 413, "20개까지"),
         (_korean_encoding, 422, "메모장.md: UTF-8로"),
+        (_blank, 422, "빈 글.md: 내용이 없는"),
     ],
 )
 def test_file_that_cannot_be_read_later_registers_nothing(

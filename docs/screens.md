@@ -14,7 +14,7 @@
 | 팀원 관리 | 팀장 | 가입 승인, 역할 변경, 승인 취소 |
 
 ## TIL 올리기
-[`upload_api.py`](../src/reelforge/upload_api.py)의 `POST /uploads`가 파일을 받아 [업로드 기록](database.md#업로드-기록-보기)에 남기고 Drive에 원문 그대로 저장합니다.
+[`upload_api.py`](../src/reelforge/upload_api.py)의 `POST /uploads`가 받을 수 있는 파일인지 확인하고, [`UploadService`](../src/reelforge/upload_service.py)가 [업로드 기록](database.md#업로드-기록-보기)에 남긴 뒤 Drive에 원문 그대로 저장합니다. 실제 Drive에 올려 보는 것은 아직 확인하지 않았습니다.
 
 **처음 한 번 할 일:** Drive에 원문을 모아 둘 폴더를 만들고, 그 ID를 `.env`의 `DRIVE_TIL_RAW_FOLDER_ID`에 적습니다. ID는 폴더 주소의 마지막 부분입니다. 비어 있으면 업로드를 받지 않습니다. [Drive 로그인](drive.md)도 해 둬야 합니다.
 
@@ -22,7 +22,7 @@
 |---|---|
 | 승인 전이거나 [이름](login.md#이름별명)을 정하지 않음 | `403`으로 거절 |
 | `.md`가 아닌 파일이 섞임 | 그 파일만 실패로 남기고 이유를 보여 줌 |
-| 파일이 20개를 넘거나, 1MB보다 크거나, UTF-8이 아님 | 하나도 받지 않고 이유를 알림. 20개와 1MB는 임시로 정한 값 |
+| 파일이 20개를 넘거나, 1MB보다 크거나, UTF-8이 아니거나, 내용이 없음 | 하나도 받지 않고 이유를 알림. 20개와 1MB는 임시로 정한 값 |
 | 본문 전체가 21MB를 넘음 | 본문을 읽기 전에 `413`으로 거절 |
 | 크기(`Content-Length`)를 적지 않았거나 나눠 보내는(`Transfer-Encoding`) 요청 | 본문을 읽기 전에 `411`로 거절 |
 | Drive가 저장을 거절함 | `FAILED`. 다시 보낼 수 있음. 앞선 요청의 결과를 모르면 `PENDING` |
