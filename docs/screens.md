@@ -34,7 +34,7 @@
 
 처음 빌드하는 명령은 [서버 켜기](login.md#서버-켜기)에 있습니다. 고친 뒤에는 `npm --prefix web run build`를 다시 하고 새로고침합니다. `next dev`에는 로그인 API가 없어서 이 방법으로 확인합니다.
 
-`npm --prefix web test`는 저장한 뒤 다음 요청만 실패했을 때 같은 일을 다시 보내지 않는지 확인합니다([page.test.tsx](../web/test/page.test.tsx)). 서버 답은 가짜이고 색과 배치는 보지 않습니다. CI에서도 돌립니다.
+`npm --prefix web test`는 저장한 뒤 다음 요청만 실패했을 때 같은 일을 다시 보내지 않는지 확인합니다([page.test.tsx](../web/test/page.test.tsx)). 서버 답은 가짜이고 색과 배치는 보지 않습니다. CI에서도 돌립니다. 빌드와 달리 Node.js 20.19 이상(21과 22.12 미만의 22 제외)이 필요합니다.
 
 | 파일 (`web/app/`) | 내용 |
 |---|---|
