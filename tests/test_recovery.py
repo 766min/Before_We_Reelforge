@@ -126,7 +126,7 @@ def test_saved_run_inspection_binds_read_only_production_evidence(locked_run: Mo
         locked_run,
         read_booking=read_booking,
         publisher=publisher,
-        review_recorded=runs.review_recorded,
+        review_recorded=recovery._saved_review_recorded,
     )
     assert plan == inspect.return_value
     assert not publisher.mock_calls

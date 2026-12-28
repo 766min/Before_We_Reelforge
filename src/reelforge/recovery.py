@@ -7,14 +7,14 @@ from typing import Literal, cast
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import StateSnapshot
 
-from adapters import resources, run_records
+from adapters import resources, run_records, videos
 from adapters.checkpoint import open_run
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError
 from ports.publisher import PostResult, Publisher
 
 from . import publication_nodes, runs
 from .cleanup import unresolved_retention_effects
-from .graph import run_status
+from .graph import approval_digest, run_status
 from .runs import Build
 from .state import State
 
@@ -33,6 +33,35 @@ class RecoveryPlan:
     retention_event: str | None = None
 
 
+def _saved_review_recorded(state: State) -> bool:
+    """Compare review history, then bind the final discard to the current video ledger."""
+    recorded = runs.review_recorded(state)
+    last = next(
+        (answer for answer in reversed(state.get("answers", [])) if answer["stage"] == "H02"),
+        None,
+    )
+    if last is None or last["decision"] != "discard":
+        return recorded
+    try:
+        if state.get("decision") != "discard" or last["target"] != approval_digest(state):
+            raise ManualRequiredError("폐기한 답이 현재 영상과 게시 조건의 것이 아닙니다.")
+        selected = state["results"][state["selected_id"]]
+        expected = videos.Video(
+            state["run_id"],
+            state["video_id"],
+            state["video_version"],
+            selected["candidate_id"],
+            selected["revision"],
+            state["preview_sha256"],
+        )
+    except (KeyError, TypeError, ValueError):
+        raise ManualRequiredError("폐기한 현재 영상의 비교 근거가 없습니다.") from None
+    made = videos.videos(state["run_id"])
+    if not made or replace(made[-1], drive_file_id=None) != expected:
+        raise ManualRequiredError("폐기한 현재 영상과 영상 원장의 기록이 다릅니다.")
+    return recorded
+
+
 def inspect_saved_run(
     run_id: str, build: Build, *, publisher: Publisher | None = None
 ) -> RecoveryPlan:
@@ -47,7 +76,7 @@ def inspect_saved_run(
         build,
         read_booking=publication_nodes.read_booking,
         publisher=publisher,
-        review_recorded=runs.review_recorded,
+        review_recorded=_saved_review_recorded,
     )
 
 

@@ -91,20 +91,95 @@ def test_recovery_preserves_conflicting_discard_evidence(recovery_id: str) -> No
 
 
 @pytest.mark.parametrize(
+    "evidence",
+    [
+        "matched",
+        "ledger_sha",
+        "ledger_storyboard",
+        "ledger_storyboard_version",
+        "checkpoint_video_version",
+        "checkpoint_video_id",
+        "checkpoint_selection",
+        "missing_selection",
+        "stale_answer_target",
+        "prior_revision_sha",
+    ],
+)
+def test_recovery_binds_terminal_discard_to_current_video_ledger(
+    recovery_id: str, evidence: str
+) -> None:
+    review = Reviewing(recovery_id)
+    if evidence == "prior_revision_sha":
+        review.answer("redo_video", feedback="make a new synthetic revision")
+    review.answer("discard", feedback="discard this synthetic revision")
+    review.run.calls.clear()
+    changes: dict[str, str | int] = {}
+    with connect() as conn:
+        if evidence in ("ledger_sha", "stale_answer_target", "prior_revision_sha"):
+            conn.execute(
+                "update videos set sha256 = %s where run_id = %s and version = 1",
+                ("f" * 64, recovery_id),
+            )
+        if evidence == "ledger_storyboard":
+            conn.execute("update videos set candidate_id = 'b' where run_id = %s", (recovery_id,))
+        if evidence == "ledger_storyboard_version":
+            conn.execute(
+                "update videos set candidate_version = 2 where run_id = %s", (recovery_id,)
+            )
+    if evidence == "checkpoint_video_version":
+        changes["video_version"] = 2
+    if evidence == "checkpoint_video_id":
+        changes["video_id"] = "different-video"
+    if evidence == "checkpoint_selection":
+        changes["selected_id"] = "b@1"
+    if evidence == "missing_selection":
+        changes["selected_id"] = ""
+    if evidence == "stale_answer_target":
+        # Current checkpoint and ledger agree, but the saved discard target still binds old bytes.
+        changes["preview_sha256"] = "f" * 64
+    with open_run(recovery_id) as saver:
+        graph = on_db(Run())(saver)
+        config = {"configurable": {"thread_id": recovery_id}}
+        if changes:
+            graph.update_state(config, changes, as_node="H02")
+        state = graph.get_state(config).values
+    before = videos.videos(recovery_id)
+    records = videos.reviews(recovery_id)
+    events = run_records.read(recovery_id)
+    publisher = Mock()
+    diagnostic = Run()
+
+    plan = recovery.inspect_saved_run(recovery_id, on_db(diagnostic), publisher=publisher)
+
+    expected = "COMPLETE" if evidence in ("matched", "prior_revision_sha") else "MANUAL"
+    assert plan.action == expected
+    if expected == "MANUAL":
+        assert plan.reason == "VIDEO_REVIEW_UNVERIFIED"
+    assert videos.videos(recovery_id) == before
+    assert videos.reviews(recovery_id) == records
+    assert run_records.read(recovery_id) == events
+    assert diagnostic.calls == [] and review.run.calls == []
+    assert not publisher.mock_calls
+    with open_run(recovery_id) as saver:
+        assert on_db(Run())(saver).get_state(config).values == state
+
+
+@pytest.mark.parametrize(
     "error, reason",
     [
         (RetryableError("temporary read outage"), "VIDEO_REVIEW_LOOKUP_FAILED"),
         (ManualRequiredError("read outcome unknown"), "VIDEO_REVIEW_UNVERIFIED"),
     ],
 )
+@pytest.mark.parametrize("lookup", ["reviews", "videos"])
 def test_recovery_holds_on_review_lookup_errors(
-    recovery_id: str, monkeypatch: pytest.MonkeyPatch, error: Exception, reason: str
+    recovery_id: str, monkeypatch: pytest.MonkeyPatch, error: Exception, reason: str, lookup: str
 ) -> None:
     review = Reviewing(recovery_id)
     review.answer("discard", feedback="saved decision")
     before = videos.reviews(recovery_id)
     with monkeypatch.context() as patch:
-        patch.setattr(videos, "reviews", Mock(side_effect=error))
+        patch.setattr(videos, lookup, Mock(side_effect=error))
         plan = recovery.inspect_saved_run(recovery_id, on_db(Run()))
     assert (plan.action, plan.reason) == ("MANUAL", reason)
     assert videos.reviews(recovery_id) == before
