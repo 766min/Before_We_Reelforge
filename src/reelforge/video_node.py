@@ -6,13 +6,18 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
+from pydantic import ValidationError
+
+from adapters.buffer import publishing_channel
 from adapters.video import choose_background, make_timeline, make_video
 from common.exceptions import FatalError, ManualRequiredError
 from ports.storyboards import StoredStoryboard, StoryboardStore
 
-from .graph import Update
+from .contracts.video import RenderOutput, TimelineOutput, VoiceOutput
+from .graph import Node, Update
 from .state import Result, State
 from .storyboard_node import AdoptedTil, FoundBody
+from .voice_node import VoiceNode
 
 
 @dataclass(frozen=True)
@@ -62,25 +67,37 @@ class TimelineNode(_Producing):
         # State에 해시를 둘 칸이 없어 이름에 적는다. M03이 쓰기 전에 내용과 비교한다
         path = timings.with_name(f"timeline-{sha256(content).hexdigest()}.json")
         path.write_bytes(content)
-        return {"visual_refs": [str(path)], "caption": found.storyboard["caption"]}
+        return TimelineOutput(
+            visual_refs=[str(path)], caption=found.storyboard["caption"]
+        ).model_dump()
 
 
 @dataclass(frozen=True)
 class RenderNode(_Producing):
     """build_graph에 넣는 M03. 47초 영상에 10분이 넘게 걸린다.
 
-    channel_id: 게시할 Buffer 채널.
+    check_channel: 게시 가능한 Buffer 채널을 확인해 ID를 반환한다.
     folder: M01과 같은 폴더(/app/videos).
     """
 
-    channel_id: str
+    check_channel: Callable[[], str]
     folder: Path
 
     def __call__(self, s: State) -> Update:
         self._check_production(s)
-        if sha256(_read(Path(s["timings_ref"]))).hexdigest() != s["timings_sha256"]:
+        # 체크포인트에서 바로 재개하면 앞 단계의 반환값 검사를 다시 거치지 않는다.
+        try:
+            voice = VoiceOutput.model_validate(
+                {k: v for k, v in s.items() if k in VoiceOutput.model_fields}
+            )
+            layout = TimelineOutput.model_validate(
+                {k: v for k, v in s.items() if k in TimelineOutput.model_fields}
+            )
+        except ValidationError:
+            raise FatalError("음성 또는 영상 시간표의 전달 항목이 잘못됐습니다.") from None
+        if sha256(_read(Path(voice.timings_ref))).hexdigest() != voice.timings_sha256:
             raise FatalError("음성 시간표가 만든 뒤에 바뀌었습니다.")
-        path = Path(s["visual_refs"][0])
+        path = Path(layout.visual_refs[0])
         content = _read(path)
         if path.stem != f"timeline-{sha256(content).hexdigest()}":
             raise FatalError("영상 시간표가 만든 뒤에 바뀌었습니다.")
@@ -91,18 +108,39 @@ class RenderNode(_Producing):
         if made_from != [selected["candidate_id"], selected["revision"], s["timings_sha256"]]:
             raise FatalError("영상 시간표가 지금 고른 콘티로 만든 것이 아닙니다.")
         version = s.get("video_retry", 0) + 1  # M01의 음성 폴더와 같은 번호
-        audio = [Path(name) for name in s["audio_refs"]]
+        audio = [Path(name) for name in voice.audio_refs]
+        channel_id = self.check_channel()
         made = make_video(timeline, audio, s["run_id"], version, self.folder)
         self._check_production(s)  # 그리는 사이에 금지됐을 수 있다
-        return {
-            "video_id": f"{s['run_id']}-video",
-            "video_version": version,
-            "preview_ref": str(made.path),
-            "preview_sha256": made.sha256,
-            "qc": True,  # make_video는 규격이 맞을 때만 돌려준다
-            "channel_id": self.channel_id,
-            "publish_at": "",  # 승인하는 사람이 정한다. 비어 있으면 H02가 시각을 받아야 승인한다
-        }
+        return RenderOutput(
+            video_id=f"{s['run_id']}-video",
+            video_version=version,
+            preview_ref=str(made.path),
+            preview_sha256=made.sha256,
+            qc=True,
+            channel_id=channel_id,
+            publish_at="",
+        ).model_dump()
+
+
+def video_nodes(voice: VoiceNode, *, load_til: Callable[[State], AdoptedTil]) -> dict[str, Node]:
+    """build_graph의 nodes에 합칠 제작 단계. 음성과 같은 저장소와 제작 조건을 쓴다."""
+    return {
+        "M01": voice,
+        "M02": TimelineNode(
+            can_produce=voice.can_produce,
+            reevaluated=voice.reevaluated,
+            store=voice.store,
+            find_body=voice.find_body,
+            load_til=load_til,
+        ),
+        "M03": RenderNode(
+            can_produce=voice.can_produce,
+            reevaluated=voice.reevaluated,
+            check_channel=publishing_channel,
+            folder=voice.folder,
+        ),
+    }
 
 
 def _read(path: Path) -> bytes:

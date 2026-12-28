@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from pydantic import ValidationError
 from test_graph import TIL_SHA256, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 from test_voice_node import (  # type: ignore[import-not-found]
     LINES,
@@ -24,6 +25,8 @@ from adapters.video import Video
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge import video_node
 from reelforge.contracts.documents import DocumentRef
+from reelforge.contracts.publication import PublicationRequest
+from reelforge.contracts.video import RenderOutput, TimelineOutput, VoiceOutput
 from reelforge.state import State
 from reelforge.storyboard_node import AdoptedTil
 from reelforge.video_node import RenderNode, TimelineNode
@@ -58,7 +61,7 @@ class Studio:
         self.render = RenderNode(
             can_produce=node.can_produce,
             reevaluated=node.reevaluated,
-            channel_id="channel-1",
+            check_channel=lambda: "channel-1",
             folder=folder,
         )
 
@@ -84,6 +87,10 @@ class Studio:
 
 @pytest.fixture
 def studio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Studio:
+    def channel() -> str:
+        return "channel-1"
+
+    monkeypatch.setattr(video_node, "publishing_channel", channel)
     made = Studio(tmp_path / "videos")
     monkeypatch.setattr(video_node, "make_video", made.make_video)
     return made
@@ -245,9 +252,7 @@ def graph(studio: Studio) -> Run:
             "candidates": {KEY: "file-1"},
         },
         E01=evaluate,
-        M01=studio.world.node,
-        M02=studio.timeline,
-        M03=studio.render,
+        **video_node.video_nodes(studio.world.node, load_til=lambda s: studio.til),
     )
 
 
@@ -272,6 +277,17 @@ def test_graph_goes_from_storyboard_to_approval(studio: Studio) -> None:
     run.resume(run.answer(decision="approve", role="USER", publish_at=later))
     assert (run.state["publish_at"], run.state["video_version"]) == (later, 2)
     assert run.state["publication"] == "PUBLISHED"
+    s = run.state
+    request = PublicationRequest(
+        run_id=s["run_id"],
+        video_id=s["video_id"],
+        video_version=s["video_version"],
+        video_sha256=s["preview_sha256"],
+        caption=s["caption"],
+        channel_id=s["channel_id"],
+        publish_at=s["publish_at"],
+    )
+    assert request.digest() == s["approval_digest"]
 
 
 def test_failed_render_does_not_reach_the_approval(studio: Studio) -> None:
@@ -292,3 +308,68 @@ def test_failed_render_does_not_reach_the_approval(studio: Studio) -> None:
     run.app.invoke(None, run.config)
     assert run.waiting["stage"] == "H02"
     assert (run.calls.count("M01"), run.calls.count("M02")) == (1, 1)
+
+
+def test_unconfirmed_channel_stops_before_render(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unavailable() -> str:
+        raise RetryableError("채널 확인 실패")
+
+    monkeypatch.setattr(video_node, "publishing_channel", unavailable)
+    run = graph(studio)
+    with pytest.raises(RetryableError, match="채널 확인"):
+        run.start()
+    assert run.app.get_state(run.config).next == ("M03",)
+    assert not studio.rendered
+    assert not run.app.get_state(run.config).interrupts
+    assert "preview_ref" not in run.state
+
+
+def test_required_voice_and_timeline_fields(studio: Studio) -> None:
+    spoken = studio.spoken()
+    voice = {k: v for k, v in spoken.items() if k in VoiceOutput.model_fields}
+    timeline = studio.timeline(spoken)
+    change: dict[str, Any]
+    for change in ({"audio_refs": []}, {"timings_ref": " "}, {"timings_sha256": "bad"}):
+        with pytest.raises(ValidationError):
+            VoiceOutput.model_validate({**voice, **change})
+    for change in ({"visual_refs": []}, {"visual_refs": ["a", "b"]}, {"caption": ""}):
+        with pytest.raises(ValidationError):
+            TimelineOutput.model_validate({**timeline, **change})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"video_version": 0},
+        {"video_version": True},
+        {"preview_sha256": "A" * 64},
+        {"preview_ref": ""},
+        {"qc": False},
+        {"qc": 1},
+        {"channel_id": " "},
+        {"publish_at": "2030-01-01T00:00:00Z"},
+        {"drive_file_id": "premature"},
+    ],
+)
+def test_invalid_preview_is_rejected(studio: Studio, change: dict[str, Any]) -> None:
+    preview = studio.render(studio.timed())
+    with pytest.raises(ValidationError):
+        RenderOutput.model_validate({**preview, **change})
+
+
+def test_resumed_render_checks_both_previous_outputs(studio: Studio) -> None:
+    s = studio.timed()
+    for field in ("timings_ref", "audio_refs", "visual_refs", "caption"):
+        broken = {k: v for k, v in s.items() if k != field}
+        with pytest.raises(FatalError, match="전달 항목"):
+            studio.render(cast(State, broken))
+    assert not studio.rendered
+
+
+def test_empty_publish_time_must_be_explicit_on_redo(studio: Studio) -> None:
+    preview = studio.render(studio.timed())
+    del preview["publish_at"]
+    with pytest.raises(ValidationError):
+        RenderOutput.model_validate(preview)
