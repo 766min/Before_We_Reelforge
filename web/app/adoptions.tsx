@@ -4,6 +4,8 @@ import { api, ApiError, type Notice, type Run } from "./api";
 type Decision = "approve" | "reject";
 /** 답을 기다리는 TIL 확인 요청(H00). 이름과 뜻은 graph.py의 check_til을 따른다. */
 export type Asked = { request_id: string; reason: string; normalized_ref: string };
+/** 비교할 본문. 원문 여러 개를 모아 정제본 하나를 쓸 수 있다. */
+export type Texts = { originals: { name: string; text: string }[]; refined: string };
 
 const DECISIONS: Record<Decision, string> = { approve: "승인하기", reject: "반려하기" };
 // 답한 뒤의 실행 상태(graph.py의 run_status)마다 보여 줄 말. 없는 상태는 멈춘 것으로 알린다
@@ -16,7 +18,17 @@ const DONE: Record<Decision, Record<string, string>> = {
 };
 
 /** 정제한 TIL 하나를 써도 되는지 답한다. 요청이 바뀌면 request_id를 key로 줘서 새로 그린다. */
-export function Adoption({ runId, asked, run }: { runId: string; asked: Asked; run: Run }) {
+export function Adoption({
+  runId,
+  asked,
+  texts,
+  run,
+}: {
+  runId: string;
+  asked: Asked;
+  texts?: Texts | null; // undefined는 불러오는 중, null은 불러오지 못한 상태
+  run: Run;
+}) {
   const [decision, setDecision] = useState<Decision>();
   const [feedback, setFeedback] = useState("");
   const [closed, setClosed] = useState(""); // 같은 요청에 다시 답할 수 없게 된 이유
@@ -47,6 +59,10 @@ export function Adoption({ runId, asked, run }: { runId: string; asked: Asked; r
 
   if (closed) return <p>{closed}</p>;
 
+  // 비교할 글을 보지 못한 채 승인하지 않게 한다. 반려하면 아무것도 만들지 않아 막지 않는다
+  const ready =
+    decision === "approve" ? !!texts?.originals.length : decision && !!feedback.trim();
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (decision) run(() => send(decision));
@@ -58,6 +74,25 @@ export function Adoption({ runId, asked, run }: { runId: string; asked: Asked; r
         <h2>{asked.normalized_ref}</h2>
         <p>{asked.reason}</p>
       </div>
+      {texts === undefined && <p>본문을 불러오고 있어요.</p>}
+      {texts === null && <p>본문을 불러오지 못했어요. 내용을 보기 전에는 승인할 수 없어요.</p>}
+      {texts && (
+        <div className="boards">
+          <section className="board field" aria-label="원문">
+            <h2>원문</h2>
+            {texts.originals.map(({ name, text }) => (
+              <article key={name} className="field">
+                <strong>{name}</strong>
+                <p className="caption">{text}</p>
+              </article>
+            ))}
+          </section>
+          <section className="board field" aria-label="정제본">
+            <h2>정제본</h2>
+            <p className="caption">{texts.refined}</p>
+          </section>
+        </div>
+      )}
       <fieldset className="field">
         <legend>이 TIL로 콘티를 만들까요?</legend>
         {(["approve", "reject"] as const).map((name) => (
@@ -81,10 +116,7 @@ export function Adoption({ runId, asked, run }: { runId: string; asked: Asked; r
           onChange={(event) => setFeedback(event.target.value)}
         />
       </label>
-      <button
-        className="primary"
-        disabled={!decision || (decision === "reject" && !feedback.trim())}
-      >
+      <button className="primary" disabled={!ready}>
         {decision ? DECISIONS[decision] : "답을 골라 주세요"}
       </button>
     </form>

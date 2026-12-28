@@ -1,16 +1,24 @@
-// 고르지 않은 답이나 이유 없는 반려를 보내지 않고, 저장됐는지 모르는 답을 성공으로 알리지 않는지 확인한다
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+// 본문을 보지 못한 승인이나 이유 없는 반려를 보내지 않고, 저장됐는지 모르는 답을 성공으로 알리지 않는지
+// 확인한다. 본문은 가짜 자료다
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import { Adoption } from "../app/adoptions";
+import { Adoption, type Texts } from "../app/adoptions";
 import { ApiError, type Notice, type Run } from "../app/api";
 
 afterEach(cleanup);
 
 const APPROVE = "네, 이 TIL을 써요";
 const REJECT = "아니요, 여기서 끝내요";
+const TEXTS: Texts = {
+  originals: [
+    { name: "S01", text: "첫째 원문" },
+    { name: "S02", text: "둘째 원문" },
+  ],
+  refined: "정제한 글",
+};
 
 /** 서버의 답을 정해 두고 화면을 연다. status 0은 답이 끊긴 것이다. */
-function open(status: number, answer: object = {}) {
+function open(status: number, answer: object = {}, texts: Texts | null = TEXTS) {
   const sent: unknown[] = [];
   const notices: Notice[] = [];
   vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
@@ -30,7 +38,7 @@ function open(status: number, answer: object = {}) {
     reason: "원문과 비교한 결과가 없습니다.",
     normalized_ref: "TIL-DOC-001@1",
   };
-  render(<Adoption runId="run-1" asked={asked} run={run} />);
+  render(<Adoption runId="run-1" asked={asked} texts={texts} run={run} />);
   return { sent, notices };
 }
 const button = () => screen.getByRole<HTMLButtonElement>("button");
@@ -46,6 +54,37 @@ test("무엇을 왜 묻는지 보여 주고, 미리 골라 둔 답이 없다", (
   open(200);
   screen.getByText("TIL-DOC-001@1");
   screen.getByText("원문과 비교한 결과가 없습니다.");
+  expect(button().disabled).toBe(true);
+});
+
+test("원문을 모두 정제본과 나란히 보여 주고, 답이 저장되면 치운다", async () => {
+  open(200, { run_status: "DISCARDED" });
+  const originals = within(screen.getByRole("region", { name: "원문" }));
+  originals.getByText("첫째 원문");
+  originals.getByText("둘째 원문");
+  within(screen.getByRole("region", { name: "정제본" })).getByText("정제한 글");
+  answer(REJECT, "빠진 내용이 있어요");
+  await screen.findByText("반려했어요. 이 작업은 끝났어요.");
+  expect(screen.queryByText("정제한 글")).toBeNull();
+});
+
+test.each([
+  ["불러오지 못했으면", null],
+  ["원문이 없으면", { originals: [], refined: "정제한 글" }],
+])("본문을 %s 승인은 막고 반려는 할 수 있다", (_, texts) => {
+  open(200, {}, texts);
+  fireEvent.click(screen.getByLabelText(APPROVE));
+  expect(button().disabled).toBe(true);
+  fireEvent.click(screen.getByLabelText(REJECT));
+  write("본문을 볼 수 없어요");
+  expect(button().disabled).toBe(false);
+});
+
+test("본문을 불러오는 동안에는 승인할 수 없다", () => {
+  const asked = { request_id: "q", reason: "이유", normalized_ref: "TIL-DOC-001@1" };
+  render(<Adoption runId="run-1" asked={asked} run={() => {}} />);
+  screen.getByText("본문을 불러오고 있어요.");
+  fireEvent.click(screen.getByLabelText(APPROVE));
   expect(button().disabled).toBe(true);
 });
 
