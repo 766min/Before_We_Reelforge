@@ -21,6 +21,11 @@ from .upload_service import UploadService
 MAX_FILES = 20
 MAX_BYTES = 1_000_000
 MAX_BODY = MAX_FILES * MAX_BYTES + 1_000_000  # 파일 이름과 다른 칸의 몫을 더한다
+# 남의 원문과 겹쳤을 수도 있어, 어느 쪽과 겹쳤는지 알리지 않는다
+CONFLICT = (
+    "앞서 보낸 업로드와 내용이 다르거나 이미 다른 원문으로 등록한 파일이에요."
+    " 파일과 고칠 원문을 확인하고 새로 올려 주세요."
+)
 _SOURCE_ID = re.compile(r"S[0-9]{2,}")
 
 
@@ -87,7 +92,10 @@ def upload_router(files: FileStore) -> APIRouter:
         for one in received:
             _check(one)
 
-        outcome = UploadService(files, folder_id).upload(str(upload_id), user.user_id, received)
+        try:
+            outcome = UploadService(files, folder_id).upload(str(upload_id), user.user_id, received)
+        except uploads.UploadConflict:
+            raise HTTPException(409, CONFLICT) from None
         return list(outcome.results)  # 원문 번호와 Drive 파일 ID는 화면에 보내지 않는다
 
     return router

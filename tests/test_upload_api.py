@@ -18,7 +18,7 @@ from common.exception_handlers import register_exception_handlers
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.files import FileStore
 from reelforge import auth
-from reelforge.upload_api import MAX_BYTES, MAX_FILES, limit_body, upload_router
+from reelforge.upload_api import CONFLICT, MAX_BYTES, MAX_FILES, limit_body, upload_router
 
 pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 
@@ -272,11 +272,19 @@ def test_person_without_role_or_name_cannot_upload(
     assert world.rows("file_name") == [] and world.drive.stored == {}
 
 
+def _assert_conflict(world: World, answer: Any, file_name: str) -> None:
+    """저장 장애(500)와 구분되고, 누구의 어떤 파일과 겹쳤는지는 알리지 않는다."""
+    assert answer.status_code == 409
+    assert answer.json() == {"detail": CONFLICT}
+    assert file_name not in answer.text and world.name not in answer.text
+
+
 def test_upload_id_of_another_person_shows_nothing(world: World) -> None:
     upload_id = str(uuid4())
     world.send(("a.md", "글"), upload_id=upload_id)
     answer = world.send(("a.md", "글"), upload_id=upload_id, client=world.client("other"))
-    assert answer.status_code == 500 and "a.md" not in answer.text
+    _assert_conflict(world, answer, "a.md")
+    assert len(world.rows("file_name")) == len(world.drive.stored) == 1
     assert uploads.results(upload_id, f"{world.name}-other") == []
 
 
@@ -432,16 +440,38 @@ def test_revises_retry_and_same_bytes_allocate_no_extra_revision(world: World) -
     assert revisions == ["r1", "r2"]
     assert len(world.drive.stored) == 3
 
-    omitted = world.send(("v2.md", "원문 1 수정"), upload_id=upload_id)
-    assert omitted.status_code == 500 and "v2.md" not in omitted.text
-    changed = world.send(("v2.md", "원문 1 수정"), upload_id=upload_id, revises=s2)
-    assert changed.status_code == 500 and "v2.md" not in changed.text
+    before = world.rows("*")
+    for changed in (None, s2):
+        answer = world.send(("v2.md", "원문 1 수정"), upload_id=upload_id, revises=changed)
+        _assert_conflict(world, answer, "v2.md")
+    assert world.rows("*") == before and len(world.drive.stored) == 3
+
+    # 새 업로드 ID로 대상을 바로잡으면 이어서 저장된다
+    fixed = world.send(("v3.md", "원문 2 수정"), revises=s2)
+    assert fixed.status_code == 200 and fixed.json()[0]["status"] == "SAVED"
+    assert [rev for sid, rev in world.rows("source_id, revision") if sid == s2] == ["r1", "r2"]
 
 
 @pytest.mark.parametrize("bad_revises", ["", "S1", "../x"])
 def test_revises_rejects_invalid_source_id_format(world: World, bad_revises: str) -> None:
     answer = world.send(("v2.md", "수정"), revises=bad_revises)
     assert answer.status_code == 422
+    assert world.rows("file_name") == [] and world.drive.stored == {}
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [("revises", (None, "S01")), ("revises", (None, "S01"))],
+        [("revises", (None, "S01")), ("revises", (None, ""))],
+        [("revises", ("S01.md", b"S01"))],
+    ],
+    ids=["repeated", "repeated with blank", "file part"],
+)
+def test_revises_rejects_repeated_field_or_file_part(world: World, parts: list[Any]) -> None:
+    data = {"upload_id": str(uuid4()), "sharing": "ALLOWED"}
+    files = [*parts, ("file", ("v2.md", "수정".encode()))]
+    assert world.client().post("/uploads", data=data, files=files).status_code == 422
     assert world.rows("file_name") == [] and world.drive.stored == {}
 
 
@@ -476,13 +506,19 @@ def test_revises_rejects_bytes_already_belonging_to_another_source(world: World)
     assert world.send(("mine.md", "내 글")).status_code == 200
     mine_id = next(sid for (sid,) in world.rows("source_id") if sid)
     assert world.send(("other.md", "남의 글"), client=world.client("other")).status_code == 200
-    before_rows = len(world.rows("file_name"))
+    before = world.rows("*")
     before_drive = len(world.drive.stored)
 
-    answer = world.send(("steal.md", "남의 글"), revises=mine_id)
-    assert answer.status_code == 500 and "steal.md" not in answer.text
-    assert len(world.rows("file_name")) == before_rows
+    upload_id = str(uuid4())
+    answer = world.send(("steal.md", "남의 글"), upload_id=upload_id, revises=mine_id)
+    _assert_conflict(world, answer, "steal.md")
+    assert world.rows("*") == before
     assert len(world.drive.stored) == before_drive
+
+    # 거절된 요청은 아무것도 남기지 않아 같은 업로드 ID로도 바로잡을 수 있다
+    fixed = world.send(("mine-v2.md", "내 글 수정"), upload_id=upload_id, revises=mine_id)
+    assert fixed.status_code == 200 and fixed.json()[0]["status"] == "SAVED"
+    assert [r for sid, r in world.rows("source_id, revision") if sid == mine_id] == ["r1", "r2"]
 
 
 def test_revises_with_non_markdown_fails_without_allocating_r2(world: World) -> None:

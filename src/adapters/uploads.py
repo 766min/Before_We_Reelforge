@@ -26,6 +26,10 @@ NOT_MARKDOWN = ".md 파일만 올릴 수 있습니다."
 NOT_SAVED = "파일을 저장하지 못했습니다. 다시 올려 주세요."
 
 
+class UploadConflict(FatalError):
+    """이미 등록한 업로드나 원문과 맞지 않아 아무것도 등록하지 않았다. 저장 장애가 아니다."""
+
+
 @dataclass(frozen=True)
 class NewFile:
     name: str
@@ -113,7 +117,7 @@ def add(upload_id: str, user_id: str, files: list[NewFile]) -> list[Source | Non
         ).fetchall()
         expected = [(user_id, file.name, file.sha256, file.revises) for file in files]
         if earlier and earlier != expected:
-            raise FatalError("같은 업로드 ID를 다른 사람이나 파일에 썼습니다.")
+            raise UploadConflict("같은 업로드 ID를 다른 사람이나 파일에 썼습니다.")
         decided = [_inherit(conn, user_id, file) for file in files]
         if not earlier:
             for number, (file, decided_by) in enumerate(decided, start=1):
@@ -227,7 +231,7 @@ def _inherit(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> 
         raise FatalError("고칠 원문을 찾을 수 없습니다. 본인이 올린 원문만 고칠 수 있습니다.")
     same = _same(conn, file)
     if same and same.source_id != file.revises:
-        raise FatalError("이미 다른 원문으로 등록한 내용입니다.")
+        raise UploadConflict("이미 다른 원문으로 등록한 내용입니다.")
     if same is not None:
         return file, user_id
     banned = conn.execute(
