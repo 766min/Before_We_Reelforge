@@ -23,7 +23,7 @@ from reelforge import refine_node
 from reelforge.contracts.adoption import AdoptionSource
 from reelforge.contracts.documents import SourceRef
 from reelforge.contracts.preflight import RefinementBatch, TransmissionCheck
-from reelforge.refine_node import CATEGORIES, FIELDS, RawSource, RawTopic, RefineModel, RefineNode
+from reelforge.refine_node import CATEGORIES, RawSource, RawTopic, RefineModel, RefineNode
 from reelforge.state import State
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
@@ -115,6 +115,8 @@ class World:
     check: Callable[..., RefinementBatch] | None = None
     safe: Callable[[str], Any] = lambda text: True
     inspected: list[str] = field(default_factory=list)  # may_save가 본 글
+    revised: dict[str, Any] | None = None  # 고쳐 달라고 했을 때의 답. 없으면 처음과 같다
+    place: tuple[str, str] = ("ai", "p")  # 쓰는 모델이 글을 받는 곳
     named: int = 0  # 새 파일 ID를 받은 횟수
 
     @property
@@ -122,7 +124,7 @@ class World:
         return RefineNode(
             load=lambda s: RawTopic(category=self.category, sources=tuple(self.sources)),
             check=self.check or allow,
-            model=RefineModel(self, "ai", "p"),
+            model=RefineModel(self, *self.place),
             may_save=self.may_save,
             files=self,  # type: ignore[arg-type]  # 쓰는 함수만 있다
             folder_id="folder",
@@ -132,7 +134,8 @@ class World:
     def generate(self, prompt: str) -> str:
         self.asked.append(prompt)
         self.after_ask()
-        return self.answer if isinstance(self.answer, str) else json.dumps(self.answer)
+        answer = self.revised if self.revised and refine_node.REVISE in prompt else self.answer
+        return answer if isinstance(answer, str) else json.dumps(answer)
 
     def may_save(self, text: str) -> Any:
         self.inspected.append(text)
@@ -167,7 +170,7 @@ def checked(ref: SourceRef, **change: Any) -> TransmissionCheck:
         "source": ref,
         "purpose": "REFINE_TIL",
         "checked_at": datetime.now(UTC).isoformat(),
-        "allowed_fields": tuple(FIELDS),
+        "allowed_fields": tuple(refine_node.REVISE_FIELDS),
         "sharing_ok": True,
         "fields_ok": True,
         "redaction_ok": True,
@@ -363,8 +366,7 @@ def test_open_folder_is_refused(world: World) -> None:
         {"evidence": [evidence(last_line=5)]},
         {"evidence": [evidence(first_line=4, last_line=3)]},
         {"evidence": [evidence(first_line=0)]},
-        {"evidence": [evidence(first_line=2)]},  # 빈 줄
-        {"evidence": [evidence(first_line=1, last_line=2)]},
+        {"evidence": [evidence(first_line=2, last_line=2)]},  # 빈 줄뿐이다
         {"evidence": [evidence(source=2)]},
         {"evidence": [evidence(2)]},
         {"evidence": [evidence(), evidence()]},
@@ -374,6 +376,9 @@ def test_open_folder_is_refused(world: World) -> None:
         {"facts": [{"text": "사실", "evidence": ["EV-02"]}]},
         {"facts": [{"text": " ", "evidence": ["EV-01"]}]},
         {"reason": "없는 근거 [EV-09]"},
+        {"answer": "없는 근거 [EV-09]"},
+        {"answer": " [EV-01] [EV-01, EV-01]"},  # 표시를 지우면 남는 글이 없다
+        {"facts": [{"text": "[EV-01]", "evidence": ["EV-01"]}]},
         {"title": "제어\x7f문자"},
         {"document_id": "TIL-DOC-001"},
         {"status": "READY"},
@@ -386,6 +391,39 @@ def test_bad_answers_are_not_kept(world: World, change: dict[str, Any]) -> None:
         world.node(state(world))
     assert len(world.asked) == 1 and not list(world.folder.iterdir())
     assert "비밀문장" not in str(caught.value)
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("first", "last", "kept"), [(2, 5, "3~4행"), (1, 2, "1~1행"), (3, 6, "3~6행"), (1, 7, "1~6행")]
+)
+def test_blank_edges_of_the_evidence_are_dropped(
+    saved: World, made_runs: list[str], first: int, last: int, kept: str
+) -> None:
+    saved.sources = [raw(body="하나\n\n셋\n넷\n \n여섯\n\n")]
+    saved.answer = written(evidence=[evidence(first_line=first, last_line=last)])
+    saved.node(state(saved, made_runs[0]))
+    assert f"| EV-01 | S01@r1 {kept} |" in saved.text
+
+
+@needs_db
+def test_evidence_marks_stay_out_of_what_the_storyboard_reads(
+    saved: World, made_runs: list[str]
+) -> None:
+    saved.answer = written(
+        evidence=[evidence(), evidence(2)],
+        question="무엇이 남을까? [EV-01]",
+        answer="[EV-01] 볼륨은 남는다 [EV-01, EV-02]. 나머지는 [EV-01][EV-02] 사라진다.[EV-02]",
+        visual_requirement="차이를 비교한다. [EV-02]",
+        facts=[{"text": "`arr[0]`은 남는다. [EV-01]", "evidence": ["EV-01"]}],
+    )
+    saved.node(state(saved, made_runs[0]))
+    handoff = saved.text.split("\n## 콘티 인계용 공통 학습 자료\n")[1].split("\n## ")[0]
+    assert "[EV-" not in handoff and "- topic · 무엇이 남을까?\n" in handoff
+    assert "- answer · 볼륨은 남는다. 나머지는 사라진다.\n" in handoff
+    assert "- visual_requirement · 차이를 비교한다.\n" in handoff
+    assert "| `arr[0]`은 남는다. | EV-01 |" in handoff
+    assert "내용 [EV-01]" in saved.text  # 본문의 근거 표시는 남는다
 
 
 @pytest.mark.parametrize("kind", ["initial_hypothesis", "unverified"])

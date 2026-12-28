@@ -11,6 +11,7 @@ from adapters import migrate
 from adapters.db import connect
 from adapters.uploads import (
     NOT_MARKDOWN,
+    NOT_SAVED,
     NewFile,
     Result,
     Source,
@@ -68,11 +69,11 @@ def test_each_file_gets_its_own_result(me: str) -> None:
         location="1행",
     )
     saved(first, f"{me}-file")
-    failed(second, "Drive에 저장하지 못했습니다.")
+    failed(second)
     assert results(f"{me}-1", me) == [
         Result(1, "til.md", "SAVED", None),
         Result(2, "메모.pdf", "FAILED", NOT_MARKDOWN),
-        Result(3, "B.MD", "FAILED", "Drive에 저장하지 못했습니다."),
+        Result(3, "B.MD", "FAILED", NOT_SAVED),
     ]
     assert results(f"{me}-1", f"{me}-other") == []
 
@@ -117,15 +118,25 @@ def test_uploading_again_never_lifts_a_ban(
     assert row == (me if after == before else f"{me}-other",)
 
 
+@pytest.mark.parametrize("order", [("ALLOWED", "FORBIDDEN"), ("FORBIDDEN", "ALLOWED")])
+def test_same_file_twice_in_one_upload_shows_the_final_decision(
+    me: str, order: tuple[Sharing, Sharing]
+) -> None:
+    first, second = add(f"{me}-1", me, [md(me, sharing) for sharing in order])
+    assert first and first.sharing == "FORBIDDEN"
+    assert first == second == find(first.source_namespace, first.source_id, first.revision)
+
+
 def test_failed_save_is_finished_by_uploading_again(me: str) -> None:
-    failed(upload(me, 1, md(me)), "Drive에 저장하지 못했습니다.")
+    failed(upload(me, 1, md(me)))
     again = upload(me, 2, md(me), by=f"{me}-other")
     assert again.drive_file_id is None
-    failed(again, "Drive에 저장하지 못했습니다.")
-    assert [r.status for r in results(f"{me}-2", f"{me}-other")] == ["FAILED"]
+    failed(again)
+    for number, user in [(1, me), (2, f"{me}-other")]:
+        assert results(f"{me}-{number}", user) == [Result(1, "til.md", "FAILED", NOT_SAVED)]
     for _ in range(2):
         saved(again, f"{me}-file")
-    failed(again, "늦게 온 실패")
+    failed(again)  # 늦게 온 실패
     upload(me, 3, md(me))
     for number, user in [(1, me), (2, f"{me}-other"), (3, me)]:
         assert results(f"{me}-{number}", user) == [Result(1, "til.md", "SAVED", None)]

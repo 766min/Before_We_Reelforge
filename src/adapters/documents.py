@@ -23,6 +23,7 @@ class Issued:
     version: int
     status: Literal["RESERVED", "STORED"]
     drive_file_id: str | None
+    content_sha256: str  # 발급할 때 받은 내용 해시. Drive에 저장한 파일의 해시와 다르다
 
 
 def issue(topic_id: str, category_code: str, content_sha256: str, operation_key: str) -> Issued:
@@ -55,8 +56,8 @@ def issue(topic_id: str, category_code: str, content_sha256: str, operation_key:
             (operation_key,),
         ).fetchone()
         if earlier:
-            sha256, issued = _version(conn, *earlier)
-            if issued.document_id != document_id or sha256 != content_sha256:
+            issued = _version(conn, *earlier)
+            if (issued.document_id, issued.content_sha256) != (document_id, content_sha256):
                 raise FatalError(f"같은 작업 키를 다른 문서나 내용에 썼습니다: {operation_key}")
         if retired_at:
             raise ManualRequiredError(f"삭제한 문서의 주제가 다시 들어왔습니다: {document_id}")
@@ -71,7 +72,7 @@ def issue(topic_id: str, category_code: str, content_sha256: str, operation_key:
                 " values (%s, %s, %s, 0)",
                 (document_id, topic_id, category_code),
             )
-        if not last or _version(conn, document_id, last)[0] != content_sha256:
+        if not last or _version(conn, document_id, last).content_sha256 != content_sha256:
             last += 1
             conn.execute(
                 "insert into document_versions (document_id, version, content_sha256, status)"
@@ -87,7 +88,17 @@ def issue(topic_id: str, category_code: str, content_sha256: str, operation_key:
             " values (%s, %s, %s)",
             (operation_key, document_id, last),
         )
-        return _version(conn, document_id, last)[1]
+        return _version(conn, document_id, last)
+
+
+def read(document_id: str, version: int) -> Issued | None:
+    with connect() as conn:
+        row = conn.execute(
+            "select status, drive_file_id, content_sha256 from document_versions"
+            " where document_id = %s and version = %s",
+            (document_id, version),
+        ).fetchone()
+    return Issued(document_id, version, *row) if row else None
 
 
 def mark_stored(document_id: str, version: int, drive_file_id: str) -> None:
@@ -127,13 +138,11 @@ def _new_id(conn: Connection[tuple[Any, ...]], category_code: str) -> str:
     return f"TIL-{category_code}-{row[0]:03d}"
 
 
-def _version(
-    conn: Connection[tuple[Any, ...]], document_id: str, version: int
-) -> tuple[str, Issued]:
+def _version(conn: Connection[tuple[Any, ...]], document_id: str, version: int) -> Issued:
     row = conn.execute(
-        "select content_sha256, status, drive_file_id from document_versions"
+        "select status, drive_file_id, content_sha256 from document_versions"
         " where document_id = %s and version = %s",
         (document_id, version),
     ).fetchone()
     assert row  # 외래키와 last_issued_version이 가리키는 행이라 항상 있다
-    return row[0], Issued(document_id, version, row[1], row[2])
+    return Issued(document_id, version, *row)
