@@ -52,11 +52,11 @@ class World:
         assert (database, key) == ("Publications", CARD)
         return self.rows.pop(0) if self.rows else ROW
 
-    def set_publish_info(self, key: object, values: object) -> None:
-        self._call("info", key, values)
+    def set_publish_info(self, key: object, values: object, *, page_id: str) -> None:
+        self._call("info", key, values, page_id)
 
-    def set_status(self, *values: object) -> None:
-        self._call("status", *values)
+    def set_status(self, *values: object, page_id: str) -> None:
+        self._call("status", *values, page_id)
 
     @property
     def written(self) -> list[object]:
@@ -77,8 +77,8 @@ def test_records_the_post_then_marks_it_published() -> None:
     values = {"Buffer Post ID": "post", "Instagram URL": REEL, "Published At": SENT}
     assert world.calls == [
         ("result", "post"),
-        ("info", CARD, values),
-        ("status", "Publications", CARD, "Publish Status", "PUBLISHED"),
+        ("info", CARD, values, PAGE),
+        ("status", "Publications", CARD, "Publish Status", "PUBLISHED", PAGE),
     ]
     assert (run.status, run.state["permalink"]) == ("PUBLISHED", REEL)
 
@@ -160,14 +160,6 @@ def test_another_card_is_not_written(row: dict[str, Any] | None) -> None:
     run = world.run()
     run.approve()
     assert world.written == []
-    assert (run.waiting["node"], run.status) == ("F01", "MANUAL_REQUIRED")
-
-
-def test_card_replaced_while_writing_is_left_to_a_person() -> None:
-    replaced = {**ROW, "url": f"https://www.notion.so/{'a' * 32}"}
-    world = World(PostResult("PUBLISHED", REEL, SENT), None, ROW, replaced)
-    run = world.run()
-    run.approve()
     assert (run.waiting["node"], run.status) == ("F01", "MANUAL_REQUIRED")
 
 

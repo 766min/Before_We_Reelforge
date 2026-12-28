@@ -48,11 +48,12 @@ class PublishRecordNode:
                 "Instagram URL": url,
                 "Published At": post.published_at,  # 모르면 None. 예약 시각으로 채우지 않는다
             },
+            page_id=s["notion_id"],  # 쓸 때 카드를 다시 찾으므로 그사이 바뀐 카드에는 쓰지 않는다
         )
         # 상태를 마지막에 바꿔야 PUBLISHED인 카드에 기록이 빠져 있지 않다
-        self.records.set_status("Publications", card, "Publish Status", "PUBLISHED")
-        # 쓸 때마다 카드를 다시 찾으므로 그사이 다른 카드로 바뀌지 않았는지 본다
-        self._check_card(s, card)
+        self.records.set_status(
+            "Publications", card, "Publish Status", "PUBLISHED", page_id=s["notion_id"]
+        )
         return {"permalink": url} if url else {}
 
     def _check_card(self, s: State, card: Key) -> None:
