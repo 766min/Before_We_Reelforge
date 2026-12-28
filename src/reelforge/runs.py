@@ -1,11 +1,13 @@
 """실행 하나를 시작하고, 사람의 답으로 재개하고, 꺼진 곳부터 이어 간다. 상태는 DB에 저장한다.
 
 단계마다 시작과 결과를 DB에 남기고, 멈추면 사람이 봐야 할 일을 notifier로 알린다.
+영상 검수의 답은 어느 영상의 것인지와 함께 남기고, 남기지 못하면 다음 단계로 가지 않는다.
 """
 
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from datetime import datetime
 from typing import Any, cast
 
 from langchain_core.runnables import RunnableConfig
@@ -13,13 +15,14 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, StateSnapshot
 
-from adapters import run_records
+from adapters import run_records, videos
 from adapters.checkpoint import open_run
 from common.exceptions import FatalError, ManualRequiredError
 from common.notifications import Alert, notify
 from ports.notifier import Notifier
 
-from .graph import run_status
+from .contracts.publication import PublicationRequest
+from .graph import approval_digest, run_status
 from .notices import Notice, notice_for
 from .state import HumanAnswer, Input, State
 
@@ -113,6 +116,11 @@ def _stopped(graph: Graph, config: RunnableConfig, run_id: str) -> Notice | None
             return None
         run_records.set_status(run_id, run_status(snapshot))
         _record_answers(run_id, snapshot.values.get("answers", []))
+        if not snapshot.next:  # 폐기처럼 다음 단계가 없는 답은 _run에서 남기지 못한다
+            try:
+                _record_review(cast(State, snapshot.values))
+            except Exception:
+                logger.warning("영상 검수를 남기지 못함: 실행 ID %s", run_id, exc_info=True)
         notice = notice_for(snapshot)
         node = snapshot.next[0] if snapshot.next else "END"
         if notice and run_records.claim_notice(run_id, node, notice.key):
@@ -140,6 +148,7 @@ def _run(graph: Graph, config: RunnableConfig, value: Any, notifier: Notifier) -
         answers = found.get("input", {}).get("answers", [])
         if len(answers) > recorded:
             _record_answers(config["configurable"]["thread_id"], answers)
+            _record_review(found["input"])
             recorded = len(answers)
         _record(config, found, notifier)
     return graph.get_state(config)
@@ -199,3 +208,53 @@ def _record_answers(run_id: str, answers: list[HumanAnswer]) -> None:
             )
     except Exception:  # 기록은 다음에 다시 채우면 되지만 제작과 알림은 지금 가야 한다
         logger.warning("사람의 답을 남기지 못함: 실행 ID %s", run_id, exc_info=True)
+
+
+def _record_review(s: State) -> None:
+    """마지막 영상 검수의 답을 그 영상과 함께 남긴다. 이미 남겼으면 그대로 둔다.
+
+    어느 영상인지는 State에만 있어, 영상이 바뀐 뒤에는 남기지 않고 멈춘다.
+    """
+    said = [each for each in s.get("answers", []) if each["stage"] == "H02"]
+    if not said or len(videos.reviews(s["run_id"])) >= len(said):
+        return
+    last = said[-1]
+    if approval_digest(s) != last["target"]:
+        raise FatalError(f"영상 검수의 답이 지금 영상의 것이 아닙니다: {s['run_id']}")
+    # 콘티 수정을 고르면 선정이 비워지고 closed_selections로 옮겨진다
+    row = s["results"][s["selected_id"] or s["closed_selections"][-1]["selected_id"]]
+    video = videos.Video(
+        s["run_id"],
+        s["video_id"],
+        s["video_version"],
+        row["candidate_id"],
+        row["revision"],
+        s["preview_sha256"],
+    )
+    request = (
+        PublicationRequest(
+            run_id=video.run_id,
+            video_id=video.video_id,
+            video_version=video.version,
+            video_sha256=video.sha256,
+            caption=s["caption"],
+            channel_id=s["channel_id"],
+            publish_at=s["publish_at"],
+        )
+        if last["decision"] == "approve"
+        else None
+    )
+    videos.add_video(video)
+    videos.add_review(
+        videos.Review(
+            video.run_id,
+            len(said),
+            video.video_id,
+            video.version,
+            cast(videos.Decision, last["decision"]),
+            last["answered_by"],
+            datetime.fromisoformat(last["answered_at"]),
+            (last["feedback"] or "").strip() or None,
+            request,
+        )
+    )
