@@ -1,6 +1,7 @@
 """영상 판본, 검수, 게시 결과를 DB에 남긴다. 규칙은 docs/schema.md의 "영상"부터 "게시 상태"까지다.
 
-add_video → add_review → can_book → Buffer 예약 → save_publication 순서로 부른다.
+add_video → add_review → can_book → save_publication(UNKNOWN) → Buffer 예약 → save_publication
+순서로 부른다.
 같은 값으로 다시 불러도 행이 늘지 않고, 이미 적은 값과 다르면 FatalError를 낸다.
 """
 
