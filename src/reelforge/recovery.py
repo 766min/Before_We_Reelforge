@@ -12,6 +12,7 @@ from adapters.checkpoint import open_run
 from common.exceptions import FatalError, ReelforgeError
 from ports.publisher import PostResult, Publisher
 
+from .cleanup import unresolved_retention_effects
 from .graph import run_status
 from .runs import Build
 from .state import State
@@ -27,6 +28,7 @@ class RecoveryPlan:
     reason: str
     last_event: run_records.EventStatus | None = None
     post: PostResult | None = None
+    retention_event: str | None = None
 
 
 def _saved_cleanup_retry(snapshot: StateSnapshot) -> bool:
@@ -74,6 +76,14 @@ def plan_recovery(snapshot: StateSnapshot, events: Sequence[run_records.Event]) 
     if stage in ("V01", "LATER", "X01") or state.get("publication") == "PENDING":
         return plan("VERIFY_POST", "LOOK_UP_POST_BEFORE_RESUMING")
     if not stages:
+        if pending := unresolved_retention_effects(events):
+            return RecoveryPlan(
+                "MANUAL",
+                stage,
+                "RETENTION_EFFECT_UNVERIFIED",
+                pending[0].status,
+                retention_event=pending[0].node,
+            )
         if run_status(snapshot) == "HELD":
             return plan("MANUAL", "RUN_HELD_FOR_REVIEW")
         if state.get("publication") == "FAILED" or (

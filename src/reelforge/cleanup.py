@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -81,6 +81,7 @@ type RetentionNotice = Callable[[VideoTarget, str | None, Action], None]
 
 _KEEP = timedelta(days=7)
 _AUDIT_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
+_FILE_EFFECT_PREFIXES = ("RETENTION:DELETE_SERVER:", "RETENTION:MOVE_REJECTED:", "RETENTION:TRASH:")
 
 
 def _aware(value: datetime) -> bool:
@@ -284,6 +285,36 @@ def _node(target: VideoTarget, action: Action, decision: str = "") -> str:
     return f"RETENTION:{action}:v{target.version}:{sha256(evidence.encode()).hexdigest()}"
 
 
+def _target_key(target: VideoTarget) -> str:
+    # A Drive file keeps its identity when it moves between folders.
+    storage = "SERVER" if target.place == "SERVER" else "DRIVE"
+    identity = json.dumps([target.video_id, target.version, storage, target.file_ref])
+    return sha256(identity.encode()).hexdigest()
+
+
+def _effect_keys(node: str) -> tuple[str, str | None]:
+    intent = node.partition(":CONFIRMATION:")[0]
+    key, _, target = intent.partition(":TARGET:")
+    return key, target or None
+
+
+def unresolved_retention_effects(events: Sequence[run_records.Event]) -> list[run_records.Event]:
+    """Return pending file effects newest first. Reconciliation is scoped to the exact intent."""
+    seen: set[str] = set()
+    pending = []
+    for event in reversed(events):
+        if (
+            event.node in seen
+            or not event.node.startswith(_FILE_EFFECT_PREFIXES)
+            or event.status not in ("STARTED", "UNKNOWN", "SUCCEEDED", "FAILED")
+        ):
+            continue
+        seen.add(event.node)
+        if event.status in ("STARTED", "UNKNOWN"):
+            pending.append(event)
+    return pending
+
+
 def _manual(target: VideoTarget, action: Action, reason: str) -> RetentionResult:
     run_records.finished(target.run_id, _node(target, action), "WAITING", error=reason)
     return RetentionResult(action, "MANUAL", reason)
@@ -325,23 +356,25 @@ def _apply(
 ) -> RetentionResult:
     run_id = facts.target.run_id
     key = _node(facts.target, action, facts.decision_ref)
-    confirmed_prefix = f"{key}:CONFIRMATION:"
-    for event in reversed(run_records.read(run_id)):
-        if event.node != key and not event.node.startswith(confirmed_prefix):
-            continue
-        if event.status == "SUCCEEDED":
-            return RetentionResult(action, "ALREADY_RECORDED", "EFFECT_COMPLETED")
-        if event.status in ("STARTED", "UNKNOWN"):
-            return RetentionResult(action, "MANUAL", "PRIOR_EFFECT_UNVERIFIED")
-    node = key
+    target_key = _target_key(facts.target)
+    events = run_records.read(run_id)
+    # Older intents lack a target key, so unresolved ones hold file effects for the run.
+    if any(
+        _effect_keys(event.node)[1] in (None, target_key)
+        for event in unresolved_retention_effects(events)
+    ):
+        return RetentionResult(action, "MANUAL", "PRIOR_EFFECT_UNVERIFIED")
+    if any(event.status == "SUCCEEDED" and _effect_keys(event.node)[0] == key for event in events):
+        return RetentionResult(action, "ALREADY_RECORDED", "EFFECT_COMPLETED")
+
+    node = f"{key}:TARGET:{target_key}"
     if confirmation is not None:
-        # The prefix identifies the effect across different accepted confirmations.
         evidence = {
             "answer_ref": confirmation.answer_ref,
             "actor": confirmation.actor,
             "at": confirmation.at.astimezone(UTC).isoformat(),
         }
-        node = confirmed_prefix + json.dumps(evidence, separators=(",", ":"))
+        node += ":CONFIRMATION:" + json.dumps(evidence, separators=(",", ":"))
     # Record intent before writing, without allocating an answer number or changing run status.
     with connect() as conn:
         conn.execute(

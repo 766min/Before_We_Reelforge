@@ -230,3 +230,45 @@ def test_terminal_recovery_distinguishes_held_and_completed_runs(
 ) -> None:
     saved = SAVED._replace(values={"run_id": "run-1", **state}, next=())
     assert plan_recovery(saved, []).action == expected
+
+
+@pytest.mark.parametrize(
+    "resolution, expected", [(None, "MANUAL"), ("UNKNOWN", "MANUAL"), ("SUCCEEDED", "COMPLETE")]
+)
+def test_published_recovery_reports_unresolved_file_effect(
+    resolution: run_records.EventStatus | None,
+    expected: str,
+    locked_run: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshot = SAVED._replace(
+        values={"run_id": "run-1", "publication": "PUBLISHED", "buffer_post_id": "post-1"}, next=()
+    )
+    locked_run.return_value.get_state.return_value = snapshot
+    node = "RETENTION:DELETE_SERVER:v1:" + "1" * 64
+    intent = Event(
+        node,
+        "STARTED",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        datetime(2026, 12, 20, tzinfo=UTC),
+    )
+    events = [intent] if resolution is None else [intent, replace(intent, status=resolution)]
+    monkeypatch.setattr(run_records, "read", lambda _: events)
+    booking, publisher = Mock(), Mock()
+
+    plan = inspect_recovery("run-1", locked_run, read_booking=booking, publisher=publisher)
+
+    assert plan.action == expected
+    if expected == "MANUAL":
+        assert plan.reason == "RETENTION_EFFECT_UNVERIFIED"
+        assert plan.last_event == (resolution or "STARTED")
+        assert plan.retention_event == node
+    booking.assert_not_called()
+    publisher.result.assert_not_called()
+    publisher.schedule.assert_not_called()

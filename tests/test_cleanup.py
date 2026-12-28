@@ -325,6 +325,85 @@ def test_lost_cleanup_response_is_recorded_and_never_replayed(journal: list[Even
     assert [event.status for event in journal] == ["STARTED", "UNKNOWN"]
 
 
+def test_unknown_delete_blocks_a_new_decision_for_the_same_file(journal: list[Event]) -> None:
+    delete = Mock(side_effect=RetryableError("simulated response loss"))
+    first = process_retention(
+        SERVER, now=DUE, read=lambda _: DISCARDED, hold=protected, delete_server=delete
+    )
+    assert first.reason == "EFFECT_RESULT_UNVERIFIED"
+
+    revised = replace(DISCARDED, decision_ref="review-2")
+    retry = Mock()
+    held = process_retention(
+        SERVER, now=DUE, read=lambda _: revised, hold=protected, delete_server=retry
+    )
+    assert held.reason == "PRIOR_EFFECT_UNVERIFIED"
+    retry.assert_not_called()
+
+
+def test_unknown_move_blocks_trash_after_location_changes(journal: list[Event]) -> None:
+    drive = Mock()
+    drive.move_video.side_effect = RetryableError("simulated response loss")
+    approved = replace(REJECTED, place="APPROVED")
+    moving = replace(AFTER_APPROVAL, target=approved)
+    first = process_retention(
+        approved, now=DECIDED, read=lambda _: moving, hold=protected, files=drive
+    )
+    assert first.reason == "EFFECT_RESULT_UNVERIFIED"
+
+    confirmed = TrashConfirmation(REJECTED, "review-1", "admin-1", "ADMIN", DUE, "answer-1")
+
+    def trash() -> cleanup.RetentionResult:
+        return process_retention(
+            REJECTED,
+            now=DUE,
+            read=lambda _: AFTER_APPROVAL,
+            hold=protected,
+            files=drive,
+            confirmation=confirmed,
+            read_confirmation=lambda _saver, _run, _ref: confirmed,
+        )
+
+    lost = journal[-1]
+    other_intent = "RETENTION:MOVE_REJECTED:v1:" + "0" * 64
+    journal.append(replace(lost, node=other_intent, status="SUCCEEDED", error=None))
+    assert trash().reason == "PRIOR_EFFECT_UNVERIFIED"
+    drive.trash_video.assert_not_called()
+    journal.append(replace(lost, status="SUCCEEDED", error=None))
+    assert trash().outcome == "APPLIED"
+    drive.trash_video.assert_called_once()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_unknown_file_effect_holds_the_run_only_without_a_target_key(
+    legacy: bool, journal: list[Event]
+) -> None:
+    first = process_retention(
+        SERVER,
+        now=DUE,
+        read=lambda _: DISCARDED,
+        hold=protected,
+        delete_server=Mock(side_effect=RetryableError("simulated response loss")),
+    )
+    assert first.reason == "EFFECT_RESULT_UNVERIFIED"
+    if legacy:
+        old_node = "RETENTION:DELETE_SERVER:v1:" + "1" * 64
+        journal[:] = [replace(event, node=old_node) for event in journal]
+
+    other_file = replace(SERVER, video_id="video-2", file_ref="private/other.mp4")
+    other = replace(DISCARDED, target=other_file)
+    delete = Mock()
+    result = process_retention(
+        other_file, now=DUE, read=lambda _: other, hold=protected, delete_server=delete
+    )
+    if legacy:
+        assert result.reason == "PRIOR_EFFECT_UNVERIFIED"
+        delete.assert_not_called()
+    else:
+        assert result.outcome == "APPLIED"
+        delete.assert_called_once_with(other_file)
+
+
 @pytest.mark.skipif("CI" not in os.environ, reason="CI provides the isolated PostgreSQL database")
 def test_retention_records_intent_and_result_with_real_run_lock(made_runs: list[str]) -> None:
     migrate.run()
