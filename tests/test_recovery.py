@@ -12,7 +12,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Interrupt, PregelTask, StateSnapshot
 from test_graph import Run, unknown  # type: ignore[import-not-found]  # tests is not a package
-from test_runs import QUIET, first, on_db, reply  # type: ignore[import-not-found]
+from test_runs import QUIET, first, on_db, reply, reviewable  # type: ignore[import-not-found]
 
 from adapters import migrate, run_records
 from adapters.checkpoint import open_run
@@ -153,7 +153,8 @@ def recovery_run_id(made_runs: list[str]) -> Iterator[str]:
     migrate.run()
     run_id = f"recovery_{uuid4().hex}"
     made_runs.append(run_id)
-    yield run_id
+    with reviewable(run_id):
+        yield run_id
     with open_run(run_id) as saver:
         saver.delete_thread(run_id)
 

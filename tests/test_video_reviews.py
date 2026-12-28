@@ -1,8 +1,10 @@
 """영상 검수의 답이 검수한 영상과 함께 DB에 남는지 본다. 시험용 DB는 CI에만 있다."""
 
 import os
-from datetime import datetime
-from typing import Any
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import datetime, timedelta
+from typing import Any, cast
 
 import pytest
 from test_graph import Run, checked  # type: ignore[import-not-found]  # tests는 패키지가 아니다
@@ -17,8 +19,9 @@ from test_runs import first, on_db, reply  # type: ignore[import-not-found]
 
 from adapters import videos
 from adapters.db import connect
-from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from common.exceptions import ManualRequiredError, RetryableError
 from reelforge import runs
+from reelforge.state import State
 
 __all__ = ["run_id"]  # pytest가 찾는 fixture다
 
@@ -40,6 +43,9 @@ class Reviewing:
     def proceed(self) -> Any:
         self.now = runs.proceed(self.id, on_db(self.run), self.slack)
         return self.now
+
+    def recorded(self) -> bool:
+        return runs.review_recorded(cast(State, self.now.values))
 
 
 def saved(run_id: str) -> list[tuple[Any, ...]]:
@@ -108,9 +114,13 @@ def test_unrecorded_discard_is_filled_in_when_opened_again(
     assert BODY not in caplog.text
     # 기록하지 못해도 상태는 남는다
     assert run_row(run_id) == (run_id, "DISCARDED") and len(review.slack.sent) == sent
+    assert review.recorded() is False
+    review.run.calls.clear()
     for _ in range(2):
         review.proceed()
+        assert review.recorded() is True
     assert saved(run_id) == [(1, 1, "discard", BODY)]
+    assert review.run.calls == [] and review.now.values["decision"] == "discard"
 
 
 def test_finished_run_is_announced_without_a_review_record(
@@ -190,7 +200,7 @@ def test_old_answer_is_never_put_on_a_new_video(run_id: str) -> None:
     with connect() as conn:
         for table in ("review_records", "videos"):
             conn.execute(f"delete from {table} where run_id = %s", (run_id,))
-    with pytest.raises(FatalError, match="지금 영상의 것이 아닙니다"):
+    with pytest.raises(ManualRequiredError, match="지금 영상의 것이 아닙니다"):
         review.answer("approve")
     assert saved(run_id) == [] and boards(run_id) == [] and "S01" not in review.run.calls
 
@@ -217,3 +227,59 @@ def test_only_video_reviews_are_counted(run_id: str) -> None:
         "CONFIRM",
     ]
     assert [row[:3] for row in saved(run_id)] == [(1, 1, "redo_video"), (2, 2, "approve")]
+
+
+type Rows = list[videos.Review]
+
+
+def other_terms(rows: Rows) -> Rows:
+    assert rows[1].request
+    request = rows[1].request.model_copy(update={"caption": "승인하지 않은 문구"})
+    return [rows[0], replace(rows[1], request=request)]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda rows: [replace(rows[0], decision="edit_conti"), rows[1]],
+        lambda rows: [replace(rows[0], reviewer_id="u2"), rows[1]],
+        lambda rows: [
+            replace(rows[0], reviewed_at=rows[0].reviewed_at + timedelta(microseconds=1)),
+            rows[1],
+        ],
+        lambda rows: [replace(rows[0], reason="다른 이유"), rows[1]],
+        lambda rows: [rows[0], replace(rows[1], reason="없던 의견")],
+        other_terms,
+        lambda rows: [*rows, rows[1]],
+        lambda rows: [],
+    ],
+    ids=["결정", "검수자", "시각", "이유", "없던 이유", "승인 해시", "더 많음", "두 개 빠짐"],
+)
+def test_run_stops_when_the_records_differ_from_its_answers(
+    run_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    change: Callable[[Rows], Rows],
+) -> None:
+    """이미 다음 단계로 간 실행을 이어 갈 때도 기록이 답과 다르면 그 단계를 돌리지 않는다."""
+    left = [RetryableError("잠시 안 됨")]
+
+    def store(s: Any) -> Any:
+        if left:
+            raise left.pop()
+        return {"drive_file_id": "drive"}
+
+    review = Reviewing(run_id, Run(S01=store))
+    review.answer("redo_video", feedback=f" {BODY}\n")
+    with pytest.raises(RetryableError):
+        review.answer("approve")
+    review.run.calls.clear()
+    find = videos.reviews
+    with monkeypatch.context() as patch:
+        patch.setattr(videos, "reviews", lambda run_id: change(find(run_id)))
+        with pytest.raises(ManualRequiredError) as stopped:
+            review.proceed()
+    assert review.run.calls == [] and len(find(run_id)) == 2
+    assert BODY not in str(stopped.value) + caplog.text
+    review.proceed()
+    assert review.run.calls[0] == "S01"
