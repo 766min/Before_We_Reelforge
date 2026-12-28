@@ -183,6 +183,9 @@ _FIXED: dict[Database, tuple[str, ...]] = {
     "Storyboards": ("Run ID", "Drive File ID", "Content Hash", "Source TIL", "Persona"),
     "Publications": ("Drive File ID", "Video Hash", "Storyboard", "Previous Version"),
 }
+_DRIVE_LINK = re.compile(
+    r"https://drive\.google\.com/file/d/([A-Za-z0-9_-]+)(?:/view)?/?(?:\?[^\s#]*)?"
+)
 # 행을 만들지 않고 거절한 것이 분명한 코드. 그 밖의 오류는 만들어졌을 수 있다고 본다
 # https://developers.notion.com/reference/status-codes
 _REFUSALS: dict[str, type[ReelforgeError]] = {
@@ -392,6 +395,20 @@ def _create_key(database: Database, values: Values) -> Key:
         optional_columns.add("Source Documents")
     if missing := set(_FIXED[database]) - optional_columns - values.keys():
         raise FatalError(f"{database}에 꼭 필요한 값이 없습니다: {', '.join(sorted(missing))}")
+    if "Drive URL" in values:
+        link = _DRIVE_LINK.fullmatch(str(values["Drive URL"]))
+        # 콘티의 링크는 Drive File ID와 다른 파일일 수 있어 페르소나만 대조한다
+        if not link or (database == "Personas" and link[1] != values["Drive File ID"]):
+            raise FatalError(f"{database}의 Drive URL이 저장한 Drive 파일의 링크가 아닙니다.")
+    previous = values.get("Previous Version", [])
+    assert isinstance(previous, list)  # _fits가 확인했다
+    first = key[_IDENTITY[database][1]] == 1
+    # 문서와 영상은 저장하지 못한 판본이 있을 수 있어 이전 판본이 없어도 받는다
+    missing_previous = database == "Personas" and not first and not previous
+    if missing_previous or len(previous) > 1 or (first and previous):
+        raise FatalError(
+            f"{database}의 Previous Version은 첫 판본이면 비우고, 다음부터는 직전 판본 하나입니다."
+        )
     return key
 
 

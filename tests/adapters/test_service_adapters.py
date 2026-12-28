@@ -1501,10 +1501,11 @@ def test_existing_row_with_other_content_is_not_reused(
 PAGE = "26ab1f9f4c5f80b18d3bd10a6b1d2f4e"
 OTHER_PAGE = "36ab1f9f4c5f80b18d3bd10a6b1d2f4e"
 CONTENT = {"Title": "제목", "Version": 1, "Drive File ID": "file-1", "Content Hash": SHA}
+DRIVE_URL = "https://drive.google.com/file/d/file-1/view?usp=drivesdk"
 FIXED: dict[Database, dict[str, Any]] = {
     "Documents": CONTENT
     | {"Document ID": "TIL-1", "Type": "NORMALIZED", "Source Documents": [PAGE, OTHER_PAGE]},
-    "Personas": {"Name": "이름", "Persona ID": "p-1", "Drive URL": "https://example.com/file-1"}
+    "Personas": {"Name": "이름", "Persona ID": "p-1", "Drive URL": DRIVE_URL}
     | {name: value for name, value in CONTENT.items() if name != "Title"},
     "Storyboards": CONTENT
     | {"Candidate ID": "c-1", "Run ID": "run-1", "Source TIL": [PAGE], "Persona": [PAGE]},
@@ -1537,7 +1538,7 @@ def test_row_without_its_references_never_reaches_notion(
         ("Documents", {"Type": "RAW"}),
         ("Documents", {"Source Documents": [PAGE]}),
         ("Documents", {"Previous Version": [PAGE]}),  # 요청에는 없는 관계
-        ("Personas", {"Drive URL": "https://example.com/file-2"}),
+        ("Personas", {"Drive URL": DRIVE_URL.replace("file-1", "file-2")}),
         ("Personas", {"Previous Version": [PAGE]}),
         ("Storyboards", {"Source TIL": [OTHER_PAGE]}),
         ("Storyboards", {"Persona": [OTHER_PAGE]}),

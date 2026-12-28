@@ -12,7 +12,7 @@ from typing import Any, cast
 import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
-from test_service_adapters import FIXED, NEW_URL, FakeNotion  # type: ignore[import-not-found]
+from test_service_adapters import DRIVE_URL, FIXED, NEW_URL, FakeNotion  # type: ignore[import-not-found]
 
 from adapters import migrate, notion, resources, save_once
 from adapters.db import connect
@@ -164,21 +164,42 @@ only_notion = pytest.mark.parametrize("service", ["notion"], indirect=True)
 
 
 @only_notion
-@pytest.mark.parametrize("url", [None, ""])
-def test_invalid_persona_url_does_not_block_corrected_request(
-    service: Service, monkeypatch: pytest.MonkeyPatch, url: str | None
+@pytest.mark.parametrize(
+    ("version", "column", "wrong"),
+    [
+        *[
+            (1, "Drive URL", url)
+            for url in (
+                None,
+                "",
+                "https://",
+                "https://drive.google.com",
+                "https://drive.google.com/file/d/",
+                "https://example.com/file/d/file-1/view",
+                "https://drive.google.com@example.com/file/d/file-1/view",
+                "https://drive.google.com/file/d/file-1/view 메모",
+                "https://drive.google.com/file/d/file-2/view",  # 다른 파일의 링크
+            )
+        ],
+        (1, "Previous Version", [PAGE]),
+        (2, "Previous Version", None),
+        (2, "Previous Version", [PAGE, OTHER_PAGE]),
+    ],
+)
+def test_invalid_persona_does_not_block_corrected_request(
+    service: Service, monkeypatch: pytest.MonkeyPatch, version: int, column: str, wrong: Any
 ) -> None:
     fake = FakeNotion(monkeypatch, source="personas-fake")
-    values = FIXED["Personas"] | {"Persona ID": service.target}
-    invalid = values.copy()
-    if url is None:
-        del invalid["Drive URL"]
-    else:
-        invalid["Drive URL"] = url
-    with pytest.raises(FatalError, match="Drive URL"):
+    values = FIXED["Personas"] | {"Persona ID": service.target, "Version": version}
+    if version > 1:
+        values["Previous Version"] = [PAGE]
+    invalid = values | {column: wrong}
+    if wrong is None:
+        del invalid[column]
+    with pytest.raises(FatalError, match=column):
         save_once.create_row(notion.NotionRecords(), "Personas", invalid)
     assert fake.queries == fake.created == []
-    assert resources.read(f"notion:personas:{service.target}:v1") is None
+    assert resources.read(f"notion:personas:{service.target}:v{version}") is None
     assert save_once.create_row(notion.NotionRecords(), "Personas", values)["url"] == NEW_URL
     assert fake.created == [values]
 
@@ -194,7 +215,7 @@ def test_persona_version_is_saved_once(
     second = first | {
         "Version": 2,
         "Drive File ID": "file-2",
-        "Drive URL": "https://example.com/file-2",
+        "Drive URL": DRIVE_URL.replace("file-1", "file-2"),
         "Content Hash": "b" * 64,
         "Previous Version": [PAGE],
     }
@@ -234,7 +255,7 @@ def test_concurrent_persona_saves_create_only_one_page(
     [
         {"Drive File ID": "file-2"},
         {"Content Hash": "b" * 64},
-        {"Drive URL": "https://example.com/file-2"},
+        {"Drive URL": DRIVE_URL.replace("file-1", "file-2")},
         {"Previous Version": [OTHER_PAGE]},
         None,  # 같은 키의 행이 두 개
     ],
