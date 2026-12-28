@@ -1170,6 +1170,48 @@ def test_undefined_status_or_key_never_reaches_notion(
     assert fake.queries == fake.updates == []
 
 
+def _change_status(page_id: str) -> None:
+    notion.NotionRecords().set_status(
+        "Publications", KEY, "Review Decision", "APPROVED", page_id=page_id
+    )
+
+
+def _record_post(page_id: str) -> None:
+    notion.NotionRecords().set_publish_info(KEY, {"Buffer Post ID": "post-1"}, page_id=page_id)
+
+
+@pytest.mark.parametrize("write", [_change_status, _record_post])
+@pytest.mark.parametrize("saved", [{}, {"Review Decision": "APPROVED", "Buffer Post ID": "post-1"}])
+@pytest.mark.parametrize("page_id", ["36ab1f9f4c5f80b18d3bd10a6b1d2f4e", "", "video-1"])
+def test_another_card_with_the_same_key_is_not_written(
+    monkeypatch: pytest.MonkeyPatch,
+    write: Callable[[str], None],
+    saved: dict[str, Any],
+    page_id: str,
+) -> None:
+    fake = FakeNotion(monkeypatch, _row(**saved))
+    with pytest.raises(ManualRequiredError, match="다른 행"):
+        write(page_id)
+    assert fake.updates == []
+
+
+@pytest.mark.parametrize("write", [_change_status, _record_post])
+@pytest.mark.parametrize(
+    "page_id",
+    [
+        "26ab1f9f4c5f80b18d3bd10a6b1d2f4e",
+        "26AB1F9F-4c5f-80b1-8d3b-d10a6b1d2f4e",
+        "https://app.notion.com/p/26ab1f9f4c5f80b18d3bd10a6b1d2f4e?pvs=204",
+    ],
+)
+def test_same_card_is_written_however_its_id_is_shown(
+    monkeypatch: pytest.MonkeyPatch, write: Callable[[str], None], page_id: str
+) -> None:
+    fake = FakeNotion(monkeypatch, _row())
+    write(page_id)
+    assert len(fake.updates) == 1
+
+
 DUE = datetime(2099, 1, 1, 9, 0, tzinfo=timezone(timedelta(hours=9)))
 SENT = datetime(2099, 1, 1, 0, 7, 42, tzinfo=UTC)
 REEL = "https://www.instagram.com/reel/fake/"
