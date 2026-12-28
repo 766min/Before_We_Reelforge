@@ -3,7 +3,7 @@
 import json
 import os
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -48,6 +48,7 @@ from reelforge.topic_discovery import (
     TopicDiscoveryRunner,
     discover_topics,
     mark_topic_completed,
+    topic_run_id,
 )
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
@@ -198,6 +199,7 @@ def test_runner_advances_cursor_only_on_terminal_statuses_and_empty_topics() -> 
         notifier=QUIET,
         config_rev="cfg-1",
         discover=lambda: batches,
+        new_run_id=lambda batch, key: key[:32],
         find_existing=lambda run_id, build: None,
         start_run=start,
         complete_topic=record_complete,
@@ -229,6 +231,7 @@ def test_runner_advances_cursor_only_on_terminal_statuses_and_empty_topics() -> 
             ),
             empty_topics=(),
         ),
+        new_run_id=lambda batch, key: key[:32],
         find_existing=lambda run_id, build: ExistingRun(
             run_id, "PUBLISHED" if run_id == held_id else "PENDING_APPROVAL"
         ),
@@ -345,6 +348,7 @@ def pg_world(monkeypatch: pytest.MonkeyPatch) -> Iterator[PgWorld]:
         with connect() as conn:
             if world.created_runs:
                 for table in (
+                    "learning_topic_runs",
                     "til_adoptions",
                     "til_evaluations",
                     "external_resources",
@@ -625,7 +629,196 @@ def test_next_round_resumes_only_temporary_failures_on_pg16(pg_world: PgWorld) -
         ("SKIPPED", "PENDING_APPROVAL"),
         ("SKIPPED", "MANUAL_REQUIRED"),
     ]
+    # 조회한 뒤 실행이 바뀌었으면 잠금 안에서 다시 확인해 잇지 않는다
+    stale = replace(runner, find_existing=lambda run_id, build: ExistingRun(run_id, "FAILED", True))
+    assert [o.error_type for o in stale().outcomes] == ["ManualRequiredError"] * 2
     assert [calls.count(topic) for topic in topics.values()] == [2, 1, 2]
+
+
+@dataclass
+class Rounds:
+    """시작한 실행을 (질문, 원문, 실행 ID)로 남기고 정한 상태로 끝내는 실행기."""
+
+    world: PgWorld
+    status: RunStatus = "PUBLISHED"
+    started: list[tuple[str, list[str], str]] = field(default_factory=list)
+
+    def start(self, first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
+        self.world.created_runs.append(first["run_id"])
+        self.started.append((first["topic_id"], first["source_refs"], first["run_id"]))
+        run_records.set_status(first["run_id"], self.status)
+        end = {"publication": "PUBLISHED"} if self.status == "PUBLISHED" else {"til_status": "HOLD"}
+        config: RunnableConfig = {"configurable": {"thread_id": first["run_id"]}}
+        return StateSnapshot({**first, **end}, (), config, None, None, None, (), ())
+
+    def run(self, found: DiscoveryResult | None = None) -> list[tuple[str, list[str], str]]:
+        """한 회차를 돌리고 이번에 새로 시작한 실행만 돌려준다."""
+        before = len(self.started)
+        TopicDiscoveryRunner(
+            build=lambda saver: cast(
+                Graph, Run((80, 59, 58)).app.builder.compile(checkpointer=saver)
+            ),
+            notifier=QUIET,
+            config_rev="cfg-rounds",
+            discover=(lambda: found) if found else discover_topics,
+            start_run=self.start,
+        )()
+        return self.started[before:]
+
+
+def _topics(world: PgWorld, *names: str) -> list[str]:
+    with connect() as conn:
+        made = [learning_topics.create(conn, f"{world.me} {n}", "docker").topic_id for n in names]
+    world.created_topics.extend(made)
+    return made
+
+
+@needs_db
+@pytest.mark.parametrize("undo", ["삭제", "공유 철회", "질문 이동"])
+def test_returning_to_an_old_set_of_sources_runs_once_more_on_pg16(
+    pg_world: PgWorld, undo: str
+) -> None:
+    topic, other = _topics(pg_world, "질문", "다른 질문")
+    rounds = Rounds(pg_world)
+    s1 = pg_world.upload_saved(1, pg_world.md("처음", topic_id=topic))
+    ref = f"upload/{s1.source_id}@r1"
+    ((_, _, first_id),) = rounds.run()
+    added = pg_world.md("추가", topic_id=topic)
+    s2 = pg_world.upload_saved(2, added)
+    assert len(rounds.run()) == 1
+
+    if undo == "삭제":
+        uploads.delete_source(pg_world.me, s2.source_id)
+    elif undo == "공유 철회":
+        uploads.add(f"{pg_world.me}-3", pg_world.me, [replace(added, sharing="FORBIDDEN")])
+    else:
+        uploads.assign_topic(pg_world.me, s2.source_id, other)
+    found = discover_topics()
+    again = [row for row in rounds.run() if row[0] == topic]
+    assert [refs for _, refs, _ in again] == [[ref]]
+    assert again[0][2] != first_id
+
+    # 같은 회차를 다시 보내거나 다음 회차가 돌아도 늘지 않는다
+    assert rounds.run(found) == []
+    assert discover_topics() == DiscoveryResult((), ())
+    assert rounds.run() == []
+
+
+@needs_db
+def test_moving_a_source_back_runs_the_old_set_every_time_on_pg16(pg_world: PgWorld) -> None:
+    topic, other = _topics(pg_world, "질문", "다른 질문")
+    rounds = Rounds(pg_world)
+    pg_world.upload_saved(1, pg_world.md("남는 원문", topic_id=topic))
+    s2 = pg_world.upload_saved(2, pg_world.md("옮기는 원문", topic_id=topic))
+    rounds.run()
+    for target in (other, topic, other, topic):
+        uploads.assign_topic(pg_world.me, s2.source_id, target)
+        rounds.run()
+
+    assert [len(refs) for tid, refs, _ in rounds.started if tid == topic] == [2, 1, 2, 1, 2]
+    # 다른 질문은 그사이 비었을 뿐 마지막 결과가 같은 원문이라 한 번만 실행한다
+    assert [len(refs) for tid, refs, _ in rounds.started if tid == other] == [1]
+    assert len({run_id for _, _, run_id in rounds.started}) == 6
+
+
+@needs_db
+def test_change_that_keeps_the_sources_only_moves_the_cursor_on_pg16(pg_world: PgWorld) -> None:
+    (topic,) = _topics(pg_world, "질문")
+    rounds = Rounds(pg_world)
+    source = pg_world.upload_saved(1, pg_world.md("원문", topic_id=topic))
+    assert len(rounds.run()) == 1
+
+    assert source.drive_file_id
+    uploads.saved(source, source.drive_file_id)
+    assert len(discover_topics().topics) == 1
+    assert rounds.run() == []
+    assert discover_topics().topics == ()
+
+
+@needs_db
+def test_unfinished_run_is_reused_when_its_sources_come_back_on_pg16(pg_world: PgWorld) -> None:
+    topic, other = _topics(pg_world, "질문", "다른 질문")
+    rounds = Rounds(pg_world)
+    pg_world.upload_saved(1, pg_world.md("처음", topic_id=topic))
+    rounds.run()
+    s2 = pg_world.upload_saved(2, pg_world.md("추가", topic_id=topic))
+    batch = discover_topics().batches[0]
+    # ID만 적고 꺼졌어도 다음 회차가 같은 ID로 시작한다
+    recorded = topic_run_id(batch, batch_dedup_key(topic, batch.source_refs, "cfg-rounds"))
+    rounds.status = "HELD"
+    ((_, _, held_id),) = rounds.run()
+    assert held_id == recorded
+    assert rounds.run() == []
+
+    # 마지막 완료 구성으로 돌아오면 실행하지 않고, 다시 추가되면 기다리던 실행을 그대로 쓴다
+    uploads.assign_topic(pg_world.me, s2.source_id, other)
+    assert [tid for tid, _, _ in rounds.run()] == [other]
+    assert [item.batch.topic_id for item in discover_topics().topics] == [other]
+    uploads.assign_topic(pg_world.me, s2.source_id, topic)
+    assert rounds.run() == []
+    assert [item.batch.topic_id for item in discover_topics().topics] == [topic]
+
+    run_records.set_status(held_id, "PUBLISHED")
+    assert rounds.run() == []
+    assert discover_topics().topics == ()
+
+
+@needs_db
+def test_older_waiting_run_is_reused_after_another_set_finished_on_pg16(pg_world: PgWorld) -> None:
+    (topic,) = _topics(pg_world, "질문")
+    rounds = Rounds(pg_world, status="HELD")
+    pg_world.upload_saved(1, pg_world.md("처음", topic_id=topic))
+    ((_, _, held_id),) = rounds.run()
+    s2 = pg_world.upload_saved(2, pg_world.md("추가", topic_id=topic))
+    rounds.status = "PUBLISHED"
+    assert len(rounds.run()) == 1
+
+    # 처음 구성의 실행이 아직 사람을 기다리므로 하나 더 만들지 않고, 끝나면 그 결과로 완료한다
+    uploads.delete_source(pg_world.me, s2.source_id)
+    assert rounds.run() == []
+    assert len(discover_topics().topics) == 1
+    run_records.set_status(held_id, "PUBLISHED")
+    assert rounds.run() == []
+    assert discover_topics().topics == ()
+
+
+@needs_db
+def test_run_finished_between_rounds_counts_as_the_last_one_on_pg16(pg_world: PgWorld) -> None:
+    (topic,) = _topics(pg_world, "질문")
+    rounds = Rounds(pg_world)
+    s1 = pg_world.upload_saved(1, pg_world.md("처음", topic_id=topic))
+    rounds.run()
+    s2 = pg_world.upload_saved(2, pg_world.md("추가", topic_id=topic))
+    rounds.status = "HELD"
+    ((_, _, held_id),) = rounds.run()
+
+    # 기다리던 실행이 낮에 끝나고, 다음 회차 전에 추가한 원문을 삭제했다
+    run_records.set_status(held_id, "PUBLISHED")
+    uploads.delete_source(pg_world.me, s2.source_id)
+    assert [refs for _, refs, _ in rounds.run()] == [[f"upload/{s1.source_id}@r1"]]
+
+
+@needs_db
+def test_emptied_topic_reuses_its_run_when_the_same_sources_return_on_pg16(
+    pg_world: PgWorld,
+) -> None:
+    waiting, done, other = _topics(pg_world, "대기 질문", "끝난 질문", "다른 질문")
+    rounds = Rounds(pg_world, status="HELD")
+    s1 = pg_world.upload_saved(1, pg_world.md("대기", topic_id=waiting))
+    rounds.run()
+    rounds.status = "PUBLISHED"
+    s2 = pg_world.upload_saved(2, pg_world.md("완료", topic_id=done))
+    rounds.run()
+
+    for source in (s1, s2):
+        uploads.assign_topic(pg_world.me, source.source_id, other)
+    assert [tid for tid, _, _ in rounds.run()] == [other]
+    uploads.assign_topic(pg_world.me, s1.source_id, waiting)
+    uploads.assign_topic(pg_world.me, s2.source_id, done)
+
+    # 마지막 결과가 지금 원문과 같으므로 새로 만들지 않고, 기다리는 실행만 완료하지 않는다
+    assert rounds.run() == []
+    assert [item.batch.topic_id for item in discover_topics().topics] == [waiting]
 
 
 @needs_db

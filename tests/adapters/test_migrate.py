@@ -420,7 +420,7 @@ def test_0016_keeps_existing_uploads_and_creates_discoveries(
         )
     before = rows("select * from uploaded_files order by upload_id, file_number")
     assert new in migrate.run()
-    assert "learning_topic_discoveries" in tables()
+    assert {"learning_topic_discoveries", "learning_topic_runs"} <= tables()
     assert rows("select * from uploaded_files order by upload_id, file_number") == [
         (*row, None) for row in before
     ]

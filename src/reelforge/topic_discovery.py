@@ -3,6 +3,7 @@
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Any
 
 from psycopg import Connection
@@ -135,6 +136,35 @@ def discover_topics(
     return DiscoveryResult(topics=tuple(topics), empty_topics=tuple(empty_topics))
 
 
+def topic_run_id(batch: TopicBatch, dedup_key: str) -> str:
+    """이 원문 구성으로 이어 쓸 실행의 ID. 없으면 새 ID를 정해 적는다.
+
+    같은 구성의 끝나지 않은 실행이 있거나 마지막으로 끝난 실행이 같은 구성이면 그 실행을 쓴다.
+    새 ID는 마지막으로 끝난 실행에 이어지는 값이라 다시 불러도 같고, 예전에 끝난 구성으로
+    돌아오면 달라진다.
+    """
+    with connect() as conn:
+        rows = conn.execute(
+            "select r.run_id, r.dedup_key, coalesce(w.status = any(%s), false)"
+            " from learning_topic_runs r left join workflow_runs w on w.run_id = r.run_id"
+            " where r.topic_id = %s order by w.updated_at desc nulls first",
+            (list(TERMINAL_STATUSES), batch.topic_id),
+        ).fetchall()
+        for run_id, key, finished in rows:
+            if key == dedup_key and not finished:
+                return str(run_id)
+        last = next(((run_id, key) for run_id, key, finished in rows if finished), None)
+        if last and last[1] == dedup_key:
+            return str(last[0])
+        new_id = sha256(f"{dedup_key}:{last[0]}".encode()).hexdigest() if last else dedup_key
+        conn.execute(
+            "insert into learning_topic_runs (run_id, topic_id, dedup_key) values (%s, %s, %s)"
+            " on conflict (run_id) do nothing",
+            (new_id[:32], batch.topic_id, dedup_key),
+        )
+    return new_id[:32]
+
+
 def mark_topic_completed(
     topic_id: str,
     change_id: int,
@@ -176,6 +206,7 @@ class TopicDiscoveryRunner:
     notifier: Notifier
     config_rev: str
     discover: Callable[[], DiscoveryResult] = discover_topics
+    new_run_id: Callable[[TopicBatch, str], str] = topic_run_id
     find_existing: Callable[[str, Build], ExistingRun | None] = lookup_recorded_run
     start_run: StartRun = runs.start
     complete_topic: Callable[[str, int, RunStatus | None], bool] = mark_topic_completed
@@ -188,6 +219,7 @@ class TopicDiscoveryRunner:
             build=self.build,
             notifier=self.notifier,
             config_rev=self.config_rev,
+            new_run_id=self.new_run_id,
             find_existing=self.find_existing,
             start_run=self.start_run,
             proceed_run=resume_recorded_run,
