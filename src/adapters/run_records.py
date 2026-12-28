@@ -14,6 +14,15 @@ EventStatus = Literal["STARTED", "SUCCEEDED", "FAILED", "UNKNOWN", "WAITING", "N
 
 
 @dataclass(frozen=True)
+class RunRecord:
+    run_id: str
+    thread_id: str
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
 class Event:
     node: str
     status: EventStatus
@@ -25,6 +34,44 @@ class Event:
     error: str | None
     notice_key: str | None
     created_at: datetime
+
+
+def get_run(run_id: str) -> RunRecord | None:
+    """실행 하나의 현재 상태를 읽는다. 빈 ID면 DB를 찾지 않고 None을 돌려준다."""
+    if not run_id or not run_id.strip():
+        return None
+    with connect() as conn:
+        row = conn.execute(
+            "select run_id, thread_id, status, created_at, updated_at"
+            " from workflow_runs where run_id = %s",
+            (run_id,),
+        ).fetchone()
+    return RunRecord(*row) if row else None
+
+
+def exists(run_id: str) -> bool:
+    """실행 기록이 있는지 확인한다. 빈 ID면 DB를 찾지 않고 False를 돌려준다."""
+    if not run_id or not run_id.strip():
+        return False
+    with connect() as conn:
+        row = conn.execute(
+            "select 1 from workflow_runs where run_id = %s",
+            (run_id,),
+        ).fetchone()
+    return row is not None
+
+
+def list_runs(limit: int = 50) -> list[RunRecord]:
+    """최근 실행부터 차례로 읽는다."""
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
+        raise FatalError("조회 개수는 1~200 사이여야 합니다.")
+    with connect() as conn:
+        rows = conn.execute(
+            "select run_id, thread_id, status, created_at, updated_at"
+            " from workflow_runs order by created_at desc, run_id desc limit %s",
+            (limit,),
+        ).fetchall()
+    return [RunRecord(*row) for row in rows]
 
 
 def set_status(run_id: str, status: str) -> None:
