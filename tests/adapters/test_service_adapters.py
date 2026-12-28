@@ -1533,6 +1533,30 @@ def test_row_without_its_references_never_reaches_notion(
 
 
 @pytest.mark.parametrize(
+    ("database", "change", "wrong"),
+    [
+        ("Documents", {"Drive URL": DRIVE_URL}, None),
+        ("Documents", {"Drive URL": DRIVE_URL.replace("file-1", "file-2")}, "Drive URL"),
+        # 콘티의 Drive File ID는 JSON이고 링크는 Markdown이다
+        ("Storyboards", {"Drive URL": DRIVE_URL.replace("file-1", "file-2")}, None),
+        ("Storyboards", {"Drive URL": "https://example.com/file-1"}, "Drive URL"),
+        ("Documents", {"Previous Version": [PAGE]}, "Previous Version"),
+        ("Documents", {"Version": 2, "Previous Version": [PAGE]}, None),
+        ("Documents", {"Version": 2}, None),  # 앞 판본을 저장하지 못했을 수 있다
+    ],
+)
+def test_link_and_previous_version_rules(
+    database: Database, change: dict[str, Any], wrong: str | None
+) -> None:
+    values = FIXED[database] | change
+    if wrong is None:
+        assert notion._create_key(database, values)
+        return
+    with pytest.raises(FatalError, match=wrong):
+        notion._create_key(database, values)
+
+
+@pytest.mark.parametrize(
     ("database", "changed"),
     [
         ("Documents", {"Type": "RAW"}),

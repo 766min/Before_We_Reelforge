@@ -397,8 +397,8 @@ def _create_key(database: Database, values: Values) -> Key:
         raise FatalError(f"{database}에 꼭 필요한 값이 없습니다: {', '.join(sorted(missing))}")
     if "Drive URL" in values:
         link = _DRIVE_LINK.fullmatch(str(values["Drive URL"]))
-        # 콘티의 링크는 Drive File ID와 다른 파일일 수 있어 페르소나만 대조한다
-        if not link or (database == "Personas" and link[1] != values["Drive File ID"]):
+        # 콘티의 Drive File ID는 JSON이고 링크는 Markdown이라 서로 다른 파일이다
+        if not link or (database != "Storyboards" and link[1] != values["Drive File ID"]):
             raise FatalError(f"{database}의 Drive URL이 저장한 Drive 파일의 링크가 아닙니다.")
     previous = values.get("Previous Version", [])
     assert isinstance(previous, list)  # _fits가 확인했다

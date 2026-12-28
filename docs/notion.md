@@ -148,6 +148,9 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
   | Storyboards | `Run ID`, `Drive File ID`, `Content Hash`, `Source TIL`, `Persona` | |
   | Publications | `Drive File ID`, `Video Hash`, `Storyboard` | `Previous Version` |
 
+- `create`와 `create_row`는 아래 규칙에 맞지 않는 값을 쓰기 전에 `FatalError`로 거절합니다.
+  - `Drive URL`은 `https://drive.google.com/file/d/파일 ID/view` 모양이어야 합니다. 뒤에 `?usp=drivesdk` 같은 값이 붙어도 됩니다. 파일 ID는 `Drive File ID`와 같아야 하고, JSON과 Markdown 파일이 따로 있는 Storyboards만 달라도 됩니다.
+  - `Previous Version`은 첫 판본이면 비우고, 다음 판본부터는 하나만 넣습니다. Personas는 다음 판본부터 꼭 넣어야 합니다.
 - 연결한 페이지는 주소가 아니라 페이지 ID로 비교합니다. 연결한 행이 맞는 버전인지는 부르는 쪽이 정합니다.
 - `create`에서 `FatalError`나 `RetryableError`가 나면 만들어지지 않은 것이고, `ManualRequiredError`면 이미 만들어졌거나 내용이 다른 행이 있을 수 있어 **다시 부르지 않습니다.** 사람이 Notion에서 확인합니다.
 - 조회 한도(`usage_limit_reached`)나 요청 한도(`rate_limited`)를 넘으면 `RetryableError`를 냅니다. Notion이 기다릴 시간을 알려 주면 `retry_after`에 초로 넣습니다. 조회 한도는 한 시간 가까이 기다려야 할 수도 있으므로, 부르는 쪽이 이 값을 보고 다시 시도합니다. 쓴 뒤 확인하다가 한도를 넘으면 이미 반영됐으므로 `ManualRequiredError`입니다.
@@ -230,9 +233,8 @@ row = create_row(
 )
 ```
 
-첫 판본은 `Previous Version`을 생략합니다. 다음 판본은 새 파일의 세 값과 새 버전을 넣고, 같은 페르소나의 직전 판본 페이지 ID를 `"Previous Version": [previous_page_id]`로 넘깁니다. 첫 판본에 이전 페이지를 넣거나, 다음 판본에 넣지 않거나 여러 개를 넣으면 작업을 기록하기 전에 `FatalError`로 거절합니다. 직전 페이지가 맞는지는 호출자가 확인합니다. Storyboards의 `Persona` 연결은 #85에서 다룹니다.
+첫 판본은 `Previous Version`을 생략합니다. 다음 판본은 새 파일의 세 값과 새 버전을 넣고, 같은 페르소나의 직전 판본 페이지 ID를 `"Previous Version": [previous_page_id]`로 넘깁니다. 직전 페이지가 맞는지는 호출자가 확인합니다. Storyboards의 `Persona` 연결은 #85에서 다룹니다.
 
-- `Drive URL`은 `https://drive.google.com/file/d/파일 ID/view` 모양이고 파일 ID가 `Drive File ID`와 같아야 합니다. 뒤에 `?usp=drivesdk` 같은 값이 붙어도 됩니다. 다르면 작업을 기록하기 전에 거절합니다.
 - `external_resources`의 작업 키는 `notion:personas:ieum:v1`입니다. 같은 키에 파일 ID, 해시, 링크 문자열, 이전 페이지가 모두 같으면 기존 행을 돌려줍니다.
 - 행이 여러 개거나 읽은 값이 다르면 `UNKNOWN`으로 기록하고 `ManualRequiredError`를 냅니다. 생성 응답을 잃으면 조회로 확인하며, 행이 보이지 않아도 다시 만들지 않습니다.
 - 같은 키로 다른 값을 요청하면 `FatalError`로 멈춥니다. `Drive URL`을 비교하기 전에 등록한 작업도 비교용 해시가 달라 이 경우에 해당합니다. 기존 기록을 지우거나 다시 만들지 않고, 사람이 저장된 행과 원본을 대조합니다.
