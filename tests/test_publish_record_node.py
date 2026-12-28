@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import pytest
 from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
@@ -93,15 +93,22 @@ def test_unknown_time_and_link_are_not_made_up(seen: str) -> None:
     assert (run.status, run.state["permalink"]) == ("PUBLISHED", seen)
 
 
-@pytest.mark.parametrize("status", ["SCHEDULED", "FAILED", "UNKNOWN", "unclear"])
+@pytest.mark.parametrize(
+    ("post", "fails"),
+    [
+        (PostResult("SCHEDULED", None), None),
+        (PostResult("FAILED", None), None),
+        (PostResult("UNKNOWN", None), None),
+        (PostResult("PUBLISHED", REEL), {"result": [ManualRequiredError("답을 읽을 수 없음")]}),
+        (PostResult("PUBLISHED", "https://www.instagram.com/reel/Other/", SENT), None),
+        (PostResult("PUBLISHED", "https://example.com/reel/Abc_1-x/", SENT), None),
+    ],
+    ids=["scheduled", "failed", "unknown", "unclear", "other post", "other site"],
+)
 def test_post_that_is_no_longer_sure_is_never_finished(
-    status: Literal["SCHEDULED", "FAILED", "UNKNOWN", "unclear"],
+    post: PostResult, fails: dict[str, list[Exception]] | None
 ) -> None:
-    if status == "unclear":
-        fails: dict[str, list[Exception]] = {"result": [ManualRequiredError("답을 읽을 수 없음")]}
-        world = World(PostResult("PUBLISHED", REEL), fails)
-    else:
-        world = World(PostResult(status, None))
+    world = World(post, fails)
     run = world.run(REEL)
     run.approve()
     snapshot = run.app.get_state(run.config)
@@ -113,17 +120,16 @@ def test_post_that_is_no_longer_sure_is_never_finished(
 
 
 @pytest.mark.parametrize(
-    ("seen", "found"),
+    "found",
     [
-        (REEL, "https://www.instagram.com/reel/Other/"),
-        ("", "https://example.com/reel/Abc_1-x/"),
-        ("", "https://www.instagram.com/someone/"),
-        ("", "https://instagram.com.example.com/reel/Abc_1-x/"),
+        "https://example.com/reel/Abc_1-x/",
+        "https://www.instagram.com/someone/",
+        "https://instagram.com.example.com/reel/Abc_1-x/",
     ],
 )
-def test_link_that_may_be_another_post_is_not_recorded(seen: str, found: str) -> None:
+def test_link_that_is_not_a_post_is_not_recorded(found: str) -> None:
     world = World(PostResult("PUBLISHED", found, SENT))
-    run = world.run(seen)
+    run = world.run()
     run.approve()
     assert world.written == []
     assert (run.waiting["node"], run.status) == ("F01", "MANUAL_REQUIRED")

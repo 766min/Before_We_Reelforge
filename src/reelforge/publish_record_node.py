@@ -31,10 +31,14 @@ class PublishRecordNode:
         except ManualRequiredError:
             status = "UNKNOWN"
         if status != "PUBLISHED":
-            # 예외로 넘기면 관리자가 기록만 확인하고 게시된 것으로 끝낼 수 있다
-            error = f"게시를 확인했는데 다시 보니 {status}입니다."
-            return {"publication": "UNKNOWN", "publication_error": error}
-        url = _same_post(s.get("permalink"), post.url)
+            return _unsure(f"게시를 확인했는데 다시 보니 {status}입니다.")
+        urls = [url for url in (s.get("permalink"), post.url) if url]
+        posts = [re.match(_INSTAGRAM, url) for url in urls]
+        if len({found[1] if found else url for found, url in zip(posts, urls, strict=True)}) > 1:
+            return _unsure("V01이 확인한 링크와 지금 받은 링크가 다른 게시물입니다.")
+        if None in posts:
+            raise ManualRequiredError("받은 링크가 인스타그램 게시물 주소가 아닙니다.")
+        url = urls[0] if urls else None  # 표기만 다르면 V01이 본 링크를 쓴다
         card: Key = {"Video ID": s["video_id"], "Video Version": s["video_version"]}
         self._check_card(s, card)
         self.records.set_publish_info(
@@ -71,10 +75,6 @@ def _page_id(value: str) -> str:
     return re.split(r"[?#]", value)[0].replace("-", "").lower()[-32:]
 
 
-def _same_post(seen: str | None, found: str | None) -> str | None:
-    """V01이 본 링크와 지금 받은 링크 중 적을 것. 같은 게시물이면 먼저 본 표기를 쓴다."""
-    urls = [url for url in (seen, found) if url]
-    codes = {match[1] if (match := re.match(_INSTAGRAM, url)) else None for url in urls}
-    if None in codes or len(codes) > 1:
-        raise ManualRequiredError("인스타그램 게시물 링크가 아니거나 V01이 확인한 링크와 다릅니다.")
-    return urls[0] if urls else None
+def _unsure(error: str) -> Update:
+    """예외로 넘기면 관리자가 기록만 확인하고 게시된 것으로 끝낼 수 있어 모르는 것으로 끝낸다."""
+    return {"publication": "UNKNOWN", "publication_error": error}
