@@ -202,14 +202,75 @@ class PublicationCardNode:
         guarded = cast(RecordStore, _CardWriter(self.records, lambda: self.stored.guard(s)))
         row = save_once.create_row(guarded, "Publications", values, run_id=s["run_id"])
         page_id = _page(row.get("url"))
-        self.check({**s, "notion_id": page_id})
-        self.records.set_publish_info(
-            {"Video ID": s["video_id"], "Video Version": s["video_version"]},
-            {"Scheduled At": datetime.fromisoformat(s["publish_at"])},
-            page_id=page_id,
+        row = self.check({**s, "notion_id": page_id})
+        # 재개 중 이미 있는 시각을 승인값으로 덮으면 운영자의 변경을 숨기게 된다.
+        initial_time = not s.get("notion_id") and not any(
+            row.get(column) not in (None, "")
+            for column in ("Scheduled At", "date:Scheduled At:start", "date:Scheduled At:end")
         )
-        self.check({**s, "notion_id": page_id})
+        if initial_time or (
+            not _scheduled_at_matches(row, s["publish_at"]) and self._reapproved_time(s, row)
+        ):
+            self.stored.guard(s)
+            self.records.set_publish_info(
+                {"Video ID": s["video_id"], "Video Version": s["video_version"]},
+                {"Scheduled At": datetime.fromisoformat(s["publish_at"])},
+                page_id=page_id,
+            )
+            row = self.check({**s, "notion_id": page_id})
+        if not _scheduled_at_matches(row, s["publish_at"]):
+            raise ManualRequiredError(
+                "Notion 예약 시각이 승인받은 시각과 다릅니다. 값을 유지하고 다시 승인받으세요."
+            )
         return {"notion_id": page_id}
+
+    def _reapproved_time(self, s: State, row: dict[str, Any]) -> bool:
+        if not s.get("notion_id") or _page(s["notion_id"]) != _page(row.get("url")):
+            return False
+        request, approval = _approved_request(s)
+        history = videos.reviews(request.run_id)
+        if len(history) < 2:
+            return False
+        previous, current = history[-2:]
+        if (
+            previous.decision != "approve"
+            or previous.request is None
+            or current.decision != "approve"
+            or current.request != request
+            or current.reviewer_id != approval.reviewer_id
+            or current.reviewed_at != datetime.fromisoformat(approval.reviewed_at)
+            or current.review_round != previous.review_round + 1
+            or previous.request == request
+            or previous.request.model_copy(update={"publish_at": request.publish_at}) != request
+            or not _scheduled_at_matches(row, previous.request.publish_at)
+            or not videos.can_book(request)
+            or row.get("Publish Status") not in ("NOT_STARTED", "READY_TO_SCHEDULE")
+            or any(
+                row.get(name) not in (None, "")
+                for name in (
+                    "Buffer Post ID",
+                    "Instagram URL",
+                    "Published At",
+                    "date:Published At:start",
+                    "date:Published At:end",
+                )
+            )
+        ):
+            return False
+        # 이전 승인으로 예약을 시도했다면 새 승인으로 우회해 다시 보내지 않는다.
+        return all(
+            resources.read(
+                resources.operation_key(
+                    "buffer",
+                    "publication",
+                    f"{past.request.run_id}:{past.request.digest()}",
+                    past.request.video_version,
+                )
+            )
+            is None
+            for past in history
+            if past.request is not None
+        )
 
     def check(self, s: State) -> dict[str, Any]:
         values = self.values(s)

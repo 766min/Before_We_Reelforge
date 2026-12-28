@@ -63,6 +63,22 @@ when available. Its initial review is `APPROVED`, physical storage is `PENDING`,
 sync is `SYNCED`, and publication is `READY_TO_SCHEDULE`. The approved schedule is
 written with `set_publish_info`; actual publication time remains unset.
 
+S02 writes the initial approved schedule only when no card ID is checkpointed and
+the card has no schedule yet, including a retry interrupted before that first
+write. A saved card whose schedule was cleared requires manual confirmation.
+After a lost S02 checkpoint, an
+existing scheduled time is read and compared instead of written again. An
+equivalent instant (including another time zone or the existing minute precision)
+is reused as stored. A different or unreadable existing time is preserved and
+routes S02 to manual confirmation before any Buffer booking, except for a verified
+time-only reapproval on the same saved card. That update requires consecutive
+persisted approvals for the same video, bytes, caption and channel; the existing
+card time must match the immediately previous approval. The current approval and
+sharing conditions are rechecked, and no booking evidence or prior Buffer attempt
+may exist. After a successful update, a retry verifies the new time without
+writing it again. This permits a new approved time after expiry without hiding
+an operator's unapproved change or replaying an unresolved booking.
+
 Before a fresh booking and every F01 card lookup, the flow checks the row's page ID,
 run, video/version, Drive ID/hash, storyboard and previous-version relations.
 The caption, Buffer channel and `Review Decision=APPROVED` must also agree with

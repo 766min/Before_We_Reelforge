@@ -3,7 +3,7 @@
 import os
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
@@ -294,12 +294,27 @@ def test_publication_booking_rejects_card_ownership_change(run_id: str, tmp_path
 
 
 @pytest.mark.parametrize(
-    "scenario", ["published", "unknown-booking", "record-retry", "stored-retry"]
+    "scenario",
+    [
+        "published",
+        "unknown-booking",
+        "record-retry",
+        "stored-retry",
+        "s02-time-same",
+        "s02-time-equivalent",
+        "s02-time-changed",
+        "s02-initial-time-retry",
+        "reapproved-time",
+        "reapproved-manual-time",
+        "reapproved-cleared-time",
+        "reapproved-time-retry",
+        "reapproved-unresolved",
+    ],
 )
 def test_publication_production_nodes_reopen_postgres_graph_without_repeating_effects(
     run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
-    from test_graph import Run  # type: ignore[import-not-found]
+    from test_graph import Clock, Run  # type: ignore[import-not-found]
 
     from adapters import resources, run_records
     from adapters.approved_video import ApprovedVideos
@@ -311,6 +326,25 @@ def test_publication_production_nodes_reopen_postgres_graph_without_repeating_ef
     path.write_bytes(CONTENT)
     cards, publisher = Cards(run_id), Publisher()
     effects: list[str] = []
+    reapproval = scenario.startswith("reapproved-")
+    new_due = (datetime.fromisoformat(DUE) + timedelta(hours=2)).isoformat()
+    expire_time = reapproval
+    lose_reapproval_checkpoint = scenario == "reapproved-time-retry"
+    if reapproval:
+        monkeypatch.setattr("reelforge.graph.datetime", Clock)
+        monkeypatch.setattr(Clock, "current", datetime.fromisoformat(DUE) - timedelta(minutes=30))
+    lose_card_checkpoint = scenario.startswith("s02-time-")
+    fail_initial_time = scenario == "s02-initial-time-retry"
+    set_initial_time = cards.set_publish_info
+
+    def initial_time(key: object, values: Any, *, page_id: str) -> None:
+        nonlocal fail_initial_time
+        if fail_initial_time:
+            fail_initial_time = False
+            raise RetryableError("synthetic interruption before first schedule write")
+        set_initial_time(key, values, page_id=page_id)
+
+    monkeypatch.setattr(cards, "set_publish_info", initial_time)
 
     class Notifier:
         def send(self, text: str) -> None:
@@ -323,6 +357,24 @@ def test_publication_production_nodes_reopen_postgres_graph_without_repeating_ef
             publisher=publisher,
             can_share=lambda s: True,
         )
+        graph_nodes = flow.as_graph_nodes()
+        card_node = graph_nodes["S02"]
+
+        def card_then_stop(s: State) -> Any:
+            nonlocal lose_card_checkpoint, expire_time, lose_reapproval_checkpoint
+            update = card_node(s)
+            if expire_time:
+                expire_time = False
+                Clock.current = datetime.fromisoformat(DUE) + timedelta(hours=1)
+            if lose_reapproval_checkpoint and s["publish_at"] == new_due:
+                lose_reapproval_checkpoint = False
+                raise RetryableError("synthetic lost reapproved S02 checkpoint")
+            if lose_card_checkpoint:
+                lose_card_checkpoint = False
+                raise RetryableError("synthetic lost S02 checkpoint after schedule write")
+            return update
+
+        graph_nodes["S02"] = card_then_stop
         selection = run_id + "@1"
         assessed = {
             selection: selected_result(run_id),
@@ -343,7 +395,7 @@ def test_publication_production_nodes_reopen_postgres_graph_without_repeating_ef
                 "channel_id": "channel",
                 "publish_at": DUE,
             },
-            **flow.as_graph_nodes(),
+            **graph_nodes,
         ).app
 
     first: Input = {
@@ -376,7 +428,95 @@ def test_publication_production_nodes_reopen_postgres_graph_without_repeating_ef
         "reviewer_id": run_id,
         "role": "USER",
     }
-    if scenario == "stored-retry":
+    if reapproval:
+        pending = runs.answer(run_id, reply, build, notifier)
+        assert pending.interrupts[0].value["stage"] == "H02"
+        assert pending.interrupts[0].value["publish_at_passed"]
+        assert pending.values["notion_id"] == PAGE
+        assert cards.card and cards.card["date:Scheduled At:start"] == DUE
+        assert cards.creates == len(cards.writes) == 1 and publisher.schedule_calls == 0
+        previous = videos.reviews(run_id)[-1].request
+        assert previous
+        if scenario == "reapproved-manual-time":
+            cards.card["date:Scheduled At:start"] = (
+                datetime.fromisoformat(DUE) + timedelta(minutes=30)
+            ).isoformat()
+        if scenario == "reapproved-cleared-time":
+            cards.card["date:Scheduled At:start"] = None
+        if scenario == "reapproved-unresolved":
+            claim = resources.claim(
+                "buffer",
+                "publication",
+                f"{run_id}:{previous.digest()}",
+                1,
+                content_hash=previous.digest(),
+                run_id=run_id,
+            )
+            resources.mark_sent(claim)
+            resources.unknown(claim)
+        existing_time = cards.card["date:Scheduled At:start"]
+        monkeypatch.setattr("test_publication_nodes.DUE", new_due)
+        again = {
+            **reply,
+            "request_id": pending.interrupts[0].value["request_id"],
+            "publish_at": new_due,
+        }
+        if scenario == "reapproved-time-retry":
+            with pytest.raises(RetryableError):
+                runs.answer(run_id, again, build, notifier)
+            checkpoint = runs.start(first, build, notifier)
+            assert checkpoint.next == ("S02",) and checkpoint.values["notion_id"] == PAGE
+            assert cards.card["date:Scheduled At:start"] == new_due
+            assert len(cards.writes) == 2 and publisher.schedule_calls == 0
+            pending = runs.proceed(run_id, build, notifier)
+        else:
+            pending = runs.answer(run_id, again, build, notifier)
+        current = videos.reviews(run_id)[-1].request
+        assert current and current.publish_at == new_due and current.digest() != previous.digest()
+        if scenario in (
+            "reapproved-manual-time",
+            "reapproved-cleared-time",
+            "reapproved-unresolved",
+        ):
+            assert pending.interrupts[0].value["stage"] == "CONFIRM"
+            assert pending.interrupts[0].value["node"] == "S02"
+            assert cards.card["date:Scheduled At:start"] == existing_time
+            assert len(cards.writes) == 1 and publisher.schedule_calls == 0
+            assert videos.publication(run_id) is None
+            return
+        assert cards.card["date:Scheduled At:start"] == new_due and len(cards.writes) == 2
+    elif scenario.startswith("s02-"):
+        with pytest.raises(RetryableError):
+            runs.answer(run_id, reply, build, notifier)
+        checkpoint = runs.start(first, build, notifier)
+        assert checkpoint.next == ("S02",) and not checkpoint.values.get("notion_id")
+        assert cards.card and cards.creates == 1 and publisher.schedule_calls == 0
+        assert videos.publication(run_id) is None
+        if scenario == "s02-initial-time-retry":
+            assert not cards.writes and not cards.card.get("date:Scheduled At:start")
+        else:
+            assert len(cards.writes) == 1 and cards.card["date:Scheduled At:start"] == DUE
+            changed = {
+                "s02-time-same": DUE,
+                "s02-time-equivalent": "2099-12-25T09:00:00+09:00",
+                "s02-time-changed": "2099-12-25T01:00:00+00:00",
+            }[scenario]
+            cards.card["date:Scheduled At:start"] = changed
+        writes_before_resume = len(cards.writes)
+        pending = runs.proceed(run_id, build, notifier)
+        if scenario == "s02-time-changed":
+            assert pending.interrupts[0].value["stage"] == "CONFIRM"
+            assert pending.interrupts[0].value["node"] == "S02"
+            assert cards.card["date:Scheduled At:start"] == changed
+            assert len(cards.writes) == writes_before_resume
+            assert publisher.schedule_calls == 0 and videos.publication(run_id) is None
+            assert runs.proceed(run_id, build, notifier).interrupts == pending.interrupts
+            assert (len(fake.uploads), cards.creates, publisher.schedule_calls) == (2, 1, 0)
+            return
+        if scenario != "s02-initial-time-retry":
+            assert cards.card["date:Scheduled At:start"] == changed
+            assert len(cards.writes) == writes_before_resume
+    elif scenario == "stored-retry":
         with pytest.raises(RetryableError):
             runs.answer(run_id, reply, build, notifier)
         assert len(fake.uploads) == 2 and publisher.schedule_calls == 0
@@ -386,7 +526,7 @@ def test_publication_production_nodes_reopen_postgres_graph_without_repeating_ef
     assert len(fake.uploads) == 2 and cards.creates == 1 and publisher.schedule_calls == 1
     journal = resources.read(resources.operation_key("drive", "approved_video", run_id, 1))
     assert journal and journal.status == "DONE" and journal.external_id == "video-file"
-    assert len(videos.reviews(run_id)) == 1
+    assert len(videos.reviews(run_id)) == (2 if reapproval else 1)
     if scenario == "unknown-booking":
         assert pending.values["publication"] == "UNKNOWN"
         assert not pending.interrupts
@@ -398,7 +538,10 @@ def test_publication_production_nodes_reopen_postgres_graph_without_repeating_ef
 
         assert any(Alert.CHECK_POST in message for message in effects)
         return
-    assert pending.interrupts[0].value == {"stage": "V01", "next_check_at": DUE}
+    assert pending.interrupts[0].value == {
+        "stage": "V01",
+        "next_check_at": new_due if reapproval else DUE,
+    }
     publisher.post = PostResult("PUBLISHED", REEL, SENT)
     set_info = cards.set_publish_info
     fail_record = scenario == "record-retry"
