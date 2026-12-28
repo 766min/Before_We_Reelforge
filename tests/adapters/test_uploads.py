@@ -1,13 +1,16 @@
 """업로드 결과와 공유 여부 저장. docs/schema.md 7절의 업로드 사례를 따른다. DB는 CI에만 있다."""
 
 import os
+import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
+import psycopg
 import pytest
 
-from adapters import migrate
+from adapters import learning_topics, migrate
 from adapters.db import connect
 from adapters.uploads import (
     NOT_MARKDOWN,
@@ -15,13 +18,19 @@ from adapters.uploads import (
     NewFile,
     Result,
     Source,
+    SourceNotFound,
     UploadConflict,
+    _update,
     add,
+    assign_topic,
     failed,
     find,
+    latest_for_source,
+    latest_for_topic,
     originals,
     results,
     saved,
+    topic_changes,
 )
 from common.exceptions import FatalError
 from ports.files import Sharing
@@ -45,8 +54,29 @@ def me() -> Iterator[str]:
             )
     yield name
     with connect() as conn:
+        topic_ids = [
+            row[0]
+            for row in conn.execute(
+                "select distinct topic_id from uploaded_files"
+                " where uploaded_by = any(%s) and topic_id is not null",
+                (people,),
+            ).fetchall()
+        ]
         # 다시 올린 행이 처음 행을 가리키므로 한꺼번에 지운다
         conn.execute("delete from uploaded_files where uploaded_by = any(%s)", (people,))
+        extra_ids = [
+            row[0]
+            for row in conn.execute(
+                "select topic_id from learning_topics where question like %s",
+                (f"{name}%",),
+            ).fetchall()
+        ]
+        all_topics = list({*topic_ids, *extra_ids})
+        if all_topics:
+            conn.execute(
+                "delete from learning_topic_changes where topic_id = any(%s)", (all_topics,)
+            )
+            conn.execute("delete from learning_topics where topic_id = any(%s)", (all_topics,))
         conn.execute("delete from users where user_id = any(%s)", (people,))
 
 
@@ -405,3 +435,263 @@ def test_my_originals_show_the_latest_revision_once(me: str) -> None:
         (third.source_id, "셋.md", "r1"),
         (second.source_id, "둘.md", "r1"),
     ]
+
+
+def test_learning_topic_validation_conflict_and_concurrency(me: str) -> None:
+    question = f"{me} 동시 질문"
+    for bad_q, bad_c in [
+        ("", "docker"),
+        ("   ", "docker"),
+        ("x" * 501, "docker"),
+        ("질문\x00", "docker"),
+        (question, "unknown"),
+        (question, "docker\x00"),
+    ]:
+        with pytest.raises(learning_topics.InvalidTopic):
+            learning_topics.validate_new(bad_q, bad_c)
+
+    def register(_: int) -> str:
+        with connect() as conn:
+            return learning_topics.create(conn, f"  {question}  ", "docker").topic_id
+
+    with ThreadPoolExecutor(8) as pool:
+        created = list(pool.map(register, range(8)))
+    assert len(set(created)) == 1
+    topic = learning_topics.find(created[0])
+    assert topic == learning_topics.Topic(created[0], question, "docker")
+
+    with connect() as conn:
+        with pytest.raises(learning_topics.TopicConflict):
+            learning_topics.create(conn, question, "testing")
+        with pytest.raises(learning_topics.TopicNotFound):
+            learning_topics.get(conn, "topic-does-not-exist")
+        with pytest.raises(learning_topics.InvalidTopic):
+            learning_topics.get(conn, "bad\x00id")
+
+
+def test_topics_upload_retry_non_md_revision_and_assign(me: str) -> None:
+    other = f"{me}-other"
+    q1 = f"{me} 질문 1"
+    q2 = f"{me} 질문 2"
+    orphan_q = f"{me} 비마크다운 고아 금지"
+
+    # 비 .md 파일만 올리면 새 질문이 생성되지 않는다
+    assert add(
+        f"{me}-png",
+        me,
+        [NewFile("photo.png", b"png", "ALLOWED", question=orphan_q, category="docker")],
+    ) == [None]
+    assert all(t.question != orphan_q for t in learning_topics.list_topics())
+    with pytest.raises(learning_topics.InvalidTopic):
+        add(
+            f"{me}-bad-png",
+            me,
+            [NewFile("photo.png", b"png", "ALLOWED", question=orphan_q, category="bad")],
+        )
+
+    # 같은 묶음에서 새 질문 등록 + 기존 질문 선택
+    with connect() as conn:
+        existing = learning_topics.create(conn, q1, "docker")
+    first, second = add(
+        f"{me}-mix",
+        me,
+        [
+            replace(md(me, name="a.md", body="a"), topic_id=existing.topic_id),
+            replace(md(me, name="b.md", body="b"), question=q2, category="testing"),
+        ],
+    )
+    assert first and second
+    assert first.topic_id == existing.topic_id
+    assert second.topic_id and second.topic_id != existing.topic_id
+
+    # 같은 upload_id로 재시도: 같으면 멱등, 질문이 다르면 UploadConflict
+    assert add(
+        f"{me}-mix",
+        me,
+        [
+            replace(md(me, name="a.md", body="a"), topic_id=existing.topic_id),
+            replace(md(me, name="b.md", body="b"), question=q2, category="testing"),
+        ],
+    ) == [first, second]
+    with pytest.raises(UploadConflict):
+        add(
+            f"{me}-mix",
+            me,
+            [
+                replace(md(me, name="a.md", body="a"), topic_id=second.topic_id),
+                replace(md(me, name="b.md", body="b"), question=q2, category="testing"),
+            ],
+        )
+
+    # 다른 사용자가 같은 바이트를 다른 질문으로 올리면 UploadConflict
+    with pytest.raises(UploadConflict):
+        add(f"{me}-dup", other, [replace(md(me, body="a"), topic_id=second.topic_id)])
+
+    # 수정판은 원문 질문을 이어받고, 질문 인자를 함께 주면 InvalidTopic
+    with pytest.raises(learning_topics.InvalidTopic):
+        add(
+            f"{me}-rev-bad",
+            me,
+            [replace(md(me, body="a2"), revises=first.source_id, topic_id=existing.topic_id)],
+        )
+    rev2 = upload(me, 20, replace(md(me, body="a2"), revises=first.source_id))
+    assert rev2.topic_id == existing.topic_id
+    assert latest_for_source(first.source_id) == rev2
+    assert [s.revision for s in latest_for_topic(existing.topic_id)] == ["r2"]
+
+    # r2가 FORBIDDEN이면 r1이 아니라 r2를 반환한다 (금지 행 포함)
+    saved(rev2, f"{me}-rev2-file")
+    add(
+        f"{me}-forbid",
+        me,
+        [replace(md(me, sharing="FORBIDDEN", body="a2"), revises=first.source_id)],
+    )
+    latest = latest_for_topic(existing.topic_id)
+    assert len(latest) == 1 and latest[0].revision == "r2" and latest[0].sharing == "FORBIDDEN"
+
+    # 소유자 외에는 assign_topic 거부, 이동 시 모든 판본 이동 + 이전/새 topic_id 변경 기록
+    cursor = max((cid for cid, _ in topic_changes()), default=0)
+    with pytest.raises(SourceNotFound):
+        assign_topic(other, first.source_id, second.topic_id)
+    assign_topic(me, first.source_id, second.topic_id)
+    moved_changes = [tid for _, tid in topic_changes(cursor)]
+    assert set(moved_changes) == {existing.topic_id, second.topic_id}
+    assert latest_for_topic(existing.topic_id) == []
+    assert sorted(s.source_id for s in latest_for_topic(second.topic_id)) == sorted(
+        [first.source_id, second.source_id]
+    )
+    assert find(first.source_namespace, first.source_id, "r1").topic_id == second.topic_id  # type: ignore[union-attr]
+    assert find(first.source_namespace, first.source_id, "r2").topic_id == second.topic_id  # type: ignore[union-attr]
+    assert {o.topic_id for o in originals(me)} == {second.topic_id}
+
+    # 관리자는 다른 사용자의 원문도 옮길 수 있고, 같은 질문으로 재지정하면 변경 기록을 늘리지 않는다
+    cursor2 = max((cid for cid, _ in topic_changes()), default=0)
+    assign_topic(other, first.source_id, second.topic_id, is_admin=True)
+    assert topic_changes(cursor2) == []
+    assign_topic(other, first.source_id, existing.topic_id, is_admin=True)
+    assert {tid for _, tid in topic_changes(cursor2)} == {existing.topic_id, second.topic_id}
+
+
+def test_topic_changes_serializes_insert_and_commit_order(me: str) -> None:
+    with connect() as conn:
+        topic_a = learning_topics.create(conn, f"{me} 직렬화 질문 A", "docker")
+        topic_b = learning_topics.create(conn, f"{me} 직렬화 질문 B", "testing")
+    s1 = upload(me, 1, replace(md(me, body="하나"), topic_id=topic_a.topic_id))
+    s2 = upload(me, 2, replace(md(me, body="둘"), topic_id=topic_b.topic_id))
+    base = max((cid for cid, _ in topic_changes()), default=0)
+
+    errors: list[BaseException] = []
+
+    def save_second() -> None:
+        try:
+            saved(s2, f"{me}-f2")
+        except BaseException as error:  # pragma: no cover - assertion reports failure below
+            errors.append(error)
+
+    url = os.environ["DATABASE_URL"]
+    worker: threading.Thread | None = None
+    with (
+        psycopg.connect(url, autocommit=False) as conn1,
+        psycopg.connect(url, autocommit=True) as watcher,
+    ):
+        try:
+            _update(conn1, s1, "SAVED", f"{me}-f1", None)
+            worker = threading.Thread(target=save_second)
+            worker.start()
+            deadline = time.monotonic() + 5.0
+            waiting = False
+            while time.monotonic() < deadline:
+                row = watcher.execute(
+                    "select 1 from pg_locks l join pg_class c on c.oid = l.relation"
+                    " where c.relname = 'learning_topic_changes' and not l.granted"
+                ).fetchone()
+                if row is not None:
+                    waiting = True
+                    break
+                time.sleep(0.01)
+            assert waiting, "두 번째 트랜잭션이 learning_topic_changes 잠금을 기다리지 않았습니다."
+            assert topic_changes(after=base) == []
+            conn1.commit()
+        finally:
+            if (
+                not conn1.closed
+                and conn1.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+            ):
+                conn1.rollback()
+            if worker is not None:
+                worker.join(timeout=10)
+                assert not worker.is_alive()
+    assert not errors
+    rows = topic_changes(after=base)
+    assert [tid for _, tid in rows] == [topic_a.topic_id, topic_b.topic_id]
+    id1, id2 = rows[0][0], rows[1][0]
+    assert id1 < id2
+    assert topic_changes(after=id1) == [(id2, topic_b.topic_id)]
+
+
+def test_assign_topic_syncs_duplicates_and_guards_retry(me: str) -> None:
+    other = f"{me}-other"
+    with connect() as conn:
+        topic_a = learning_topics.create(conn, f"{me} 이동 질문 A", "docker")
+        topic_b = learning_topics.create(conn, f"{me} 이동 질문 B", "testing")
+    f1 = replace(md(me, sharing="ALLOWED", body="공유 원문"), topic_id=topic_a.topic_id)
+    f2 = replace(md(me, sharing="UNKNOWN", body="공유 원문"), topic_id=topic_a.topic_id)
+    s1 = upload(me, 1, f1)
+    assert upload(me, 2, f2, by=other) == s1
+    r2_file = replace(md(me, sharing="ALLOWED", body="공유 수정"), revises=s1.source_id)
+    r2 = upload(me, 3, r2_file)
+    assert upload(me, 4, r2_file) == r2
+
+    assign_topic(me, s1.source_id, topic_b.topic_id)
+    with connect() as conn:
+        rows = conn.execute(
+            "select upload_id, topic_id from uploaded_files where upload_id = any(%s)"
+            " order by upload_id",
+            ([f"{me}-1", f"{me}-2", f"{me}-3", f"{me}-4"],),
+        ).fetchall()
+    assert rows == [
+        (f"{me}-1", topic_b.topic_id),
+        (f"{me}-2", topic_b.topic_id),
+        (f"{me}-3", topic_b.topic_id),
+        (f"{me}-4", topic_b.topic_id),
+    ]
+
+    with pytest.raises(UploadConflict):
+        add(f"{me}-2", other, [replace(f2, sharing="FORBIDDEN")])
+    with pytest.raises(UploadConflict):
+        add(f"{me}-1", me, [replace(f1, sharing="FORBIDDEN")])
+    current = find(s1.source_namespace, s1.source_id, s1.revision)
+    assert current and current.sharing == "ALLOWED"
+
+    # 수정판 참조 행(U4)은 이동 후 동일 재시도가 성공한다
+    retried_r2 = upload(me, 4, r2_file)
+    assert retried_r2.revision == "r2" and retried_r2.topic_id == topic_b.topic_id
+
+    # 새 질문(topic_b)으로 바로잡아 재시도하면 성공하고 변경 이력에도 남는다
+    after_move = max((cid for cid, _ in topic_changes()), default=0)
+    updated = upload(
+        me,
+        2,
+        replace(f2, topic_id=topic_b.topic_id, sharing="FORBIDDEN"),
+        by=other,
+    )
+    assert updated.source_id == s1.source_id
+    assert updated.topic_id == topic_b.topic_id
+    assert updated.sharing == "FORBIDDEN"
+    assert [tid for _, tid in topic_changes(after=after_move)] == [topic_b.topic_id]
+
+    # DB의 참조 행이 원문보다 예전 질문으로 어긋나 있어도 재시도에서 _share 전에 막는다
+    g1 = replace(md(me, sharing="ALLOWED", body="어긋난 원문"), topic_id=topic_a.topic_id)
+    g2 = replace(md(me, sharing="UNKNOWN", body="어긋난 원문"), topic_id=topic_a.topic_id)
+    s2 = upload(me, 5, g1)
+    assert upload(me, 6, g2, by=other) == s2
+    assign_topic(me, s2.source_id, topic_b.topic_id)
+    with connect() as conn:
+        conn.execute(
+            "update uploaded_files set topic_id = %s where upload_id = %s",
+            (topic_a.topic_id, f"{me}-6"),
+        )
+    with pytest.raises(UploadConflict, match="이미 등록된 원문의 질문과 다릅니다"):
+        add(f"{me}-6", other, [replace(g2, sharing="FORBIDDEN")])
+    after_guard = find(s2.source_namespace, s2.source_id, s2.revision)
+    assert after_guard and after_guard.sharing == "ALLOWED"
