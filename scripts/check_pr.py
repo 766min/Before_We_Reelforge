@@ -229,10 +229,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def github_lookup(
     api: str, repo: str, token: str, wait: Callable[[float], None] = time.sleep
 ) -> Lookup:
+    if not api.startswith(("https://", "http://127.0.0.1:")):
+        raise LookupFailed("지원하지 않는 API 주소")
     opener = urllib.request.build_opener(_NoRedirect)
 
     def lookup(number: int) -> Found:
-        request = urllib.request.Request(
+        request = urllib.request.Request(  # noqa: S310 - 위에서 허용한 API만 사용
             f"{api}/repos/{repo}/issues/{number}",
             headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}"},
         )
@@ -266,6 +268,16 @@ def github_lookup(
 def main() -> int:
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     pull, repo = event["pull_request"], os.environ["GITHUB_REPOSITORY"]
+    author = pull.get("user") or {}
+    if (
+        author.get("login") == "dependabot[bot]"
+        and author.get("type") == "Bot"
+        and pull["base"]["ref"] == "dev"
+        and (pull["head"]["repo"] or {}).get("full_name") == repo
+        and pull["head"]["ref"].startswith("dependabot/")
+    ):
+        print("Dependabot 버전 업데이트 PR입니다.")
+        return 0
     pr = PullRequest(
         base=pull["base"]["ref"],
         head=pull["head"]["ref"],

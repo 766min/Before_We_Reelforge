@@ -365,13 +365,14 @@ def run(tmp_path: Path, api: str, **changes: object) -> subprocess.CompletedProc
     event.write_text(json.dumps({"pull_request": pull | changes}), encoding="utf-8")
     env = {
         "PATH": os.environ["PATH"],
+        **({"SYSTEMROOT": os.environ["SYSTEMROOT"]} if os.name == "nt" else {}),
         "GITHUB_EVENT_PATH": str(event),
         "GITHUB_REPOSITORY": REPO,
         "GITHUB_API_URL": api,
         "GITHUB_TOKEN": "fake-token",
     }
-    return subprocess.run(
-        [sys.executable, "-I", str(ROOT / "scripts/check_pr.py")],
+    return subprocess.run(  # noqa: S603
+        [sys.executable, "-I", "-X", "utf8", str(ROOT / "scripts/check_pr.py")],
         env=env,
         cwd=tmp_path,
         capture_output=True,
@@ -429,3 +430,18 @@ def test_longest_body_is_checked_quickly(start: str, piece: str) -> None:
 def test_deleted_fork_is_handled(server: Server, tmp_path: Path) -> None:
     server.reply(34, (200, {"number": 34}))
     assert run(tmp_path, server.url, head={"ref": PR.head, "repo": None}).returncode == 0
+
+
+def test_only_dependabot_on_own_dev_branch(server: Server, tmp_path: Path) -> None:
+    head = {"ref": "dependabot/uv/weekly", "repo": {"full_name": REPO}}
+    bot = {"login": "dependabot[bot]", "type": "Bot"}
+    data = {"head": head, "user": bot, "title": "Bump dependencies", "body": ""}
+    assert run(tmp_path, server.url, **data).returncode == 0
+    for change in (
+        {"user": {"login": "human", "type": "User"}},
+        {"user": bot | {"type": "User"}},
+        {"base": {"ref": "main"}},
+        {"head": head | {"repo": {"full_name": "other/fork"}}},
+        {"head": head | {"ref": "fix/change"}},
+    ):
+        assert run(tmp_path, server.url, **(data | change)).returncode == 1
