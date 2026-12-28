@@ -28,7 +28,7 @@ from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.publisher import PostResult
 from ports.records import RecordStore
 from reelforge.contracts.publication import PublicationRequest, VideoRef
-from reelforge.graph import approval_digest
+from reelforge.graph import Update, approval_digest
 from reelforge.notices import notice_for
 from reelforge.publication_nodes import BookingNode, PublicationResultNode, read_booking
 from reelforge.publish_record_node import PublishRecordNode
@@ -190,7 +190,7 @@ def download(video: VideoRef) -> bytes:
     return CONTENT
 
 
-@pytest.mark.parametrize("change", ["allow", "sharing", "approval", "ownership"])
+@pytest.mark.parametrize("change", ["allow", "sharing", "approval", "ownership", "manual"])
 def test_booking_rechecks_authorization_after_buffer_upload(
     run_id: str, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -209,6 +209,16 @@ def test_booking_rechecks_authorization_after_buffer_upload(
         match tool:
             case "list_posts":
                 return {"edges": [], "pageInfo": {"hasNextPage": False}}
+            case "get_channel":
+                assert arguments == {"channelId": "channel"}
+                return {
+                    "id": "channel",
+                    "organizationId": "organization-fake",
+                    "service": "instagram",
+                    "isDisconnected": False,
+                    "isLocked": False,
+                    "type": "business",
+                }
             case "upload_asset":
                 return {"id": "asset", "upload": {"url": "https://uploads.buffer.com/fake"}}
             case "create_post":
@@ -246,17 +256,40 @@ def test_booking_rechecks_authorization_after_buffer_upload(
                 )
         return httpx.Response(200, json={"status": "ready"})
 
+    def can_share(state: State) -> bool:
+        if "put" in operations:
+            operations.append("guard")
+            if change == "manual":
+                raise ManualRequiredError("업로드 뒤 공유 조건을 확인할 수 없습니다.")
+        return sharing
+
     client = httpx.AsyncClient
+    monkeypatch.setenv("BUFFER_CHANNEL_ID", "channel")
     monkeypatch.setenv("BUFFER_ORGANIZATION_ID", "organization-fake")
     monkeypatch.setattr(buffer, "connect", fake_connect)
     monkeypatch.setattr(buffer, "call", fake_call)
     monkeypatch.setattr(
         httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(put), **kw)
     )
-    node = BookingNode(buffer.BufferPublisher(), download, lambda state: sharing)
+    node = BookingNode(buffer.BufferPublisher(), download, can_share)
+
+    channel_check = ["get_channel"] if hasattr(buffer, "publishing_channel") else []
+    expected = ["list_posts", *channel_check, "upload_asset", "put", *channel_check]
+    if change != "approval":
+        expected.append("guard")
+    if change == "manual":
+        with pytest.raises(ManualRequiredError):
+            node(s)
+        saved = videos.publication(run_id)
+        assert saved and saved.status == "UNKNOWN" and saved.buffer_post_id is None
+        journal = read_booking(s)
+        assert journal and journal.status == "UNKNOWN" and journal.external_id is None
+        with pytest.raises(ManualRequiredError):
+            node(s)
+        assert operations == expected
+        return
 
     outcome = node(s)
-    expected = ["list_posts", "upload_asset", "put"]
     assert operations == (expected + ["create_post"] if change == "allow" else expected)
     saved = videos.publication(run_id)
     assert saved
@@ -273,15 +306,27 @@ def test_booking_rechecks_authorization_after_buffer_upload(
 
 
 @pytest.mark.parametrize(
-    ("uncertain", "post_url", "refresh", "written_url", "conflict"),
+    ("uncertain", "post_url", "refresh", "written_url", "scenario"),
     [
-        (False, REEL, PostResult("PUBLISHED", REEL, SENT), REEL, False),
-        (False, "", PostResult("PUBLISHED", "", SENT), None, False),
-        (True, None, None, None, False),
-        (False, REEL, PostResult("PUBLISHED", REEL), REEL, False),
-        (False, REEL + "\x00", PostResult("PUBLISHED", REEL + "\ud800"), None, False),
-        (False, None, PostResult("PUBLISHED", REEL), REEL, False),
-        (False, REEL, PostResult("PUBLISHED", "https://www.instagram.com/reel/other/"), None, True),
+        (False, REEL, PostResult("PUBLISHED", REEL, SENT), REEL, ""),
+        (False, "", PostResult("PUBLISHED", "", SENT), None, ""),
+        (True, None, None, None, ""),
+        (False, REEL, PostResult("PUBLISHED", REEL), REEL, ""),
+        (False, REEL + "\x00", PostResult("PUBLISHED", REEL + "\ud800"), None, ""),
+        (False, None, PostResult("PUBLISHED", REEL), REEL, ""),
+        (
+            False,
+            REEL,
+            PostResult("PUBLISHED", "https://www.instagram.com/reel/other/"),
+            None,
+            "conflict",
+        ),
+        (False, None, PostResult("PUBLISHED", REEL, SENT), REEL, "retry-find"),
+        (False, None, PostResult("PUBLISHED", REEL, SENT), REEL, "retry-write"),
+        (False, REEL, PostResult("PUBLISHED", REEL, SENT), None, "missing-ref"),
+        (False, REEL, PostResult("PUBLISHED", REEL, SENT), None, "empty-ref"),
+        (False, REEL, PostResult("PUBLISHED", REEL, SENT), None, "wrong-ref"),
+        (False, None, PostResult("PUBLISHED", REEL, SENT), None, "wrong-card"),
     ],
     ids=[
         "published",
@@ -291,6 +336,12 @@ def test_booking_rechecks_authorization_after_buffer_upload(
         "both-links-unstoreable",
         "late-link",
         "conflicting-post",
+        "late-fields-durable-after-first-find-failure",
+        "late-fields-durable-after-write-failure",
+        "missing-ref",
+        "empty-ref",
+        "wrong-ref",
+        "wrong-card",
     ],
 )
 def test_publication_graph_resumes_with_stored_state(
@@ -299,24 +350,34 @@ def test_publication_graph_resumes_with_stored_state(
     post_url: str | None,
     refresh: PostResult | None,
     written_url: str | None,
-    conflict: bool,
+    scenario: str,
 ) -> None:
     publisher = Publisher()
     booking = BookingNode(publisher, download, lambda s: True)
     result = PublicationResultNode(publisher)
     writes: list[object] = []
+    card_reads: list[object] = []
+    fail_write = scenario == "retry-write"
+    retry = scenario in ("retry-find", "retry-write")
 
     class Card:
         def find(self, database: str, key: object) -> dict[str, Any]:
             assert (database, key) == ("Publications", {"Video ID": run_id, "Video Version": 1})
+            card_reads.append(key)
+            if scenario == "retry-find" and len(card_reads) == 1:
+                raise RetryableError("Notion에서 카드를 처음 찾지 못했습니다.")
             return {
                 "url": f"https://www.notion.so/{PAGE}",
-                "Drive File ID": f"drive-{run_id}",
+                "Drive File ID": "wrong-drive" if scenario == "wrong-card" else f"drive-{run_id}",
                 "Video Hash": HASH,
             }
 
         def set_publish_info(self, key: object, values: object, *, page_id: str) -> None:
+            nonlocal fail_write
             assert page_id == PAGE
+            if fail_write:
+                fail_write = False
+                raise RetryableError("Notion 기록에 한 번 실패했습니다.")
             writes.append(values)
 
         def set_status(
@@ -331,6 +392,19 @@ def test_publication_graph_resumes_with_stored_state(
             writes.append(value)
 
     def graph_with(saver: PostgresSaver) -> Any:
+        record = PublishRecordNode(publisher, cast(RecordStore, Card()), require_ledger=True)
+
+        def f01(s: State) -> Update:
+            changed = s.copy()
+            match scenario:
+                case "missing-ref":
+                    del changed["verification_ref"]
+                case "empty-ref":
+                    changed["verification_ref"] = ""
+                case "wrong-ref":
+                    changed["verification_ref"] = "different-booking"
+            return record(changed)
+
         selection = f"{run_id}@1"
         assessed = {
             selection: selected_result(run_id),
@@ -355,7 +429,7 @@ def test_publication_graph_resumes_with_stored_state(
             S02=lambda s: {"notion_id": PAGE},
             B01=booking,
             V01=result,
-            F01=PublishRecordNode(publisher, cast(RecordStore, Card())),
+            F01=f01,
         )
         graph.config = {"configurable": {"thread_id": run_id}}
         return graph
@@ -381,8 +455,11 @@ def test_publication_graph_resumes_with_stored_state(
         if not uncertain:
             assert graph.waiting == {"stage": "V01", "next_check_at": DUE}
             assert saved.status == "SCHEDULED"
+    initial_time = None if retry or scenario == "wrong-card" else SENT
     if refresh is not None:
-        publisher.publication_reads = iter((PostResult("PUBLISHED", post_url, SENT), refresh))
+        publisher.publication_reads = iter(
+            (PostResult("PUBLISHED", post_url, initial_time), refresh)
+        )
     with open_run(run_id) as saver:
         resumed = graph_with(saver)
         if uncertain:
@@ -392,23 +469,49 @@ def test_publication_graph_resumes_with_stored_state(
             assert saved.status == "UNKNOWN" and saved.buffer_post_id is None
             assert not writes and not publisher.lookups and publisher.schedule_calls == 1
             return
-        resumed.resume("check")
-        assert resumed.calls[-2:] == ["V01", "F01"]
-        if conflict:
-            assert resumed.status == "MANUAL_REQUIRED" and not writes
-            assert videos.publication(run_id) == videos.Publication(
-                run_id, resumed.state["approval_digest"], "PUBLISHED", "post", SENT, post_url
-            )
-            return
-        assert resumed.status == "PUBLISHED"
-        notice = notice_for(resumed.app.get_state(resumed.config))
-        assert notice and notice.alert.name == "PUBLISHED"
-    assert publisher.schedule_calls == 1 and publisher.lookups == ["post"] * 3
+        if retry:
+            with pytest.raises(RetryableError, match="Notion"):
+                resumed.resume("check")
+            assert publisher.lookups == ["post"] * 3 and not writes
+            if scenario == "retry-find":
+                assert card_reads == [{"Video ID": run_id, "Video Version": 1}]
+            saved = videos.publication(run_id)
+            assert saved and (saved.status, saved.buffer_post_id) == ("PUBLISHED", "post")
+            assert (saved.published_at, saved.permalink) == (SENT, REEL)
+        else:
+            resumed.resume("check")
+            assert resumed.calls[-2:] == ["V01", "F01"]
+            if scenario in ("missing-ref", "empty-ref", "wrong-ref"):
+                assert resumed.status == "MANUAL_REQUIRED"
+                assert publisher.lookups == ["post"] * 2 and not card_reads and not writes
+                return
+            if scenario in ("conflict", "wrong-card"):
+                assert resumed.status == "MANUAL_REQUIRED" and not writes
+                assert videos.publication(run_id) == videos.Publication(
+                    run_id,
+                    resumed.state["approval_digest"],
+                    "PUBLISHED",
+                    "post",
+                    initial_time,
+                    post_url,
+                )
+                return
+            assert resumed.status == "PUBLISHED"
+            notice = notice_for(resumed.app.get_state(resumed.config))
+            assert notice and notice.alert.name == "PUBLISHED"
+    if retry:
+        publisher.publication_reads = iter((PostResult("PUBLISHED", None),))
+        with open_run(run_id) as saver:
+            retried = graph_with(saver)
+            retried.app.invoke(None, retried.config)
+            assert retried.status == "PUBLISHED" and retried.calls == ["F01"]
+    assert publisher.schedule_calls == 1
+    assert publisher.lookups == ["post"] * (4 if retry else 3)
     saved = videos.publication(run_id)
     assert saved and (saved.status, saved.published_at, saved.permalink) == (
         "PUBLISHED",
         SENT,
-        REEL if post_url == REEL else None,
+        written_url,
     )
     assert writes == [
         {
@@ -730,7 +833,27 @@ def test_publication_record_rejects_mismatched_ledger_before_any_external_call(
             s["verification_ref"] = "different-verification"
 
     with pytest.raises(ManualRequiredError):
-        PublishRecordNode(publisher, cast(RecordStore, object()))(s)
+        PublishRecordNode(publisher, cast(RecordStore, object()), require_ledger=True)(s)
+    assert publisher.lookups == ["post"]
+
+
+@pytest.mark.parametrize("verification_ref", ["unrelated-booking", ""], ids=["wrong", "empty"])
+def test_default_publication_record_rejects_present_invalid_reference(
+    run_id: str, verification_ref: str
+) -> None:
+    s = approved_state(run_id)
+    publisher = Publisher()
+    s["buffer_post_id"] = BookingNode(publisher, download, lambda state: True)(s)["buffer_post_id"]
+    publisher.post = PostResult("PUBLISHED", REEL, SENT)
+    PublicationResultNode(publisher)(s)
+    s["verification_ref"] = verification_ref
+
+    class NoCard:
+        def find(self, database: str, key: object) -> None:
+            pytest.fail("잘못된 확인 참조로 Notion 카드를 조회했습니다.")
+
+    with pytest.raises(ManualRequiredError):
+        PublishRecordNode(publisher, cast(RecordStore, NoCard()))(s)
     assert publisher.lookups == ["post"]
 
 

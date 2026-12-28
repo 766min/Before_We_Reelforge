@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,7 +14,7 @@ from fastmcp.client.auth import BearerAuth
 from adapters.mcp_call import call, is_id, read_approved, run
 from common.config import require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
-from ports.publisher import PostResult
+from ports.publisher import BeforeCreate, PostResult
 
 # 계정 전체 권한의 키를 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://mcp.buffer.com/mcp"
@@ -36,7 +35,7 @@ class BufferPublisher:
         channel_id: str,
         publish_at: datetime,
         *,
-        before_create: Callable[[], None] | None = None,
+        before_create: BeforeCreate | None = None,
     ) -> str:
         if publish_at.tzinfo is None or publish_at <= datetime.now(UTC):
             raise FatalError("게시 시각은 시간대가 있는 미래 시각이어야 합니다.")
@@ -50,9 +49,11 @@ class BufferPublisher:
                 # 영상까지 같은지는 Buffer에서 알 수 없어 이 예약을 그대로 쓰지 않는다
                 raise ManualRequiredError(f"같은 문구와 시각의 게시물이 이미 있습니다: {existing}")
             asset_id = await _upload(client, video.name, content)
-            if before_create is not None:
-                before_create()
             try:
+                create_started = False
+                if before_create is not None:
+                    before_create()
+                create_started = True
                 post = await call(
                     client,
                     "create_post",
@@ -70,7 +71,8 @@ class BufferPublisher:
                 if is_id(post.get("id")):
                     return str(post["id"])
             except ManualRequiredError:
-                pass
+                if not create_started:
+                    raise
             # 다시 보내지 않고 조회만 한다. 그사이 다른 실행이 같은 예약을 만들었을 수 있어,
             # 이번에 올린 영상(자산 ID)이 붙은 게시물만 내 예약으로 본다
             try:

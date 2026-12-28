@@ -7,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
+type BeforeCreate = Callable[[], None]
+
 
 @dataclass(frozen=True)
 class PostResult:
@@ -25,12 +27,12 @@ class Publisher(Protocol):
         channel_id: str,
         publish_at: datetime,
         *,
-        before_create: Callable[[], None] | None = None,
+        before_create: BeforeCreate | None = None,
     ) -> str:
         """예약하고 게시물 ID를 돌려준다.
 
         before_create는 업로드를 마치고 게시물을 만들기 직전에 부른다.
-        이 함수가 예외를 내면 게시물을 만들지 않고 그 예외를 넘긴다.
+        이 함수가 실패하면 게시물을 만들지 않고 어댑터의 오류 규칙에 따라 실패를 알린다.
         ManualRequiredError면 이미 예약됐을 수 있다. 사람이 확인하기 전에 다시 부르지 않는다.
         """
         ...

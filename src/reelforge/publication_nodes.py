@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from adapters import resources, videos
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
-from ports.publisher import PostResult, Publisher, storable_permalink
+from ports.publisher import Publisher, storable_permalink
 
 from .contracts.publication import Approval, PublicationRequest, VideoRef
 from .graph import Update
@@ -262,16 +262,19 @@ def _confirmed_booking(
     return entry, resource
 
 
-def read_confirmed_publication(s: State) -> PostResult:
+def read_confirmed_publication(s: State) -> tuple[PublicationRequest, videos.Publication]:
     """F01에서 동일한 승인과 게시물로 V01이 확인한 원장을 다시 읽는다."""
+    verification_ref = s.get("verification_ref")
+    if not verification_ref:
+        raise ManualRequiredError("V01이 확인한 게시 기록의 참조가 없습니다.")
     try:
         request, _ = _approved_request(s)
     except FatalError:
         raise ManualRequiredError("V01이 확인한 게시 승인과 현재 값이 다릅니다.") from None
     entry, resource = _confirmed_booking(s, request)
-    if entry.status != "PUBLISHED" or resource.operation_key != s.get("verification_ref"):
+    if entry.status != "PUBLISHED" or resource.operation_key != verification_ref:
         raise ManualRequiredError("V01이 확인한 게시 기록을 찾을 수 없습니다.")
-    return PostResult("PUBLISHED", entry.permalink, entry.published_at)
+    return request, entry
 
 
 def _result_update(entry: videos.Publication, request: PublicationRequest) -> Update:
