@@ -10,19 +10,33 @@ from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키�
 from common.exceptions import ManualRequiredError, RetryableError
 from ports.publisher import PostResult, Publisher
 from ports.records import RecordStore
+from reelforge.notices import notice_for
 from reelforge.publish_record_node import PublishRecordNode
 
 SENT = datetime(2026, 12, 29, 0, 3, tzinfo=UTC)
-LATE = "https://www.instagram.com/reel/late"
-SEEN = "https://example.com/p"  # 가짜 V01이 State에 남긴 링크
+REEL = "https://www.instagram.com/reel/Abc_1-x/"
+PAGE = "26ab1f9f4c5f80b18d3bd10a6b1d2f4e"
+CARD = {"Video ID": "video", "Video Version": 1}
+ROW = {
+    **CARD,
+    "url": f"https://www.notion.so/{PAGE}",
+    "Drive File ID": "drive",
+    "Video Hash": "0" * 63 + "1",
+}
 
 
 class World:
     """Buffer와 Notion. calls에 부른 순서와 넘긴 값이 남고, fails의 오류를 차례로 낸다."""
 
-    def __init__(self, post: PostResult, fails: dict[str, list[Exception]] | None = None) -> None:
+    def __init__(
+        self,
+        post: PostResult,
+        fails: dict[str, list[Exception]] | None = None,
+        *rows: dict[str, Any] | None,
+    ) -> None:
         self.post = post
         self.fails = fails or {}
+        self.rows = list(rows)  # 찾을 때마다 차례로 돌려준다. 비면 S02가 만든 카드다
         self.calls: list[tuple[object, ...]] = []
 
     def _call(self, name: str, *values: object) -> None:
@@ -34,55 +48,126 @@ class World:
         self._call("result", post_id)
         return self.post
 
+    def find(self, database: str, key: object) -> dict[str, Any] | None:
+        assert (database, key) == ("Publications", CARD)
+        return self.rows.pop(0) if self.rows else ROW
+
     def set_publish_info(self, key: object, values: object) -> None:
         self._call("info", key, values)
 
     def set_status(self, *values: object) -> None:
         self._call("status", *values)
 
-    def run(self, **nodes: Callable[..., Any]) -> Run:
+    @property
+    def written(self) -> list[object]:
+        return [name for name, *_ in self.calls if name != "result"]
+
+    def run(self, seen: str = "", **nodes: Callable[..., Any]) -> Run:
+        """V01이 게시를 확인하고 seen 링크를 남긴 뒤 F01이 돈다."""
         node = PublishRecordNode(cast(Publisher, self), cast(RecordStore, self))
-        return Run(F01=node, **nodes).start()
+        found = {"publication": "PUBLISHED", "permalink": seen}
+        run = Run(F01=node, S02=lambda s: {"notion_id": PAGE}, V01=lambda s: found, **nodes)
+        return run.start()
 
 
 def test_records_the_post_then_marks_it_published() -> None:
-    world = World(PostResult("PUBLISHED", LATE, SENT))
+    world = World(PostResult("PUBLISHED", REEL, SENT))
     run = world.run()
     run.approve()
-    card = {"Video ID": "video", "Video Version": 1}
-    values = {"Buffer Post ID": "post", "Instagram URL": LATE, "Published At": SENT}
+    values = {"Buffer Post ID": "post", "Instagram URL": REEL, "Published At": SENT}
     assert world.calls == [
         ("result", "post"),
-        ("info", card, values),
-        ("status", "Publications", card, "Publish Status", "PUBLISHED"),
+        ("info", CARD, values),
+        ("status", "Publications", CARD, "Publish Status", "PUBLISHED"),
     ]
-    assert (run.status, run.state["permalink"]) == ("PUBLISHED", LATE)
+    assert (run.status, run.state["permalink"]) == ("PUBLISHED", REEL)
 
 
-@pytest.mark.parametrize(("seen", "url"), [({"permalink": SEEN}, SEEN), ({}, None)])
-def test_unknown_time_and_link_are_not_made_up(seen: dict[str, str], url: str | None) -> None:
+@pytest.mark.parametrize("seen", [REEL, ""])
+def test_unknown_time_and_link_are_not_made_up(seen: str) -> None:
     world = World(PostResult("PUBLISHED", None))
-    run = world.run(V01=lambda s: {"publication": "PUBLISHED", **seen})
+    run = world.run(seen)
     run.approve()
-    values = {"Buffer Post ID": "post", "Instagram URL": url, "Published At": None}
+    values = {"Buffer Post ID": "post", "Instagram URL": seen or None, "Published At": None}
     assert world.calls[1][2] == values
-    assert (run.status, run.state.get("permalink")) == ("PUBLISHED", url)
+    assert (run.status, run.state["permalink"]) == ("PUBLISHED", seen)
 
 
-@pytest.mark.parametrize("status", ["SCHEDULED", "FAILED", "UNKNOWN"])
-def test_changed_answer_from_buffer_is_left_to_a_person(
-    status: Literal["SCHEDULED", "FAILED", "UNKNOWN"],
+@pytest.mark.parametrize("status", ["SCHEDULED", "FAILED", "UNKNOWN", "unclear"])
+def test_post_that_is_no_longer_sure_is_never_finished(
+    status: Literal["SCHEDULED", "FAILED", "UNKNOWN", "unclear"],
 ) -> None:
-    world = World(PostResult(status, None))
+    if status == "unclear":
+        fails: dict[str, list[Exception]] = {"result": [ManualRequiredError("답을 읽을 수 없음")]}
+        world = World(PostResult("PUBLISHED", REEL), fails)
+    else:
+        world = World(PostResult(status, None))
+    run = world.run(REEL)
+    run.approve()
+    snapshot = run.app.get_state(run.config)
+    assert world.written == [] and not snapshot.interrupts
+    assert (run.state["publication"], run.status) == ("UNKNOWN", "MANUAL_REQUIRED")
+    notice = notice_for(snapshot)
+    assert notice and notice.alert.name == "CHECK_POST"
+    assert run.calls.count("B01") == 1 and "C01" not in run.calls
+
+
+@pytest.mark.parametrize(
+    ("seen", "found"),
+    [
+        (REEL, "https://www.instagram.com/reel/Other/"),
+        ("", "https://example.com/reel/Abc_1-x/"),
+        ("", "https://www.instagram.com/someone/"),
+        ("", "https://instagram.com.example.com/reel/Abc_1-x/"),
+    ],
+)
+def test_link_that_may_be_another_post_is_not_recorded(seen: str, found: str) -> None:
+    world = World(PostResult("PUBLISHED", found, SENT))
+    run = world.run(seen)
+    run.approve()
+    assert world.written == []
+    assert (run.waiting["node"], run.status) == ("F01", "MANUAL_REQUIRED")
+
+
+@pytest.mark.parametrize(
+    "again",
+    ["https://instagram.com/p/Abc_1-x", "https://www.instagram.com/someone/reel/Abc_1-x/?igsh=x"],
+)
+def test_same_post_written_differently_keeps_the_first_link(again: str) -> None:
+    world = World(PostResult("PUBLISHED", again, SENT))
+    run = world.run(REEL)
+    run.approve()
+    assert (run.status, run.state["permalink"]) == ("PUBLISHED", REEL)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        None,
+        {**ROW, "url": f"https://www.notion.so/{'a' * 32}"},
+        {**ROW, "Drive File ID": "other"},
+        {**ROW, "Video Hash": "f" * 64},
+    ],
+)
+def test_another_card_is_not_written(row: dict[str, Any] | None) -> None:
+    world = World(PostResult("PUBLISHED", REEL, SENT), None, row)
     run = world.run()
     run.approve()
-    assert world.calls == [("result", "post")]
-    assert (run.waiting["stage"], run.waiting["node"]) == ("CONFIRM", "F01")
+    assert world.written == []
+    assert (run.waiting["node"], run.status) == ("F01", "MANUAL_REQUIRED")
+
+
+def test_card_replaced_while_writing_is_left_to_a_person() -> None:
+    replaced = {**ROW, "url": f"https://www.notion.so/{'a' * 32}"}
+    world = World(PostResult("PUBLISHED", REEL, SENT), None, ROW, replaced)
+    run = world.run()
+    run.approve()
+    assert (run.waiting["node"], run.status) == ("F01", "MANUAL_REQUIRED")
 
 
 @pytest.mark.parametrize("step", ["result", "info", "status"])
 def test_retry_repeats_the_record_but_not_the_post(step: str) -> None:
-    world = World(PostResult("PUBLISHED", LATE, SENT), {step: [RetryableError("잠시 안 됨")]})
+    world = World(PostResult("PUBLISHED", REEL, SENT), {step: [RetryableError("잠시 안 됨")]})
     run = world.run()
     with pytest.raises(RetryableError):
         run.approve()
@@ -95,7 +180,7 @@ def test_retry_repeats_the_record_but_not_the_post(step: str) -> None:
 @pytest.mark.parametrize("step", ["info", "status"])
 def test_unsure_record_waits_for_a_person(step: str) -> None:
     fails: dict[str, list[Exception]] = {step: [ManualRequiredError("적혔는지 모름")]}
-    world = World(PostResult("PUBLISHED", LATE, SENT), fails)
+    world = World(PostResult("PUBLISHED", REEL, SENT), fails)
     run = world.run()
     run.approve()
     assert (run.waiting["node"], run.status) == ("F01", "MANUAL_REQUIRED")
