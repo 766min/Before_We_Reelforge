@@ -114,8 +114,33 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
 
 아직 화면과 API, Drive 저장에는 연결하지 않았습니다. 고친 파일을 올리면 지금은 새 원문으로 등록합니다. 어느 원문을 고친 것인지 확인하는 방법이 정해지지 않아 `r2`는 발급하지 않습니다. 등록한 뒤 공유 여부만 따로 바꾸는 기능도 없습니다. 확인하지 않은(`UNKNOWN`) 원문은 같은 파일을 다시 올린 다른 사람도 `ALLOWED`로 바꿀 수 있습니다. 이대로 둘지는 아직 정하지 않았습니다.
 
+## 영상과 게시 기록 보기
+[`videos.py`](../src/adapters/videos.py)가 세 표에 남깁니다. 컬럼의 기준은 [공통 스키마](schema.md#영상)에 있습니다. 저장하고 조회하는 코드까지만 있고, 아직 부르는 노드가 없어 실제로 돌려도 행이 생기지 않습니다.
+
+- `videos`: 영상 버전마다 한 줄. 다시 만들면 새 줄이 생기고 이전 줄은 남습니다.
+- `review_records`: 영상을 승인하거나 반려한 답마다 한 줄. 누가 언제 정했는지와 반려 이유가 있습니다.
+- `publications`: 예약을 시도한 실행마다 한 줄. 예약 전이면 줄이 없습니다.
+
+```bash
+docker compose exec db psql -U postgres -d reelforge -c "select review_round, video_version, decision, reviewer_id, reviewed_at, reason from review_records where run_id = '실행 ID' order by review_round"
+docker compose exec db psql -U postgres -d reelforge -c "select status, buffer_post_id, published_at, permalink from publications where run_id = '실행 ID'"
+```
+
+| `publications.status` | 뜻 |
+|---|---|
+| `SCHEDULED` | 예약됨 |
+| `PUBLISHED` | 게시됨. `published_at`이 비어 있으면 실제 게시 시각을 아직 모르는 것입니다. 예약 시각은 `review_records.publish_at`에 있습니다 |
+| `FAILED` | 게시되지 않음 |
+| `UNKNOWN` | 예약이나 게시가 됐는지 몰라 사람이 확인해야 함 |
+
+부르는 쪽이 지킬 것:
+- 영상 검수의 답은 다시 만든 영상이 State를 덮기 전에 저장합니다. `answers`에는 어느 영상에 답했는지가 없어 나중에 채울 수 없습니다.
+- `review_round`에는 `answers`에서 `H02` 답만 센 순번을 넣습니다. State의 `review_round`는 `H00`과 `CONFIRM`의 답도 셉니다.
+- 예약하기 직전에 `approved()`를 확인합니다. 승인한 뒤 영상, 문구, 채널, 게시 시각이 바뀌었으면 거짓입니다. 예약한 뒤 `save_publication()`에서 막히면 이미 늦습니다.
+- 한 실행에서 두 번째 예약은 기록하지 않습니다. 게시가 실패한 뒤 다시 예약할지는 [아직 정하지 않았습니다](storyboard/flow-nodes-state.md#아직-안-정한-것).
+
 ## 표를 추가하거나 바꾸기
-1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0011_videos.sql`
+1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0013_이름.sql`
 2. SQL을 적습니다. 컬럼과 규칙은 [공통 스키마](schema.md)에서 정한 것을 따릅니다.
 3. `src/adapters/migrate.py`의 `REQUIRED`에 파일 이름을 넣습니다. 배포에서 그 파일이 빠지면 DB에 연결하기 전에 멈춥니다. 넣지 않으면 테스트가 실패합니다.
 4. 표를 읽고 쓰는 코드의 테스트는 먼저 `migrate.run()`을 부릅니다.
