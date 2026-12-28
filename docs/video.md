@@ -18,6 +18,8 @@
 
 M03은 검수 전에 [add_video](../src/adapters/videos.py)로 실행 ID, 영상 ID와 판본, 선택한 콘티 ID와 판본, 영상 해시를 DB에 저장합니다. 저장에 실패하면 H02로 넘어가지 않습니다. 재개하거나 [검수 답변을 기록](../src/reelforge/runs.py)할 때 같은 판본에 같은 값을 다시 쓰면 기존 기록을 유지합니다. 값이 다르면 오류로 중단합니다.
 
+커밋 응답이 끊겨 저장 여부가 불분명하면 M03은 DB를 다시 읽습니다. 저장한 영상 기록이 요청과 같고 현재 MP4의 SHA-256도 일치할 때만 검수로 넘깁니다. 기록을 확인할 수 없거나 파일이 바뀌면 수동 확인이 필요합니다. 커밋 전에 취소된 일시 오류는 실행기의 `proceed`로 M03부터 재개할 수 있습니다.
+
 H02에서 미래 게시 시각을 정하면 [PublicationRequest](../src/reelforge/contracts/publication.py)의 `video_sha256`에 `preview_sha256`을 넣습니다. Drive 저장 뒤 만드는 `VideoRef`의 `version`과 `sha256`은 각각 `video_version`과 `preview_sha256`입니다. `candidate_id`와 `candidate_version`은 선정 결과의 `candidate_id`와 `revision`에서 가져옵니다. 검수 전에는 Drive ID가 필요 없습니다.
 
 ```python
