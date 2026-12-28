@@ -327,6 +327,33 @@ def test_only_the_failed_storyboard_is_revised(run_id: str) -> None:
 
 
 @needs_db
+def test_revoked_storyboard_is_not_sent_after_til_reload(run_id: str) -> None:
+    world = World()
+    revision_reads = 0
+    revoked = False
+
+    def load(s: State) -> AdoptedTil:
+        nonlocal revision_reads, revoked
+        til = world.load_til(s)
+        if s.get("to_revise"):
+            revision_reads += 1
+            if revision_reads > 1:
+                revoked = True
+        return til
+
+    def may_send(text: str, **kwargs: Any) -> bool:
+        permitted = world.may_send(text, **kwargs)
+        return permitted and not (kwargs["purpose"] == "REVISE_STORYBOARD" and revoked)
+
+    world.node = replace(world.node, load_til=load, may_send=may_send)
+    with pytest.raises(FatalError, match="보낼 수 없습니다"):
+        start(world, run_id, (82,), (70, 85), (55,))
+    assert revoked
+    assert world.checks[-1] == ("REVISE_STORYBOARD", f"{run_id}-ieum", 1)
+    assert len(world.inputs) == 3
+
+
+@needs_db
 def test_regenerated_storyboards_are_written_anew(run_id: str) -> None:
     """다시 생성한 콘티가 평가에서 걸리면 그때는 고친다."""
     world = World()
@@ -845,11 +872,13 @@ def test_wrong_til_is_not_sent(til: AdoptedTil, reason: str) -> None:
 def test_changed_hash_before_sending_stops_all_speakers() -> None:
     world = World(SimpleNamespace(last_version=lambda _: 0))
 
-    def change(text: str, **kwargs: Any) -> bool:
-        world.til = replace(TIL, sha256="b" * 64)
-        return True
+    def change(s: State) -> AdoptedTil:
+        til = world.load_til(s)
+        if world.loads > 1:
+            return replace(til, sha256="b" * 64)
+        return til
 
-    world.node = replace(world.node, may_send=change)
+    world.node = replace(world.node, load_til=change)
     with pytest.raises(ManualRequiredError, match="전송 직전"):
         world.node(state())
     assert not world.inputs
@@ -863,7 +892,7 @@ def test_retry_checks_the_adopted_til_again() -> None:
     with pytest.raises(ManualRequiredError, match="전송 직전"):
         world.node(state())
     assert len(world.inputs) == 1
-    assert len(world.checks) == 2
+    assert len(world.checks) == 1
 
 
 def test_one_empty_persona_stops_all_three(monkeypatch: pytest.MonkeyPatch) -> None:

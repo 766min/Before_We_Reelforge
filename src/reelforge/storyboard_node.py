@@ -382,18 +382,18 @@ class StoryboardNode:
         run_id = state["run_id"]
 
         def allowed(text: str) -> bool:
-            permitted = self.may_send(
-                text,
-                purpose="REVISE_STORYBOARD" if old else "GENERATE_STORYBOARD",
-                target_id=old.candidate_id if old else til.ref.document_id,
-                version=old.previous_version if old else til.ref.version,
-            )
-            if permitted is not True:
-                return False
-            # 화자별 재시도 사이에도 공유가 철회되거나 채택 근거가 바뀔 수 있다.
             if self.load_til(state) != til:
                 raise ManualRequiredError(f"전송 직전에 채택본이 바뀌었습니다: {til.ref.key}")
-            return True
+            # 채택본을 읽는 동안 이전 콘티의 공유 권한이 바뀔 수 있다.
+            return (
+                self.may_send(
+                    text,
+                    purpose="REVISE_STORYBOARD" if old else "GENERATE_STORYBOARD",
+                    target_id=old.candidate_id if old else til.ref.document_id,
+                    version=old.previous_version if old else til.ref.version,
+                )
+                is True
+            )
 
         draft = generate_storyboard(
             data,

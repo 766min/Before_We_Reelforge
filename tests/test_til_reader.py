@@ -21,6 +21,7 @@ from adapters.db import connect
 from common.exceptions import ManualRequiredError
 from reelforge.adoption_node import Evidence
 from reelforge.contracts.documents import DocumentRef
+from reelforge.storyboard_node import AdoptedTil
 from reelforge.til_reader import TilReader, _parse
 from storyboard.pilot import Source
 
@@ -101,7 +102,7 @@ def test_adopted_til_reaches_three_speakers(
     from test_storyboard_node import OUTPUT, SPEAKERS, World  # type: ignore[import-not-found]
 
     doc.run().start()
-    read, _, state = reader(doc)
+    read, files, state = reader(doc)
     state.update(til_sha256=FILE, expected=[])
     monkeypatch.setattr(World, "folder", tmp_path / "storyboards")
     world = World()
@@ -113,11 +114,12 @@ def test_adopted_til_reaches_three_speakers(
     world.replies = {speaker: [reply] for speaker in SPEAKERS}
     if revoke:
 
-        def withdraw(text: str, **kwargs: Any) -> bool:
-            doc.now = shared(doc.evidence, "FORBIDDEN")
-            return True
+        def withdraw(s: Any) -> AdoptedTil:
+            if files.read:
+                doc.now = shared(doc.evidence, "FORBIDDEN")
+            return read(s)
 
-        world.node = replace(world.node, may_send=withdraw)
+        world.node = replace(world.node, load_til=withdraw)
         with pytest.raises(ManualRequiredError, match="바뀐 정제본"):
             world.node(state)
         assert not world.inputs
