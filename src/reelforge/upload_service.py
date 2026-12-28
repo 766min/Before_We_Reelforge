@@ -118,7 +118,7 @@ class UploadService:
 
         seen: set[tuple[str, str, str]] = set()
         for new_file, source in zip(batch, registered, strict=True):
-            if source is None:
+            if source is None or source.deleted_at is not None:
                 continue
             key = (source.source_namespace, source.source_id, source.revision)
             if key in seen:
