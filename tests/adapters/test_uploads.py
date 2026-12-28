@@ -15,9 +15,11 @@ from adapters.uploads import (
     NewFile,
     Result,
     Source,
+    UploadConflict,
     add,
     failed,
     find,
+    originals,
     results,
     saved,
 )
@@ -90,7 +92,7 @@ def test_same_request_does_not_add_files(me: str) -> None:
     assert add(f"{me}-1", me, files) == add(f"{me}-1", me, files)
     assert len(results(f"{me}-1", me)) == 3
     for user, changed in [(f"{me}-other", files), (me, files[:2]), (me, [md(me, body="고침")])]:
-        with pytest.raises(FatalError, match="같은 업로드 ID"):
+        with pytest.raises(UploadConflict, match="같은 업로드 ID"):
             add(f"{me}-1", user, changed)
     assert len(results(f"{me}-1", me)) == 3
 
@@ -187,3 +189,219 @@ def test_uploading_at_once_registers_one_source(me: str) -> None:
         other = list(pool.map(lambda n: upload(me, n, md(me, body=str(n))).source_id, range(8, 16)))
     assert len(set(same)) == 1
     assert len({*same, *other}) == 9
+
+
+def test_revised_file_becomes_the_next_revision_of_the_same_source(me: str) -> None:
+    first = upload(me, 1, md(me))
+    saved(first, f"{me}-file")
+    before = find(first.source_namespace, first.source_id, "r1")
+    second = upload(me, 2, replace(md(me, body="고침"), revises=first.source_id))
+    third = upload(me, 3, replace(md(me, body="또 고침"), revises=first.source_id))
+    assert [(s.source_id, s.revision) for s in (second, third)] == [
+        (first.source_id, "r2"),
+        (first.source_id, "r3"),
+    ]
+    assert second.drive_file_id is None
+    saved(second, f"{me}-file2")
+    assert find(first.source_namespace, first.source_id, "r1") == before
+    assert upload(me, 4, md(me, body="새 글")).source_id != first.source_id
+
+
+def test_retry_or_same_content_adds_no_revision(me: str) -> None:
+    first = upload(me, 1, md(me))
+    revised = replace(md(me, body="고침"), revises=first.source_id)
+    assert upload(me, 2, revised) == upload(me, 2, revised) == upload(me, 3, revised)
+    with pytest.raises(UploadConflict, match="같은 업로드 ID"):
+        add(f"{me}-2", me, [replace(revised, revises=None)])
+    with pytest.raises(UploadConflict, match="같은 업로드 ID"):
+        add(f"{me}-1", me, [replace(md(me), revises=first.source_id)])
+    # 예전 내용으로 되돌려도 그 판본을 다시 쓴다
+    assert upload(me, 4, replace(md(me), revises=first.source_id)).revision == "r1"
+    assert find(first.source_namespace, first.source_id, "r3") is None
+
+
+def test_retry_of_reused_content_rejects_changed_revises(me: str) -> None:
+    first = upload(me, 1, md(me))
+    second = upload(me, 2, replace(md(me, body="고침"), revises=first.source_id))
+    other_mine = upload(me, 3, md(me, body="다른 글"))
+
+    reused_rev = replace(md(me, body="고침"), revises=first.source_id)
+    assert upload(me, 4, reused_rev) == second
+    assert upload(me, 4, reused_rev) == second
+    for changed in (None, other_mine.source_id):
+        with pytest.raises(UploadConflict, match="같은 업로드 ID"):
+            add(f"{me}-4", me, [replace(reused_rev, revises=changed)])
+
+    plain_dup = md(me, body="고침")
+    assert upload(me, 5, plain_dup) == second
+    assert upload(me, 5, plain_dup) == second
+    with pytest.raises(UploadConflict, match="같은 업로드 ID"):
+        add(f"{me}-5", me, [replace(plain_dup, revises=first.source_id)])
+
+    reused_r1 = replace(md(me), revises=first.source_id)
+    assert upload(me, 6, reused_r1) == first
+    assert upload(me, 6, reused_r1) == first
+    with pytest.raises(UploadConflict, match="같은 업로드 ID"):
+        add(f"{me}-6", me, [replace(reused_r1, revises=None)])
+
+    pdf_rev = NewFile("메모.pdf", b"x", "ALLOWED", revises=first.source_id)
+    assert add(f"{me}-7", me, [pdf_rev]) == [None]
+    assert add(f"{me}-7", me, [pdf_rev]) == [None]
+    with pytest.raises(UploadConflict, match="같은 업로드 ID"):
+        add(f"{me}-7", me, [replace(pdf_rev, revises=None)])
+
+
+def test_db_requires_the_revised_source_on_later_revisions(me: str) -> None:
+    source_id = upload(me, 1, md(me)).source_id
+    revised = replace(md(me, body="고침"), revises=source_id)
+    upload(me, 2, revised)
+    upload(me, 3, revised)  # 원문 번호가 없는 중복 행
+    other = upload(me, 4, md(me, body="다른 글")).source_id
+
+    def update(number: int, target: str | None) -> None:
+        with connect() as conn:
+            conn.execute(
+                "update uploaded_files set revises_source_id = %s where upload_id = %s",
+                (target, f"{me}-{number}"),
+            )
+
+    def insert(revision: str, target: str | None) -> None:
+        with connect() as conn:
+            conn.execute(
+                "insert into uploaded_files (upload_id, file_number, file_name, status, sharing,"
+                " source_namespace, source_id, revision, sha256, uploaded_by, revises_source_id)"
+                " values (%s, 1, 'a.md', 'PENDING', 'UNKNOWN', 'upload', %s, %s, %s, %s, %s)",
+                (f"{me}-{revision}", source_id, revision, os.urandom(32).hex(), me, target),
+            )
+
+    for target in (None, other):
+        with pytest.raises(FatalError, match="CheckViolation"):
+            insert("r3", target)
+        with pytest.raises(FatalError, match="CheckViolation"):
+            update(2, target)
+        update(3, target)
+    with pytest.raises(FatalError, match="CheckViolation"):
+        update(1, source_id)
+    update(1, None)
+    insert("r3", source_id)
+
+
+@pytest.mark.parametrize("asked", ["ALLOWED", "UNKNOWN", "FORBIDDEN"])
+def test_ban_on_any_earlier_revision_continues(me: str, asked: Sharing) -> None:
+    first = upload(me, 1, md(me))
+    upload(me, 2, replace(md(me, body="고침"), revises=first.source_id))
+    # 다른 사람이 첫 판본만 금지해도 뒤 판본은 다시 올리기 전에 바로 금지된다
+    upload(me, 3, md(me, "FORBIDDEN"), by=f"{me}-other")
+    second = find(first.source_namespace, first.source_id, "r2")
+    assert second and second.sharing == "FORBIDDEN"
+    assert second.sharing_decided_by == f"{me}-other"
+    third = upload(me, 4, replace(md(me, asked, body="또 고침"), revises=first.source_id))
+    assert (third.revision, third.sharing) == ("r3", "FORBIDDEN")
+    assert third.sharing_decided_by == f"{me}-other"
+    assert third.sharing_decided_at
+    # 이미 있는 판본의 내용을 다시 올려도 금지를 이어받고, 허용으로 풀리지 않는다
+    again = upload(me, 5, replace(md(me, body="고침"), revises=first.source_id))
+    assert (again.revision, again.sharing) == ("r2", "FORBIDDEN")
+    assert upload(me, 6, md(me, body="또 고침")).sharing == "FORBIDDEN"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ban_and_new_revision_in_one_upload_forbids_both(me: str, reverse: bool) -> None:
+    first = upload(me, 1, md(me))
+    batch = [md(me, "FORBIDDEN"), replace(md(me, "ALLOWED", body="고침"), revises=first.source_id)]
+    if reverse:
+        batch.reverse()
+    sources = add(f"{me}-2", me, batch)
+    assert all(source and source.sharing == "FORBIDDEN" for source in sources)
+    second = find(first.source_namespace, first.source_id, "r2")
+    assert second and second.sharing == "FORBIDDEN"
+    assert second.sharing_decided_by == me
+
+
+def test_ban_on_later_revision_does_not_forbid_earlier_revision(me: str) -> None:
+    first = upload(me, 1, md(me, "ALLOWED"))
+    upload(me, 2, replace(md(me, "FORBIDDEN", body="고침"), revises=first.source_id))
+    third = upload(me, 3, replace(md(me, "ALLOWED", body="또 고침"), revises=first.source_id))
+    earlier = find(first.source_namespace, first.source_id, "r1")
+    assert earlier and earlier.sharing == "ALLOWED"
+    assert (third.revision, third.sharing, third.sharing_decided_by) == ("r3", "FORBIDDEN", me)
+
+
+@pytest.mark.parametrize("asked", ["ALLOWED", "UNKNOWN", "FORBIDDEN"])
+def test_revision_without_a_ban_needs_its_own_confirmation(me: str, asked: Sharing) -> None:
+    first = upload(me, 1, md(me))
+    second = upload(me, 2, replace(md(me, asked, body="고침"), revises=first.source_id))
+    assert (second.sharing, second.sharing_decided_by) == (
+        asked,
+        None if asked == "UNKNOWN" else me,
+    )
+
+
+def test_only_my_own_source_can_be_revised(me: str) -> None:
+    other_user = f"{me}-other"
+    mine, other = upload(me, 1, md(me)), upload(me, 2, md(me, body="남의 글"), by=other_user)
+    # 같은 내용을 다시 올린 사람은 원문 주인이 아니므로 목록에 나오지 않고 고칠 수도 없다
+    upload(me, 3, md(me), by=other_user)
+    assert originals(other_user) == [
+        o for o in originals(other_user) if o.source_id != mine.source_id
+    ]
+    revised = md(me, body="고침")
+    with pytest.raises(FatalError, match="고칠 원문"):
+        add(f"{me}-4", other_user, [replace(revised, revises=mine.source_id)])
+    for wrong in (other.source_id, "S999999", ""):
+        with pytest.raises(FatalError, match="고칠 원문"):
+            add(f"{me}-5", me, [md(me, body="함께 올린 글"), replace(revised, revises=wrong)])
+    # 이미 다른 원문으로 등록한 내용은 이 원문의 판본이 될 수 없다
+    with pytest.raises(UploadConflict, match="다른 원문으로"):
+        add(f"{me}-5", me, [replace(md(me, body="남의 글"), revises=mine.source_id)])
+    with pytest.raises(FatalError, match="하나만"):
+        add(
+            f"{me}-5",
+            me,
+            [replace(md(me, body=body), revises=mine.source_id) for body in ("고침", "또 고침")],
+        )
+    for pair in (
+        [revised, replace(revised, revises=mine.source_id)],
+        [replace(revised, revises=mine.source_id), revised],
+    ):
+        with pytest.raises(FatalError, match="서로 다른 원문"):
+            add(f"{me}-5", me, pair)
+    assert results(f"{me}-5", me) == []
+    assert add(f"{me}-6", me, [NewFile("메모.pdf", b"x", "ALLOWED", revises=mine.source_id)]) == [
+        None
+    ]
+    assert results(f"{me}-6", me) == [Result(1, "메모.pdf", "FAILED", NOT_MARKDOWN)]
+    assert find(mine.source_namespace, mine.source_id, "r2") is None
+
+
+def test_revising_at_once_never_shares_a_number(me: str) -> None:
+    source_id = upload(me, 0, md(me)).source_id
+
+    def revise(number: int) -> str:
+        # 두 요청씩 내용이 같다
+        body = f"고침 {number // 2}"
+        return upload(me, number, replace(md(me, body=body), revises=source_id)).revision
+
+    with ThreadPoolExecutor(8) as pool:
+        made = list(pool.map(revise, range(2, 10)))
+    assert made[::2] == made[1::2]
+    assert set(made) == {"r2", "r3", "r4", "r5"}
+
+
+def test_my_originals_show_the_latest_revision_once(me: str) -> None:
+    first = upload(me, 1, md(me, name="처음.md"))
+    second, third = add(
+        f"{me}-2",
+        me,
+        [md(me, name="둘.md", body="둘"), md(me, name="셋.md", body="셋")],
+    )
+    assert second and third
+    upload(me, 3, md(me, name="남.md", body="남의 글"), by=f"{me}-other")
+    upload(me, 4, md(me, name="다시.md"))
+    add(f"{me}-5", me, [NewFile("메모.pdf", b"x", "ALLOWED")])
+    upload(me, 6, replace(md(me, name="고침.md", body="고침"), revises=first.source_id))
+    assert [(o.source_id, o.file_name, o.revision) for o in originals(me)] == [
+        (first.source_id, "고침.md", "r2"),
+        (third.source_id, "셋.md", "r1"),
+        (second.source_id, "둘.md", "r1"),
+    ]
