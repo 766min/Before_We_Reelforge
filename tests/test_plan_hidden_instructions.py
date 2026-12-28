@@ -1,7 +1,6 @@
 """측정 계획이 자료와 단계를 빠짐없이 담는지 확인한다. AI와 git은 부르지 않는다."""
 
 import json
-
 from typing import Any
 
 import pytest
