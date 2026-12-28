@@ -31,6 +31,8 @@ uv run python -c "from adapters.slack import SlackNotifier; SlackNotifier().send
 ```
 
 ### 도커에서
+`docker compose` 명령은 `.env`에 [`POSTGRES_PASSWORD`](database.md#준비)가 있어야 실행됩니다.
+
 ```bash
 docker compose up -d --build mcp
 docker compose run --rm --build app python -c "from adapters.slack import SlackNotifier; SlackNotifier().send('테스트')"
