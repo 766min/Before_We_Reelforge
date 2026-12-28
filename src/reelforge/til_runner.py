@@ -4,12 +4,12 @@ import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 
 from langgraph.types import StateSnapshot
 
 from adapters import documents, run_records
-from common.exceptions import FatalError
+from common.exceptions import FatalError, RetryableError
 from ports.notifier import Notifier
 
 from . import runs
@@ -29,6 +29,19 @@ class StartRun(Protocol):
     def __call__(self, first: Input, build: Build, notifier: Notifier) -> StateSnapshot: ...
 
 
+class ProceedRun(Protocol):
+    def __call__(self, run_id: str, build: Build, notifier: Notifier) -> StateSnapshot: ...
+
+
+@dataclass(frozen=True)
+class ExistingRun:
+    """DB 등에 이미 기록된 실행의 식별자와 현재 상태, 자동 재개 가능 여부."""
+
+    run_id: str
+    status: RunStatus
+    recoverable: bool = False
+
+
 @dataclass(frozen=True)
 class TopicBatch:
     """자동 실행이 한 번에 묶어 시작할 주제와 원문 참조 목록.
@@ -45,17 +58,21 @@ class TopicBatch:
 class RunOutcome:
     """배치 하나를 처리한 결과. 실패해도 예외 문구는 담지 않고 종류 이름만 남긴다.
 
-    STARTED에는 같은 키로 이미 있던 실행도 들어간다. 다시 돌리지 않고 지금 상태만 읽는다.
-    FAILED인데 run_id가 있으면 시작을 시도한 것이라 실행이 남아 있을 수 있다.
-    STARTED인데 error_type이 있으면 시작했지만 상태를 읽지 못한 것이다. 둘 다 실행을 확인한다.
+    STARTED에는 새 실행을 시작한 결과와 start_run이 돌려준 기존 실행 상태가 담긴다.
+    RESUMED에는 일시 오류로 멈춘 기존 실행을 proceed_run으로 다시 이어 간 결과가 담긴다.
+    SKIPPED인데 run_id가 있으면 기존 실행이 남아 있는 것이다. needs_recovery가 참이면
+    일시 오류로 멈춘 실행이라 proceed_run 연결 또는 수동 재개가 필요하다.
+    FAILED인데 run_id가 있으면 시작이나 재개를 시도한 것이라 실행이 남아 있을 수 있다.
+    STARTED나 RESUMED인데 error_type이 있으면 실행은 진행했지만 상태를 읽지 못한 것이다.
     """
 
     topic_id: str
     run_id: str
     dedup_key: str
-    status: Literal["STARTED", "SKIPPED", "FAILED"]
+    status: Literal["STARTED", "RESUMED", "SKIPPED", "FAILED"]
     run_status: RunStatus | None = None
     error_type: str | None = None
+    needs_recovery: bool = False
 
 
 @dataclass(frozen=True)
@@ -68,6 +85,10 @@ class BatchSummary:
     @property
     def started_count(self) -> int:
         return sum(1 for outcome in self.outcomes if outcome.status == "STARTED")
+
+    @property
+    def resumed_count(self) -> int:
+        return sum(1 for outcome in self.outcomes if outcome.status == "RESUMED")
 
     @property
     def skipped_count(self) -> int:
@@ -108,14 +129,49 @@ def _never_started(dedup_key: str) -> bool:
     return False
 
 
+def _no_existing(run_id: str) -> ExistingRun | None:
+    return None
+
+
 def is_run_recorded(dedup_key: str) -> bool:
-    """같은 중복 방지 키로 만든 실행 기록이 DB에 있는지 확인한다."""
+    """같은 중복 방지 키로 만든 실행 기록이 DB에 있는지 확인한다.
+
+    존재 여부만 돌려주므로 일시 오류로 중단된 실행을 구분하거나 복구 대상에 올리지 않는다.
+    상태 확인과 복구를 분리하려면 TilBatchRunner에 find_existing=lookup_recorded_run을,
+    자동 재개까지 연결하려면 proceed_run=runs.proceed를 함께 준다.
+    """
     if not dedup_key or not dedup_key.strip():
         return False
     run_id = dedup_key[:32]
     if not _RUN_ID.fullmatch(run_id):
         return False
     return run_records.exists(run_id)
+
+
+def lookup_recorded_run(run_id: str) -> ExistingRun | None:
+    """실행 ID로 DB의 현재 상태와 일시 오류 복구 가능 여부를 조회한다.
+
+    빈 값이나 형식이 틀린 ID는 DB를 조회하지 않고 None을 돌려준다.
+    workflow_runs.status가 FAILED이고 알림(NOTIFIED)을 제외한 마지막 실행 이벤트가
+    RetryableError로 실패한 경우에만 recoverable=True로 표시한다.
+    """
+    if not run_id or not run_id.strip() or not _RUN_ID.fullmatch(run_id):
+        return None
+    record = run_records.get_run(run_id)
+    if record is None:
+        return None
+    recoverable = False
+    if record.status == "FAILED":
+        events = run_records.read(run_id)
+        latest = next((event for event in reversed(events) if event.status != "NOTIFIED"), None)
+        recoverable = (
+            latest is not None and latest.status == "FAILED" and latest.error == "RetryableError"
+        )
+    return ExistingRun(
+        run_id=record.run_id,
+        status=cast(RunStatus, record.status),
+        recoverable=recoverable,
+    )
 
 
 def _run_id_from_key(batch: TopicBatch, dedup_key: str) -> str:
@@ -127,7 +183,10 @@ def _run_id_from_key(batch: TopicBatch, dedup_key: str) -> str:
 class TilBatchRunner:
     """ScanSchedule이 호출할 진입점. 배치 하나가 실패해도 나머지 배치는 계속 시작한다.
 
-    DB의 실행 기록으로 이미 시작한 배치를 건너뛰려면 is_already_started=is_run_recorded를 준다.
+    중복 생성 방지와 기존 실행의 상태 확인·복구를 분리하려면 find_existing=lookup_recorded_run을
+    연결하고, 일시 오류로 멈춘 실행을 같은 체크포인트에서 재개하려면 proceed_run=runs.proceed를
+    함께 준다. proceed_run을 생략하면 복구 대상은 SKIPPED(needs_recovery=True)로 남긴다.
+    is_already_started=is_run_recorded는 기존 호환용 단순 존재 확인이다.
     """
 
     discover: Callable[[], Sequence[TopicBatch]]
@@ -135,8 +194,10 @@ class TilBatchRunner:
     notifier: Notifier
     config_rev: str
     is_already_started: Callable[[str], bool] = _never_started
+    find_existing: Callable[[str], ExistingRun | None] = _no_existing
     new_run_id: Callable[[TopicBatch, str], str] = _run_id_from_key
     start_run: StartRun = runs.start
+    proceed_run: ProceedRun | None = None
 
     def __post_init__(self) -> None:
         _validate_config_rev(self.config_rev)
@@ -151,31 +212,66 @@ class TilBatchRunner:
 
     def _process(self, batch: TopicBatch, seen_keys: set[str]) -> RunOutcome:
         dedup_key = run_id = ""
+        action: Literal["STARTED", "RESUMED"] = "STARTED"
         try:
             dedup_key = _resolve_dedup_key(batch, self.config_rev)
-            if dedup_key in seen_keys or self.is_already_started(dedup_key):
+            if dedup_key in seen_keys:
                 return RunOutcome(batch.topic_id, "", dedup_key, "SKIPPED")
-            seen_keys.add(dedup_key)
-            new_id = self.new_run_id(batch, dedup_key)
-            if not _RUN_ID.fullmatch(new_id):
-                raise FatalError("실행 ID(run_id) 형식을 확인하세요.")
-            run_id = new_id
-            first: Input = {
-                "run_id": run_id,
-                "dedup_key": dedup_key,
-                "config_rev": self.config_rev,
-                "topic_id": batch.topic_id,
-                # 순서만 바뀐 같은 배치를 runs.start가 다른 입력으로 보지 않게 한다
-                "source_refs": sorted(batch.source_refs),
-            }
-            snapshot = self.start_run(first, self.build, self.notifier)
+            existing: ExistingRun | None = None
+            new_id = ""
+            if self.find_existing is not _no_existing:
+                new_id = self.new_run_id(batch, dedup_key)
+                if not _RUN_ID.fullmatch(new_id):
+                    raise FatalError("실행 ID(run_id) 형식을 확인하세요.")
+                existing = self.find_existing(new_id)
+            if existing is not None:
+                seen_keys.add(dedup_key)
+                if existing.recoverable and self.proceed_run is not None:
+                    run_id = existing.run_id
+                    action = "RESUMED"
+                    snapshot = self.proceed_run(existing.run_id, self.build, self.notifier)
+                else:
+                    return RunOutcome(
+                        batch.topic_id,
+                        existing.run_id,
+                        dedup_key,
+                        "SKIPPED",
+                        run_status=existing.status,
+                        needs_recovery=existing.recoverable,
+                    )
+            else:
+                if self.is_already_started(dedup_key):
+                    seen_keys.add(dedup_key)
+                    return RunOutcome(batch.topic_id, "", dedup_key, "SKIPPED")
+                seen_keys.add(dedup_key)
+                if not new_id:
+                    new_id = self.new_run_id(batch, dedup_key)
+                    if not _RUN_ID.fullmatch(new_id):
+                        raise FatalError("실행 ID(run_id) 형식을 확인하세요.")
+                run_id = new_id
+                first: Input = {
+                    "run_id": run_id,
+                    "dedup_key": dedup_key,
+                    "config_rev": self.config_rev,
+                    "topic_id": batch.topic_id,
+                    # 순서만 바뀐 같은 배치를 runs.start가 다른 입력으로 보지 않게 한다
+                    "source_refs": sorted(batch.source_refs),
+                }
+                snapshot = self.start_run(first, self.build, self.notifier)
         except Exception as error:
             error_type = _log_failure(batch, run_id, error)
-            return RunOutcome(batch.topic_id, run_id, dedup_key, "FAILED", error_type=error_type)
+            return RunOutcome(
+                batch.topic_id,
+                run_id,
+                dedup_key,
+                "FAILED",
+                error_type=error_type,
+                needs_recovery=isinstance(error, RetryableError),
+            )
 
         try:
             status = run_status(snapshot)
         except Exception as error:
             error_type = _log_failure(batch, run_id, error)
-            return RunOutcome(batch.topic_id, run_id, dedup_key, "STARTED", error_type=error_type)
-        return RunOutcome(batch.topic_id, run_id, dedup_key, "STARTED", run_status=status)
+            return RunOutcome(batch.topic_id, run_id, dedup_key, action, error_type=error_type)
+        return RunOutcome(batch.topic_id, run_id, dedup_key, action, run_status=status)

@@ -20,7 +20,7 @@ from reelforge.til_runner import (
     TilBatchRunner,
     TopicBatch,
     batch_dedup_key,
-    is_run_recorded,
+    lookup_recorded_run,
 )
 from reelforge.upload_api import MAX_BODY
 
@@ -186,7 +186,7 @@ def test_schedule_runner_records_and_skips_on_real_db(
         build=lambda saver: run.app.builder.compile(checkpointer=saver),
         notifier=_Quiet(),
         config_rev=config_rev,
-        is_already_started=is_run_recorded,
+        find_existing=lookup_recorded_run,
     )
 
     def scheduled_run() -> BatchSummary:
@@ -223,5 +223,7 @@ def test_schedule_runner_records_and_skips_on_real_db(
     assert summaries[0].outcomes[0].run_id == run_id
     assert summaries[1].skipped_count == 1
     assert summaries[1].outcomes[0].status == "SKIPPED"
-    assert summaries[1].outcomes[0].run_id == ""
+    assert summaries[1].outcomes[0].run_id == run_id
+    assert summaries[1].outcomes[0].run_status == "PENDING_APPROVAL"
+    assert summaries[1].outcomes[0].needs_recovery is False
     assert run.calls == calls

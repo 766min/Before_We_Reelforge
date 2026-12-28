@@ -8,6 +8,7 @@ import re
 import threading
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
@@ -23,20 +24,23 @@ from adapters import migrate, run_records, settings
 from adapters.checkpoint import open_run
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.notifier import Notifier
-from reelforge import schedule
-from reelforge.graph import run_status
+from reelforge import runs, schedule
+from reelforge.graph import RunStatus, run_status
 from reelforge.intake_node import make_dedup_key
 from reelforge.runs import Build, Graph
 from reelforge.schedule import ScanSchedule, schedule_router
 from reelforge.state import Input, State
 from reelforge.til_runner import (
     BatchSummary,
+    ExistingRun,
+    ProceedRun,
     RunOutcome,
     StartRun,
     TilBatchRunner,
     TopicBatch,
     batch_dedup_key,
     is_run_recorded,
+    lookup_recorded_run,
 )
 
 
@@ -676,3 +680,481 @@ def test_recorded_batch_is_skipped_on_next_db_run(made_runs: list[str]) -> None:
     assert run_records.exists(run_id) is True
     assert second == RunOutcome("topic-a", "", first.dedup_key, "SKIPPED")
     assert run.calls == calls
+
+
+def _event(
+    status: run_records.EventStatus,
+    *,
+    node: str = "P01",
+    error: str | None = None,
+) -> run_records.Event:
+    now = datetime.now(UTC)
+    return run_records.Event(
+        node=node,
+        status=status,
+        answer_no=None,
+        target=None,
+        decision=None,
+        actor=None,
+        answered_at=None,
+        error=error,
+        notice_key=None,
+        created_at=now,
+    )
+
+
+def _record(run_id: str, status: str) -> run_records.RunRecord:
+    now = datetime.now(UTC)
+    return run_records.RunRecord(run_id, run_id, status, now, now)
+
+
+@pytest.mark.parametrize(
+    "run_id",
+    ["", "   ", "\n", "INVALID-ID", "abc def", "UPPER_1"],
+)
+def test_lookup_recorded_run_skips_db_for_blank_or_invalid_id(
+    monkeypatch: pytest.MonkeyPatch, run_id: str
+) -> None:
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("DB should not be called for an invalid run_id")
+
+    monkeypatch.setattr(run_records, "get_run", fail)
+    monkeypatch.setattr(run_records, "read", fail)
+    assert lookup_recorded_run(run_id) is None
+
+
+def test_lookup_recorded_run_returns_none_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_read(run_id: str) -> list[run_records.Event]:
+        raise AssertionError("events should not be read when the run does not exist")
+
+    monkeypatch.setattr(run_records, "get_run", lambda run_id: None)
+    monkeypatch.setattr(run_records, "read", fail_read)
+    assert lookup_recorded_run("run-missing") is None
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "DRAFT",
+        "RENDERING",
+        "PENDING_SELECT",
+        "PENDING_APPROVAL",
+        "SCHEDULED",
+        "PUBLISHING",
+        "PUBLISHED",
+        "HELD",
+        "DISCARDED",
+        "COMPENSATED",
+        "MANUAL_REQUIRED",
+    ],
+)
+def test_lookup_recorded_run_marks_non_failed_statuses_not_recoverable(
+    monkeypatch: pytest.MonkeyPatch, status: RunStatus
+) -> None:
+    def fail_read(run_id: str) -> list[run_records.Event]:
+        raise AssertionError("events should not be read for non-FAILED runs")
+
+    monkeypatch.setattr(run_records, "get_run", lambda run_id: _record(run_id, status))
+    monkeypatch.setattr(run_records, "read", fail_read)
+    assert lookup_recorded_run("run-1") == ExistingRun("run-1", status, recoverable=False)
+
+
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [
+        ([_event("STARTED"), _event("FAILED", error="RetryableError")], True),
+        (
+            [
+                _event("STARTED"),
+                _event("FAILED", error="RetryableError"),
+                _event("NOTIFIED", node="P01"),
+            ],
+            True,
+        ),
+        ([_event("FAILED", error="RetryableError"), _event("STARTED")], False),
+        ([_event("FAILED", error="FatalError")], False),
+        ([_event("FAILED", error="ManualRequiredError")], False),
+        ([_event("UNKNOWN")], False),
+        ([], False),
+    ],
+)
+def test_lookup_recorded_run_checks_latest_non_notified_event(
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[run_records.Event],
+    expected: bool,
+) -> None:
+    monkeypatch.setattr(run_records, "get_run", lambda run_id: _record(run_id, "FAILED"))
+    monkeypatch.setattr(run_records, "read", lambda run_id: events)
+    assert lookup_recorded_run("run-1") == ExistingRun("run-1", "FAILED", recoverable=expected)
+
+
+@pytest.mark.parametrize("status", ["DRAFT", "PENDING_APPROVAL", "PUBLISHED", "MANUAL_REQUIRED"])
+def test_existing_non_recoverable_run_is_skipped_with_id_and_status(status: RunStatus) -> None:
+    started: list[Input] = []
+    proceeded: list[str] = []
+    batch = TopicBatch("topic-a", ("upload/S01@r1",))
+    key = batch_dedup_key("topic-a", ("upload/S01@r1",), "cfg-1")
+    existing_id = key[:32]
+
+    def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
+        started.append(first)
+        return _snapshot(dict(first))
+
+    def proceed(run_id: str, build: Build, notifier: Notifier) -> StateSnapshot:
+        proceeded.append(run_id)
+        return _snapshot({"run_id": run_id})
+
+    summary = TilBatchRunner(
+        discover=lambda: (batch, TopicBatch("topic-a", ("upload/S01@r1",))),
+        build=_unused_build,
+        notifier=QUIET,
+        config_rev="cfg-1",
+        find_existing=lambda run_id: ExistingRun(existing_id, status, recoverable=False),
+        start_run=start,
+        proceed_run=proceed,
+    )()
+
+    assert started == []
+    assert proceeded == []
+    assert (
+        summary.started_count,
+        summary.resumed_count,
+        summary.skipped_count,
+        summary.failed_count,
+    ) == (0, 0, 2, 0)
+    assert summary.outcomes == (
+        RunOutcome(
+            topic_id="topic-a",
+            run_id=existing_id,
+            dedup_key=key,
+            status="SKIPPED",
+            run_status=status,
+            needs_recovery=False,
+        ),
+        RunOutcome("topic-a", "", key, "SKIPPED"),
+    )
+
+
+def test_recoverable_run_reports_needs_recovery_or_resumes() -> None:
+    batch = TopicBatch("topic-retry", ("upload/S01@r1",))
+    key = batch_dedup_key("topic-retry", ("upload/S01@r1",), "cfg-1")
+    existing_id = key[:32]
+    started: list[Input] = []
+    proceeded: list[str] = []
+
+    def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
+        started.append(first)
+        return _snapshot(dict(first))
+
+    def proceed(run_id: str, build: Build, notifier: Notifier) -> StateSnapshot:
+        assert build is _unused_build
+        assert notifier is QUIET
+        proceeded.append(run_id)
+        return _snapshot({"run_id": run_id}, next_nodes=("H02",), stage="H02")
+
+    waiting_summary = TilBatchRunner(
+        discover=lambda: (batch,),
+        build=_unused_build,
+        notifier=QUIET,
+        config_rev="cfg-1",
+        find_existing=lambda run_id: ExistingRun(existing_id, "FAILED", recoverable=True),
+        start_run=start,
+    )()
+    assert waiting_summary.outcomes == (
+        RunOutcome(
+            topic_id="topic-retry",
+            run_id=existing_id,
+            dedup_key=key,
+            status="SKIPPED",
+            run_status="FAILED",
+            needs_recovery=True,
+        ),
+    )
+    assert (waiting_summary.resumed_count, waiting_summary.skipped_count) == (0, 1)
+
+    resumed_summary = TilBatchRunner(
+        discover=lambda: (batch,),
+        build=_unused_build,
+        notifier=QUIET,
+        config_rev="cfg-1",
+        find_existing=lambda run_id: ExistingRun(existing_id, "FAILED", recoverable=True),
+        start_run=start,
+        proceed_run=proceed,
+    )()
+    assert started == []
+    assert proceeded == [existing_id]
+    assert (
+        resumed_summary.started_count,
+        resumed_summary.resumed_count,
+        resumed_summary.skipped_count,
+        resumed_summary.failed_count,
+    ) == (0, 1, 0, 0)
+    assert resumed_summary.outcomes == (
+        RunOutcome(
+            topic_id="topic-retry",
+            run_id=existing_id,
+            dedup_key=key,
+            status="RESUMED",
+            run_status="PENDING_APPROVAL",
+            needs_recovery=False,
+        ),
+    )
+
+
+def test_proceed_failure_is_isolated_and_hides_secrets(caplog: pytest.LogCaptureFixture) -> None:
+    retry_batch = TopicBatch("topic-retry", ("upload/S01@r1",))
+    manual_batch = TopicBatch("topic-manual", ("upload/S02@r1",))
+    status_batch = TopicBatch("topic-status", ("upload/S03@r1",))
+    ok_batch = TopicBatch("topic-ok", ("upload/S04@r1",))
+    retry_id = batch_dedup_key("topic-retry", ("upload/S01@r1",), "cfg-1")[:32]
+    manual_id = batch_dedup_key("topic-manual", ("upload/S02@r1",), "cfg-1")[:32]
+    status_id = batch_dedup_key("topic-status", ("upload/S03@r1",), "cfg-1")[:32]
+    existing = {
+        retry_id: ExistingRun(retry_id, "FAILED", recoverable=True),
+        manual_id: ExistingRun(manual_id, "FAILED", recoverable=True),
+        status_id: ExistingRun(status_id, "FAILED", recoverable=True),
+    }
+    started: list[str] = []
+
+    def proceed(run_id: str, build: Build, notifier: Notifier) -> StateSnapshot:
+        if run_id == retry_id:
+            raise RetryableError("SECRET-RETRY")
+        if run_id == manual_id:
+            raise ManualRequiredError("SECRET-MANUAL")
+        return _snapshot({"run_id": run_id}, stage="SECRET-STAGE")
+
+    def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
+        started.append(first["topic_id"])
+        return _snapshot(dict(first))
+
+    with caplog.at_level(logging.WARNING):
+        summary = TilBatchRunner(
+            discover=lambda: (retry_batch, manual_batch, status_batch, ok_batch),
+            build=_unused_build,
+            notifier=QUIET,
+            config_rev="cfg-1",
+            find_existing=existing.get,
+            start_run=start,
+            proceed_run=proceed,
+        )()
+
+    assert started == ["topic-ok"]
+    assert [
+        (o.topic_id, o.run_id, o.status, o.error_type, o.needs_recovery) for o in summary.outcomes
+    ] == [
+        ("topic-retry", retry_id, "FAILED", "RetryableError", True),
+        ("topic-manual", manual_id, "FAILED", "ManualRequiredError", False),
+        ("topic-status", status_id, "RESUMED", "KeyError", False),
+        (
+            "topic-ok",
+            batch_dedup_key("topic-ok", ("upload/S04@r1",), "cfg-1")[:32],
+            "STARTED",
+            None,
+            False,
+        ),
+    ]
+    assert (summary.started_count, summary.resumed_count, summary.failed_count) == (1, 1, 2)
+    for secret in ("SECRET-RETRY", "SECRET-MANUAL", "SECRET-STAGE"):
+        assert secret not in caplog.text
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+def test_retryable_failure_is_flagged_and_resumed_without_duplicate_effects(
+    made_runs: list[str],
+) -> None:
+    migrate.run()
+    config_rev = "cfg-recover-" + os.urandom(4).hex()
+    batch_1 = TopicBatch("topic-retry", ("upload/S01@r1", "upload/S02@r1"))
+    batch_1_rev = TopicBatch("topic-retry", ("upload/S02@r1", "upload/S01@r1"))
+    batch_2 = TopicBatch("topic-ok", ("upload/S03@r1",))
+    batch_3 = TopicBatch("topic-new", ("upload/S04@r1",))
+    run_id_1 = batch_dedup_key(batch_1.topic_id, batch_1.source_refs, config_rev)[:32]
+    run_id_2 = batch_dedup_key(batch_2.topic_id, batch_2.source_refs, config_rev)[:32]
+    run_id_3 = batch_dedup_key(batch_3.topic_id, batch_3.source_refs, config_rev)[:32]
+    made_runs.extend((run_id_1, run_id_2, run_id_3))
+
+    side_effects: dict[str, int] = {}
+    p01_attempts = 0
+
+    def step_1(s: State) -> dict[str, str]:
+        topic = s["topic_id"]
+        side_effects[topic] = side_effects.get(topic, 0) + 1
+        return {"intake": "NEW"}
+
+    def step_2(s: State) -> dict[str, str]:
+        nonlocal p01_attempts
+        if s["topic_id"] == "topic-retry":
+            p01_attempts += 1
+            if p01_attempts == 1:
+                raise RetryableError("임시 오류")
+        return {"normalized_ref": "normalized"}
+
+    def build(saver: BaseCheckpointSaver[Any]) -> Graph:
+        return cast(
+            Graph,
+            Run((80, 59, 58), A01=step_1, P01=step_2).app.builder.compile(checkpointer=saver),
+        )
+
+    def scan(
+        batches: Sequence[TopicBatch], *, proceed_run: ProceedRun | None = None
+    ) -> BatchSummary:
+        return TilBatchRunner(
+            discover=lambda: batches,
+            build=build,
+            notifier=QUIET,
+            config_rev=config_rev,
+            find_existing=lookup_recorded_run,
+            proceed_run=proceed_run,
+        )()
+
+    try:
+        first = scan((batch_1, batch_2))
+        recorded_1 = run_records.get_run(run_id_1)
+        assert recorded_1 is not None and recorded_1.status == "FAILED"
+        assert (
+            first.outcomes[0].status,
+            first.outcomes[0].run_id,
+            first.outcomes[0].error_type,
+            first.outcomes[0].needs_recovery,
+        ) == ("FAILED", run_id_1, "RetryableError", True)
+        assert (
+            first.outcomes[1].status,
+            first.outcomes[1].run_id,
+            first.outcomes[1].run_status,
+            first.outcomes[1].needs_recovery,
+        ) == ("STARTED", run_id_2, "PENDING_APPROVAL", False)
+        assert side_effects == {"topic-retry": 1, "topic-ok": 1}
+
+        waiting = scan((batch_1_rev, batch_2), proceed_run=None)
+        assert waiting.outcomes == (
+            RunOutcome(
+                topic_id="topic-retry",
+                run_id=run_id_1,
+                dedup_key=first.outcomes[0].dedup_key,
+                status="SKIPPED",
+                run_status="FAILED",
+                needs_recovery=True,
+            ),
+            RunOutcome(
+                topic_id="topic-ok",
+                run_id=run_id_2,
+                dedup_key=first.outcomes[1].dedup_key,
+                status="SKIPPED",
+                run_status="PENDING_APPROVAL",
+                needs_recovery=False,
+            ),
+        )
+        assert side_effects == {"topic-retry": 1, "topic-ok": 1}
+
+        resumed = scan((batch_1_rev, batch_2, batch_3), proceed_run=runs.proceed)
+        assert (
+            resumed.started_count,
+            resumed.resumed_count,
+            resumed.skipped_count,
+            resumed.failed_count,
+        ) == (1, 1, 1, 0)
+        assert resumed.outcomes == (
+            RunOutcome(
+                topic_id="topic-retry",
+                run_id=run_id_1,
+                dedup_key=first.outcomes[0].dedup_key,
+                status="RESUMED",
+                run_status="PENDING_APPROVAL",
+                needs_recovery=False,
+            ),
+            RunOutcome(
+                topic_id="topic-ok",
+                run_id=run_id_2,
+                dedup_key=first.outcomes[1].dedup_key,
+                status="SKIPPED",
+                run_status="PENDING_APPROVAL",
+                needs_recovery=False,
+            ),
+            RunOutcome(
+                topic_id="topic-new",
+                run_id=run_id_3,
+                dedup_key=batch_dedup_key(batch_3.topic_id, batch_3.source_refs, config_rev),
+                status="STARTED",
+                run_status="PENDING_APPROVAL",
+                needs_recovery=False,
+            ),
+        )
+        assert side_effects == {"topic-retry": 1, "topic-ok": 1, "topic-new": 1}
+        assert p01_attempts == 2  # topic-retry 실패 1 + 재개 1
+    finally:
+        for rid in (run_id_1, run_id_2, run_id_3):
+            with open_run(rid) as saver:
+                saver.delete_thread(rid)
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+def test_non_recoverable_failures_are_not_retried_on_real_db(made_runs: list[str]) -> None:
+    migrate.run()
+    config_rev = "cfg-noretry-" + os.urandom(4).hex()
+    manual_batch = TopicBatch("topic-manual", ("upload/S01@r1",))
+    fatal_batch = TopicBatch("topic-fatal", ("upload/S02@r1",))
+    manual_id = batch_dedup_key(manual_batch.topic_id, manual_batch.source_refs, config_rev)[:32]
+    fatal_id = batch_dedup_key(fatal_batch.topic_id, fatal_batch.source_refs, config_rev)[:32]
+    made_runs.extend((manual_id, fatal_id))
+    proceed_calls: list[str] = []
+
+    def stop_in_p01(s: State) -> dict[str, str]:
+        if s["topic_id"] == "topic-manual":
+            raise ManualRequiredError("수동 확인 필요")
+        raise FatalError("복구 불가 오류")
+
+    def build(saver: BaseCheckpointSaver[Any]) -> Graph:
+        return cast(
+            Graph,
+            Run((80, 59, 58), P01=stop_in_p01).app.builder.compile(checkpointer=saver),
+        )
+
+    def spy_proceed(run_id: str, build: Build, notifier: Notifier) -> StateSnapshot:
+        proceed_calls.append(run_id)
+        return runs.proceed(run_id, build, notifier)
+
+    try:
+        first = TilBatchRunner(
+            discover=lambda: (manual_batch, fatal_batch),
+            build=build,
+            notifier=QUIET,
+            config_rev=config_rev,
+            find_existing=lookup_recorded_run,
+            proceed_run=spy_proceed,
+        )()
+        assert [(o.status, o.error_type, o.needs_recovery) for o in first.outcomes] == [
+            ("FAILED", "ManualRequiredError", False),
+            ("FAILED", "FatalError", False),
+        ]
+
+        second = TilBatchRunner(
+            discover=lambda: (manual_batch, fatal_batch),
+            build=build,
+            notifier=QUIET,
+            config_rev=config_rev,
+            find_existing=lookup_recorded_run,
+            proceed_run=spy_proceed,
+        )()
+        assert proceed_calls == []
+        assert second.outcomes == (
+            RunOutcome(
+                topic_id="topic-manual",
+                run_id=manual_id,
+                dedup_key=first.outcomes[0].dedup_key,
+                status="SKIPPED",
+                run_status="MANUAL_REQUIRED",
+                needs_recovery=False,
+            ),
+            RunOutcome(
+                topic_id="topic-fatal",
+                run_id=fatal_id,
+                dedup_key=first.outcomes[1].dedup_key,
+                status="SKIPPED",
+                run_status="FAILED",
+                needs_recovery=False,
+            ),
+        )
+    finally:
+        for rid in (manual_id, fatal_id):
+            with open_run(rid) as saver:
+                saver.delete_thread(rid)
