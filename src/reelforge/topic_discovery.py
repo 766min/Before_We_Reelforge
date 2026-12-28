@@ -10,6 +10,7 @@ from psycopg import Connection
 
 from adapters import documents, uploads
 from adapters.db import connect
+from adapters.settings import LOCK_TIMEOUT
 from adapters.uploads import Source
 from common.exceptions import FatalError
 from ports.notifier import Notifier
@@ -92,6 +93,10 @@ def changed_topics() -> list[tuple[str, int]]:
         return _changed_topics_in(conn)
 
 
+def _valid_refs(latest: Sequence[Source]) -> tuple[str, ...]:
+    return tuple(sorted(source_ref(source) for source in latest if _is_valid_source(source)))
+
+
 def discover_topics(
     read_changed: Callable[[], Sequence[tuple[str, int]]] = changed_topics,
     read_latest: Callable[[str], Sequence[Source]] = uploads.latest_for_topic,
@@ -125,10 +130,9 @@ def discover_topics(
                 EmptyTopic(topic_id=topic_id, change_id=change_id, latest_sources=latest)
             )
             continue
-        refs = tuple(sorted(source_ref(source) for source in valid))
         topics.append(
             DiscoveredTopic(
-                batch=TopicBatch(topic_id=topic_id, source_refs=refs),
+                batch=TopicBatch(topic_id=topic_id, source_refs=_valid_refs(valid)),
                 change_id=change_id,
                 sources=valid,
             )
@@ -136,14 +140,28 @@ def discover_topics(
     return DiscoveryResult(topics=tuple(topics), empty_topics=tuple(empty_topics))
 
 
-def topic_run_id(batch: TopicBatch, dedup_key: str) -> str:
+def topic_run_id(batch: TopicBatch, dedup_key: str, change_id: int) -> str | None:
     """이 원문 구성으로 이어 쓸 실행의 ID. 없으면 새 ID를 정해 적는다.
+
+    change_id는 이 배치를 찾을 때의 값이다. 그 뒤 원문이나 완료 커서가 바뀌었으면 None이고,
+    시작하지 않으면 다음 회차가 최신 원문으로 다시 찾는다.
 
     같은 구성의 끝나지 않은 실행이 있거나 마지막으로 끝난 실행이 같은 구성이면 그 실행을 쓴다.
     새 ID는 마지막으로 끝난 실행에 이어지는 값이라 다시 불러도 같고, 예전에 끝난 구성으로
     돌아오면 달라진다.
     """
     with connect() as conn:
+        conn.execute(LOCK_TIMEOUT)
+        # 같은 질문의 실행을 한 번에 하나씩 고른다. 원문 표는 잠그지 않고 읽기만 하며, 질문 행도
+        # 외래 키 확인과 겹치지 않게 잠가 원문을 등록하는 쪽과 서로 기다리지 않는다
+        conn.execute(
+            "select 1 from learning_topics where topic_id = %s for no key update",
+            (batch.topic_id,),
+        )
+        if (batch.topic_id, change_id) not in _changed_topics_in(conn) or _valid_refs(
+            uploads._latest_for_topic(conn, batch.topic_id)
+        ) != tuple(sorted(batch.source_refs)):
+            return None
         rows = conn.execute(
             "select r.run_id, r.dedup_key, coalesce(w.status = any(%s), false)"
             " from learning_topic_runs r left join workflow_runs w on w.run_id = r.run_id"
@@ -206,7 +224,7 @@ class TopicDiscoveryRunner:
     notifier: Notifier
     config_rev: str
     discover: Callable[[], DiscoveryResult] = discover_topics
-    new_run_id: Callable[[TopicBatch, str], str] = topic_run_id
+    new_run_id: Callable[[TopicBatch, str, int], str | None] = topic_run_id
     find_existing: Callable[[str, Build], ExistingRun | None] = lookup_recorded_run
     start_run: StartRun = runs.start
     complete_topic: Callable[[str, int, RunStatus | None], bool] = mark_topic_completed
@@ -219,7 +237,7 @@ class TopicDiscoveryRunner:
             build=self.build,
             notifier=self.notifier,
             config_rev=self.config_rev,
-            new_run_id=self.new_run_id,
+            new_run_id=lambda batch, key: self.new_run_id(batch, key, change_ids[batch.topic_id]),
             find_existing=self.find_existing,
             start_run=self.start_run,
             proceed_run=resume_recorded_run,

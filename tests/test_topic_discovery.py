@@ -3,6 +3,8 @@
 import json
 import os
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -199,7 +201,7 @@ def test_runner_advances_cursor_only_on_terminal_statuses_and_empty_topics() -> 
         notifier=QUIET,
         config_rev="cfg-1",
         discover=lambda: batches,
-        new_run_id=lambda batch, key: key[:32],
+        new_run_id=lambda batch, key, change_id: key[:32],
         find_existing=lambda run_id, build: None,
         start_run=start,
         complete_topic=record_complete,
@@ -231,7 +233,7 @@ def test_runner_advances_cursor_only_on_terminal_statuses_and_empty_topics() -> 
             ),
             empty_topics=(),
         ),
-        new_run_id=lambda batch, key: key[:32],
+        new_run_id=lambda batch, key, change_id: key[:32],
         find_existing=lambda run_id, build: ExistingRun(
             run_id, "PUBLISHED" if run_id == held_id else "PENDING_APPROVAL"
         ),
@@ -351,7 +353,6 @@ def pg_world(monkeypatch: pytest.MonkeyPatch) -> Iterator[PgWorld]:
         with connect() as conn:
             if world.created_runs:
                 for table in (
-                    "learning_topic_runs",
                     "til_adoptions",
                     "til_evaluations",
                     "external_resources",
@@ -373,6 +374,10 @@ def pg_world(monkeypatch: pytest.MonkeyPatch) -> Iterator[PgWorld]:
             )
             conn.execute("delete from uploaded_files where uploaded_by = any(%s)", ([me, other],))
             if world.created_topics:
+                conn.execute(
+                    "delete from learning_topic_runs where topic_id = any(%s)",
+                    (world.created_topics,),
+                )
                 conn.execute(
                     "delete from learning_topic_discoveries where topic_id = any(%s)",
                     (world.created_topics,),
@@ -657,7 +662,11 @@ class Rounds:
     def run(self, found: DiscoveryResult | None = None) -> list[tuple[str, list[str], str]]:
         """한 회차를 돌리고 이번에 새로 시작한 실행만 돌려준다."""
         before = len(self.started)
-        TopicDiscoveryRunner(
+        self.runner(found)()
+        return self.started[before:]
+
+    def runner(self, found: DiscoveryResult | None = None) -> TopicDiscoveryRunner:
+        return TopicDiscoveryRunner(
             build=lambda saver: cast(
                 Graph, Run((80, 59, 58)).app.builder.compile(checkpointer=saver)
             ),
@@ -665,8 +674,7 @@ class Rounds:
             config_rev="cfg-rounds",
             discover=(lambda: found) if found else discover_topics,
             start_run=self.start,
-        )()
-        return self.started[before:]
+        )
 
 
 def _topics(world: PgWorld, *names: str) -> list[str]:
@@ -747,7 +755,9 @@ def test_unfinished_run_is_reused_when_its_sources_come_back_on_pg16(pg_world: P
     s2 = pg_world.upload_saved(2, pg_world.md("추가", topic_id=topic))
     batch = discover_topics().batches[0]
     # ID만 적고 꺼졌어도 다음 회차가 같은 ID로 시작한다
-    recorded = topic_run_id(batch, batch_dedup_key(topic, batch.source_refs, "cfg-rounds"))
+    change_id = discover_topics().topics[0].change_id
+    key = batch_dedup_key(topic, batch.source_refs, "cfg-rounds")
+    recorded = topic_run_id(batch, key, change_id)
     rounds.status = "HELD"
     ((_, _, held_id),) = rounds.run()
     assert held_id == recorded
@@ -764,6 +774,80 @@ def test_unfinished_run_is_reused_when_its_sources_come_back_on_pg16(pg_world: P
     run_records.set_status(held_id, "PUBLISHED")
     assert rounds.run() == []
     assert discover_topics().topics == ()
+
+
+def _cursor(topic: str) -> int | None:
+    with connect() as conn:
+        row = conn.execute(
+            "select completed_change_id from learning_topic_discoveries where topic_id = %s",
+            (topic,),
+        ).fetchone()
+    return row[0] if row else None
+
+
+@needs_db
+@pytest.mark.parametrize("newer", ["완료", "대기", "시작 전"])
+def test_old_snapshot_starts_nothing_after_the_sources_changed_on_pg16(
+    pg_world: PgWorld, newer: str
+) -> None:
+    (topic,) = _topics(pg_world, "질문")
+    rounds = Rounds(pg_world, status="HELD" if newer == "대기" else "PUBLISHED")
+    pg_world.upload_saved(1, pg_world.md("처음", topic_id=topic))
+    old = discover_topics()
+    pg_world.upload_saved(2, pg_world.md("추가", topic_id=topic))
+    if newer != "시작 전":
+        assert [len(refs) for _, refs, _ in rounds.run()] == [2]
+    cursor = _cursor(topic)
+
+    summary = rounds.runner(old)()
+    assert [(o.status, o.run_id, o.error_type) for o in summary.outcomes] == [("SKIPPED", "", None)]
+    assert len(rounds.started) == (newer != "시작 전")
+    assert _cursor(topic) == cursor
+    # 아직 처리하지 않은 변경은 다음 회차에 최신 원문으로 다시 찾는다
+    assert [len(refs) for _, refs, _ in rounds.run()] == ([2] if newer == "시작 전" else [])
+
+
+@needs_db
+def test_snapshot_must_match_change_cursor_and_sources_on_pg16(pg_world: PgWorld) -> None:
+    (topic,) = _topics(pg_world, "질문")
+    source = pg_world.upload_saved(1, pg_world.md("원문", topic_id=topic))
+    (found,) = discover_topics().topics
+    key = batch_dedup_key(topic, found.batch.source_refs, "cfg-rounds")
+
+    other = replace(found.batch, source_refs=(f"upload/{source.source_id}@r9",))
+    assert topic_run_id(other, key, found.change_id) is None
+    assert topic_run_id(found.batch, key, found.change_id - 1) is None
+    assert topic_run_id(found.batch, key, found.change_id) == key[:32]
+    assert mark_topic_completed(topic, found.change_id, "PUBLISHED")
+    assert topic_run_id(found.batch, key, found.change_id) is None
+
+
+@needs_db
+def test_choosing_a_run_waits_for_the_same_topic_but_not_for_uploads_on_pg16(
+    pg_world: PgWorld,
+) -> None:
+    (topic,) = _topics(pg_world, "질문")
+    pg_world.upload_saved(1, pg_world.md("원문", topic_id=topic))
+    (found,) = discover_topics().topics
+    key = batch_dedup_key(topic, found.batch.source_refs, "cfg-rounds")
+
+    with ThreadPoolExecutor(1) as pool:
+        with connect() as conn:
+            conn.execute("select 1 from learning_topics where topic_id = %s for update", (topic,))
+            conn.execute("insert into learning_topic_runs values ('first', %s, %s)", (topic, key))
+            chosen = pool.submit(topic_run_id, found.batch, key, found.change_id)
+            with pytest.raises(FutureTimeout):
+                chosen.result(0.5)
+        # 먼저 고른 쪽이 적은 실행을 본다
+        assert chosen.result(5) == "first"
+
+        # 원문을 등록하는 트랜잭션이 두 표를 잠근 채 질문 행을 참조해도 서로 기다리지 않는다
+        with connect() as conn:
+            for table in ("uploaded_files", "learning_topic_changes"):
+                conn.execute(f"lock table {table} in share row exclusive mode")
+            conn.execute("insert into learning_topic_changes (topic_id) values (%s)", (topic,))
+            chosen = pool.submit(topic_run_id, found.batch, key, found.change_id)
+            assert chosen.result(5) == "first"
 
 
 @needs_db
