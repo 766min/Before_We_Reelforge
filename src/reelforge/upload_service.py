@@ -92,6 +92,7 @@ class UploadService:
     register: Callable[[str, str, list[NewFile]], list[Source | None]] = uploads.add
     mark_saved: Callable[[Source, str], None] = uploads.saved
     mark_failed: Callable[[Source], None] = uploads.failed
+    mark_pending: Callable[[Source], None] = uploads.pending
     read_results: Callable[[str, str], list[uploads.Result]] = uploads.results
     save_raw: SaveRawDocument = save_once.save_document
     read_record: Callable[[str], Record | None] = resources.read
@@ -157,6 +158,9 @@ class UploadService:
                 if self._surely_not_saved(source, version):
                     self.mark_failed(source)
                     source = replace(source, status="FAILED", drive_file_id=None)
+                else:
+                    self.mark_pending(source)
+                    source = replace(source, status="PENDING", drive_file_id=None)
                 outcomes_by_key[key] = source
                 continue
             self.mark_saved(source, file_id)

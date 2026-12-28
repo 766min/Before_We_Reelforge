@@ -144,6 +144,7 @@ class _Harness:
     files: FakeFileStore = field(default_factory=FakeFileStore)
     saved_calls: list[tuple[Source, str]] = field(default_factory=list)
     failed_calls: list[Source] = field(default_factory=list)
+    pending_calls: list[Source] = field(default_factory=list)
     save_raw_calls: list[dict[str, Any]] = field(default_factory=list)
     save_raw_side_effects: dict[str, str | BaseException] = field(default_factory=dict)
     ledger: dict[str, Record] = field(default_factory=dict)
@@ -197,6 +198,9 @@ class _Harness:
     def mark_failed(self, source: Source) -> None:
         self.failed_calls.append(source)
 
+    def mark_pending(self, source: Source) -> None:
+        self.pending_calls.append(source)
+
     def read_results(self, upload_id: str, user_id: str) -> list[Result]:
         saved_ids = {s.source_id for s, _ in self.saved_calls}
         failed_ids = {s.source_id for s in self.failed_calls}
@@ -221,6 +225,7 @@ class _Harness:
             register=self.register,
             mark_saved=self.mark_saved,
             mark_failed=self.mark_failed,
+            mark_pending=self.mark_pending,
             read_results=self.read_results,
             save_raw=self.save_raw,
             read_record=self.ledger.get,
@@ -375,6 +380,7 @@ def test_failure_is_confirmed_only_by_ledger_and_batch_continues(
     )
 
     assert harness.failed_calls == ([first] if expected == "FAILED" else [])
+    assert harness.pending_calls == ([first] if expected == "PENDING" else [])
     assert harness.saved_calls == [(second, "file-1")]
     assert [result.status for result in outcome.results] == [expected, "SAVED"]
     assert [src and src.status for src in outcome.sources] == [expected, "SAVED"]
@@ -641,6 +647,37 @@ def test_db_first_rejection_is_failed_and_can_be_retried(db_user: str) -> None:
 
     outcome = service.upload(f"{db_user}-1", db_user, batch)
     assert outcome.results == (Result(1, "til.md", "SAVED", None),)
+
+
+@needs_db
+def test_db_lost_response_after_rejection_is_no_longer_failed(db_user: str) -> None:
+    store = FakeFileStore()
+    service = UploadService(files=store, folder_id=f"raw-{db_user}")
+    batch = [
+        NewFile("til.md", f"{db_user} rejected then lost".encode(), "ALLOWED"),
+        NewFile("ok.md", f"{db_user} ok".encode(), "ALLOWED"),
+    ]
+    ok = Result(2, "ok.md", "SAVED", None)
+
+    store.save_errors = [FatalError("거절")]
+    outcome = service.upload(f"{db_user}-1", db_user, batch)
+    assert outcome.results == (Result(1, "til.md", "FAILED", NOT_SAVED), ok)
+
+    # 다시 올린 묶음에서 응답이 유실되면 처음 묶음의 결과도 실패가 아니다
+    store.save_errors = [RetryableError("응답 유실")]
+    outcome = service.upload(f"{db_user}-2", db_user, batch)
+    assert outcome.results == (Result(1, "til.md", "PENDING", None), ok)
+    assert [source and source.status for source in outcome.sources] == ["PENDING", "SAVED"]
+    assert tuple(uploads.results(f"{db_user}-1", db_user)) == outcome.results
+
+    _expire_claims(service.folder_id)
+    outcome = service.upload(f"{db_user}-1", db_user, batch)
+    assert outcome.results == (Result(1, "til.md", "SAVED", None), ok)
+    assert len(store.files) == 2
+    # 늦게 끝난 요청이 모른다고 적어도 저장한 결과는 바뀌지 않는다
+    assert outcome.sources[0]
+    uploads.pending(outcome.sources[0])
+    assert tuple(uploads.results(f"{db_user}-1", db_user)) == outcome.results
 
 
 @needs_db
