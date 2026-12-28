@@ -3,7 +3,7 @@
 import json
 import os
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -119,6 +119,9 @@ def test_discover_topics_excludes_invalid_latest_revisions_without_fallback() ->
             _source("S13", "r2", topic_id="topic-1", status="FAILED", drive_file_id=None),
             _source("S14", "r2", topic_id="topic-1", status="PENDING", drive_file_id=None),
             _source("S15", "r1", topic_id="topic-1", status="SAVED", drive_file_id=""),
+            # A01이 멈추는 원문이 섞이면 질문 전체가 정제되지 않는다
+            replace(_source("S16", topic_id="topic-1"), sharing_decided_by="user-9"),
+            replace(_source("S17", topic_id="topic-1"), sharing_decided_at=None),
         ],
         "topic-2": [
             _source("S20", "r2", topic_id="topic-2", sharing="FORBIDDEN"),

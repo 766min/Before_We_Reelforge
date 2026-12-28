@@ -16,6 +16,7 @@ from ports.notifier import Notifier
 from . import runs
 from .graph import RunStatus
 from .pipeline import til_build
+from .preflight import _same_uploader
 from .runs import Build
 from .schedule import ScanSchedule
 from .til_pipeline import TilNodes
@@ -56,9 +57,12 @@ class DiscoveryResult:
 
 
 def _is_valid_source(source: Source) -> bool:
+    # A01과 같은 기준이다. 하나라도 A01에서 막히면 그 질문의 다른 원문도 정제되지 않는다
     return (
         source.deleted_at is None
         and source.sharing == "ALLOWED"
+        and source.sharing_decided_at is not None
+        and _same_uploader(source)
         and source.status == "SAVED"
         and bool(source.drive_file_id and source.drive_file_id.strip())
     )
