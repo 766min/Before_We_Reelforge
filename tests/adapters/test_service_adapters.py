@@ -1540,6 +1540,11 @@ def test_row_without_its_references_never_reaches_notion(
         # 콘티의 Drive File ID는 JSON이고 링크는 Markdown이다
         ("Storyboards", {"Drive URL": DRIVE_URL.replace("file-1", "file-2")}, None),
         ("Storyboards", {"Drive URL": "https://example.com/file-1"}, "Drive URL"),
+        *[
+            (name, {"Content Hash": "bad-hash"}, "Content Hash")
+            for name in ("Documents", "Storyboards")
+        ],
+        ("Publications", {"Video Hash": "bad-hash"}, "Video Hash"),
         ("Documents", {"Previous Version": [PAGE]}, "Previous Version"),
         ("Documents", {"Version": 2, "Previous Version": [PAGE]}, None),
         ("Documents", {"Version": 2}, None),  # 앞 판본을 저장하지 못했을 수 있다
@@ -1580,6 +1585,34 @@ def test_existing_row_with_other_references_is_not_reused(
     fake.rows[0] = row | changed
     with pytest.raises(ManualRequiredError, match=next(iter(changed))):
         notion.NotionRecords().create(database, FIXED[database])
+    assert fake.created == []
+
+
+@pytest.mark.parametrize(
+    ("shown", "same"),
+    [
+        (DRIVE_URL, True),
+        ("https://drive.google.com/file/d/file-1", True),
+        ("https://drive.google.com/file/d/file-1/view?usp=sharing", True),
+        ("", True),  # 비어 있으면 다른 파일을 가리키지 않는다
+        (None, True),
+        (DRIVE_URL.replace("file-1", "file-2"), False),
+        ("https://example.com/file-1", False),
+        ([DRIVE_URL], False),
+    ],
+)
+def test_existing_document_link_must_point_to_the_same_file(
+    monkeypatch: pytest.MonkeyPatch, shown: Any, same: bool
+) -> None:
+    values = FIXED["Documents"]
+    fake = FakeNotion(monkeypatch, {"url": PAGE_URL} | values | {"Drive URL": shown})
+    store = notion.NotionRecords()
+    assert store.create("Documents", values)["url"] == PAGE_URL  # 링크를 넘기지 않으면 보지 않는다
+    if same:
+        assert store.create("Documents", values | {"Drive URL": DRIVE_URL})["url"] == PAGE_URL
+    else:
+        with pytest.raises(ManualRequiredError, match="Drive URL"):
+            store.create("Documents", values | {"Drive URL": DRIVE_URL})
     assert fake.created == []
 
 

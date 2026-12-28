@@ -123,7 +123,8 @@ class Service:
                 version=1,
             )
         values: dict[str, Any] = {"Title": "제목", "Document ID": self.target, "Version": 1}
-        values |= {"Type": "NORMALIZED", "Drive File ID": "file-1", "Content Hash": content}
+        values |= {"Type": "NORMALIZED", "Drive File ID": "file-1"}
+        values |= {"Content Hash": hashlib.sha256(content.encode()).hexdigest()}
         values |= {"Source Documents": self.pages}
         assert save_once.create_row(cast(Any, self), "Documents", values)["url"] == URL
         return PAGE
@@ -180,6 +181,10 @@ only_notion = pytest.mark.parametrize("service", ["notion"], indirect=True)
                 "https://drive.google.com/file/d/file-1/view 메모",
                 "https://drive.google.com/file/d/file-2/view",  # 다른 파일의 링크
             )
+        ],
+        *[
+            (1, "Content Hash", value)
+            for value in (None, "", "bad-hash", "a" * 63, "a" * 65, "A" * 64, "g" * 64)
         ],
         (1, "Previous Version", [PAGE]),
         (2, "Previous Version", None),
@@ -315,6 +320,26 @@ def test_persona_with_old_work_hash_is_not_rewritten(
         save_once.create_row(notion.NotionRecords(), "Personas", values)
     assert service.saved() == ("DONE", PAGE)
     assert fake.queries == fake.created == []
+
+
+@only_notion
+def test_finished_document_with_a_link_to_another_file_is_unknown(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeNotion(monkeypatch, source="documents-fake")
+    values = FIXED["Documents"] | {"Document ID": service.target}
+    page_id = NEW_URL.rsplit("/", 1)[1]
+    # 링크 없이 끝낸 작업에 나중에 링크를 넘겨도 같은 작업이다
+    for request in (values, values | {"Drive URL": DRIVE_URL}):
+        assert save_once.create_row(notion.NotionRecords(), "Documents", request)["url"] == NEW_URL
+        assert service.saved() == ("DONE", page_id)
+    fake.rows[0]["Drive URL"] = DRIVE_URL.replace("file-1", "file-2")
+    save_once.create_row(notion.NotionRecords(), "Documents", values)  # 링크를 넘기지 않았다
+    assert service.saved() == ("DONE", page_id)
+    with pytest.raises(ManualRequiredError, match="Drive URL"):
+        save_once.create_row(notion.NotionRecords(), "Documents", values | {"Drive URL": DRIVE_URL})
+    assert service.saved() == ("UNKNOWN", page_id)
+    assert fake.created == [values]
 
 
 def test_saved_once_and_other_content_is_refused(service: Service) -> None:
@@ -583,7 +608,7 @@ def test_lost_row_is_not_looked_up_in_another_data_source(
     monkeypatch.setattr(notion, "call", call)
     monkeypatch.setattr(notion, "connect", nullcontext)
     values: dict[str, Any] = {"Title": "제목", "Document ID": service.target, "Version": 1}
-    values |= {"Type": "RAW", "Drive File ID": "file-1", "Content Hash": "a"}
+    values |= {"Type": "RAW", "Drive File ID": "file-1", "Content Hash": "a" * 64}
     with pytest.raises(FatalError, match="바뀌었습니다"):
         save_once.create_row(notion.NotionRecords(), "Documents", values)
     assert asked == [SOURCE, SOURCE]  # 만들기 전 조회와 생성
@@ -598,7 +623,7 @@ def test_row_is_not_made_after_losing_the_work_while_waiting(
     """실제 NotionRecords로, 연결 순서를 기다리는 사이에 맡은 시간이 지난 경우를 본다."""
     made: list[str] = []
     values: dict[str, Any] = {"Title": "제목", "Document ID": service.target, "Version": 1}
-    values |= {"Type": "RAW", "Drive File ID": "file-1", "Content Hash": "a"}
+    values |= {"Type": "RAW", "Drive File ID": "file-1", "Content Hash": "a" * 64}
 
     def remaining() -> float:
         with connect() as conn:
@@ -664,7 +689,7 @@ def test_notion_query_page_id_is_unknown(
         "Version": 1,
         "Type": "RAW",
         "Drive File ID": "file-1",
-        "Content Hash": "a",
+        "Content Hash": "a" * 64,
     }
     rows = [values] if start == "PENDING" else []
     broken = start != "DONE"

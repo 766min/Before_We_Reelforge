@@ -150,7 +150,9 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
 
 - `create`와 `create_row`는 아래 규칙에 맞지 않는 값을 쓰기 전에 `FatalError`로 거절합니다.
   - `Drive URL`은 `https://drive.google.com/file/d/파일 ID/view` 모양이어야 합니다. 뒤에 `?usp=drivesdk` 같은 값이 붙어도 됩니다. 파일 ID는 `Drive File ID`와 같아야 하고, JSON과 Markdown 파일이 따로 있는 Storyboards만 달라도 됩니다.
+  - `Content Hash`와 `Video Hash`는 소문자 16진수 64자리 SHA-256이어야 합니다.
   - `Previous Version`은 첫 판본이면 비우고, 다음 판본부터는 하나만 넣습니다. Personas는 다음 판본부터 꼭 넣어야 합니다.
+- Documents에 `Drive URL`을 넘기면 행의 링크가 같은 파일을 가리키는지도 봅니다. 파일 ID만 비교하므로 `/view`나 `?usp=` 뒤의 값은 달라도 됩니다. 다른 파일이거나 파일 ID를 읽을 수 없는 링크면 `ManualRequiredError`를 냅니다. 행의 링크가 비어 있거나 링크를 넘기지 않았으면 비교하지 않고, 빈 링크를 채우지도 않습니다.
 - 연결한 페이지는 주소가 아니라 페이지 ID로 비교합니다. 연결한 행이 맞는 버전인지는 부르는 쪽이 정합니다.
 - `create`에서 `FatalError`나 `RetryableError`가 나면 만들어지지 않은 것이고, `ManualRequiredError`면 이미 만들어졌거나 내용이 다른 행이 있을 수 있어 **다시 부르지 않습니다.** 사람이 Notion에서 확인합니다.
 - 조회 한도(`usage_limit_reached`)나 요청 한도(`rate_limited`)를 넘으면 `RetryableError`를 냅니다. Notion이 기다릴 시간을 알려 주면 `retry_after`에 초로 넣습니다. 조회 한도는 한 시간 가까이 기다려야 할 수도 있으므로, 부르는 쪽이 이 값을 보고 다시 시도합니다. 쓴 뒤 확인하다가 한도를 넘으면 이미 반영됐으므로 `ManualRequiredError`입니다.

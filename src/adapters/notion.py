@@ -395,6 +395,9 @@ def _create_key(database: Database, values: Values) -> Key:
         optional_columns.add("Source Documents")
     if missing := set(_FIXED[database]) - optional_columns - values.keys():
         raise FatalError(f"{database}에 꼭 필요한 값이 없습니다: {', '.join(sorted(missing))}")
+    for column in {"Content Hash", "Video Hash"} & values.keys():
+        if not re.fullmatch(r"[0-9a-f]{64}", str(values[column])):
+            raise FatalError(f"{database}의 {column}는 소문자 SHA-256 64자리여야 합니다.")
     if "Drive URL" in values:
         link = _DRIVE_LINK.fullmatch(str(values["Drive URL"]))
         # 콘티의 Drive File ID는 JSON이고 링크는 Markdown이라 서로 다른 파일이다
@@ -457,7 +460,13 @@ def _fixed(database: Database, values: Mapping[str, Any]) -> dict[str, Any]:
 
 def _same_content(database: Database, row: dict[str, Any], values: Values) -> dict[str, Any]:
     old, new = _fixed(database, row), _fixed(database, values)
-    if wrong := [name for name in new if old[name] != new[name]]:
+    wrong = [name for name in new if old[name] != new[name]]
+    # _FIXED에 넣으면 작업 해시가 바뀌어 이미 끝낸 문서가 막힌다. 빈 링크는 다른 파일이 아니다
+    if database == "Documents" and "Drive URL" in values and row.get("Drive URL"):
+        link = _DRIVE_LINK.fullmatch(str(row["Drive URL"]))
+        if not link or link[1] != values["Drive File ID"]:
+            wrong.append("Drive URL")
+    if wrong:
         raise ManualRequiredError(
             f"{database}의 같은 버전에 다른 내용이 있습니다: {', '.join(wrong)}"
         )
