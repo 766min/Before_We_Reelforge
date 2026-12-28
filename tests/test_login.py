@@ -578,11 +578,16 @@ def test_parallel_and_other_email_attempts_cannot_pass_the_limit(email: str) -> 
                 pool.map(lambda n: signup_mail.allowed("login", email, address(n)), range(count))
             )
 
+    # 이 시험이 쓰는 두 칸만 되돌린다. 다른 시험이나 행은 건드리지 않는다
+    own = [
+        signup_mail.digest(f"login:ip:{email}"),
+        signup_mail.digest(f"login:email:{email.lower()}"),
+    ]
     # 동시에 보내도 이메일별 10회. 시간이 지나면 다시 10회까지만 받는다
     for _ in range(2):
         assert attempts(16, lambda _: email) == 10
         with connect() as conn:
-            conn.execute("update auth_limits set expires_at = now()")
+            conn.execute("update auth_limits set expires_at = now() where bucket = any(%s)", (own,))
     # 이메일을 바꿔 가며 보내도 IP별 30회
     assert attempts(36, lambda n: f"{n}-{email}") == 30
 
@@ -614,11 +619,18 @@ def test_one_code_works_once_even_in_parallel(email: str) -> None:
 
 def test_google_over_the_limit_returns_to_the_login_screen() -> None:
     client = _client()
-    with patch.object(signup_mail, "allowed", return_value=False):
+    with (
+        patch.object(signup_mail, "allowed", return_value=False),
+        patch.object(google_login, "identify") as identify,
+        patch.object(users, "google_login") as save,
+    ):
         client.get("/auth/google")
         params = {"code": "c", "state": client.cookies[auth.STATE_COOKIE]}
         answer = client.get("/auth/google/callback", params=params)
     assert (answer.status_code, answer.headers["location"]) == (303, "/?error=unavailable")
+    identify.assert_not_called()
+    save.assert_not_called()
+    assert auth.COOKIE not in client.cookies
 
 
 def test_signup_mail_uses_tls_and_one_recipient(monkeypatch: pytest.MonkeyPatch) -> None:
