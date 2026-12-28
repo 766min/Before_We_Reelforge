@@ -4,10 +4,12 @@
 """
 
 import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
+import wave
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -58,6 +60,19 @@ def sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
+def sound(level: int, seconds: float) -> bytes:
+    file = io.BytesIO()
+    with wave.open(file, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(100)
+        wav.writeframes(bytes([level, 0]) * round(seconds * 100))
+    return file.getvalue()
+
+
+SOUNDS = [sound(1, 2.0), sound(2, 3.01), sound(3, 1.5)]
+
+
 def make(board: dict[str, Any], timings: dict[str, Any]) -> dict[str, Any]:
     content = json.dumps(timings, ensure_ascii=False).encode()
     return make_timeline(board, content, sha256(content), "cafe")
@@ -74,12 +89,11 @@ def voice(board: dict[str, Any], *seconds: float) -> dict[str, Any]:
             {"text": text, "start": a, "end": b}
             for text, a, b in zip(words, times, times[1:], strict=False)
         ]
-        audio = f"{len(scenes) + 1}.wav"
         scenes.append(
             {
                 "scene_id": scene["scene_id"],
-                "audio": audio,
-                "audio_sha256": sha256(audio.encode()),  # audio 픽스처가 쓰는 내용
+                "audio": f"{len(scenes) + 1}.wav",
+                "audio_sha256": sha256(SOUNDS[len(scenes)]),  # audio 픽스처가 쓰는 내용
                 "start": times[0],
                 "end": times[-1],
                 "words": spoken,
@@ -171,8 +185,8 @@ def tools(monkeypatch: pytest.MonkeyPatch) -> Tools:
 @pytest.fixture
 def audio(tmp_path: Path) -> list[Path]:
     paths = [tmp_path / f"{n}.wav" for n in (1, 2, 3)]
-    for path in paths:
-        path.write_bytes(path.name.encode())
+    for path, content in zip(paths, SOUNDS, strict=True):
+        path.write_bytes(content)
     return paths
 
 
@@ -200,7 +214,7 @@ def test_each_scene_lasts_as_long_as_its_voice(
     assert [scene["frames"] for scene in scenes] == [72, 103, 57]
     assert [scene["captions"][-1]["to"] for scene in scenes] == [60, 90, 45]
     mixed = next(call for call in tools.calls if call[0] == "ffmpeg")
-    assert tools.mixed == [b"silent", b"1.wav", b"2.wav", b"3.wav"]
+    assert tools.mixed == [b"silent", *SOUNDS]
     graph = mixed[mixed.index("-filter_complex") + 1]
     assert [f"end_sample={frames * 1600}[a" in graph for frames in (72, 103, 57)] == [True] * 3
 
@@ -260,12 +274,32 @@ def test_voice_changed_after_the_timeline_is_rejected(
     assert tools.calls == []
 
 
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (sound(2, 4.01), "2번째 장면의 음성 길이가"),  # 두면 끝이 잘린다
+        (sound(2, 0.1), "2번째 장면의 음성 길이가"),  # 두면 나머지가 무음이 된다
+        (b"not a wav", "2번째 장면의 음성을 WAV로"),
+    ],
+    ids=["long", "short", "not wav"],
+)
+def test_voice_unlike_its_timeline_is_not_rendered(
+    tools: Tools, audio: list[Path], tmp_path: Path, content: bytes, message: str
+) -> None:
+    made = timeline()
+    audio[1].write_bytes(content)
+    made["scenes"][1]["audio_sha256"] = sha256(content)
+    with pytest.raises(FatalError, match=message):
+        make_video(made, audio, "run-1", 1, tmp_path)
+    assert tools.calls == []
+
+
 def test_voice_changed_while_rendering_is_not_used(
     tools: Tools, audio: list[Path], tmp_path: Path
 ) -> None:
     tools.while_rendering = lambda: audio[1].write_bytes(b"other voice")
     make_video(timeline(), audio, "run-1", 1, tmp_path / "videos")
-    assert tools.mixed == [b"silent", b"1.wav", b"2.wav", b"3.wav"]
+    assert tools.mixed == [b"silent", *SOUNDS]
     assert files(tmp_path / "videos") == ["video-v001.mp4", "video-v001.sha256"]
 
 
@@ -423,8 +457,8 @@ def test_other_content_does_not_replace_a_video(
     with pytest.raises(FatalError, match="버전을 올려"):
         make_video(timeline("다른 대사다."), audio, "run-1", 1, tmp_path)
     other = timeline()
-    audio[0].write_bytes(b"other voice")
-    other["scenes"][0]["audio_sha256"] = sha256(b"other voice")
+    audio[0].write_bytes(sound(9, 2.0))
+    other["scenes"][0]["audio_sha256"] = sha256(sound(9, 2.0))
     with pytest.raises(FatalError, match="버전을 올려"):
         make_video(other, audio, "run-1", 1, tmp_path)
 

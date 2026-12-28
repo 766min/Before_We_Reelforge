@@ -4,11 +4,13 @@ M02가 make_timeline으로 장면과 자막의 시간표를 만들고, M03이 ma
 """
 
 import hashlib
+import io
 import json
 import math
 import os
 import re
 import subprocess
+import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
@@ -233,7 +235,7 @@ def make_video(
     if len(audio) != len(scenes):
         raise FatalError(f"장면은 {len(scenes)}개인데 음성은 {len(audio)}개입니다.")
     voices = [
-        _voice(path, scene["audio_sha256"], n)
+        _voice(path, scene, n)
         for n, (scene, path) in enumerate(zip(scenes, audio, strict=True), start=1)
     ]
     frames = [scene["frames"] for scene in scenes]
@@ -268,13 +270,21 @@ def make_video(
     return Video(target, sha256)
 
 
-def _voice(path: Path, sha256: str, number: int) -> bytes:
+def _voice(path: Path, scene: dict[str, Any], number: int) -> bytes:
     try:
         voice = path.read_bytes()
     except FileNotFoundError:
         raise FatalError(f"{number}번째 장면의 음성 파일이 없습니다.") from None
-    if hashlib.sha256(voice).hexdigest() != sha256:
+    if hashlib.sha256(voice).hexdigest() != scene["audio_sha256"]:
         raise FatalError(f"{number}번째 장면의 음성이 시간표를 만들 때와 다릅니다.")
+    try:
+        with wave.open(io.BytesIO(voice)) as wav:
+            frames = wav.getnframes() / wav.getframerate() * FPS
+    except (wave.Error, EOFError):
+        raise FatalError(f"{number}번째 장면의 음성을 WAV로 읽을 수 없습니다.") from None
+    # 길면 ffmpeg가 뒤를 자르고 짧으면 무음으로 채운다. 마지막 자막은 반올림한 프레임에 끝난다
+    if abs(frames - scene["captions"][-1]["to"]) > 1:
+        raise FatalError(f"{number}번째 장면의 음성 길이가 시간표와 다릅니다.")
     return voice
 
 
