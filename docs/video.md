@@ -1,8 +1,41 @@
 # 영상 만들기
 
-콘티 하나와 장면별 음성 파일을 받아 세로 영상(MP4)을 만듭니다. 3D 화면과 자막은 [Remotion](https://www.remotion.dev/)이 그리고, 소리는 ffmpeg가 합칩니다. 키와 가입은 필요 없습니다.
+콘티 하나와 장면별 음성 파일을 받아 세로 영상(MP4)을 만듭니다. 3D 화면과 자막은 [Remotion](https://www.remotion.dev/)이 그리고, 소리는 ffmpeg가 합칩니다. 시험 음성으로 [Docker 렌더링 검사](#화면을-고칠-때)를 할 때는 외부 서비스 키가 필요 없습니다. 제작 그래프에서는 M01에 ElevenLabs, M03에 Buffer 설정이 필요합니다.
 
-**아직 실제 실행에는 연결하지 않았습니다.** `M02`, `M03` 노드는 [`video_node.py`](../src/reelforge/video_node.py)에 있고, 테스트에서만 그래프에 넣어 돌렸습니다. 음성을 만드는 [`M01`](voice.md)도 같습니다.
+[`video_nodes`](../src/reelforge/video_node.py)는 [음성 생성](voice.md)부터 검수 직전까지 세 노드를 묶습니다. 서버에서 전체 제작 그래프를 시작하는 기능은 아직 없습니다.
+
+## 공통 스키마 검토
+
+[`contracts/video.py`](../src/reelforge/contracts/video.py)에서 각 노드가 반환할 값을 검사합니다. 아래 항목은 해당 단계가 성공하면 모두 전달합니다. 경로는 서버 로컬 파일을 가리키며 빈 문자열은 허용하지 않습니다.
+
+| 단계 | 다음 단계에 넘기는 값 | 검증 기준 |
+|---|---|---|
+| M01 → M02·M03 | `audio_refs`, `timings_ref`, `timings_sha256` | 장면 순서대로 WAV 경로 1개 이상, 음성 시간표 JSON 경로, 파일의 SHA-256 |
+| M02 → M03·H02 | `visual_refs`, `caption` | 영상 시간표 JSON 경로가 정확히 하나인 목록, 공백만으로 구성되지 않은 게시 문구 |
+| M03 → H02 | `video_id`, `video_version`, `preview_ref`, `preview_sha256`, `qc`, `channel_id`, `publish_at` | 공백 없는 ID, 1 이상의 정수, MP4 경로, 파일의 SHA-256, 참, 공백 없는 채널 ID, 빈 문자열 |
+
+두 해시는 소문자 16진수 64자입니다. 규격 검사 실패 시 M03은 결과를 반환하지 않고 H02로 넘어가지 않습니다. 재제작 시 같은 영상 ID로 판본을 올리고 게시 시각을 다시 비웁니다.
+
+H02에서 미래 게시 시각을 정하면 [PublicationRequest](../src/reelforge/contracts/publication.py)의 `video_sha256`에 `preview_sha256`을 넣습니다. Drive 저장 뒤 만드는 `VideoRef`의 `version`과 `sha256`은 각각 `video_version`과 `preview_sha256`입니다. `candidate_id`와 `candidate_version`은 선정 결과의 `candidate_id`와 `revision`에서 가져옵니다. 검수 전에는 Drive ID가 필요 없습니다.
+
+```python
+from reelforge.video_node import video_nodes
+
+nodes.update(video_nodes(voice, load_til=load_til))
+```
+
+`voice`는 설정한 `VoiceNode`, `load_til`은 콘티 생성에 쓰는 정제본 조회 함수입니다. 위 노드 목록을 `build_graph`에 전달합니다. M03은 렌더링 전에 [Buffer 어댑터](../src/adapters/buffer.py)로 `BUFFER_CHANNEL_ID`의 Instagram 비즈니스 계정 연결·잠금 상태와 게시물 목록 조회를 확인합니다. `BUFFER_API_KEY`와 `BUFFER_ORGANIZATION_ID`도 필요합니다. ID가 비었거나 공백이 섞인 경우, 조회 결과에 다른 ID가 포함된 경우, 채널 상태나 목록을 확인하지 못한 경우에는 H02로 진행하지 않습니다. 이 조회는 읽기 전용입니다.
+
+### 검증 범위와 남은 결정
+
+`uv run pytest -q tests/test_voice_node.py tests/test_video_node.py tests/adapters/test_video.py tests/adapters/test_buffer.py tests/test_graph.py tests/contracts tests/test_text_encoding.py`로 노드 반환값과 재개, 검수, 게시 요청을 다시 확인할 수 있습니다. 실행을 재개할 때 M03은 음성·시간표 필수값을 다시 검사합니다. 값이 없거나 형식이 다르면 렌더링 전에 중단합니다.
+
+기존 로컬 이미지 `reelforge:bef63`에 이 브랜치의 Python 코드와 [검사 스크립트](../scripts/check_video.py)를 읽기 전용으로 연결해 네트워크 없이 실행했습니다. 네 배경 모두 MP4 규격 검사를 통과했고 화면을 넘는 콘티는 거부했습니다. 이 검사는 이미지에 포함된 Remotion 빌드를 사용했습니다.
+
+
+- [영상 노드 테스트](../tests/test_video_node.py)는 모의 음성·렌더러·채널로 M01부터 H02, 재제작, 승인 해시와 게시 요청의 일치를 확인합니다. [Buffer 테스트](../tests/adapters/test_buffer.py)는 로컬 모의 서버에서 채널 검사를 실행합니다. 아래 Docker 검사는 시험음으로 MP4를 만들며 실제 발음이나 게시를 확인하지 않습니다.
+- [PR #167 리뷰](https://github.com/766min/Before_We_Reelforge/pull/167)에서 확인한 영상 확정과 해시 기록 순서를 유지합니다. 여러 프로세스가 동시에 기록하는 상황과 긴 렌더링 중 DB 잠금은 운영 환경에서 검증하지 않았습니다.
+- 현재 시간표는 `visual_refs`의 유일한 항목입니다. [State 설계 표](architecture/state-design.md)와 달리 `caption`은 M02에서 채우고 M03은 그대로 유지합니다. 별도 시간표 필드 도입과 실행 기록에 저장한 해시를 이용한 독립 대조는 구현하지 않았습니다. 영상 길이·용량·렌더 비용 상한은 팀 결정이 남아 있습니다.
 
 | 노드 | 부르는 함수 | 하는 일 |
 |---|---|---|
@@ -21,7 +54,7 @@
 - **버전:** `video_retry` + 1입니다. `M01`의 음성 폴더 번호와 같습니다. `video_id`는 한 실행에서 `{run_id}-video` 하나이고, 다시 만들면 버전만 올라갑니다.
 - **`qc`:** `make_video`가 규격이 맞는 영상만 돌려주므로 언제나 참입니다. 규격이 틀리면 노드가 오류로 멈춥니다.
 - **`publish_at`:** 빈 값입니다. 게시 시각은 [승인하는 사람이 정하기로](schema.md#게시-요청과-승인) 했고, `H02`는 시각을 받아야 승인합니다.
-- **`channel_id`:** `RenderNode`를 만들 때 넣습니다. 어느 설정에서 읽을지는 실제로 연결할 때 정합니다.
+- **`channel_id`:** M03에서 확인한 `BUFFER_CHANNEL_ID`를 전달합니다.
 - **`M03`이 도는 동안:** 47초 영상이면 10분이 넘게 걸리고, 그동안 이 실행의 DB 잠금을 계속 잡습니다.
 
 ## 함수만 쓰는 법
@@ -113,6 +146,8 @@ made.sha256
 흐름도는 단계를 하나씩 보여 주므로 단계 수 때문에 넘치지 않습니다. 흐름도의 단계와 결과, 비교의 양쪽 결과는 다 떠오른 뒤 0.5초 이상 보입니다. 떠오르는 시간까지 한 단계에 23장(0.77초)이 필요합니다. 말에 맞추면 이보다 짧은 단계가 생길 때는 장면 시간을 똑같이 나누고, 그래도 모자라면 `make_timeline`이 멈춥니다. 이때는 콘티를 고쳐야 합니다. 0.5초는 임시로 정한 값입니다.
 
 ## 확인한 것과 못 한 것
+
+아래 표는 [#167](https://github.com/766min/Before_We_Reelforge/pull/167) 병합 당시의 시험 기록입니다. 이후 추가한 Buffer 채널 조회까지 포함한 실제 운영 시험은 아직 하지 않았습니다.
 
 | 항목 | 결과 |
 |---|---|
