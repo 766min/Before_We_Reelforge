@@ -24,6 +24,7 @@ from adapters.uploads import (
 from common.exceptions import FatalError
 from ports.files import Sharing
 from reelforge.contracts.documents import SourceRef
+from reelforge.preflight import TilPreflight
 
 pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 
@@ -123,14 +124,28 @@ def test_uploading_again_never_lifts_a_ban(
 
 def test_first_uploader_can_confirm_what_another_person_allowed(me: str) -> None:
     other = f"{me}-other"
-    deciders = []
-    for number, user in enumerate([me, other, me, other], start=1):
-        source = upload(me, number, md(me, "UNKNOWN" if number == 1 else "ALLOWED"), by=user)
-        deciders.append(source.sharing_decided_by)
-    assert deciders == [None, other, me, me]  # 다른 사람이 되가져가지는 못한다
-    upload(me, 5, md(me, "FORBIDDEN"), by=other)
-    banned = upload(me, 6, md(me))
-    assert (banned.sharing, banned.sharing_decided_by) == ("FORBIDDEN", other)
+    check = TilPreflight(frozenset({("ai", "project")}))
+    seen = []
+    steps: list[tuple[str, Sharing]] = [
+        *((me, "UNKNOWN"), (other, "ALLOWED"), (me, "ALLOWED")),
+        *((other, "ALLOWED"), (other, "FORBIDDEN"), (me, "ALLOWED")),
+    ]
+    for number, (user, sharing) in enumerate(steps, start=1):
+        source = upload(me, number, md(me, sharing), by=user)
+        saved(source, f"{me}-file")
+        ref = SourceRef(
+            source_namespace=source.source_namespace,
+            source_id=source.source_id,
+            revision=source.revision,
+            location="1행",
+        )
+        sent = check.refine("{}", sources=(ref,), service="ai", project="project")
+        seen.append((source.sharing_decided_by, sent.checks[0].sharing_ok))
+    # 외부 AI로는 처음 올린 사람이 허용한 동안에만 보낼 수 있고, 금지는 풀리지 않는다
+    assert seen == [
+        *((None, False), (other, False), (me, True)),
+        *((me, True), (other, False), (other, False)),
+    ]
 
 
 @pytest.mark.parametrize("order", [("ALLOWED", "FORBIDDEN"), ("FORBIDDEN", "ALLOWED")])
