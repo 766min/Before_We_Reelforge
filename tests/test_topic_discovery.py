@@ -253,9 +253,12 @@ def test_mark_topic_completed_rejects_invalid_inputs() -> None:
 
 def test_adoption_evidence_treats_deleted_source_as_unknown() -> None:
     deleted = _source("S01", "r1", deleted_at=datetime(2026, 12, 28, tzinfo=UTC))
-    reader = AdoptionEvidenceReader(files=MemoryFiles(), find_source=lambda *_: deleted)
+    reader = AdoptionEvidenceReader(
+        files=MemoryFiles(), find_source=lambda *_: deleted, find_latest=lambda _: deleted
+    )
     parsed = _ParsedMarkdown(
         source_namespace="upload",
+        topic_id="topic-1",
         sources=(("S01", "r1"),),
         question="질문",
         answer="답",

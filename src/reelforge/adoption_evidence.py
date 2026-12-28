@@ -23,7 +23,7 @@ from .contracts.base import Text
 from .contracts.documents import DocumentRef, StoredTil
 from .evaluation import EvaluationEvent, EvaluationFindings, TilIdentity, til
 from .evaluation.domain import Evidence as EvaluationEvidence
-from .preflight import _same_uploader
+from .preflight import _same_uploader, is_current_source
 from .refine_node import FACT_HEADER, HANDOFF, RECORDS, _file_name, _table
 
 _SUPPORT_BY_DECISION: dict[
@@ -63,6 +63,7 @@ class _Evidence(_Source):
 
 class _Front(_Read):
     source_namespace: Text
+    topic_id: Text
     question: Text
     source_refs: Annotated[tuple[_Source, ...], Field(min_length=1)]
     evidence_refs: Annotated[tuple[_Evidence, ...], Field(min_length=1)]
@@ -71,6 +72,7 @@ class _Front(_Read):
 @dataclass(frozen=True)
 class _ParsedMarkdown:
     source_namespace: str
+    topic_id: str
     sources: tuple[tuple[str, str], ...]
     question: str
     answer: str
@@ -89,6 +91,7 @@ class AdoptionEvidenceReader:
     read_previous_stored: Callable[[str, int], Issued | None] = documents.previous_stored
     read_resource: Callable[[str], resources.Record | None] = resources.read
     find_source: Callable[[str, str, str], uploads.Source | None] = uploads.find
+    find_latest: Callable[[str], uploads.Source | None] = uploads.latest_for_source
     read_comparison: Callable[
         [StoredTil, tuple[AdoptionSource, ...]], OriginalComparison | None
     ] = _no_comparison
@@ -181,6 +184,10 @@ class AdoptionEvidenceReader:
             if found is None:
                 raise ManualRequiredError(
                     f"등록되지 않은 원문입니다: {parsed.source_namespace}/{source_id}@{revision}"
+                )
+            if not is_current_source(found, parsed.topic_id, self.find_latest):
+                raise ManualRequiredError(
+                    f"원문의 질문이나 최신 판본이 바뀌었습니다: {source_id}@{revision}"
                 )
             sharing: Sharing = (
                 found.sharing
@@ -306,6 +313,7 @@ def _parse_markdown(text: str) -> _ParsedMarkdown:
     written_refs = (written_til_version, *(row[0] for row in rows))
     return _ParsedMarkdown(
         source_namespace=front.source_namespace,
+        topic_id=front.topic_id,
         sources=source_pairs,
         question=question,
         answer=answer,
