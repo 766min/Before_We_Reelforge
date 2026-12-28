@@ -4,6 +4,7 @@ import json
 import os
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any, cast
 
@@ -13,7 +14,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from adapters import migrate, uploads
 from adapters.db import connect
 from adapters.uploads import NewFile, Source
-from common.exceptions import FatalError, ManualRequiredError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge.graph import NODES, Node, Update, build_graph, run_status
 from reelforge.intake_node import IntakeNode, make_dedup_key
 from reelforge.state import AdoptionCheck, State
@@ -33,8 +34,9 @@ def source(number: int, **change: Any) -> Source:
         status="SAVED",
         drive_file_id=f"file-{number}",
         sharing="ALLOWED",
-        sharing_decided_at=None,
+        sharing_decided_at=datetime(2026, 12, 1, tzinfo=UTC),
         uploaded_by=f"user-{number}",
+        sharing_decided_by=f"user-{number}",
     )
     return replace(base, **change)
 
@@ -42,11 +44,12 @@ def source(number: int, **change: Any) -> Source:
 def state(*refs: str, **change: Any) -> State:
     base: dict[str, Any] = {
         "run_id": "run-1",
-        "dedup_key": "dedup-1",
         "config_rev": "1",
         "topic_id": "docker-volume",
         "source_refs": list(refs),
     }
+    if "dedup_key" not in change:
+        base["dedup_key"] = make_dedup_key("docker-volume", refs, "1") if refs else "dedup-1"
     base.update(change)
     return cast(State, base)
 
@@ -219,10 +222,10 @@ def test_intake_skips_duplicate_run_without_querying_sources() -> None:
         ({"run_id": "run 1"}, "실행 ID"),
         ({"run_id": "run.1"}, "실행 ID"),
         ({"run_id": "run-1\n"}, "실행 ID"),
-        ({"dedup_key": ""}, "중복 방지 키"),
-        ({"dedup_key": "   "}, "중복 방지 키"),
-        ({"dedup_key": "key 1"}, "중복 방지 키"),
-        ({"dedup_key": "key\n"}, "중복 방지 키"),
+        ({"dedup_key": ""}, "중복 방지 키의 형식"),
+        ({"dedup_key": "   "}, "중복 방지 키의 형식"),
+        ({"dedup_key": "key 1"}, "중복 방지 키의 형식"),
+        ({"dedup_key": "key\n"}, "중복 방지 키의 형식"),
         ({"config_rev": ""}, "설정 버전"),
         ({"config_rev": "   \t\n"}, "설정 버전"),
         ({"topic_id": ""}, "주제 ID"),
@@ -264,21 +267,44 @@ def test_intake_rejects_duplicate_or_mixed_namespace_refs_before_queries(
 
     node = IntakeNode(find_source=fail_find, is_duplicate=fail_dup)
     with pytest.raises(ManualRequiredError, match=match):
-        node(state(*refs))
+        node(state(*refs, dedup_key="unused"))
 
 
 @pytest.mark.parametrize(
-    ("row2", "match"),
+    "change",
     [
-        (source(2, upload_id="up-1", file_number=1), "두 번 들어 있습니다"),
-        (source(2, source_id="S01", revision="r1"), "두 번 들어 있습니다"),
+        {"topic_id": "docker-network"},
+        {"config_rev": "2"},
+        {"source_refs": ["upload/S02@r1"]},
+        {"dedup_key": "dedup-1"},
     ],
 )
-def test_intake_rejects_duplicate_loaded_identity(row2: Source, match: str) -> None:
-    rows = {"upload/S01@r1": source(1), "upload/S02@r1": row2}
+def test_intake_rejects_dedup_key_of_other_inputs_before_queries(change: dict[str, Any]) -> None:
+    def fail_find(ns: str, source_id: str, revision: str) -> Source | None:
+        raise AssertionError("find_source should not be called")
+
+    def fail_dup(s: State) -> bool:
+        raise AssertionError("is_duplicate should not be called")
+
+    node = IntakeNode(find_source=fail_find, is_duplicate=fail_dup)
+    with pytest.raises(FatalError, match="실행 입력과 다릅니다"):
+        node(state("upload/S01@r1", **change))
+
+
+def test_intake_rejects_same_uploaded_file_under_two_refs() -> None:
+    rows = {"upload/S01@r1": source(1), "upload/S02@r1": source(2, file_number=1)}
     node = IntakeNode(find_source=lambda ns, sid, rev: rows.get(f"{ns}/{sid}@{rev}"))
-    with pytest.raises(ManualRequiredError, match=match):
+    with pytest.raises(ManualRequiredError, match="두 번 들어 있습니다"):
         node(state("upload/S01@r1", "upload/S02@r1"))
+
+
+@pytest.mark.parametrize(
+    "change", [{"source_namespace": "manual"}, {"source_id": "S02"}, {"revision": "r2"}]
+)
+def test_intake_rejects_record_of_another_source(change: dict[str, Any]) -> None:
+    node = IntakeNode(find_source=lambda ns, sid, rev: source(1, **change))
+    with pytest.raises(ManualRequiredError, match="요청과 다른.*upload/S01@r1"):
+        node(state("upload/S01@r1"))
 
 
 def test_intake_rejects_unregistered_source() -> None:
@@ -300,6 +326,9 @@ def test_intake_rejects_unregistered_source() -> None:
             {"status": "PENDING", "drive_file_id": None, "sharing": "FORBIDDEN"},
             "Drive에 저장하지 못한",
         ),
+        ({"sharing_decided_by": "user-9"}, "올린 사람이 공유를 허용한 기록이 없는"),
+        ({"sharing_decided_by": None}, "올린 사람이 공유를 허용한 기록이 없는"),
+        ({"sharing_decided_at": None}, "올린 사람이 공유를 허용한 기록이 없는"),
     ],
 )
 def test_intake_rejects_unsaved_or_unshareable_source(change: dict[str, Any], match: str) -> None:
@@ -356,6 +385,9 @@ def test_graph_ends_on_skip_without_calling_p01(
     [
         (source(1, sharing="FORBIDDEN"), "공유가 허용되지"),
         (source(1, sharing="UNKNOWN"), "공유가 허용되지"),
+        (source(1, sharing_decided_by="user-9"), "올린 사람이"),
+        (source(1, sharing_decided_at=None), "올린 사람이"),
+        (source(2), "요청과 다른"),
         (None, "등록하지 않은"),
     ],
 )
@@ -370,6 +402,31 @@ def test_graph_stops_on_manual_required_without_calling_p01(
     snapshot = app.get_state(config)
     assert calls == []
     assert run_status(snapshot) == "MANUAL_REQUIRED"
+
+
+def test_graph_resumes_same_run_but_skips_other_run_with_same_key() -> None:
+    owners: dict[str, str] = {}
+    failures = [RetryableError("DB 연결 끊김")]
+
+    def taken(s: State) -> bool:
+        return owners.setdefault(s["dedup_key"], s["run_id"]) != s["run_id"]
+
+    def find(ns: str, source_id: str, revision: str) -> Source | None:
+        if failures:
+            raise failures.pop()
+        return source(1)
+
+    app, calls, _ = make_graph(IntakeNode(find_source=find, is_duplicate=taken))
+    first: Any = {"configurable": {"thread_id": "run-1"}}
+    other: Any = {"configurable": {"thread_id": "run-2"}}
+    with pytest.raises(RetryableError):
+        app.invoke(state("upload/S01@r1"), first)
+    app.invoke(state("upload/S01@r1", run_id="run-2"), other)
+    assert app.get_state(other).values["intake"] == "SKIP"
+    assert calls == []
+    app.invoke(None, first)
+    assert app.get_state(first).values["intake"] == "NEW"
+    assert calls.count("P01") == 1
 
 
 # ---- Real DB test ----
@@ -400,3 +457,33 @@ def test_intake_reads_live_uploads_from_db() -> None:
         with connect() as conn:
             conn.execute("delete from uploaded_files where uploaded_by = %s", (me,))
             conn.execute("delete from users where user_id = %s", (me,))
+
+
+@needs_db
+def test_intake_blocks_sharing_allowed_by_another_user_in_db() -> None:
+    """처음 올린 사람이 정하지 않은 원문은 다른 사람이 허용으로 다시 올려도 막힌다."""
+    me = "user-" + os.urandom(4).hex()
+    other = f"{me}-other"
+    file = NewFile("til.md", f"{me} 본문".encode(), "UNKNOWN")
+    migrate.run()
+    with connect() as conn:
+        for user in (me, other):
+            conn.execute(
+                "insert into users (user_id, email, google_sub) values (%s, %s, %s)",
+                (user, f"{user}@example.com", user),
+            )
+    try:
+        first = uploads.add(f"{me}-1", me, [file])[0]
+        assert first
+        uploads.saved(first, f"{me}-file")
+        again = uploads.add(f"{me}-2", other, [replace(file, sharing="ALLOWED")])[0]
+        assert again and again.sharing == "ALLOWED"
+        ref = f"upload/{first.source_id}@{first.revision}"
+        with pytest.raises(ManualRequiredError, match="올린 사람이"):
+            IntakeNode()(state(ref, run_id=f"run-{me}"))
+    finally:
+        with connect() as conn:
+            # 다시 올린 행이 처음 행을 가리키므로 먼저 지운다
+            conn.execute("delete from uploaded_files where uploaded_by = %s", (other,))
+            conn.execute("delete from uploaded_files where uploaded_by = %s", (me,))
+            conn.execute("delete from users where user_id = any(%s)", ([me, other],))

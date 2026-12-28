@@ -15,6 +15,7 @@ from common.exceptions import FatalError, ManualRequiredError
 
 from . import raw_topic
 from .graph import Update
+from .preflight import _same_uploader
 from .state import State
 
 RUN_ID = re.compile(r"[a-z0-9_-]+")
@@ -74,7 +75,8 @@ class IntakeNode:
     """build_graph에 넣는 A01 (graph.Node).
 
     find_source: (source_namespace, source_id, revision)으로 최신 업로드 기록을 찾는다.
-    is_duplicate: 같은 실행을 이미 처리했는지 확인한다. 기본값은 항상 False다.
+    is_duplicate: 같은 dedup_key를 다른 run_id가 먼저 차지했는지 확인한다. 기본값은 항상 False다.
+        연결할 때는 조회와 등록을 한 번에 해야 한다. 같은 run_id의 재개는 중복이 아니다.
     """
 
     find_source: Callable[[str, str, str], Source | None] = uploads.find
@@ -99,6 +101,8 @@ class IntakeNode:
             }
 
         parsed = _parse_refs(requested)
+        if s["dedup_key"] != make_dedup_key(s["topic_id"], requested, s["config_rev"]):
+            raise FatalError("중복 방지 키가 실행 입력과 다릅니다.")
         if self.is_duplicate(s):
             return {
                 "intake": "SKIP",
@@ -111,15 +115,20 @@ class IntakeNode:
             source = self.find_source(*key)
             if source is None:
                 raise ManualRequiredError(f"등록하지 않은 원문입니다: {ref}")
+            if (source.source_namespace, source.source_id, source.revision) != key:
+                raise ManualRequiredError(f"요청과 다른 원문을 찾았습니다: {ref}")
             if source.status != "SAVED" or not source.drive_file_id:
                 raise ManualRequiredError(f"Drive에 저장하지 못한 원문입니다: {ref}")
             if source.sharing != "ALLOWED":
                 raise ManualRequiredError(f"공유가 허용되지 않은 원문입니다: {ref}")
+            # P01 직전 검사(preflight)와 같은 기준이다
+            if source.sharing_decided_at is None or not _same_uploader(source):
+                raise ManualRequiredError(
+                    f"올린 사람이 공유를 허용한 기록이 없는 원문입니다: {ref}"
+                )
             loaded.append(source)
 
-        if len({(src.upload_id, src.file_number) for src in loaded}) != len(loaded) or len(
-            {(src.source_id, src.revision) for src in loaded}
-        ) != len(loaded):
+        if len({(src.upload_id, src.file_number) for src in loaded}) != len(loaded):
             raise ManualRequiredError("같은 원문이 두 번 들어 있습니다.")
 
         return {"intake": "NEW"}
