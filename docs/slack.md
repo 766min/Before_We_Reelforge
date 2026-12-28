@@ -106,7 +106,7 @@ notify(
 | `MANUAL_REQUIRED`나 `COMPENSATED`이고 `publication`이 `FAILED` | `PUBLISH_FAILED` |
 | 그 밖의 `MANUAL_REQUIRED`, `FAILED` | `FAILED` |
 
-위에서부터 먼저 맞는 것을 보내고, 표에 없는 상태에서는 보내지 않습니다. 게시 시간(`publish_at`)은 승인 전에 이미 정해지므로, 그 값만 보고 `SCHEDULED`를 보내지 않습니다.
+위에서부터 먼저 맞는 것을 보내고, 표에 없는 상태에서는 보내지 않습니다. 게시 시간(`publish_at`)은 승인할 때 정해지고 예약은 그 뒤에 하므로, 그 값만 보고 `SCHEDULED`를 보내지 않습니다.
 
 `STORYBOARD_SELECTED`만 멈춘 뒤가 아니라 음성 제작(`M01`)을 시작할 때 보냅니다. 영상만 다시 만들 때는 콘티가 같으니 또 보내지 않습니다.
 

@@ -281,6 +281,28 @@ def test_nothing_is_compared_without_the_previous_one(run_id: str, change: dict[
     refused_by_db(record(run_id).model_dump() | change)
 
 
+@needs_db
+def test_version_being_stored_waits_until_the_comparison_is_kept(run_id: str) -> None:
+    first, third = record(run_id), record(run_id, version=3)
+    with connect() as conn:
+        assert til_evaluations.stored_between(conn, first, third)
+        assert not til_evaluations.stored_between(conn, first, record(run_id, version=2))
+        conn.execute(
+            "update document_versions set status = 'RESERVED'"
+            " where document_id = %s and version = 2",
+            (first.document_id,),
+        )
+    with connect() as conn, pytest.raises(psycopg.errors.LockNotAvailable):
+        assert not til_evaluations.stored_between(conn, first, third)
+        with psycopg.connect(os.environ["DATABASE_URL"]) as other:
+            other.execute("set local lock_timeout = '100ms'")
+            other.execute(
+                "update document_versions set status = 'STORED'"
+                " where document_id = %s and version = 2",
+                (first.document_id,),
+            )
+
+
 def refused_by_db(
     row: dict[str, Any], error: type[psycopg.Error] = psycopg.errors.CheckViolation
 ) -> None:

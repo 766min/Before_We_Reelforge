@@ -58,7 +58,7 @@ def test_new_topics_get_the_next_number(code: str) -> None:
     other = issue(f"{code.lower()}-c", code + "X", A, f"{code}-3")
     assert other.document_id == f"TIL-{code}X-001"
     first = issue(f"{code.lower()}-a", code, A, f"{code}-1")
-    assert first == Issued(f"TIL-{code}-001", 1, "RESERVED", None)
+    assert first == Issued(f"TIL-{code}-001", 1, "RESERVED", None, A)
     assert issue(f"{code.lower()}-b", code, A, f"{code}-2").document_id == f"TIL-{code}-002"
     assert DocumentRef(document_id=first.document_id, version=first.version).key.endswith("@1")
 
@@ -69,7 +69,9 @@ def test_read_returns_the_version_as_it_is_now(code: str) -> None:
     assert documents.read(first.document_id, 1) == first
     assert documents.read(first.document_id, 2) is None
     mark_stored(first.document_id, 1, "file-1")
-    assert documents.read(first.document_id, 1) == Issued(first.document_id, 1, "STORED", "file-1")
+    assert documents.read(first.document_id, 1) == Issued(
+        first.document_id, 1, "STORED", "file-1", A
+    )
 
 
 @needs_db
@@ -91,10 +93,10 @@ def test_changed_content_gets_a_new_version_and_late_retry_gets_the_old_one(code
     same = issue(topic, code, A, f"{code}-same")
     assert (same.version, same.drive_file_id) == (1, "file-1")
     v2 = issue(topic, code, B, f"{code}-2")
-    assert v2 == Issued(v1.document_id, 2, "RESERVED", None)
+    assert v2 == Issued(v1.document_id, 2, "RESERVED", None, B)
     for key in ("1", "same"):
         late = issue(topic, code, A, f"{code}-{key}")
-        assert late == Issued(v1.document_id, 1, "STORED", "file-1")
+        assert late == Issued(v1.document_id, 1, "STORED", "file-1", A)
     # 예전 내용으로 돌아간 새 요청은 최신 버전과 다르므로 새 버전이다
     assert issue(topic, code, A, f"{code}-3").version == 3
     assert rows(code, "document_versions") == 3
@@ -122,7 +124,7 @@ def test_same_request_at_once_issues_one_version(code: str) -> None:
         issued = list(
             pool.map(lambda _: issue(f"{code.lower()}-a", code, A, f"{code}-1"), range(8))
         )
-    assert set(issued) == {Issued(f"TIL-{code}-001", 1, "RESERVED", None)}
+    assert set(issued) == {Issued(f"TIL-{code}-001", 1, "RESERVED", None, A)}
     assert rows(code, "document_versions") == rows(code, "document_version_requests") == 1
 
 

@@ -937,7 +937,12 @@ NEW_URL = f"https://www.notion.so/{NEW_ID.replace('-', '')}"
 
 
 class FakeNotion:
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, *rows: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *rows: dict[str, Any],
+        source: str = "publications-fake",
+    ) -> None:
         self.rows = list(rows)
         self.queries: list[dict[str, Any]] = []
         self.updates: list[dict[str, Any]] = []
@@ -968,7 +973,15 @@ class FakeNotion:
             self.queries.append(data)
             if self.query_error:
                 raise ToolError(self.query_error)
-            return {"results": self.rows} | self.more
+            rows = self.rows
+            if source == "personas-fake":
+                filters = data["filter"]["filters"]
+                rows = [
+                    row
+                    for row in rows
+                    if all(row.get(f["property"]) == f["value"]["value"] for f in filters)
+                ]
+            return {"results": rows} | self.more
 
         @server.tool(name="notion-fetch")
         def fetch(id: str) -> Any:
@@ -1005,7 +1018,7 @@ class FakeNotion:
         def create(
             parent: dict[str, str], pages: list[dict[str, Any]], allow_async: bool
         ) -> dict[str, Any]:
-            assert parent == {"type": "data_source_id", "data_source_id": "publications-fake"}
+            assert parent == {"type": "data_source_id", "data_source_id": source}
             assert allow_async is False
             if self.refusal:
                 raise ToolError(self.refusal)
@@ -1488,10 +1501,11 @@ def test_existing_row_with_other_content_is_not_reused(
 PAGE = "26ab1f9f4c5f80b18d3bd10a6b1d2f4e"
 OTHER_PAGE = "36ab1f9f4c5f80b18d3bd10a6b1d2f4e"
 CONTENT = {"Title": "제목", "Version": 1, "Drive File ID": "file-1", "Content Hash": SHA}
+DRIVE_URL = "https://drive.google.com/file/d/file-1/view?usp=drivesdk"
 FIXED: dict[Database, dict[str, Any]] = {
     "Documents": CONTENT
     | {"Document ID": "TIL-1", "Type": "NORMALIZED", "Source Documents": [PAGE, OTHER_PAGE]},
-    "Personas": {"Name": "이름", "Persona ID": "p-1"}
+    "Personas": {"Name": "이름", "Persona ID": "p-1", "Drive URL": DRIVE_URL}
     | {name: value for name, value in CONTENT.items() if name != "Title"},
     "Storyboards": CONTENT
     | {"Candidate ID": "c-1", "Run ID": "run-1", "Source TIL": [PAGE], "Persona": [PAGE]},
@@ -1503,7 +1517,7 @@ FIXED: dict[Database, dict[str, Any]] = {
     ("database", "column"),
     [
         *[("Documents", name) for name in ("Type", "Drive File ID", "Source Documents")],
-        *[("Personas", name) for name in ("Drive File ID", "Content Hash")],
+        *[("Personas", name) for name in ("Drive File ID", "Content Hash", "Drive URL")],
         *[("Storyboards", name) for name in ("Content Hash", "Run ID", "Source TIL", "Persona")],
         *[("Publications", name) for name in ("Video Hash", "Drive File ID", "Storyboard")],
     ],
@@ -1519,11 +1533,41 @@ def test_row_without_its_references_never_reaches_notion(
 
 
 @pytest.mark.parametrize(
+    ("database", "change", "wrong"),
+    [
+        ("Documents", {"Drive URL": DRIVE_URL}, None),
+        ("Documents", {"Drive URL": DRIVE_URL.replace("file-1", "file-2")}, "Drive URL"),
+        # 콘티의 Drive File ID는 JSON이고 링크는 Markdown이다
+        ("Storyboards", {"Drive URL": DRIVE_URL.replace("file-1", "file-2")}, None),
+        ("Storyboards", {"Drive URL": "https://example.com/file-1"}, "Drive URL"),
+        *[
+            (name, {"Content Hash": "bad-hash"}, "Content Hash")
+            for name in ("Documents", "Storyboards")
+        ],
+        ("Publications", {"Video Hash": "bad-hash"}, "Video Hash"),
+        ("Documents", {"Previous Version": [PAGE]}, "Previous Version"),
+        ("Documents", {"Version": 2, "Previous Version": [PAGE]}, None),
+        ("Documents", {"Version": 2}, None),  # 앞 판본을 저장하지 못했을 수 있다
+    ],
+)
+def test_link_and_previous_version_rules(
+    database: Database, change: dict[str, Any], wrong: str | None
+) -> None:
+    values = FIXED[database] | change
+    if wrong is None:
+        assert notion._create_key(database, values)
+        return
+    with pytest.raises(FatalError, match=wrong):
+        notion._create_key(database, values)
+
+
+@pytest.mark.parametrize(
     ("database", "changed"),
     [
         ("Documents", {"Type": "RAW"}),
         ("Documents", {"Source Documents": [PAGE]}),
         ("Documents", {"Previous Version": [PAGE]}),  # 요청에는 없는 관계
+        ("Personas", {"Drive URL": DRIVE_URL.replace("file-1", "file-2")}),
         ("Personas", {"Previous Version": [PAGE]}),
         ("Storyboards", {"Source TIL": [OTHER_PAGE]}),
         ("Storyboards", {"Persona": [OTHER_PAGE]}),
@@ -1541,6 +1585,34 @@ def test_existing_row_with_other_references_is_not_reused(
     fake.rows[0] = row | changed
     with pytest.raises(ManualRequiredError, match=next(iter(changed))):
         notion.NotionRecords().create(database, FIXED[database])
+    assert fake.created == []
+
+
+@pytest.mark.parametrize(
+    ("shown", "same"),
+    [
+        (DRIVE_URL, True),
+        ("https://drive.google.com/file/d/file-1", True),
+        ("https://drive.google.com/file/d/file-1/view?usp=sharing", True),
+        ("", True),  # 비어 있으면 다른 파일을 가리키지 않는다
+        (None, True),
+        (DRIVE_URL.replace("file-1", "file-2"), False),
+        ("https://example.com/file-1", False),
+        ([DRIVE_URL], False),
+    ],
+)
+def test_existing_document_link_must_point_to_the_same_file(
+    monkeypatch: pytest.MonkeyPatch, shown: Any, same: bool
+) -> None:
+    values = FIXED["Documents"]
+    fake = FakeNotion(monkeypatch, {"url": PAGE_URL} | values | {"Drive URL": shown})
+    store = notion.NotionRecords()
+    assert store.create("Documents", values)["url"] == PAGE_URL  # 링크를 넘기지 않으면 보지 않는다
+    if same:
+        assert store.create("Documents", values | {"Drive URL": DRIVE_URL})["url"] == PAGE_URL
+    else:
+        with pytest.raises(ManualRequiredError, match="Drive URL"):
+            store.create("Documents", values | {"Drive URL": DRIVE_URL})
     assert fake.created == []
 
 

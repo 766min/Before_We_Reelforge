@@ -10,15 +10,19 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+import jsonschema  # type: ignore[import-untyped]
 import pytest
+import yaml  # type: ignore[import-untyped]
 from test_graph import (  # type: ignore[import-not-found]  # tests는 패키지가 아니다
     Run,
 )
 from test_graph import checked as adoption
 from test_refine_node import (  # type: ignore[import-not-found]
     BODY,
+    SCHEMA,
     Killed,
     World,
+    allow,
     checked,
     evidence,
     raw,
@@ -28,7 +32,7 @@ from test_refine_node import (  # type: ignore[import-not-found]
     written,
 )
 
-from adapters import resources, til_evaluations
+from adapters import documents, resources, til_evaluations
 from adapters.db import connect
 from adapters.til_evaluations import TilEvaluation
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
@@ -54,7 +58,7 @@ def clear(
         "service": service,
         "project": project,
     }
-    fields = ("originals", "draft", "items")
+    fields = ("originals", "draft", "items", "previous", "requests", "revised")
     first = checked(sources[0][0], service=service, project=project)
     base = first.model_dump(exclude={"source"}) | values | {"allowed_fields": fields}
     originals = [ComparisonCheck(**base, source=ref, file=file) for ref, file in sources]
@@ -83,6 +87,12 @@ def judged(prompt: str, **change: Any) -> dict[str, Any]:
     return {"claims": claims, "others": [], "answers_one_question": True}
 
 
+def numbers(prompt: str, text: str) -> list[int]:
+    """보낸 초안에서 이 글이 있는 줄 번호."""
+    lines = json.loads(prompt.split("## 입력\n\n")[1])["draft"]
+    return [int(line.split(": ")[0]) for line in lines if text in line]
+
+
 @dataclass
 class Review:
     """P02의 가짜 바깥. world는 P01과 함께 쓰는 원문과 Drive다."""
@@ -93,24 +103,26 @@ class Review:
     asked: list[str] = field(default_factory=list)
     check: Callable[..., Clearance] = clear
     after_ask: Callable[[], None] = lambda: None
+    compared: dict[str, Any] = field(default_factory=dict)  # 비교한 답에서 바꿀 값
 
     @property
     def node(self) -> ReviewNode:
         return ReviewNode(
-            load=lambda s: RawTopic(
-                category=self.world.category, sources=tuple(self.world.sources)
-            ),
+            refine=self.world.node,
             check=self.check,
             model=RefineModel(self, "ai", "p"),
             author="writer",
             evaluator="judge",
-            files=self.world,
-            folder=self.world.folder,
         )
 
     def generate(self, prompt: str) -> str:
         self.asked.append(prompt)
-        found = self.answer(prompt)
+        if prompt.startswith(review_node.COMPARE):
+            asked = json.loads(prompt.split("## 입력\n\n")[1])["requests"]
+            fixed = [{"request_id": each["request_id"], "fixed": True} for each in asked]
+            found: Any = {"requests": fixed, "preserved": True, "new_error": False, **self.compared}
+        else:
+            found = self.answer(prompt)
         self.after_ask()
         return found if isinstance(found, str) else json.dumps(found)
 
@@ -228,6 +240,7 @@ def test_prose_cannot_pose_as_the_conditions() -> None:
         ("남는다. | EV-01 |", "남는다. |"),
         ("- til_version · TIL-DOC-001@1", "- til_version · TIL-DOC-001@2"),
         ("| ref | text |", "| ref | 내용 |"),
+        ("- 주제 ID(topic_id) · ", "- 주제 · "),
         ("- topic · ", "- topic · 다른 "),
         ("- answer · ", "- answer: "),
         ("## 콘티 인계용 공통 학습 자료\n\n-", "## 콘티 인계용\n\n-"),
@@ -328,22 +341,21 @@ def test_one_weak_claim_decides(review: Review, change: dict[str, Any], status: 
 @needs_db
 def test_wrong_claim_outside_the_facts_also_rejects(review: Review) -> None:
     def answer(prompt: str) -> Any:
-        lines = json.loads(prompt.split("## 입력\n\n")[1])["draft"]
-        number = next(n for n, line in enumerate(lines, 1) if "| EV-01 |" in line)
+        number = numbers(prompt, "| EV-01 |")[0]
         other = {"draft_line": number, "basis": "EXECUTION", "support": "UNSUPPORTED", "cited": []}
         return judged(prompt) | {"others": [other]}
 
     review.answer = answer
     found = review.node(review.s)
     assert found["til_status"] == "REJECT"
-    assert found["review_log"][-1].startswith("본문 ")
+    assert found["review_log"][-2].startswith("본문 ")
 
 
 @needs_db
 def test_two_questions_are_held(review: Review) -> None:
     review.answer = lambda prompt: judged(prompt) | {"answers_one_question": False}
     found = review.node(review.s)
-    assert found["til_status"] == "HOLD" and "질문 하나" in found["review_log"][-1]
+    assert found["til_status"] == "HOLD" and "질문 하나" in found["review_log"][-2]
 
 
 @needs_db
@@ -352,6 +364,40 @@ def test_blocked_release_is_not_ready(review: Review, monkeypatch: pytest.Monkey
     found = review.node(review.s)
     assert found["til_status"] == "HOLD" and "normalized_ref" not in found
     assert (review.kept[0].decision, review.kept[0].release) == ("READY", "BLOCK")
+
+
+@needs_db
+def test_blank_edges_of_a_citation_are_dropped(review: Review) -> None:
+    review.answer = lambda prompt: judged(prompt, answer={"cited": [cite(1, 2, 3)]})
+    assert review.node(review.s)["til_status"] == "READY"
+    claims = json.loads(_local(review).read_text(encoding="utf-8"))["verdict"]["claims"]
+    assert claims[0]["cited"] == [cite(1, 3, 3)]
+
+
+@needs_db
+def test_record_lines_are_neither_sent_nor_judged(review: Review) -> None:
+    review.node(review.s)
+    (prompt,) = review.asked
+    for hidden in ("주제 ID(topic_id)", "학습일 ·", "한 줄 답 ·", "자료 유형 ·", "P01·P02 처리"):
+        assert hidden in review.file["content"].decode() and not numbers(prompt, hidden)
+    # 분류처럼 보여도 원문과 다를 수 있는 단정은 그대로 판정한다
+    body = review.file["content"].decode().split("---\n", 2)[2].strip("\n").split("\n")
+    for shown in ("- 구분 ·", "| EV-01 | S01@r1", "# 팀 통합 TIL", "## 질문 ·", "- answer ·"):
+        (number,) = numbers(prompt, shown)
+        assert body[number - 1].startswith(shown)
+    records = body.index(refine_node.RECORDS) + 1
+    review.world.folder.joinpath(_local(review).name).unlink()
+    for number in (5, records, records + 2, len(body)):
+        spoil = _other(draft_line=number)
+
+        def answer(prompt: str, spoil: Callable[[dict[str, Any]], None] = spoil) -> Any:
+            found = judged(prompt)
+            spoil(found)
+            return found
+
+        review.answer = answer
+        with pytest.raises(RetryableError):
+            review.node(review.s)
 
 
 def _drop(a: dict[str, Any]) -> None:
@@ -387,10 +433,11 @@ def _other(**change: Any) -> Callable[[dict[str, Any]], None]:
         _cited(cite(0)),
         _cited(cite(1, 4, 3)),
         _cited(cite(1, 3, 9)),
-        _cited(cite(1, 2, 3)),
+        _cited(cite(1, 2, 2)),  # 빈 줄뿐이다
         _other(support="SUPPORTED"),
         _other(draft_line=9999),
         _other(draft_line=2),  # 빈 줄
+        _other(draft_line=5),  # 보내지 않은 주제 ID 줄
         _other(cited=[cite(1, 9, 9)]),
         lambda a: a.update(answers_one_question="yes"),
         lambda a: a.update(비밀문장=1),
@@ -602,7 +649,7 @@ def test_check_sees_exactly_what_is_sent(review: Review) -> None:
 
 @needs_db
 @pytest.mark.parametrize(
-    ("module", "name", "rows"), [(til_evaluations, "save", 0), (review_node, "_log", 1)]
+    ("module", "name", "rows"), [(til_evaluations, "save", 0), (review_node, "_result", 1)]
 )
 def test_resume_asks_once_and_keeps_one_record(
     review: Review, monkeypatch: pytest.MonkeyPatch, module: Any, name: str, rows: int
@@ -798,3 +845,576 @@ def test_only_the_evaluation_p02_saw_is_adopted(review: Review, again: bool) -> 
     else:
         assert found["til_adoption"] == "ADOPTED" and "P04" in run.calls
         assert [target["evaluation_id"] for target in adopted] == [evaluation_id]
+
+
+# ---- 한 번 고치기 ----
+
+LABEL = "근거와 다르거나 근거를 벗어남"
+NARROW = {"answer": "이름을 붙인 볼륨의 파일은 남는다.", "facts": written()["facts"][1:]}
+
+
+@pytest.fixture
+def weak(review: Review) -> Review:
+    """처음 초안은 첫 사실이 틀렸고, 그 사실을 뺀 새 판은 모두 지지된다."""
+    review.world.revised = written(**NARROW)
+    review.answer = lambda prompt: judged(
+        prompt, **({"f1": {"support": "UNSUPPORTED"}} if "처럼 사라진다" in prompt else {})
+    )
+    return review
+
+
+def by_version(review: Review) -> list[TilEvaluation]:
+    return sorted(review.kept, key=lambda each: each.version)
+
+
+@needs_db
+def test_rejected_draft_is_improved_once(weak: Review) -> None:
+    found = weak.node(weak.s)
+    first, second = by_version(weak)
+    assert (first.version, first.decision, first.adopted) == (1, "REJECT", None)
+    assert first.compared_evaluation_id is None
+    assert (second.version, second.decision, second.adopted) == (2, "READY", True)
+    assert second.compared_evaluation_id == first.evaluation_id
+    assert (second.requests_resolved, second.facts_and_limits_preserved) == (True, True)
+    assert second.new_errors is False
+    key = weak.s["draft_ref"].replace("@1", "@2")
+    assert (found["normalized_ref"], found["til_status"]) == (key, "READY")
+    assert (found["til_sha256"], found["til_evaluation_id"]) == (
+        second.sha256,
+        second.evaluation_id,
+    )
+    log = found["review_log"]
+    assert log.index(f"한 번 고침 · {key}") > log.index(f"{weak.s['draft_ref']}#1 · {LABEL}")
+    assert "남는다" not in str(log) and "사라진다" not in str(log)
+    # 쓴 모델에게 고칠 점을 보내고, 판정한 모델은 새 판만 먼저 본 뒤 두 판을 비교한다
+    assert len(weak.world.asked) == 2 and len(weak.asked) == 3
+    sent = json.loads(weak.world.asked[1].split("## 입력\n\n")[1])
+    assert sent["draft"]["facts"] == [
+        {"text": "컨테이너 안의 파일은 `a|b`처럼\n사라진다.", "evidence": ["EV-01"]},
+        {"text": "named volume은 남는다.", "evidence": ["EV-01"]},
+    ]
+    assert sent["requests"] == [
+        {
+            "request_id": "R1",
+            "problem": LABEL,
+            "text": "컨테이너 안의 파일은 `a|b`처럼 사라진다.",
+            "instruction": review_node.ADVICE["UNSUPPORTED"],
+        }
+    ]
+    assert "requests" not in json.loads(weak.asked[1].split("## 입력\n\n")[1])
+    both = json.loads(weak.asked[2].split("## 입력\n\n")[1])
+    assert both["requests"] == sent["requests"]
+    old, new = ("\n".join(both[name]) for name in ("previous", "revised"))
+    assert r"`a\|b`처럼" in old and r"`a\|b`처럼" not in new
+    assert refine_node.RECORDS in both["revised"]  # 분리한 내용은 처리 기록에 있다
+
+
+@needs_db
+def test_improved_draft_points_at_the_one_it_fixed(weak: Review) -> None:
+    weak.world.revised = written(
+        **NARROW,
+        changes=[{"kind": "정정", "location": "a", "before": "b", "after": "c", "evidence": []}],
+    )
+    weak.node(weak.s)
+    files = sorted(weak.world.drive.values(), key=lambda each: str(each["name"]))
+    assert len(files) == 2
+    text = files[1]["content"].decode()
+    topic = weak.s["topic_id"]
+    assert f'previous_draft_ref: "{topic}@draft-1"' in text
+    assert f'draft_ref: "{topic}@draft-2"' in text
+    assert 'change_reason: "판정에서 나온 고칠 점 반영"' in text
+    assert f"최초 통합 초안 {topic}@draft-1\n" in text
+    assert f"- P02 · {topic}@draft-1의 고칠 점 반영" in text and "| P02 | 정정 | a |" in text
+    front = yaml.safe_load(text.split("---\n")[1])
+    jsonschema.validate(front, SCHEMA)
+
+
+@needs_db
+def test_version_taken_by_another_run_is_not_the_one_we_fixed(weak: Review) -> None:
+    documents.issue(weak.s["topic_id"], "DOC", "0" * 64, "other-run")  # 2판을 먼저 가져간 실행
+    assert weak.node(weak.s)["normalized_ref"].endswith("@3")
+    text = next(f["content"].decode() for f in weak.world.drive.values() if "v003" in f["name"])
+    assert f'previous_draft_ref: "{weak.s["topic_id"]}@draft-1"' in text
+
+
+def take_next(review: Review) -> Callable[[], None]:
+    """다른 실행이 다음 판을 가져간다. 돌려준 함수를 부르면 저장까지 마친다."""
+    issued = documents.issue(review.s["topic_id"], "DOC", "0" * 64, "other-run")
+    return lambda: documents.mark_stored(
+        issued.document_id, issued.version, f"other-{os.urandom(4).hex()}"
+    )
+
+
+@needs_db
+@pytest.mark.parametrize("while_comparing", [False, True])
+@pytest.mark.parametrize(("support", "status"), [("SUPPORTED", "HOLD"), ("UNSUPPORTED", "REJECT")])
+def test_version_stored_in_between_leaves_the_revision_uncompared(
+    weak: Review, while_comparing: bool, support: str, status: str
+) -> None:
+    finish, answer = take_next(weak), weak.answer
+    if while_comparing:
+        weak.after_ask = lambda: finish() if len(weak.asked) == 3 else None
+    else:
+        finish()
+    weak.answer = lambda prompt: (
+        answer(prompt) if len(weak.asked) == 1 else judged(prompt, f1={"support": support})
+    )
+    found = weak.node(weak.s)
+    assert found["til_status"] == status and "비교하지 않음" in found["review_log"][-1]
+    assert "normalized_ref" not in found
+    third = by_version(weak)[1]
+    assert (third.version, third.compared_evaluation_id, third.adopted) == (3, None, None)
+    assert third.decision == ("READY" if support == "SUPPORTED" else "REJECT")
+    assert len(weak.asked) == 2 + while_comparing
+    assert weak.node(weak.s) == found and len(weak.asked) == 2 + while_comparing
+
+
+@needs_db
+def test_version_stored_after_the_comparison_changes_nothing(weak: Review) -> None:
+    finish = take_next(weak)
+    found = weak.node(weak.s)
+    kept = by_version(weak)
+    finish()
+    assert found["til_status"] == "READY" and weak.node(weak.s) == found
+    assert by_version(weak) == kept and len(weak.asked) == 3
+
+
+@needs_db
+def test_every_problem_becomes_one_request(weak: Review) -> None:
+    def answer(prompt: str) -> Any:
+        if "처럼 사라진다" not in prompt:
+            return judged(prompt)
+        other = {"basis": "INFERENCE", "support": "CONFLICT", "cited": []}
+        found = judged(prompt, answer={"support": "MISSING", "cited": []})
+        line = numbers(prompt, "- 판단 기준 ·")[0]
+        return found | {"others": [other | {"draft_line": line}], "answers_one_question": False}
+
+    weak.answer = answer
+    assert weak.node(weak.s)["til_status"] == "READY"
+    sent = json.loads(weak.world.asked[1].split("## 입력\n\n")[1])["requests"]
+    assert [(r["request_id"], r["problem"], r["text"]) for r in sent] == [
+        ("R1", "자료 부족", "named volume의 파일만 남는다."),
+        ("R2", "자료끼리 충돌", "- 판단 기준 · 내용 [EV-01]"),
+        ("R3", "질문 하나에 맞게 답하지 않음", "컨테이너를 지우면 어떤 파일이 남을까?"),
+    ]
+
+
+def _fixed(value: bool | None) -> dict[str, Any]:
+    return {"requests": [{"request_id": "R1", "fixed": value}]}
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("compared", "status", "adopted", "resolved"),
+    [
+        (_fixed(False), "REJECT", False, False),
+        ({"preserved": False}, "REJECT", False, True),
+        ({"new_error": True}, "REJECT", False, True),
+        (_fixed(None), "HOLD", None, None),
+        ({"preserved": None}, "HOLD", None, True),
+        ({"new_error": None}, "HOLD", None, True),
+    ],
+)
+def test_ready_revision_still_needs_the_comparison(
+    weak: Review, compared: dict[str, Any], status: str, adopted: Any, resolved: Any
+) -> None:
+    weak.compared = compared
+    found = weak.node(weak.s)
+    assert found["til_status"] == status and set(found) == {"til_status", "review_log"}
+    second = by_version(weak)[1]
+    assert (second.decision, second.adopted) == ("READY", adopted)
+    assert second.requests_resolved is resolved
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("support", "status", "adopted"), [("UNSUPPORTED", "REJECT", False), ("MISSING", "HOLD", None)]
+)
+def test_revision_that_is_still_weak_is_not_improved_again(
+    weak: Review, support: str, status: str, adopted: Any
+) -> None:
+    weak.answer = lambda prompt: judged(prompt, f1={"support": support})
+    for _ in range(2):
+        assert weak.node(weak.s)["til_status"] == status
+    assert by_version(weak)[1].adopted is adopted
+    assert (len(weak.world.asked), len(weak.asked), len(weak.world.drive)) == (2, 3, 2)
+
+
+@needs_db
+def test_unsupported_revision_is_rejected_even_if_the_comparison_is_unsure(weak: Review) -> None:
+    weak.answer = lambda prompt: judged(prompt, f1={"support": "UNSUPPORTED"})
+    weak.compared = {"preserved": None}
+    assert weak.node(weak.s)["til_status"] == "REJECT"
+
+
+@needs_db
+@pytest.mark.parametrize("revised", [None, written(facts=[])], ids=["그대로", "확인된 사실이 없음"])
+def test_no_new_version_keeps_the_first_verdict(weak: Review, revised: Any) -> None:
+    weak.world.revised = revised
+    for _ in range(2):
+        found = weak.node(weak.s)
+        assert found["til_status"] == "REJECT" and found["review_log"][-1] == "고쳐 쓴 새 판이 없음"
+    assert (len(weak.world.asked), len(weak.asked), len(weak.world.drive)) == (2, 1, 1)
+    assert len(weak.kept) == 1
+
+
+@needs_db
+def test_blocked_draft_is_not_improved(weak: Review, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(til.Assessment, "release", "BLOCK")
+    assert weak.node(weak.s)["til_status"] == "REJECT"
+    assert len(weak.world.asked) == 1 and len(weak.kept) == 1
+
+
+STOPS: list[tuple[Any, str]] = [
+    (til_evaluations, "save"),
+    (refine_node, "write_private"),
+    (documents, "issue"),
+    (refine_node, "save_document"),
+    (documents, "mark_stored"),
+    (review_node, "write_private"),
+    (review_node, "_comparison_log"),
+]
+
+
+@needs_db
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize(("module", "name"), STOPS, ids=[name for _, name in STOPS])
+def test_improvement_resumes_wherever_it_stopped(
+    weak: Review, monkeypatch: pytest.MonkeyPatch, module: Any, name: str, late: bool
+) -> None:
+    """부르는 순서마다 그 직전과 직후에 죽여 본다. 끝난 단계는 다시 하지 않는다."""
+    real, stops = getattr(module, name), 0
+    while True:
+        calls = 0
+
+        def die(*args: Any, stop: int = stops, **values: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls <= stop:
+                return real(*args, **values)
+            if late:
+                real(*args, **values)
+            raise Killed
+
+        with monkeypatch.context() as patch:
+            patch.setattr(module, name, die)
+            try:
+                found = weak.node(weak.s)
+                break
+            except Killed:
+                stops += 1
+    assert stops and weak.node(weak.s) == found and found["til_status"] == "READY"
+    extra = 0 if late or name != "write_private" else stops
+    judged_again, written_again = (extra, 0) if module is review_node else (0, extra)
+    assert len(weak.asked) == 3 + judged_again and len(weak.world.asked) == 2 + written_again
+    assert len(weak.world.drive) == 2 and [r.version for r in by_version(weak)] == [1, 2]
+
+
+@needs_db
+@pytest.mark.parametrize("asked", [2, 3])
+@pytest.mark.parametrize(
+    "source", [raw(sharing="FORBIDDEN"), raw(body=BODY + "더\n")], ids=["sharing", "body"]
+)
+def test_sources_changed_during_the_improvement_stop_it(
+    weak: Review, asked: int, source: Any
+) -> None:
+    def change() -> None:
+        if len(weak.asked) == asked:
+            weak.world.sources = [source]
+
+    weak.after_ask = change
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.asked) == asked and [r.version for r in weak.kept] == [1]
+
+
+@needs_db
+@pytest.mark.parametrize("asked", [0, 1, 2, 3])
+def test_contributor_renamed_during_the_review_keeps_the_first_name(
+    weak: Review, asked: int
+) -> None:
+    def rename() -> None:
+        if len(weak.asked) == asked:
+            weak.world.sources = [raw(contributor="새 이름")]
+
+    rename()
+    weak.after_ask = rename
+    assert weak.node(weak.s)["til_status"] == "READY"
+    assert len(weak.asked) == 3 and len(weak.world.drive) == 2
+    for file in weak.world.drive.values():
+        assert 'contributors: ["작성자1"]' in file["content"].decode()
+
+
+@needs_db
+def test_sources_revoked_while_rewriting_save_no_new_version(weak: Review) -> None:
+    def change() -> None:
+        weak.world.sources = [raw(sharing="FORBIDDEN")]
+
+    weak.world.after_ask = change
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 2 and len(weak.world.drive) == 1 and len(weak.kept) == 1
+
+
+@needs_db
+@pytest.mark.parametrize("version", [1, 2])
+def test_either_draft_lost_while_comparing_is_not_saved(weak: Review, version: int) -> None:
+    def lose() -> None:
+        if len(weak.asked) == 3:
+            for file_id, each in list(weak.world.drive.items()):
+                if each["name"].endswith(f"v{version:03}.md"):
+                    del weak.world.drive[file_id]
+
+    weak.after_ask = lose
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert [r.version for r in weak.kept] == [1]
+
+
+@needs_db
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("change", [{"sharing_ok": None}, {"allowed_fields": ("draft", "items")}])
+def test_comparison_needs_clearance_for_both_drafts(
+    weak: Review, version: int, change: dict[str, Any]
+) -> None:
+    def check(text: str, **to: Any) -> Clearance:
+        found = clear(text, **to)
+        if text.startswith(review_node.COMPARE) and to["draft"].version == version:
+            return _each(1, **change)(found)
+        return found
+
+    weak.check = check
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.asked) == 2 and [r.version for r in weak.kept] == [1]
+
+
+@needs_db
+@pytest.mark.parametrize("fields", [refine_node.FIELDS, refine_node.REVISE_FIELDS - {"requests"}])
+def test_rewriting_needs_its_own_clearance(weak: Review, fields: set[str]) -> None:
+    weak.world.check = lambda text, **to: allow(text, **to, allowed_fields=tuple(fields))
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 1 and len(weak.world.drive) == 1
+
+
+@needs_db
+@pytest.mark.parametrize(
+    "compared",
+    [
+        {"requests": []},
+        {"requests": [{"request_id": "R2", "fixed": True}]},
+        {"requests": [{"request_id": "R1", "fixed": True}] * 2},
+        {"preserved": "비밀문장"},
+        {"비밀문장": 1},
+    ],
+)
+def test_bad_comparison_is_not_kept(weak: Review, compared: dict[str, Any]) -> None:
+    weak.compared = compared
+    with pytest.raises(RetryableError) as caught:
+        weak.node(weak.s)
+    assert "비밀문장" not in str(caught.value) and len(weak.kept) == 1
+    weak.compared = {}
+    assert weak.node(weak.s)["til_status"] == "READY"
+    assert (len(weak.world.asked), len(weak.asked)) == (2, 4)
+
+
+@needs_db
+@pytest.mark.parametrize("suffix", [".revised.json", ".2.compare.json"])
+def test_kept_answer_for_another_evaluation_is_not_reused(weak: Review, suffix: str) -> None:
+    weak.node(weak.s)
+    path = weak.world.folder / f"{weak.s['run_id']}{suffix}"
+    local = json.loads(path.read_text(encoding="utf-8"))
+    if "revised" in local:
+        local["revised"]["evaluation_id"] = "other"
+    else:
+        local["basis"] = "other"
+    path.write_text(json.dumps(local), encoding="utf-8")
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert (len(weak.world.asked), len(weak.asked)) == (2, 3)
+
+
+@needs_db
+def test_sources_changed_before_the_rewriting_are_not_sent(
+    weak: Review, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    save = til_evaluations.save
+
+    def change(conn: Any, record: TilEvaluation) -> None:
+        save(conn, record)
+        weak.world.sources = [raw(body=BODY + "더\n")]
+
+    monkeypatch.setattr(til_evaluations, "save", change)
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 1
+
+
+def before_revising(monkeypatch: pytest.MonkeyPatch, change: Callable[[], None]) -> None:
+    """처음 판정을 저장한 뒤, 고쳐 쓰기 전에 바깥이 바뀐다."""
+    revise = refine_node.RefineNode.revise
+
+    def late(*args: Any, **values: Any) -> DocumentRef:
+        change()
+        return revise(*args, **values)
+
+    monkeypatch.setattr(refine_node.RefineNode, "revise", late)
+
+
+def spoil_file(review: Review) -> None:
+    for each in review.world.drive.values():
+        each["content"] += b"x"
+
+
+def lose_track(review: Review) -> None:
+    with connect() as conn:
+        conn.execute(
+            "update external_resources set status = 'UNKNOWN' where operation_key = %s",
+            (review.key,),
+        )
+
+
+@needs_db
+@pytest.mark.parametrize("change", [spoil_file, lose_track])
+@pytest.mark.parametrize("kept", [False, True], ids=["새로", "남긴 글로"])
+def test_judged_draft_changed_before_the_rewriting_stops_it(
+    weak: Review, monkeypatch: pytest.MonkeyPatch, change: Callable[[Review], None], kept: bool
+) -> None:
+    if kept:  # 고친 글을 남긴 뒤 새 판을 발급하기 전에 멈췄다
+        with monkeypatch.context() as patch:
+            patch.setattr(documents, "issue", lambda *a: (_ for _ in ()).throw(Killed))
+            with pytest.raises(Killed):
+                weak.node(weak.s)
+    before_revising(monkeypatch, lambda: change(weak))
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 1 + kept
+    assert len(weak.world.drive) == 1 and len(weak.kept) == 1
+
+
+@needs_db
+def test_original_changed_while_clearing_the_rewriting_is_not_sent(weak: Review) -> None:
+    check = weak.world.node.check
+
+    def late(*args: Any, **to: Any) -> Any:
+        weak.world.sources = [raw(body=BODY + "더\n")]
+        return check(*args, **to)
+
+    weak.world.check = late
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 1 and len(weak.kept) == 1
+
+
+@needs_db
+def test_draft_changed_while_rewriting_is_not_followed(weak: Review) -> None:
+    weak.world.after_ask = lambda: spoil_file(weak)
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 2 and len(weak.world.drive) == 1
+
+
+@needs_db
+def test_local_draft_must_be_what_was_judged(weak: Review) -> None:
+    path = weak.world.folder / f"{weak.s['run_id']}.json"
+    local = json.loads(path.read_text(encoding="utf-8"))
+    local["written"]["reason"] = "바꾼 이유"
+    path.write_text(json.dumps(local), encoding="utf-8")
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 1 and len(weak.kept) == 1
+
+
+@needs_db
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        _each(1, version=2),
+        _each(1, target_id="TIL-DOC-999"),
+        _each(1, file=raw(body="다른 글").source),
+        _each(1, allowed_fields=("draft", "items")),
+        _each(1, allowed_fields=("requests",)),
+        _each(1, service="other"),
+        _each(1, project="other"),
+        _each(1, sharing_ok=None),
+        _each(1, redaction_ok=None),
+        _each(0, sharing_ok=None),
+        lambda c: Clearance("other", c.checks),
+        lambda c: Clearance(c.comparison_id, c.checks[:1]),
+    ],
+)
+def test_judged_draft_needs_clearance_before_the_rewriting(weak: Review, spoil: Spoil) -> None:
+    weak.check = lambda text, **to: (
+        spoil(clear(text, **to)) if refine_node.REVISE in text else clear(text, **to)
+    )
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 1 and len(weak.kept) == 1
+
+
+@needs_db
+def test_rewriting_is_cleared_for_the_model_that_rewrites(weak: Review) -> None:
+    seen: list[Any] = []
+
+    def check(text: str, **to: Any) -> Clearance:
+        seen.append((text, to["service"], to["project"], to["evaluation_id"], to["draft"].key))
+        return clear(text, **to)
+
+    weak.check = check
+    weak.world.place = ("writer-ai", "writer-p")
+    weak.node(weak.s)
+    first = by_version(weak)[0]
+    assert seen[1] == (
+        weak.world.asked[1],
+        "writer-ai",
+        "writer-p",
+        first.evaluation_id,
+        weak.s["draft_ref"],
+    )
+    assert {each[1:3] for each in (seen[0], *seen[2:])} == {("ai", "p")}
+
+
+@needs_db
+@pytest.mark.parametrize("what", ["원문", 1, 2])
+def test_change_before_the_comparison_is_not_sent(weak: Review, what: Any) -> None:
+    """새 판을 판정하고 다시 확인한 뒤, 비교를 부르기 전에 바뀐다."""
+    read, reads = World.read_document, 0
+
+    def change() -> None:
+        if what == "원문":
+            weak.world.sources = [raw(body=BODY + "더\n")]
+        else:
+            for each in weak.world.drive.values():
+                if each["name"].endswith(f"v{what:03}.md"):
+                    each["content"] += b"x"
+
+    def late(self: World, **values: Any) -> bytes:
+        nonlocal reads
+        content = bytes(read(self, **values))
+        if len(weak.asked) == 2 and values["name"].endswith("v002.md"):
+            reads += 1
+            if reads == 1:
+                change()
+        return content
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(World, "read_document", late)
+        with pytest.raises(ManualRequiredError):
+            weak.node(weak.s)
+    assert reads and len(weak.asked) == 2 and [r.version for r in weak.kept] == [1]
+
+
+@needs_db
+def test_first_draft_of_this_run_must_still_be_here(weak: Review) -> None:
+    (weak.world.folder / f"{weak.s['run_id']}.json").unlink()
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 1
+
+
+@needs_db
+def test_improved_draft_goes_on_to_adoption(weak: Review) -> None:
+    run = Run(P01=lambda s: weak.world.node(s), P02=weak.node)
+    found = run.app.invoke(state(weak.world, weak.s["run_id"]), run.config)
+    assert found["normalized_ref"].endswith("@2") and "til_adoption" in found

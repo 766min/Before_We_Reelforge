@@ -13,3 +13,5 @@ tests
 **/*.dump
 logs
 videos
+**/node_modules
+remotion/build
