@@ -24,7 +24,7 @@ from test_til_pipeline import (  # type: ignore[import-not-found]
     _draft_payload,
 )
 
-from adapters import uploads, users
+from adapters import run_views, uploads, users
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from adapters.uploads import NewFile
@@ -95,11 +95,10 @@ def opened(email: str, world: World) -> Opened:  # noqa: F811
     return Opened(world, email)
 
 
-def test_shows_every_original_beside_the_refined_text(
+def _two_originals(
     email: str,  # noqa: F811
     world: World,  # noqa: F811
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+) -> tuple[Opened, list[str], NewFile]:
     name = world.first["run_id"]
     raw = NewFile("more.md", f"둘째 원문 {name}\n".encode(), "ALLOWED")
     (extra,) = uploads.add(f"{name}-up2", name, [raw])
@@ -114,7 +113,16 @@ def test_shows_every_original_beside_the_refined_text(
     draft = _draft_payload(evidence=[first_evidence, first_evidence | second])
     draft["facts"].append({"text": "둘째 원문의 사실이다.", "evidence": ["EV-02"]})
     author = ScriptedLLM(lambda prompt: json.dumps(draft))
-    opened = Opened(replace(world, first=first, author=author), email)
+    return Opened(replace(world, first=first, author=author), email), refs, raw
+
+
+def test_shows_every_original_beside_the_refined_text(
+    email: str,  # noqa: F811
+    world: World,  # noqa: F811
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    opened, refs, raw = _two_originals(email, world)
+    name = opened.run_id
     events = world.events()
 
     with caplog.at_level(logging.DEBUG):
@@ -309,3 +317,135 @@ def test_run_being_answered_is_not_listed(opened: Opened) -> None:
 def test_unknown_run(opened: Opened) -> None:
     assert opened.client.get(f"{LIST}/no-such-run/texts").status_code == 404
     assert opened.client.get(f"{LIST}/NO..RUN/texts").status_code == 422
+
+
+def _client(opened: Opened, **hooks: Any) -> TestClient:
+    """근거를 읽는 중간에 끼어들 수 있게 reader의 함수를 바꾼 화면."""
+    app = server.create_app()
+    read = replace(opened.read, **hooks)
+    app.include_router(adoption_view_router(opened.build, read, opened.til.load))
+    return TestClient(app, base_url=server.ORIGIN, cookies=opened.client.cookies)
+
+
+def _on_call(nth: int, change: Callable[[], None], then: Callable[..., Any]) -> Callable[..., Any]:
+    """then을 nth번째로 부를 때 먼저 change가 일어나게 한다."""
+    calls = 0
+
+    def hooked(*args: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == nth:
+            change()
+        return then(*args)
+
+    hooked.calls = lambda: calls  # type: ignore[attr-defined]
+    return hooked
+
+
+@pytest.fixture
+def linked(opened: Opened) -> Any:
+    """원문을 실행의 질문에 연결한다. 두 번째 질문은 옮길 곳이다."""
+    topics = (opened.run_id, f"{opened.run_id}-moved")
+    with connect() as conn:
+        for topic in topics:
+            conn.execute(
+                "insert into learning_topics (topic_id, question, category)"
+                " values (%s, %s, 'docker')",
+                (topic, topic),
+            )
+    opened.source(f"topic_id = '{opened.run_id}'")
+    yield opened
+    opened.source("topic_id = null")
+    with connect() as conn:
+        for table in ("learning_topic_changes", "learning_topics"):
+            conn.execute(f"delete from {table} where topic_id in (%s, %s)", topics)
+
+
+def _revise(opened: Opened) -> None:
+    source_id = opened.world.first["source_refs"][0].removeprefix("upload/").partition("@")[0]
+    file = NewFile("v2.md", f"고친 {opened.run_id}".encode(), "ALLOWED", revises=source_id)
+    uploads.add(f"{opened.run_id}-v2", opened.run_id, [file])
+
+
+def _move(opened: Opened) -> None:
+    source_id = opened.world.first["source_refs"][0].removeprefix("upload/").partition("@")[0]
+    uploads.assign_topic(opened.run_id, source_id, f"{opened.run_id}-moved")
+
+
+def _reject(opened: Opened) -> None:
+    reply = opened.world.reply(opened.request, "reject")
+    answer(opened.run_id, reply, opened.build, Silent())
+
+
+LATE: dict[str, Callable[[Opened], None] | None] = {
+    "바꾸지 않음": None,
+    "공유 금지": CHANGES["공유 금지"],
+    "다른 관리자의 반려": _reject,
+    "새 판본": _revise,
+    "질문 이동": _move,
+}
+
+
+@pytest.mark.parametrize("change", LATE.values(), ids=LATE.keys())
+def test_change_during_the_last_evidence_read(
+    linked: Opened, change: Callable[[Opened], None] | None
+) -> None:
+    """공유 결정까지 읽은 뒤 비교 결과를 읽을 때 바뀐 것도 놓치지 않는다."""
+    hook = _on_call(2, lambda: change and change(linked), linked.read.read_comparison)
+    got = _client(linked, read_comparison=hook).get(linked.path)
+    assert hook.calls() == 2  # type: ignore[attr-defined]
+    expected = (409, False) if change else (200, True)
+    assert (got.status_code, "named volume" in got.text) == expected
+
+
+def test_sharing_withdrawn_during_the_last_login_lookup(
+    opened: Opened, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    find, armed, fired = users.find, False, False
+
+    def late(token: str) -> Any:
+        nonlocal armed, fired
+        if armed:
+            armed, fired = False, True
+            opened.source("sharing = 'FORBIDDEN'")
+        return find(token)
+
+    def arm() -> None:
+        nonlocal armed
+        armed = True
+
+    monkeypatch.setattr(users, "find", late)
+    hook = _on_call(2, arm, opened.read.read_comparison)
+    got = _client(opened, read_comparison=hook).get(opened.path)
+    assert fired
+    assert (got.status_code, "named volume" in got.text) == (409, False)
+
+
+def test_first_original_withdrawn_while_the_second_is_looked_up(
+    email: str,  # noqa: F811
+    world: World,  # noqa: F811
+) -> None:
+    opened, _, _ = _two_originals(email, world)
+
+    def withdraw() -> None:
+        with connect() as conn:
+            conn.execute(
+                "update uploaded_files set sharing = 'FORBIDDEN' where upload_id = %s",
+                (f"{opened.run_id}-up",),
+            )
+
+    # 근거를 읽을 때마다 원문 둘을 차례로 찾는다. 4번째는 마지막 확인의 둘째 원문이다
+    hook = _on_call(4, withdraw, opened.read.find_source)
+    got = _client(opened, find_source=hook).get(opened.path)
+    assert hook.calls() == 4  # type: ignore[attr-defined]
+    assert (got.status_code, "named volume" in got.text) == (409, False)
+
+
+def test_admin_role_lost_while_listing(opened: Opened, monkeypatch: pytest.MonkeyPatch) -> None:
+    def demote() -> None:
+        with connect() as conn:
+            conn.execute("update users set role = 'USER' where email = %s", (opened.email,))
+
+    monkeypatch.setattr(run_views, "with_status", _on_call(1, demote, run_views.with_status))
+    got = opened.client.get(LIST)
+    assert (got.status_code, opened.run_id in got.text) == (403, False)
