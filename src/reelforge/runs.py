@@ -17,6 +17,7 @@ from langgraph.types import Command, StateSnapshot
 
 from adapters import run_records, videos
 from adapters.checkpoint import open_run
+from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError
 from common.notifications import Alert, notify
 from ports.notifier import Notifier
@@ -217,13 +218,13 @@ def review_recorded(s: State) -> bool:
     """
     said = _video_answers(s)
     saved = videos.reviews(s["run_id"])
-    if len(said) - len(saved) not in (0, 1) or not _same_reviews(s, saved, said):
+    if (
+        len(said) - len(saved) not in (0, 1)
+        or not _same_reviews(s, saved, said)
+        or not _same_approval(s["run_id"], saved, len(said))
+    ):
         raise ManualRequiredError(f"영상 검수의 기록이 저장된 답과 다릅니다: {s['run_id']}")
     if len(saved) == len(said):
-        approved = saved[-1].request if saved else None
-        # 저장한 승인 해시만 바뀌었는지 본다. 예약을 시도한 뒤에는 publications의 외래키가 막는다
-        if approved and not videos.publication(s["run_id"]) and not videos.can_book(approved):
-            raise ManualRequiredError(f"영상 검수의 기록이 저장된 답과 다릅니다: {s['run_id']}")
         return True
     # 어느 영상인지는 State에만 있어, 영상이 바뀐 뒤에는 채울 수 없다
     if approval_digest(s) != said[-1]["target"]:
@@ -253,6 +254,24 @@ def _same_reviews(s: State, saved: list[videos.Review], said: list[HumanAnswer])
             return False
         version += each["decision"] in ("redo_video", "edit_conti")  # 반려하면 새로 만든다
     return True
+
+
+def _same_approval(run_id: str, saved: list[videos.Review], rounds: int) -> bool:
+    """마지막 회차에 저장한 승인 해시가 맞고, 예약이 있으면 마지막 답을 가리키는지."""
+    if not saved:
+        return True  # 예약은 검수 기록이 있어야 남길 수 있다
+    with connect() as conn:
+        row = conn.execute(
+            "select r.approval_digest, p.review_round from review_records r"
+            " left join publications p on p.run_id = r.run_id"
+            " where r.run_id = %s and r.review_round = %s",
+            (run_id, saved[-1].review_round),
+        ).fetchone()
+    approved = saved[-1].request
+    # 예약한 뒤에는 다시 검수하지 않으므로 옛 승인을 가리키는 예약은 잘못 복원한 것이다
+    return row is not None and (
+        row[0] == (approved.digest() if approved else None) and row[1] in (None, rounds)
+    )
 
 
 def _reason(said: HumanAnswer) -> str | None:

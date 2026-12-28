@@ -304,6 +304,50 @@ def test_booked_approval_still_counts_as_recorded(run_id: str) -> None:
     assert review.run.calls[0] == "S01" and review.recorded() is True
 
 
+@pytest.mark.parametrize("booked_round", [1, 2])
+def test_booking_must_point_to_the_last_approval(run_id: str, booked_round: int) -> None:
+    """예약한 뒤에는 다시 검수하지 않으므로, 옛 승인을 가리키는 예약은 잘못 복원한 것이다."""
+    saves: list[Any] = [{"drive_file_id": "drive"}, RetryableError("잠시 안 됨")]
+
+    def store(s: Any) -> Any:
+        result = saves.pop(0) if saves else {"drive_file_id": "drive"}
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    changed = Run(S01=store, S02=lambda s: {"notion_id": "notion", "caption": "바뀐 문구"})
+    review = Reviewing(run_id, changed)
+    review.answer("approve")
+    with pytest.raises(RetryableError):
+        review.answer("approve")
+    review.run.calls.clear()
+    with connect() as conn:
+        conn.execute(
+            "insert into publications (run_id, review_round, approval_digest, status)"
+            " select run_id, review_round, approval_digest, 'UNKNOWN' from review_records"
+            " where run_id = %s and review_round = %s",
+            (run_id, booked_round),
+        )
+    if booked_round == 2:
+        review.proceed()
+        assert review.run.calls[0] == "S01"
+        return
+    with pytest.raises(ManualRequiredError, match="저장된 답과 다릅니다"):
+        review.proceed()
+    assert review.run.calls == []
+
+
+def test_last_answer_missing_after_booking_is_not_filled_in(run_id: str) -> None:
+    review = stopped_after_approval(run_id)
+    request = videos.reviews(run_id)[-1].request
+    assert request
+    videos.save_publication(request, "UNKNOWN")
+    state = cast(State, review.proceed().values)
+    last = {**runs._video_answers(state)[-1], "answered_at": "2099-01-01T00:00:00+00:00"}
+    with pytest.raises(ManualRequiredError, match="저장된 답과 다릅니다"):
+        runs.review_recorded(cast(State, {**state, "answers": [*state["answers"], last]}))
+
+
 @pytest.mark.parametrize(
     "change",
     [
