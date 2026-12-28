@@ -17,9 +17,11 @@ from test_adoption_node import (  # type: ignore[import-not-found]  # tests는 �
     shared,
 )
 
+from adapters.db import connect
 from common.exceptions import ManualRequiredError
 from reelforge.adoption_node import Evidence
 from reelforge.contracts.documents import DocumentRef
+from reelforge.storyboard_node import AdoptedTil
 from reelforge.til_reader import TilReader, _parse
 from storyboard.pilot import Source
 
@@ -90,6 +92,53 @@ def test_adopted_til_is_read_for_the_storyboard(doc: Til) -> None:
         Source(ref=doc.ref.fact(2), text="named volume은 남는다."),
     )
     assert files.read == [("f", FILE, "ALLOWED")]
+
+
+@needs_db
+@pytest.mark.parametrize("revoke", [False, True])
+def test_adopted_til_reaches_three_speakers(
+    doc: Til, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revoke: bool
+) -> None:
+    from test_storyboard_node import OUTPUT, SPEAKERS, World  # type: ignore[import-not-found]
+
+    doc.run().start()
+    read, files, state = reader(doc)
+    state.update(til_sha256=FILE, expected=[])
+    monkeypatch.setattr(World, "folder", tmp_path / "storyboards")
+    world = World()
+    world.node = replace(world.node, load_til=read)
+    # 예시 콘티의 근거를 이 시험의 두 사실로 바꾼다.
+    reply = OUTPUT.replace(REF.key, doc.ref.key)
+    for n in range(3, 7):
+        reply = reply.replace(doc.ref.fact(n), doc.ref.fact(2))
+    world.replies = {speaker: [reply] for speaker in SPEAKERS}
+    if revoke:
+
+        def withdraw(s: Any) -> AdoptedTil:
+            if files.read:
+                doc.now = shared(doc.evidence, "FORBIDDEN")
+            return read(s)
+
+        world.node = replace(world.node, load_til=withdraw)
+        with pytest.raises(ManualRequiredError, match="바뀐 정제본"):
+            world.node(state)
+        assert not world.inputs
+        return
+
+    try:
+        result = world.node(state)
+        assert result["expected"] == [f"run-1-{speaker}@1" for speaker in SPEAKERS]
+        for speaker in SPEAKERS:
+            (data,) = world.asked(speaker)
+            assert data["topic"] == "컨테이너를 지우면 무엇이 남을까?"
+            assert [item["ref"] for item in data["sources"]] == [doc.ref.fact(1), doc.ref.fact(2)]
+    finally:
+        with connect() as conn:
+            for table in ("versions", "candidates"):
+                conn.execute(
+                    f"delete from storyboard_{table} where candidate_id = any(%s)",
+                    ([f"run-1-{speaker}" for speaker in SPEAKERS],),
+                )
 
 
 CHANGED: dict[str, Callable[[Til], object]] = {
