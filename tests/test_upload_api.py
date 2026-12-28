@@ -158,26 +158,38 @@ def test_one_failure_does_not_stop_the_other_files(
     assert "비공개" not in caplog.text and "a.md" not in caplog.text
 
 
-def _refused(world: World) -> None:
-    world.drive.fails = [FatalError("거절")]
-
-
-def _busy(world: World) -> None:
-    world.drive.fails = [RetryableError("끊김")]
-
-
-@pytest.mark.parametrize("trouble", [_refused, _busy])
-def test_failed_file_can_be_sent_again(world: World, trouble: Callable[[World], None]) -> None:
-    trouble(world)
+@pytest.mark.parametrize(
+    ("errors", "statuses"),
+    [
+        # 끊긴 요청이 저장했을 수 있어, 뒤의 요청이 거절돼도 실패라고 하지 않는다
+        ([RetryableError("끊김"), FatalError("거절")], ["PENDING", "PENDING"]),
+        ([FatalError("거절"), FatalError("거절")], ["FAILED", "FAILED"]),
+        ([FatalError("거절"), RetryableError("끊김")], ["FAILED", "PENDING"]),
+    ],
+    ids=["unclear then refused", "always refused", "refused then unclear"],
+)
+def test_failure_is_shown_only_when_nothing_could_be_saved(
+    world: World, errors: list[ReelforgeError], statuses: list[str]
+) -> None:
+    world.drive.fails = errors
     upload_id = str(uuid4())
-    assert world.send(("a.md", "글"), upload_id=upload_id).json()[0]["status"] != "SAVED"
-    with connect() as conn:  # 맡은 시간이 지난 뒤
+    for status in statuses:
+        answer = world.send(("a.md", "글"), upload_id=upload_id).json()[0]
+        assert (answer["status"], answer["failure_reason"]) == (
+            status,
+            NOT_SAVED if status == "FAILED" else None,
+        )
+        _claim_expires()
+    assert world.send(("a.md", "글"), upload_id=upload_id).json()[0]["status"] == "SAVED"
+    assert len(world.drive.stored) == 1
+
+
+def _claim_expires() -> None:
+    with connect() as conn:
         conn.execute(
             "update external_resources set claim_expires_at = now() - interval '1 second'"
             " where operation_key like 'drive:til_raw:%' and status <> 'DONE'"
         )
-    assert world.send(("a.md", "글"), upload_id=upload_id).json()[0]["status"] == "SAVED"
-    assert len(world.drive.stored) == 1
 
 
 def test_sharing_is_unknown_until_the_person_confirms(world: World) -> None:

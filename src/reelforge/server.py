@@ -11,13 +11,14 @@ from common.exception_handlers import register_exception_handlers
 from common.logger import setup_logging
 
 from . import auth
-from .upload_api import upload_router
+from .upload_api import limit_body, upload_router
 
 logger = logging.getLogger(__name__)
 WEB = Path(__file__).parents[2] / "web" / "out"
 
 app = FastAPI()
 register_exception_handlers(app)
+app.middleware("http")(limit_body)
 app.include_router(auth.router)
 app.include_router(upload_router(DriveFiles()))
 # schedule_router는 정제 작업이 생기면 붙인다. 먼저 붙이면 하지 않은 회차도 실행한 것으로 남는다

@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from reelforge.server import app
+from reelforge.upload_api import MAX_BODY
 
 
 def test_app_connects_login_and_error_answers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -17,6 +18,13 @@ def test_app_connects_login_and_error_answers(monkeypatch: pytest.MonkeyPatch) -
     assert client.post("/auth/login", json={}).json()["code"] == "INVALID_REQUEST"
     response = client.get("/auth/google", follow_redirects=False)
     assert response.headers["location"] == "/?error=unavailable"
+
+
+def test_large_body_is_refused_before_it_is_read() -> None:
+    client = TestClient(app)
+    for headers in ({"Content-Length": str(MAX_BODY + 1)}, {"Transfer-Encoding": "chunked"}):
+        assert client.post("/uploads", headers=headers).status_code == 413
+    assert client.post("/uploads", headers={"Content-Length": str(MAX_BODY)}).status_code != 413
 
 
 @pytest.mark.skipif("CI" not in os.environ, reason="화면을 만들어야 한다 (npm run build)")
