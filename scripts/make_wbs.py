@@ -119,20 +119,34 @@ def prerequisites(body: str, known: Container[int]) -> tuple[list[int], list[str
     return numbers, others
 
 
-def linked(number: int, pulls: Iterable[Issue]) -> list[Issue]:
-    """본문의 Refs, Closes, Fixes 뒤에 이 이슈를 적은 PR. 본문이 한 줄로 붙은 PR도 있다."""
+def linked(number: int, pulls: Iterable[Issue]) -> tuple[list[Issue], list[Issue]]:
+    """이 이슈를 Refs, Closes, Fixes에 적은 PR과, BEF 번호와 GitHub 번호가 어긋난 PR."""
     word = "(?:refs|closes|fixes)"
-    line = re.compile(rf"^\W*{word}\b[^\n]*#{number}\b|\b{word} #{number}\b", re.I | re.M)
-    return [pull for pull in pulls if line.search(pull["body"] or "")]
+    # 본문이 한 줄로 붙은 PR도 있다
+    refs = re.compile(rf"^\W*{word}\b.*|\b{word} (?:#|BEF-)\d+", re.I | re.M)
+    agreed: list[Issue] = []
+    unsure: list[Issue] = []
+    for pull in pulls:
+        text = " ".join(refs.findall(pull["body"] or ""))
+        issues = {int(each) for each in re.findall(r"#(\d+)", text)}
+        befs = {int(each) for each in re.findall(r"BEF-(\d+)", text, re.I)}
+        by_issue, by_bef = number in issues, BEF.get(number) in befs
+        if by_issue != by_bef and issues and befs and number in BEF:
+            unsure.append(pull)
+        elif by_issue or by_bef:
+            agreed.append(pull)
+    return agreed, unsure
 
 
-def progress(issue: Issue, pulls: Iterable[Issue]) -> str:
+def progress(issue: Issue, pulls: Iterable[Issue], unsure: Iterable[Issue]) -> str:
     if issue["state"] == "CLOSED":
         return "완료"
     states = {pull["state"] for pull in pulls}
     if "OPEN" in states:
         return "진행 중 · PR 검토 중"
-    return "진행 중 · 일부 머지됨" if "MERGED" in states else "머지된 PR 없음"
+    if "MERGED" in states:
+        return "진행 중 · 일부 머지됨"
+    return "미확인 · PR 번호 확인 필요" if unsure else "머지된 PR 없음"
 
 
 def owner(issue: Issue) -> str:
@@ -156,21 +170,22 @@ def page(issues: Iterable[Issue], pulls: Iterable[Issue], made: str) -> str:
         return "<br>".join(shown + [escape(each) for each in others])
 
     def row(issue: Issue) -> str:
-        mine = linked(issue["number"], pulls)
+        mine, unsure = linked(issue["number"], pulls)
         marks = {"OPEN": "검토 중", "MERGED": "머지", "CLOSED": "닫음"}
         links = "<br>".join(
             f'<a href="{URL}/pull/{pull["number"]}">#{pull["number"]}</a> {marks[pull["state"]]}'
             f" · {escape(pull['author']['login'])}"
-            for pull in mine
+            + (" · 번호 확인 필요" if pull in unsure else "")
+            for pull in mine + unsure
         )
-        if len(mine) > 3:
-            links = f"<details><summary>{len(mine)}개</summary>{links}</details>"
+        if len(mine + unsure) > 3:
+            links = f"<details><summary>{len(mine + unsure)}개</summary>{links}</details>"
         cells = (
             name(issue["number"]),
             escape(issue["title"]),
             owner(issue),
             before(issue),
-            progress(issue, mine),
+            progress(issue, mine, unsure),
             links or "없음",
         )
         return "<tr>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>\n"
@@ -219,7 +234,9 @@ def page(issues: Iterable[Issue], pulls: Iterable[Issue], made: str) -> str:
 <li><b>담당자</b>는 GitHub 이슈의 담당자입니다.
 노드 표에는 {TEAM_WBS}의 담당자를 따로 적었고, 둘이 다르면 그대로 두었습니다.</li>
 <li><b>진행 상태</b>는 이슈가 닫혔는지와 연결된 PR로 정합니다.
-Linear의 상태는 읽지 않아 다를 수 있습니다.</li>
+Linear의 상태는 읽지 않아 다를 수 있습니다.
+본문의 BEF 번호와 GitHub 번호가 서로 다른 작업을 가리키는 PR은
+"번호 확인 필요"로 적고 진행 상태에 넣지 않습니다.</li>
 <li><b>선행 작업</b>은 이슈 본문의 "선행 이슈"에 적힌 것입니다.</li>
 <li>근거를 찾지 못한 번호와 담당은 "미확인", 정하지 않은 담당은 "미정"으로 둡니다.</li>
 </ul>

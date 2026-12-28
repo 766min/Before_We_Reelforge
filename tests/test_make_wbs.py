@@ -2,7 +2,7 @@
 
 import pytest
 
-from make_wbs import linked, page, prerequisites
+from make_wbs import linked, page, prerequisites, progress
 
 
 @pytest.mark.parametrize(
@@ -46,12 +46,22 @@ def test_page_marks_missing_owner_and_unknown_number() -> None:
         {**pull, "body": "Refs #99990, 설명"},
         {**pull, "body": "참고 #9999"},
     ]
-    assert linked(9999, pulls) == pulls[:1]
+    assert linked(9999, pulls) == (pulls[:1], [])
     one_line = {**pull, "body": "## 요약 고침 Refs BEF-1 Refs #9999 - 범위"}
-    assert linked(9999, [one_line]) == [one_line]
+    assert linked(9999, [one_line]) == ([one_line], [])
     made = page([issue, *others], pulls, "지금")
     assert "BEF 미확인 · #9999</a></td><td>&lt;b&gt;</td>" in made
     assert (
         '<span class="none">미정</span></td><td>적혀 있지 않음</td><td>진행 중 · 일부 머지됨'
         in made
     )
+
+
+def test_pull_with_conflicting_numbers_is_not_counted() -> None:
+    # PR #175: 본문은 BEF-17(#19)과 #18(BEF-16)을 함께 적었다
+    pull = {"number": 175, "state": "MERGED", "body": "Refs BEF-17\nRefs #18\n"}
+    assert linked(18, [pull]) == ([], [pull])
+    assert linked(19, [pull]) == ([], [pull])
+    assert progress({"state": "OPEN"}, [], [pull]) == "미확인 · PR 번호 확인 필요"
+    right = {**pull, "body": "Refs BEF-16, BEF-17\nRefs #18, #19\n"}
+    assert linked(18, [right]) == linked(19, [right]) == ([right], [])
