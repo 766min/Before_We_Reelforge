@@ -1,0 +1,144 @@
+"""Inspect a saved run before anyone resumes an uncertain operation."""
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Literal, cast
+
+from langchain_core.runnables import RunnableConfig
+from langgraph.types import StateSnapshot
+
+from adapters import resources, run_records
+from adapters.checkpoint import open_run
+from common.exceptions import FatalError, ReelforgeError
+from ports.publisher import PostResult, Publisher
+
+from .graph import run_status
+from .runs import Build
+from .state import State
+
+type Action = Literal["MANUAL", "ANSWER", "VERIFY_POST", "RESUME", "COMPLETE"]
+type BookingLookup = Callable[[State], resources.Record | None]
+
+
+@dataclass(frozen=True)
+class RecoveryPlan:
+    action: Action
+    stage: str | None
+    reason: str
+    last_event: run_records.EventStatus | None = None
+    post: PostResult | None = None
+
+
+def _saved_cleanup_retry(snapshot: StateSnapshot) -> bool:
+    """The CONFIRM task wrote an answer, but the next checkpoint may be missing."""
+    if (
+        snapshot.next
+        or snapshot.interrupts
+        or not any(task.name == "CONFIRM" for task in snapshot.tasks)
+    ):
+        return False
+    answers = snapshot.values.get("answers", [])
+    if not answers:
+        return False
+    latest = answers[-1]
+    return (latest.get("stage"), latest.get("target"), latest.get("decision")) == (
+        "CONFIRM",
+        "C01",
+        "not_done",
+    )
+
+
+def plan_recovery(snapshot: StateSnapshot, events: Sequence[run_records.Event]) -> RecoveryPlan:
+    """Use the checkpoint for position and the append-only log as supporting evidence."""
+    state = snapshot.values
+    waiting = snapshot.interrupts[0].value if snapshot.interrupts else {}
+    stages = snapshot.next or tuple(task.name for task in snapshot.tasks)
+    stage = waiting.get("stage") or (stages[0] if len(stages) == 1 else None)
+    event = next((row.status for row in reversed(events) if row.node == stage), None)
+
+    def plan(action: Action, reason: str) -> RecoveryPlan:
+        return RecoveryPlan(action, stage, reason, event)
+
+    cleanup_confirmation = stage == "CONFIRM" and "C01" in (
+        waiting.get("node"),
+        state.get("unconfirmed"),
+    )
+    if "C01" in stages or cleanup_confirmation or _saved_cleanup_retry(snapshot):
+        return plan("MANUAL", "REVALIDATE_CLEANUP_BEFORE_RESUMING")
+    if waiting.get("stage") != "V01" and snapshot.interrupts:
+        return plan("ANSWER", "SAVED_HUMAN_REQUEST")
+    if state.get("unconfirmed"):
+        return plan("MANUAL", "EXTERNAL_WRITE_UNCONFIRMED")
+    if stage == "B01" or "B01" in stages or state.get("publication") == "UNKNOWN":
+        return plan("MANUAL", "BOOKING_OR_PUBLICATION_UNCERTAIN")
+    if stage in ("V01", "LATER", "X01") or state.get("publication") == "PENDING":
+        return plan("VERIFY_POST", "LOOK_UP_POST_BEFORE_RESUMING")
+    if not stages:
+        if run_status(snapshot) == "HELD":
+            return plan("MANUAL", "RUN_HELD_FOR_REVIEW")
+        if state.get("publication") == "FAILED" or (
+            state.get("approval_digest") and state.get("publication") != "PUBLISHED"
+        ):
+            return plan("MANUAL", "APPROVED_RUN_WITHOUT_PROVEN_PUBLICATION")
+        return plan("COMPLETE", "NO_SAVED_STEP")
+    if stage is None:
+        return plan("MANUAL", "MULTIPLE_SAVED_STEPS")
+    if any(
+        task.error and not str(task.error).startswith("RetryableError(") for task in snapshot.tasks
+    ):
+        return plan("MANUAL", "FAILED_STEP_REQUIRES_INVESTIGATION")
+    return plan("RESUME", "CONTINUE_SAVED_STEP")
+
+
+def inspect_recovery(
+    run_id: str,
+    build: Build,
+    *,
+    read_booking: BookingLookup | None = None,
+    publisher: Publisher | None = None,
+) -> RecoveryPlan:
+    """Read the checkpoint, execution log and optionally the confirmed Buffer operation.
+
+    read_booking must bind its lookup to this run, approved video revision and
+    approval digest. A caller opens the saved request separately after inspection.
+    """
+    if not run_id.strip():
+        raise FatalError("실행 ID가 필요합니다.")
+    with open_run(run_id) as saver:
+        graph = build(saver)
+        config: RunnableConfig = {"configurable": {"thread_id": run_id}}
+        snapshot = graph.get_state(config)
+        state = cast(State, snapshot.values)
+        if state.get("run_id") != run_id:
+            raise FatalError("요청한 실행의 체크포인트가 없습니다.")
+        plan = plan_recovery(snapshot, run_records.read(run_id))
+        needs_lookup = plan.action == "VERIFY_POST" or plan.reason in (
+            "BOOKING_OR_PUBLICATION_UNCERTAIN",
+            "APPROVED_RUN_WITHOUT_PROVEN_PUBLICATION",
+        )
+        if not needs_lookup or not read_booking or not publisher:
+            return plan
+        try:
+            booking = read_booking(state)
+            if booking and booking.in_progress:
+                return RecoveryPlan("MANUAL", plan.stage, "BOOKING_IN_PROGRESS", plan.last_event)
+            post_id = state.get("buffer_post_id")
+            digest = state.get("approval_digest")
+            if (
+                not booking
+                or not booking.operation_key.startswith("buffer:")
+                or booking.status != "DONE"
+                or not post_id
+                or post_id != booking.external_id
+                or not digest
+                or digest != booking.content_hash
+            ):
+                return RecoveryPlan(
+                    "MANUAL", plan.stage, "BOOKING_EVIDENCE_INCOMPLETE", plan.last_event
+                )
+            post = publisher.result(post_id)
+        except (ReelforgeError, OSError):
+            return RecoveryPlan("MANUAL", plan.stage, "POST_LOOKUP_FAILED", plan.last_event)
+        if post.status == "UNKNOWN":
+            return RecoveryPlan("MANUAL", plan.stage, "POST_STATUS_UNKNOWN", plan.last_event, post)
+        return RecoveryPlan(plan.action, plan.stage, plan.reason, plan.last_event, post)

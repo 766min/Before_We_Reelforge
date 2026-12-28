@@ -1,0 +1,232 @@
+import os
+from collections.abc import Iterator
+from contextlib import nullcontext
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import Any
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.types import Interrupt, PregelTask, StateSnapshot
+from test_graph import Run, unknown  # type: ignore[import-not-found]  # tests is not a package
+from test_runs import QUIET, first, on_db, reply  # type: ignore[import-not-found]
+
+from adapters import migrate, run_records
+from adapters.checkpoint import open_run
+from adapters.resources import Record
+from adapters.run_records import Event
+from common.exceptions import FatalError, RetryableError
+from ports.publisher import PostResult
+from reelforge import recovery, runs
+from reelforge.recovery import inspect_recovery, plan_recovery
+
+SAVED = StateSnapshot(
+    {"run_id": "run-1"},
+    ("B01",),
+    {"configurable": {"thread_id": "run-1", "checkpoint_id": "saved"}},
+    None,
+    None,
+    None,
+    (),
+    (),
+)
+BOOKING = Record("buffer:booking:run-1:v1", "DONE", "post-1", None, None, "1" * 64, False)
+
+
+def test_interrupted_booking_requires_reconciliation() -> None:
+    event = Event(
+        "B01",
+        "STARTED",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        datetime(2026, 12, 20, tzinfo=UTC),
+    )
+    plan = plan_recovery(SAVED, [event])
+    assert plan.action == "MANUAL"
+    assert plan.stage == "B01"
+    assert plan.last_event == "STARTED"
+
+
+@pytest.fixture
+def locked_run(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    monkeypatch.setattr(recovery, "open_run", lambda _: nullcontext(InMemorySaver()))
+    monkeypatch.setattr(run_records, "read", lambda _: [])
+    build = Mock()
+    build.return_value.get_state.return_value = SAVED._replace(
+        values={"run_id": "run-1", "buffer_post_id": "post-1", "approval_digest": "1" * 64}
+    )
+    return build
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        None,
+        replace(BOOKING, status="SENT"),
+        replace(BOOKING, external_id="post-2"),
+        replace(BOOKING, content_hash="2" * 64),
+        replace(BOOKING, in_progress=True),
+    ],
+)
+def test_unproven_booking_does_not_query_or_resend(record: Record | None, locked_run: Mock) -> None:
+    publisher = Mock()
+    plan = inspect_recovery("run-1", locked_run, read_booking=lambda _: record, publisher=publisher)
+    assert plan.action == "MANUAL"
+    publisher.result.assert_not_called()
+    publisher.schedule.assert_not_called()
+
+
+def test_booked_post_is_only_looked_up(locked_run: Mock) -> None:
+    publisher = Mock()
+    publisher.result.return_value = PostResult("PUBLISHED", None, None)
+    plan = inspect_recovery(
+        "run-1", locked_run, read_booking=lambda _: BOOKING, publisher=publisher
+    )
+    publisher.result.assert_called_once_with("post-1")
+    publisher.schedule.assert_not_called()
+    assert plan.action == "MANUAL"
+    assert plan.post == PostResult("PUBLISHED", None, None)
+
+
+def test_lookup_error_remains_unverified(locked_run: Mock) -> None:
+    publisher = Mock()
+    publisher.result.side_effect = RetryableError("temporary outage")
+    plan = inspect_recovery(
+        "run-1", locked_run, read_booking=lambda _: BOOKING, publisher=publisher
+    )
+    assert plan.action == "MANUAL"
+    assert plan.reason == "POST_LOOKUP_FAILED"
+    publisher.schedule.assert_not_called()
+
+
+def test_different_saved_run_is_rejected(locked_run: Mock) -> None:
+    with pytest.raises(FatalError):
+        inspect_recovery("different-run", locked_run)
+
+
+@pytest.mark.parametrize("node, expected", [("C01", "MANUAL"), ("S01", "ANSWER")])
+def test_external_confirmation_route_depends_on_the_waiting_node(node: str, expected: str) -> None:
+    saved = SAVED._replace(
+        values={"run_id": "run-1", "unconfirmed": node},
+        next=("CONFIRM",),
+        interrupts=(Interrupt({"stage": "CONFIRM", "node": node}, id="pending-id"),),
+    )
+    plan = plan_recovery(saved, [])
+    assert plan.action == expected
+    if node == "C01":
+        assert plan.reason == "REVALIDATE_CLEANUP_BEFORE_RESUMING"
+
+
+@pytest.mark.parametrize(
+    "node, decision, expected",
+    [("C01", "not_done", "MANUAL"), ("S01", "not_done", "RESUME"), ("C01", "done", "RESUME")],
+)
+def test_saved_confirmation_routes_by_target_and_decision(
+    node: str, decision: str, expected: str
+) -> None:
+    saved = SAVED._replace(
+        values={
+            "run_id": "run-1",
+            "publication": "FAILED",
+            "unconfirmed": "",
+            "answers": [{"stage": "CONFIRM", "target": node, "decision": decision}],
+        },
+        next=(),
+        tasks=(PregelTask("confirm-task", "CONFIRM", ()),),
+    )
+    plan = plan_recovery(saved, [])
+    assert plan.action == expected
+    if expected == "MANUAL":
+        assert plan.reason == "REVALIDATE_CLEANUP_BEFORE_RESUMING"
+
+
+@pytest.fixture
+def recovery_run_id(made_runs: list[str]) -> Iterator[str]:
+    migrate.run()
+    run_id = f"recovery_{uuid4().hex}"
+    made_runs.append(run_id)
+    yield run_id
+    with open_run(run_id) as saver:
+        saver.delete_thread(run_id)
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI provides the isolated PostgreSQL database")
+@pytest.mark.parametrize(
+    "node, waiting_route, saved_route", [("C01", "MANUAL", "MANUAL"), ("S01", "ANSWER", "RESUME")]
+)
+def test_recovery_after_confirmation_write_before_checkpoint(
+    recovery_run_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    node: str,
+    waiting_route: str,
+    saved_route: str,
+) -> None:
+    run_id = recovery_run_id
+    graph = Run(
+        **{node: unknown},
+        V01=lambda _: {"publication": "FAILED"},
+        X01=lambda _: {"cleanup_verified": True},
+    )
+    build = on_db(graph)
+    h02 = runs.start(first(run_id), build, QUIET)
+    confirm = runs.answer(run_id, reply(h02, decision="approve"), build, QUIET)
+    assert confirm.interrupts[0].value["node"] == node
+    assert inspect_recovery(run_id, build).action == waiting_route
+
+    def fail_checkpoint(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("simulated checkpoint write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresSaver, "put", fail_checkpoint)
+        with pytest.raises(RuntimeError, match="simulated checkpoint write failure"):
+            response = reply(confirm, decision="not_done", feedback="checked the operation")
+            runs.answer(run_id, response, build, QUIET)
+
+    # Compare the checkpoint to the current projection on a fresh connection.
+    with open_run(run_id) as saver:
+        compiled = build(saver)
+        live = compiled.get_state({"configurable": {"thread_id": run_id}})
+        checkpoint = compiled.get_state(live.config)
+        assert checkpoint.values["unconfirmed"] == node
+        assert not live.next and not live.interrupts and live.values["unconfirmed"] == ""
+        (task,) = live.tasks
+        assert task.name == "CONFIRM"
+        *prior, saved = live.values["answers"]
+        assert checkpoint.values["answers"] == prior
+        assert (saved["stage"], saved["target"], saved["decision"]) == ("CONFIRM", node, "not_done")
+        persisted = saver.get_tuple(live.config)
+        assert persisted is not None
+        assert (task.id, "answers", [saved]) in (persisted.pending_writes or [])
+
+    plan = inspect_recovery(run_id, build)
+    assert plan.action == saved_route
+    if node == "C01":
+        assert plan.reason == "REVALIDATE_CLEANUP_BEFORE_RESUMING"
+    assert graph.calls.count(node) == 1
+
+
+@pytest.mark.parametrize(
+    "state, expected",
+    [
+        ({"next_action": "CHECK_INPUT"}, "MANUAL"),
+        ({"next_action": "VERIFY_TIL"}, "MANUAL"),
+        ({"til_status": "HOLD"}, "MANUAL"),
+        ({"production": "BLOCK"}, "MANUAL"),
+        ({"til_adoption": "BLOCK"}, "MANUAL"),
+        ({"publication": "PUBLISHED"}, "COMPLETE"),
+        ({"decision": "discard"}, "COMPLETE"),
+    ],
+)
+def test_terminal_recovery_distinguishes_held_and_completed_runs(
+    state: dict[str, str], expected: str
+) -> None:
+    saved = SAVED._replace(values={"run_id": "run-1", **state}, next=())
+    assert plan_recovery(saved, []).action == expected
