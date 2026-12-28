@@ -9,11 +9,16 @@ from adapters.tracing import Step, attach_tracing
 from common.config import positive_int, require
 from common.exceptions import FatalError, RetryableError
 
+OPENAI_URL = "https://api.openai.com/v1"
+
 
 def get_llm(
     tier: Literal["LUNA", "SOL", "TERA"] = "LUNA", project: str | None = None
 ) -> BaseChatModel:
-    """project를 주면 요청에 싣는다. 키가 다른 프로젝트의 것이면 제공자가 거절해야 한다."""
+    """project를 주면 요청에 싣고, 접속 주소가 OpenAI의 것이 아니면 멈춘다.
+
+    키가 다른 프로젝트의 것이면 제공자가 거절해야 한다.
+    """
     model = require(f"LLM_MODEL_{tier}")
     provider = require("LLM_PROVIDER")
     api_key = require("LLM_API_KEY")
@@ -32,10 +37,14 @@ def get_llm(
             max_retries=0,  # 재시도는 워크플로우에서만 한다. 여기서도 하면 횟수가 곱해진다
             **options,
         )
-        return llm
     except Exception as error:
         kind = type(error).__name__
         raise FatalError(f"AI 모델을 만들 수 없습니다. LLM 설정을 확인하세요: {kind}") from None
+    # 주소를 바꾸는 환경변수가 여럿이라 변수 대신 실제로 접속할 주소를 본다
+    client = getattr(llm, "root_client", None)
+    if project is not None and str(getattr(client, "base_url", "")).rstrip("/") != OPENAI_URL:
+        raise FatalError("AI 접속 주소가 OpenAI의 것이 아닙니다.")
+    return llm
 
 
 class LangChainGenerator:

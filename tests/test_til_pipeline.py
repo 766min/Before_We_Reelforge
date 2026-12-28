@@ -13,11 +13,13 @@ from threading import Thread
 from typing import Any, cast
 
 import pytest
+from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 
 from adapters import documents, migrate, resources, run_records, til_evaluations, uploads
 from adapters.db import connect
 from adapters.documents import Issued
+from adapters.llm import get_llm
 from adapters.til_evaluations import TilEvaluation
 from adapters.tracing import Step
 from adapters.uploads import NewFile, Source
@@ -494,15 +496,12 @@ def test_model_from_env_forwards_explicit_trace(monkeypatch: pytest.MonkeyPatch)
     assert seen == [("TERA", "refine-til")]
 
 
-def test_model_from_env_sends_the_checked_project(monkeypatch: pytest.MonkeyPatch) -> None:
-    """허용 목록과 대조한 프로젝트가 실제 요청에 실리고, 서버가 거절하면 멈춘다."""
-    monkeypatch.setenv("LLM_PROVIDER", "openai")
-    monkeypatch.setenv("LLM_API_KEY", "fake-value-1234")
-    monkeypatch.setenv("LLM_MODEL_TERA", "tera-v1")
-    monkeypatch.setenv("OPENAI_PROJECT_ID", "other-project")
+@contextmanager
+def _rejecting_server() -> Iterator[tuple[str, list[str | None]]]:
+    """받은 요청의 프로젝트 헤더를 적고 401로 거절하는 로컬 서버."""
     seen: list[str | None] = []
 
-    class WrongProject(BaseHTTPRequestHandler):
+    class Rejecting(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers["Content-Length"]))
             seen.append(self.headers["OpenAI-Project"])
@@ -511,14 +510,53 @@ def test_model_from_env_sends_the_checked_project(monkeypatch: pytest.MonkeyPatc
         def log_message(self, format: str, *args: Any) -> None:
             pass
 
-    with HTTPServer(("127.0.0.1", 0), WrongProject) as server:
+    with HTTPServer(("127.0.0.1", 0), Rejecting) as server:
         Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
-        monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+        yield f"http://127.0.0.1:{server.server_port}/v1", seen
+        server.shutdown()
+
+
+@pytest.fixture
+def openai_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("LLM_API_KEY", "fake-value-1234")
+    monkeypatch.setenv("LLM_MODEL_TERA", "tera-v1")
+    for name in ("OPENAI_API_BASE", "OPENAI_BASE_URL", "LANGSMITH_GATEWAY"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.usefixtures("openai_env")
+def test_model_from_env_sends_the_checked_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    """허용 목록과 대조한 프로젝트가 실제 요청에 실리고, 서버가 거절하면 멈춘다."""
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "other-project")
+    with _rejecting_server() as (url, seen):
+        monkeypatch.setattr("adapters.llm.OPENAI_URL", url)
+        monkeypatch.setenv("OPENAI_BASE_URL", url)
         binding = model_from_env("TERA", project="til-author")
         with pytest.raises(FatalError):
             binding.llm.generate("질문")
-        server.shutdown()
     assert seen == ["til-author"]
+
+
+@pytest.mark.usefixtures("openai_env")
+def test_model_from_env_goes_only_to_openai() -> None:
+    llm = get_llm("TERA", "til-author")
+    assert isinstance(llm, ChatOpenAI)
+    assert str(llm.root_client.base_url) == "https://api.openai.com/v1/"
+
+
+@pytest.mark.usefixtures("openai_env")
+@pytest.mark.parametrize("name", ["OPENAI_API_BASE", "OPENAI_BASE_URL", "LANGSMITH_GATEWAY"])
+def test_model_from_env_never_reaches_another_address(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    with _rejecting_server() as (url, seen):
+        monkeypatch.setenv(name, url)
+        monkeypatch.setenv("LANGSMITH_GATEWAY_API_KEY", "fake-value-5678")
+        with pytest.raises(FatalError, match="접속 주소") as caught:
+            model_from_env("TERA", project="til-author").llm.generate("질문")
+        assert url not in str(caught.value)
+    assert seen == []
 
 
 def test_model_from_env_stops_when_project_cannot_be_sent(monkeypatch: pytest.MonkeyPatch) -> None:
