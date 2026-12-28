@@ -1182,7 +1182,31 @@ def _record_post(page_id: str) -> None:
 
 @pytest.mark.parametrize("write", [_change_status, _record_post])
 @pytest.mark.parametrize("saved", [{}, {"Review Decision": "APPROVED", "Buffer Post ID": "post-1"}])
-@pytest.mark.parametrize("page_id", ["36ab1f9f4c5f80b18d3bd10a6b1d2f4e", "", "video-1"])
+@pytest.mark.parametrize(
+    "page_id",
+    [
+        "36ab1f9f4c5f80b18d3bd10a6b1d2f4e",
+        "https://app.notion.com/p/36ab1f9f4c5f80b18d3bd10a6b1d2f4e",
+        "",
+        "video-1",
+        # 아래는 모두 맞는 카드의 ID가 들어 있지만 ID나 Notion 주소의 모양이 아니다
+        "garbage26ab1f9f4c5f80b18d3bd10a6b1d2f4e",
+        "26ab1f9f4c5f80b18d3bd10a6b1d2f4e0",
+        "26ab1f9f4c5f80b18d3bd10a6b1d2f4e?pvs=204",
+        "26ab1f9f4c5f80b18d3bd10a6b1d2f4e\n",
+        "https://www.notion.so/26ab1f9f4c5f80b18d3bd10a6b1d2f4e\n",
+        "https://www.notion.so/26ab1f9f4c5f80b18d3bd10a6b1d2f4e?pvs=204\n",
+        "26ab1f9f4-c5f-80b1-8d3b-d10a6b1d2f4e",
+        "26ab1f9f-4c5f80b18d3bd10a6b1d2f4e",
+        '["26ab1f9f4c5f80b18d3bd10a6b1d2f4e"]',
+        "https://evil.example/26ab1f9f4c5f80b18d3bd10a6b1d2f4e",
+        "http://www.notion.so/26ab1f9f4c5f80b18d3bd10a6b1d2f4e",
+        "https://wwwxnotion.so/26ab1f9f4c5f80b18d3bd10a6b1d2f4e",
+        "https://app.notion.com.evil.example/p/26ab1f9f4c5f80b18d3bd10a6b1d2f4e",
+        "https://app.notion.com@evil.example/p/26ab1f9f4c5f80b18d3bd10a6b1d2f4e",
+        "https://www.notion.so/26ab1f9f4c5f80b18d3bd10a6b1d2f4e/other",
+    ],
+)
 def test_another_card_with_the_same_key_is_not_written(
     monkeypatch: pytest.MonkeyPatch,
     write: Callable[[str], None],
@@ -1201,7 +1225,9 @@ def test_another_card_with_the_same_key_is_not_written(
     [
         "26ab1f9f4c5f80b18d3bd10a6b1d2f4e",
         "26AB1F9F-4c5f-80b1-8d3b-d10a6b1d2f4e",
+        "https://app.notion.com/p/26ab1f9f4c5f80b18d3bd10a6b1d2f4e",
         "https://app.notion.com/p/26ab1f9f4c5f80b18d3bd10a6b1d2f4e?pvs=204",
+        "https://www.notion.so/26ab1f9f-4c5f-80b1-8d3b-d10a6b1d2f4e#block",
     ],
 )
 def test_same_card_is_written_however_its_id_is_shown(

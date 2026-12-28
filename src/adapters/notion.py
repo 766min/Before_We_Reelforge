@@ -514,9 +514,20 @@ def _page_id(row: dict[str, Any], place: str) -> str:
     return page_id
 
 
+# 하이픈 없는 ID나 UUID, 또는 그 ID로 끝나는 Notion 주소. 주소 뒤에는 ?나 #만 더 붙을 수 있다
+_PAGE = re.compile(
+    r"(https://(?:app\.notion\.com/p|www\.notion\.so)/)?"
+    r"((?i:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}))"
+    r"(?(1)(?:[?#].*)?)"
+)
+
+
 def _check_page(row: dict[str, Any], page_id: str | None) -> None:
     """키가 같아도 부르는 쪽이 아는 페이지가 아니면 쓰지 않는다. page_id가 None이면 보지 않는다."""
-    if page_id is not None and _page_ids(page_id) != {_page_id(row, "Notion")}:
+    if page_id is None:
+        return
+    found = _PAGE.fullmatch(page_id)
+    if found is None or _same_id(found[2]) != _page_id(row, "Notion"):
         raise ManualRequiredError("Notion에서 찾은 행이 요청한 페이지와 다른 행입니다. 확인하세요.")
 
 
