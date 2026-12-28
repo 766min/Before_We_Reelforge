@@ -2,12 +2,39 @@
 
 import os
 import re
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
-from reelforge.server import ORIGIN, app
+from reelforge import adoption_api
+from reelforge.auth import current_admin
+from reelforge.server import ORIGIN, app, create_app
 from reelforge.upload_api import MAX_BODY
+
+
+def test_adoption_api_uses_server_security(monkeypatch: pytest.MonkeyPatch) -> None:
+    answer = Mock(return_value=object())
+    monkeypatch.setattr(adoption_api, "answer", answer)
+    monkeypatch.setattr(adoption_api, "run_status", lambda _: "HELD")
+    ready = create_app(adoption=(Mock(), Mock()))
+    client = TestClient(ready, base_url=ORIGIN)
+    path = "/admin/til-adoptions/run-1"
+    body = {"request_id": "request-1", "decision": "approve"}
+    assert client.post(path, json=body).status_code == 401
+    ready.dependency_overrides[current_admin] = lambda: "admin-1"
+    assert client.post(path, json=body, headers={"host": "wrong.test"}).status_code == 400
+    assert client.post(path, json=body, headers={"origin": "https://wrong.test"}).status_code == 403
+    assert client.post(path, json=body, headers={"sec-fetch-site": "cross-site"}).status_code == 403
+    assert not answer.called
+    response = client.post(path, json=body)
+    assert response.json() == {"run_status": "HELD"}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert answer.call_args.args[:2] == (
+        "run-1",
+        {**body, "feedback": "", "reviewer_id": "admin-1", "role": "ADMIN"},
+    )
 
 
 def test_app_connects_login_and_error_answers(monkeypatch: pytest.MonkeyPatch) -> None:

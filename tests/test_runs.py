@@ -9,14 +9,17 @@ from time import monotonic, sleep
 from typing import Any, cast
 
 import pytest
-from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+from fastapi.testclient import TestClient
+from test_graph import Run, checked  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 
 from adapters import migrate, run_records
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from reelforge.auth import current_admin
 from reelforge.graph import run_status
 from reelforge.runs import Build, answer, proceed, start
+from reelforge.server import ORIGIN, create_app
 from reelforge.state import Input, State
 
 pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
@@ -197,6 +200,56 @@ def test_answer_for_another_run_changes_neither(run_id: str) -> None:
     assert proceed(run_id, on_db(run), QUIET).config == mine.config
     assert proceed(run_id + "_other", on_db(other), QUIET).config == theirs.config
     assert run.calls == other.calls == []
+
+
+def test_answer_for_wrong_stage_does_not_resume(run_id: str) -> None:
+    run = Run()
+    waiting = start(first(run_id), on_db(run), QUIET)
+    run.calls.clear()
+    with pytest.raises(FatalError, match="기다리는 요청"):
+        answer(
+            run_id,
+            reply(waiting, decision="approve"),
+            on_db(run),
+            QUIET,
+            expected_stage="H00",
+        )
+    assert run.calls == []
+
+
+@pytest.mark.parametrize(
+    ("decision", "expected"), [("approve", "PENDING_APPROVAL"), ("reject", "DISCARDED")]
+)
+def test_adoption_http_answer_resumes_saved_run(run_id: str, decision: str, expected: str) -> None:
+    """HTTP부터 체크포인트 재개까지. 근거 검증과 채택 저장은 test_adoption_node가 확인한다."""
+    saved: list[object] = []
+
+    def check(state: State) -> Any:
+        return checked(
+            "ADOPTED" if state.get("answers") and decision == "approve" else "ASK", "확인 필요"
+        )
+
+    run = Run(check_adoption=check, save_adoption=saved.append)
+    waiting = start(first(run_id), on_db(run), QUIET)
+    assert waiting.interrupts[0].value["stage"] == "H00"
+    run.calls.clear()
+    app = create_app(adoption=(on_db(run), QUIET))
+    app.dependency_overrides[current_admin] = lambda: "u1"
+    client = TestClient(app, base_url=ORIGIN)
+    path = f"/admin/til-adoptions/{run_id}"
+    body = {"request_id": waiting.interrupts[0].value["request_id"], "decision": decision}
+    if decision == "reject":
+        body["feedback"] = "근거가 부족함"
+    response = client.post(path, json=body)
+    assert response.status_code == 200
+    assert response.json() == {"run_status": expected}
+    assert len(saved) == 1
+    if decision == "reject":
+        assert run.calls == []
+    else:
+        assert "P04" in run.calls
+    assert client.post(path, json=body).status_code == 409
+    assert client.post(path, json={**body, "request_id": "wrong"}).status_code == 409
 
 
 def test_repeated_answers_book_once(run_id: str) -> None:
