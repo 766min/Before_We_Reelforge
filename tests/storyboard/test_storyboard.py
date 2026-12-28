@@ -422,7 +422,7 @@ def test_state_doc_matches_saved() -> None:
     """State 문서의 콘티 원문에 다른 칸이 섞이면 previous_storyboard로 넣을 수 없다."""
     text = _DOC.with_name("flow-nodes-state.md").read_text(encoding="utf-8")
     state: dict[str, Any] = {}
-    exec(text.split("```python\n")[1].split("```")[0], state)
+    exec(text.split("```python\n")[1].split("```")[0], state)  # noqa: S102
     saved = _save(_parse(json.loads(_OUTPUT)))
     assert state["Storyboard"].__annotations__.keys() == saved.keys()
     assert state["Scene"].__annotations__.keys() == saved["scenes"][0].keys()

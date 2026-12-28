@@ -87,7 +87,8 @@ def save(conn: Connection[tuple[Any, ...]], record: TilEvaluation) -> None:
                 f"비교한 평가가 같은 실행, 문서, 평가표의 이전 판이 아닙니다: {record.key}"
             )
     conn.execute(
-        f"insert into til_evaluations ({', '.join(COLUMNS)})"
+        # 고정된 열과 조건만 조합하고 값은 매개변수로 전달한다.
+        f"insert into til_evaluations ({', '.join(COLUMNS)})"  # noqa: S608
         f" values ({', '.join(['%s'] * len(COLUMNS))}) on conflict (evaluation_id) do nothing",
         [values[name] for name in COLUMNS],
     )
@@ -125,7 +126,8 @@ def _first(
     conn: Connection[tuple[Any, ...]], where: str, *params: str | int
 ) -> TilEvaluation | None:
     row = conn.execute(
-        f"select {', '.join(COLUMNS)} from til_evaluations where {where}"
+        # 고정된 열과 조건만 조합하고 값은 매개변수로 전달한다.
+        f"select {', '.join(COLUMNS)} from til_evaluations where {where}"  # noqa: S608
         " order by created_at desc, evaluation_id desc limit 1",
         params,
     ).fetchone()

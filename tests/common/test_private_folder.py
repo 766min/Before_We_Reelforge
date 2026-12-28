@@ -39,6 +39,6 @@ def test_shared_windows_folder_is_refused(tmp_path: Path) -> None:
     folder = tmp_path / "shared"
     folder.mkdir()
     # S-1-1-0은 Everyone이다. 이름은 Windows 언어마다 달라 번호로 적는다
-    subprocess.run(["icacls", str(folder), "/grant", "*S-1-1-0:(OI)(CI)R"], check=True)
+    subprocess.run(["icacls", str(folder), "/grant", "*S-1-1-0:(OI)(CI)R"], check=True)  # noqa: S603, S607
     with pytest.raises(FatalError, match="다른 사용자"):
         make_private_folder(folder)

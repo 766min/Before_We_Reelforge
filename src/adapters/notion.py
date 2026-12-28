@@ -420,7 +420,8 @@ def _create_key(database: Database, values: Values) -> Key:
         if not link or (database != "Storyboards" and link[1] != values["Drive File ID"]):
             raise FatalError(f"{database}의 Drive URL이 저장한 Drive 파일의 링크가 아닙니다.")
     previous = values.get("Previous Version", [])
-    assert isinstance(previous, list)  # _fits가 확인했다
+    if not isinstance(previous, list):
+        raise RuntimeError("필수 데이터의 형식이 다릅니다.")
     first = key[_IDENTITY[database][1]] == 1
     # 문서와 영상은 저장하지 못한 판본이 있을 수 있어 이전 판본이 없어도 받는다
     missing_previous = database == "Personas" and not first and not previous

@@ -43,7 +43,8 @@ class LoadTopic:
         return topic
 
     def _read(self, requested: str, source: Source) -> RawSource:
-        assert source.drive_file_id  # _shareable이 확인했다
+        if not source.drive_file_id:
+            raise RuntimeError("필수 데이터의 형식이 다릅니다.")
         return RawSource(
             requested=requested,
             ref=SourceRef(

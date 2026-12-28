@@ -43,7 +43,11 @@ line-length = 100
 src = ["src", "scripts"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP"]
+select = ["E", "F", "I", "B", "UP", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+# pytest 단언과 가짜 인증 정보, 테스트 DB의 고정된 표 이름
+"tests/**/*.py" = ["S101", "S105", "S106", "S608"]
 
 [tool.mypy]
 strict = true

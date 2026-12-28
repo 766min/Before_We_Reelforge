@@ -52,7 +52,7 @@ def test_valid_token_others_can_open_is_not_used(
     shared = token if target == "file" else token.parent
     if sys.platform == "win32":
         # S-1-1-0은 Everyone이다
-        subprocess.run(["icacls", str(shared), "/grant", "*S-1-1-0:R"], check=True)
+        subprocess.run(["icacls", str(shared), "/grant", "*S-1-1-0:R"], check=True)  # noqa: S603, S607
     else:
         shared.chmod(0o644 if target == "file" else 0o777)
 

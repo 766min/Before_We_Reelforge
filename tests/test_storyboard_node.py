@@ -1146,7 +1146,7 @@ def test_open_folder_is_refused(mode: int) -> None:
         pytest.param(lambda file: file.chmod(0o640), marks=posix),
         pytest.param(
             # S-1-1-0은 Everyone이다
-            lambda file: subprocess.run(["icacls", str(file), "/grant", "*S-1-1-0:R"], check=True),
+            lambda file: subprocess.run(["icacls", str(file), "/grant", "*S-1-1-0:R"], check=True),  # noqa: S603, S607
             marks=windows,
         ),
     ],

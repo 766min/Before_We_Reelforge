@@ -491,7 +491,8 @@ def _save_compared(
 
 def _save(conn: _Conn, seen: _Judgement, **compared: Any) -> None:
     found, target = seen.found, seen.event.target
-    assert isinstance(target, TilIdentity)
+    if not isinstance(target, TilIdentity):
+        raise RuntimeError("필수 데이터가 없거나 형식이 다릅니다.")
     record = TilEvaluation(
         **seen.ref.model_dump(),
         evaluation_id=seen.event.evaluation_id,
@@ -587,7 +588,8 @@ def _parse_strictly(text: str, ref: DocumentRef, topic_id: str, topic: RawTopic)
     )
     conditions = re.findall(r"\n\n## 적용 조건 및 예외\n\n- 적용 조건 · (.+)\n", body)
     _require(found is not None and len(conditions) == 1)
-    assert found
+    if not found:
+        raise RuntimeError("필수 데이터가 없거나 형식이 다릅니다.")
     question, answer, key = found.groups()
     # 칸 안의 |는 모두 \|로 바뀌어 있어, 양쪽이 공백인 |는 칸의 경계뿐이다
     rows = [

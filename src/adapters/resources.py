@@ -289,7 +289,8 @@ COLUMNS = (
 
 def _locked(conn: Connection[tuple[Any, ...]], key: str) -> dict[str, Any]:
     row = conn.execute(
-        f"select {', '.join(COLUMNS)} from external_resources where operation_key = %s for update",
+        # 고정된 열과 조건만 조합하고 값은 매개변수로 전달한다.
+        f"select {', '.join(COLUMNS)} from external_resources where operation_key = %s for update",  # noqa: S608
         (key,),
     ).fetchone()
     if not row:

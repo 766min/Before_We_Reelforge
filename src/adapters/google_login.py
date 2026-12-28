@@ -10,7 +10,7 @@ from common.exceptions import FatalError, RetryableError
 
 # 비밀값을 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
-TOKEN_URL = "https://oauth2.googleapis.com/token"
+TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105 - 공개 OAuth 주소
 USER_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 
 

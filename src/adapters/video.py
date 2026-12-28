@@ -369,7 +369,8 @@ def _run(
     """출력에는 콘티 글이 섞일 수 있어 오류에 싣지 않는다."""
     env = {name: os.environ[name] for name in _ENV if name in os.environ}
     try:
-        return subprocess.run(args, capture_output=True, timeout=seconds, cwd=cwd, env=env)
+        # 고정된 실행 도구에 셸을 거치지 않고 인수 목록을 전달한다.
+        return subprocess.run(args, capture_output=True, timeout=seconds, cwd=cwd, env=env)  # noqa: S603
     except subprocess.TimeoutExpired:
         raise RetryableError(f"{args[0]}이 {seconds}초 안에 끝나지 않았습니다.") from None
     except OSError as error:

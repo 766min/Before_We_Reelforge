@@ -352,7 +352,8 @@ class StoryboardNode:
         if isinstance(job.write, _Local):
             local = job.write
         else:
-            assert prompt  # 새로 쓸 콘티가 있으면 __call__에서 읽었다
+            if not prompt:
+                raise RuntimeError("필수 데이터가 없거나 형식이 다릅니다.")
             local = self._ask(run_id, til, job.version, job.basis, job.write, prompt)
         row = self.store.reserve(
             local.storyboard,
@@ -399,7 +400,8 @@ class StoryboardNode:
             # AI가 쓴 설명은 오류에 남기지 않는다. 오류는 체크포인트에 저장된다
             refs = sorted({ref for item in draft.conflicts for ref in item.evidence_refs})
             raise ManualRequiredError(f"정제본의 사실끼리 결론이 다릅니다: {til.ref.key} {refs}")
-        assert isinstance(draft, Draft)  # 빠진 자료는 _plan에서 확인했다
+        if not isinstance(draft, Draft):
+            raise RuntimeError("필수 데이터가 없거나 형식이 다릅니다.")
         local = _Local(til.ref.key, basis, draft.technical_retry_count, draft.storyboard)
         # 본인만 여는 임시 파일에 다 쓴 뒤 이름을 바꾼다. 쓰다가 멈춰도 반쯤 쓴 파일을 읽지 않는다
         handle, temporary = tempfile.mkstemp(dir=self.folder)

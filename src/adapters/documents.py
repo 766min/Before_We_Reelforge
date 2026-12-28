@@ -134,7 +134,8 @@ def _new_id(conn: Connection[tuple[Any, ...]], category_code: str) -> str:
         " from document_registry where split_part(document_id, '-', 2) = %s",
         (category_code,),
     ).fetchone()
-    assert row
+    if not row:
+        raise RuntimeError("필수 데이터가 없거나 형식이 다릅니다.")
     return f"TIL-{category_code}-{row[0]:03d}"
 
 
@@ -144,5 +145,6 @@ def _version(conn: Connection[tuple[Any, ...]], document_id: str, version: int) 
         " where document_id = %s and version = %s",
         (document_id, version),
     ).fetchone()
-    assert row  # 외래키와 last_issued_version이 가리키는 행이라 항상 있다
+    if not row:
+        raise RuntimeError("필수 데이터가 없거나 형식이 다릅니다.")
     return Issued(document_id, version, *row)

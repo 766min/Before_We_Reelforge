@@ -56,7 +56,8 @@ def save(conn: Connection[tuple[Any, ...]], record: TilAdoption) -> TilAdoption:
             "decided_at": datetime.fromisoformat(record.decided_at),
         }
         conn.execute(
-            f"insert into til_adoptions ({', '.join(COLUMNS)})"
+            # 고정된 열과 조건만 조합하고 값은 매개변수로 전달한다.
+            f"insert into til_adoptions ({', '.join(COLUMNS)})"  # noqa: S608
             f" values ({', '.join(['%s'] * len(COLUMNS))})",
             [values[name] for name in COLUMNS],
         )
@@ -103,7 +104,8 @@ def _content(record: TilAdoption) -> dict[str, Any]:
 def _select(conn: Connection[tuple[Any, ...]], where: str, *params: str | int) -> list[TilAdoption]:
     # 같은 시각이면 'REJECTED'가 'APPROVED'보다 뒤에 와서 반려가 최신이 된다
     rows = conn.execute(
-        f"select {', '.join(COLUMNS)} from til_adoptions where {where}"
+        # 고정된 열과 조건만 조합하고 값은 매개변수로 전달한다.
+        f"select {', '.join(COLUMNS)} from til_adoptions where {where}"  # noqa: S608
         " order by decided_at, decision, adoption_id",
         params,
     ).fetchall()

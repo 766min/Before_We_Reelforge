@@ -4,8 +4,8 @@ from zipfile import ZipFile
 
 
 def test_wheel_includes_evaluation(tmp_path: Path) -> None:
-    subprocess.run(
-        ["uv", "build", "--offline", "--wheel", "--out-dir", str(tmp_path)],
+    subprocess.run(  # noqa: S603
+        ["uv", "build", "--offline", "--wheel", "--out-dir", str(tmp_path)],  # noqa: S607
         cwd=Path(__file__).resolve().parents[2],
         check=True,
         timeout=60,

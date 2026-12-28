@@ -209,7 +209,8 @@ def _same(conn: Connection[tuple[Any, ...]], file: NewFile) -> Source | None:
 
 def _source(conn: Connection[tuple[Any, ...]], where: str, *values: str | None) -> Source | None:
     row = conn.execute(
-        "select source_namespace, source_id, revision, upload_id, file_number, sha256, status,"
+        # 고정된 열과 조건만 조합하고 값은 매개변수로 전달한다.
+        "select source_namespace, source_id, revision, upload_id, file_number, sha256, status,"  # noqa: S608
         " drive_file_id, sharing, sharing_decided_at, uploaded_by, sharing_decided_by"
         f" from uploaded_files where {where}",
         values,
@@ -224,5 +225,6 @@ def _new_id(conn: Connection[tuple[Any, ...]]) -> str:
         " where source_namespace = %s",
         (NAMESPACE,),
     ).fetchone()
-    assert row
+    if not row:
+        raise RuntimeError("필수 데이터가 없거나 형식이 다릅니다.")
     return f"S{row[0]:02d}"

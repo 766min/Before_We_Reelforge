@@ -88,7 +88,8 @@ def reserve(
             ),
         )
         saved = _version(conn, board.candidate_id, board.version)
-        assert saved
+        if not saved:
+            raise RuntimeError("필수 데이터가 없거나 형식이 다릅니다.")
         return saved
 
 
@@ -189,7 +190,8 @@ def save_evaluation(result: Result) -> StoredEvaluation:
         if request != expected or result.content_sha256 != asked.content_sha256:
             raise FatalError(f"등록한 요청의 평가가 아닙니다: {key}")
         old = conn.execute(
-            f"select {EVALUATION} from storyboard_evaluations"
+            # 고정된 열과 조건만 조합하고 값은 매개변수로 전달한다.
+            f"select {EVALUATION} from storyboard_evaluations"  # noqa: S608
             " where evaluation_id = %s or request_id = %s",
             (new.evaluation_id, new.request_id),
         ).fetchall()
@@ -201,7 +203,8 @@ def save_evaluation(result: Result) -> StoredEvaluation:
                 for value in asdict(new).values()
             ]
             conn.execute(
-                f"insert into storyboard_evaluations ({EVALUATION})"
+                # 고정된 열과 조건만 조합하고 값은 매개변수로 전달한다.
+                f"insert into storyboard_evaluations ({EVALUATION})"  # noqa: S608
                 f" values ({', '.join(['%s'] * len(values))})",
                 values,
             )
@@ -224,7 +227,9 @@ def read_evaluation(evaluation_id: str) -> StoredEvaluation | None:
 def _find_evaluation(where: str, *values: object) -> StoredEvaluation | None:
     with connect() as conn:
         row = conn.execute(
-            f"select {EVALUATION} from storyboard_evaluations where {where}", values
+            # 고정된 열과 조건만 조합하고 값은 매개변수로 전달한다.
+            f"select {EVALUATION} from storyboard_evaluations where {where}",  # noqa: S608
+            values,
         ).fetchone()
     return StoredEvaluation(*row) if row else None
 
@@ -233,7 +238,8 @@ def _version(
     conn: Connection[tuple[Any, ...]], candidate_id: str, version: int
 ) -> StoredStoryboard | None:
     row = conn.execute(
-        f"select {VERSION} from storyboard_versions where candidate_id = %s and version = %s",
+        # 고정된 열과 조건만 조합하고 값은 매개변수로 전달한다.
+        f"select {VERSION} from storyboard_versions where candidate_id = %s and version = %s",  # noqa: S608
         (candidate_id, version),
     ).fetchone()
     return StoredStoryboard(*row) if row else None
@@ -244,7 +250,8 @@ def _last(conn: Connection[tuple[Any, ...]], candidate_id: str) -> int:
         "select coalesce(max(version), 0) from storyboard_versions where candidate_id = %s",
         (candidate_id,),
     ).fetchone()
-    assert row
+    if not row:
+        raise RuntimeError("필수 데이터가 없거나 형식이 다릅니다.")
     return int(row[0])
 
 

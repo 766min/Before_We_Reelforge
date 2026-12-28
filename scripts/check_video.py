@@ -82,7 +82,8 @@ def main() -> None:
             sound = folder / f"{seconds}.wav"
             tone = f"sine=duration={seconds}:sample_rate=24000"
             args = ["-f", "lavfi", "-i", tone, "-ac", "1", str(sound)]
-            subprocess.run(["ffmpeg", "-y", "-v", "error", *args], check=True)
+            # 고정된 실행 도구에 셸을 거치지 않고 인수 목록을 전달한다.
+            subprocess.run(["ffmpeg", "-y", "-v", "error", *args], check=True)  # noqa: S603, S607
             return sound
 
         long = board([("code", TOO_LONG)])

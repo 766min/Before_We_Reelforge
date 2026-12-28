@@ -486,7 +486,7 @@ def test_run_id_must_be_a_safe_file_name(review: Review) -> None:
 @needs_db
 @posix
 def test_open_folder_is_refused(review: Review) -> None:
-    os.chmod(review.world.folder, 0o755)
+    os.chmod(review.world.folder, 0o755)  # noqa: S103
     review.refused(FatalError)
 
 
