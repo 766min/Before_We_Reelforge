@@ -570,6 +570,57 @@ def test_limit_and_expiration(email: str) -> None:
         users.signup(email, PASSWORD, mail.call_args.args[1])
 
 
+@needs_db
+def test_parallel_and_other_email_attempts_cannot_pass_the_limit(email: str) -> None:
+    def attempts(count: int, address: Callable[[int], str]) -> int:
+        with ThreadPoolExecutor(8) as pool:
+            return sum(
+                pool.map(lambda n: signup_mail.allowed("login", email, address(n)), range(count))
+            )
+
+    # 동시에 보내도 이메일별 10회. 시간이 지나면 다시 10회까지만 받는다
+    for _ in range(2):
+        assert attempts(16, lambda _: email) == 10
+        with connect() as conn:
+            conn.execute("update auth_limits set expires_at = now()")
+    # 이메일을 바꿔 가며 보내도 IP별 30회
+    assert attempts(36, lambda n: f"{n}-{email}") == 30
+
+
+@needs_db
+def test_limit_refuses_the_right_password_too(email: str) -> None:
+    _join(email)
+    for _ in range(10):  # 다른 테스트와 함께 쓰는 IP의 한도를 쓰지 않게 주소를 따로 둔다
+        assert signup_mail.allowed("login", email, email)
+    with _client() as client:
+        assert _login(client, email) == 429
+        assert not client.cookies
+
+
+@needs_db
+def test_one_code_works_once_even_in_parallel(email: str) -> None:
+    with patch.object(signup_mail, "deliver") as mail:
+        signup_mail.issue(email)
+
+    def join(_: int) -> str:
+        try:
+            return "joined" if users.signup(email, PASSWORD, mail.call_args.args[1]) else "taken"
+        except users.InvalidEmailCode:
+            return "used"
+
+    with ThreadPoolExecutor(4) as pool:
+        assert sorted(pool.map(join, range(4))) == ["joined", "used", "used", "used"]
+
+
+def test_google_over_the_limit_returns_to_the_login_screen() -> None:
+    client = _client()
+    with patch.object(signup_mail, "allowed", return_value=False):
+        client.get("/auth/google")
+        params = {"code": "c", "state": client.cookies[auth.STATE_COOKIE]}
+        answer = client.get("/auth/google/callback", params=params)
+    assert (answer.status_code, answer.headers["location"]) == (303, "/?error=unavailable")
+
+
 def test_signup_mail_uses_tls_and_one_recipient(monkeypatch: pytest.MonkeyPatch) -> None:
     for key, value in {
         "SMTP_HOST": "smtp.example.org",
