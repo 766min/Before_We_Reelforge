@@ -10,7 +10,7 @@ const run: Run = (work) => void work().catch((error) => expect(error).toBeInstan
 const candidate = (key: string, more = {}) => ({
   key,
   score: 80,
-  release: "UNKNOWN",
+  release: "CLEAR",
   board: { speaker_id: "ieum", title: `${key} 제목`, caption: "글", scenes: [] },
   findings: [],
   ...more,
@@ -65,6 +65,24 @@ test("내용을 읽지 못한 콘티는 고를 수 없고, 모두 못 읽었으�
   await screen.findByText("b@1 제목");
   const radios = screen.getAllByLabelText<HTMLInputElement>("이 콘티 고르기");
   expect(radios.map((radio) => radio.disabled)).toEqual([true, false]);
+});
+
+test("공유 확인이 안 된 콘티는 골라도 영상을 만들지 않는다고 알린다", async () => {
+  open({}, [[200, [candidate("a@1", { release: "UNKNOWN" }), candidate("b@1")]]]);
+  await screen.findByText("a@1 제목");
+  const [unchecked, checked] = screen.getAllByLabelText("이 콘티 고르기");
+  fireEvent.click(unchecked);
+  button("이 콘티로 정하기 (영상은 안 만들어요)");
+  fireEvent.click(checked);
+  button("이 콘티로 영상 만들기");
+});
+
+test("자료를 채우길 기다릴 때 폐기가 먼저 골라져 있지 않다", async () => {
+  open({ reason: "EDIT_ON_HOLD", choices: [], held_id: "a@2", can_regenerate: false }, [
+    [200, [candidate("a@2", { score: null })]],
+  ]);
+  await screen.findByText("a@2 제목");
+  button("자료를 채웠으니 다시 평가하기");
 });
 
 test("기준 미달은 골라도 영상을 만들지 않는다고 알린다", async () => {

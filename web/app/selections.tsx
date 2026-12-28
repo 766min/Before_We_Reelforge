@@ -31,7 +31,7 @@ const REASONS: Record<string, string> = {
   HUMAN_SELECT: "최고점이 같거나 고친 콘티가 떨어져서, 자동으로 한 편을 정하지 못했어요.",
   // 미달작으로 영상을 만들어도 되는지 팀이 정하지 않아 graph.py의 CHECK가 막는다
   HUMAN_REVIEW_REQUIRED:
-    "마스터 콘티까지 기준을 넘지 못했어요. 콘티를 골라 기록할 수는 있지만, 지금은 영상을 만들지 않고 멈춰요.",
+    "마스터 콘티까지 기준을 넘지 못했어요. 콘티를 골라 기록할 수는 있지만, 영상은 만들지 않고 이 작업이 끝나요.",
   EDIT_ON_HOLD: "고친 콘티를 평가할 자료가 부족해요.",
   OVER_LIMIT: "평가 횟수를 넘은 재평가가 들어왔어요.",
 };
@@ -50,7 +50,7 @@ const SPEAKERS: Record<string, string> = {
 const STATUS = {
   PENDING_APPROVAL: "콘티를 골랐고 영상도 만들었어요. 영상 확인에서 봐 주세요.",
   DISCARDED: "콘티를 폐기했어요.",
-  HELD: "제작 전 확인을 통과하지 못해 영상을 만들지 않고 멈췄어요.",
+  HELD: "자료가 부족하거나 제작 전 확인을 통과하지 못해, 영상을 만들지 않고 멈췄어요.",
 };
 
 export function Selections({ busy, run }: { busy: boolean; run: Run }) {
@@ -79,10 +79,16 @@ function Card({
   send: (body: Answer) => void;
 }) {
   const { request_id, choices, override } = asked;
+  const options: Decision[] = [
+    ...(choices.length ? (["select"] as const) : []),
+    ...(asked.can_regenerate ? (["regenerate"] as const) : []),
+    ...(asked.held_id ? (["reevaluate"] as const) : []),
+    "discard",
+  ];
   // undefined는 불러오는 중, null은 불러오지 못한 상태
   const [boards, setBoards] = useState<Candidate[] | null>();
   const [picked, setPicked] = useState("");
-  const [decision, setDecision] = useState<Decision>(choices.length ? "select" : "discard");
+  const [decision, setDecision] = useState(options[0]);
 
   async function load() {
     setBoards(undefined);
@@ -97,14 +103,11 @@ function Card({
     load(); // 돌려준 값을 React가 정리 함수로 부르므로 감싼다
   }, []);
 
+  // 공유 확인(CLEAR)이 끝나지 않은 콘티도 제작 전 확인에서 막힌다 (docs/schema.md)
+  const chosen = boards?.find((found) => found.key === picked);
+  const blocked = override || (chosen && chosen.release !== "CLEAR");
   const label = (name: Decision) =>
-    override && name === "select" ? "이 콘티로 정하기 (영상은 안 만들어요)" : DECISIONS[name];
-  const options: Decision[] = [
-    ...(choices.length ? (["select"] as const) : []),
-    ...(asked.can_regenerate ? (["regenerate"] as const) : []),
-    ...(asked.held_id ? (["reevaluate"] as const) : []),
-    "discard",
-  ];
+    blocked && name === "select" ? "이 콘티로 정하기 (영상은 안 만들어요)" : DECISIONS[name];
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -188,8 +191,14 @@ function Board({ found, held, pick }: { found: Candidate; held: boolean; pick: R
         <strong>{found.score === null ? "점수 없음" : `${found.score}점`}</strong>
       </div>
       {pick || <small>{held ? "자료가 부족해 보류됐어요" : "이번에는 고를 수 없어요"}</small>}
-      {found.release === "BLOCK" && <small>공유가 금지된 콘티예요.</small>}
-      {found.release === "UNKNOWN" && <small>공유해도 되는지 아직 확인하지 않았어요.</small>}
+      {found.release === "BLOCK" && (
+        <small>공유가 금지된 콘티예요. 고르면 영상을 만들지 않고 이 작업이 끝나요.</small>
+      )}
+      {found.release === "UNKNOWN" && (
+        <small>
+          공유해도 되는지 확인하지 않은 콘티예요. 고르면 영상을 만들지 않고 이 작업이 끝나요.
+        </small>
+      )}
       {board ? (
         <>
           <h2>{board.title}</h2>
