@@ -19,14 +19,12 @@ from storyboard.pilot import (
 
 from . import resources, storyboards
 from .db import connect
-from .notion import _page_id
+from .notion import _DRIVE_LINK, _page_id
 from .save_once import create_row, save_document
 from .storyboard_bodies import StoryboardBodies
 
 _VERSION_REF = re.compile(r"^([^@#\s]+)@([1-9][0-9]*)$")
-_DRIVE_LINK = re.compile(
-    r"https://drive\.google\.com/file/d/([A-Za-z0-9_-]+)(?:/view)?/?(?:\?[^\s#]*)?"
-)
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -139,7 +137,9 @@ class StoryboardRecords:
                 stored.content_sha256,
             ) != (board.candidate_id, board.version, board.content_sha256):
                 raise FatalError(f"요청한 콘티 판본과 본문이 다릅니다: {key}")
-            if stored.status == "STORED" and not stored.drive_file_id:
+            if stored.status == "STORED" and (
+                not stored.drive_file_id or not stored.drive_file_id.strip()
+            ):
                 raise FatalError(f"저장 완료된 콘티에 Drive 파일 ID가 없습니다: {key}")
 
         md_folder = self.markdown_folder_id
@@ -149,6 +149,8 @@ class StoryboardRecords:
             raise FatalError("Markdown을 저장할 Drive 폴더 ID를 확인하세요.")
 
         persona_id, persona_ver = _split_version(board.persona_version, "페르소나 판본")
+        if persona_id != board.speaker_id:
+            raise FatalError(f"콘티 화자와 페르소나 판본이 다릅니다: {key}")
 
         with connect() as conn:
             row = conn.execute(
@@ -243,7 +245,7 @@ class StoryboardRecords:
         row = self.records.find("Documents", {"Document ID": document_id, "Version": version})
         if row is None:
             raise FatalError(f"Documents에서 정확한 Source TIL 판본을 찾지 못했습니다: {raw}")
-        if row.get("Type") == "RAW":
+        if row.get("Type") != "NORMALIZED":
             raise FatalError(f"Source TIL은 정제본이어야 합니다: {raw}")
         return _page_id(row, "Documents")
 
@@ -288,7 +290,8 @@ class StoryboardRecords:
             resources.operation_key("notion", "storyboards", board.candidate_id, board.version)
         )
         if (
-            json_work is None
+            json_file_id == markdown_file_id
+            or json_work is None
             or json_work.status != "DONE"
             or json_work.external_id != json_file_id
             or json_work.content_hash != json_sha256
@@ -355,7 +358,7 @@ def _check_prior_resources(
     if expected_json_id is not None:
         if json_work is None or json_work.status == "PENDING":
             raise ManualRequiredError(f"DB와 작업 기록의 Drive 파일이 다릅니다: {key}")
-        if json_work.external_id not in (None, expected_json_id):
+        if json_work.external_id != expected_json_id:
             raise ManualRequiredError(f"DB와 작업 기록의 Drive 파일이 다릅니다: {key}")
 
 
@@ -366,21 +369,29 @@ def _verify_markdown_link(
     version: int,
 ) -> None:
     shown = notion_row.get("Drive URL")
-    match = _DRIVE_LINK.fullmatch(str(shown)) if isinstance(shown, str) else None
+    match = _DRIVE_LINK.fullmatch(shown) if isinstance(shown, str) else None
     if match is None or match[1] != markdown_file_id:
         work = resources.read(
             resources.operation_key("notion", "storyboards", candidate_id, version)
         )
-        if work is not None:
+        if (
+            work is not None
+            and work.status == "DONE"
+            and work.content_hash is not None
+            and _SHA256.fullmatch(work.content_hash)
+        ):
             claim = resources.claim(
                 "notion",
                 "storyboards",
                 candidate_id,
                 version,
-                content_hash=work.content_hash or "",
+                content_hash=work.content_hash,
                 parent_id=work.parent_id,
             )
-            resources.unknown(claim)
+            if claim.status == "DONE":
+                resources.unknown(claim)
+            else:
+                resources.release(claim)
         raise ManualRequiredError(
             f"Storyboards의 Drive URL이 Markdown 파일과 다릅니다: {candidate_id}@{version}"
         )

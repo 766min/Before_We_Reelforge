@@ -1,10 +1,12 @@
 """콘티 JSON·Markdown Drive 저장과 Notion Storyboards 연결을 검증한다."""
 
+import hashlib
 import json
 import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -331,6 +333,21 @@ def test_invalid_storyboard_never_exposes_content(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(FatalError, match="페르소나 판본"):
         records.save(_sample_board(persona_version="invalid-no-version"))
 
+    with pytest.raises(FatalError, match="화자와 페르소나"):
+        records.save(_sample_board(persona_version="doldori@1"))
+
+    bad_stored = StoredStoryboard(
+        candidate_id=board["candidate_id"],
+        version=board["version"],
+        content_sha256=board["content_sha256"],
+        status="STORED",
+        drive_file_id="   ",
+        til_version=REF.key,
+        release="UNKNOWN",
+    )
+    with pytest.raises(FatalError, match="Drive 파일 ID"):
+        records.save(board, stored=bad_stored)
+
     bad_folder = StoryboardRecords(
         StoryboardBodies(DriveFiles(), "folder"),
         NotionRecords(),
@@ -406,14 +423,51 @@ def test_normal_save_connects_drive_and_notion(case: Case) -> None:
     for score_col in ("Evaluation Score", "Verdict", "Selection Status", "Rubric Version"):
         assert score_col not in created_row
 
-    entries: tuple[tuple[resources.Provider, str, str], ...] = (
-        ("drive", "storyboard_json", result.json_file_id),
-        ("drive", "storyboard_markdown", result.markdown_file_id),
-        ("notion", "storyboards", result.notion_page_id),
+    json_sha256 = hashlib.sha256(
+        json.dumps(board, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    md_sha256 = hashlib.sha256(render_markdown(board).encode("utf-8")).hexdigest()
+    entries: tuple[tuple[resources.Provider, str, str, str, str | None, str | None], ...] = (
+        (
+            "drive",
+            "storyboard_json",
+            result.json_file_id,
+            case.json_folder["id"],
+            json_sha256,
+            None,
+        ),
+        (
+            "drive",
+            "storyboard_markdown",
+            result.markdown_file_id,
+            case.md_folder["id"],
+            md_sha256,
+            None,
+        ),
+        (
+            "notion",
+            "storyboards",
+            result.notion_page_id,
+            notion._same_id("storyboards-fake"),
+            None,
+            result.notion_url,
+        ),
     )
-    for provider, rtype, ext_id in entries:
-        work = resources.read(resources.operation_key(provider, rtype, case.candidate_id, 1))
+    for provider, rtype, ext_id, parent_id, content_hash, url in entries:
+        op_key = resources.operation_key(provider, rtype, case.candidate_id, 1)
+        work = resources.read(op_key)
         assert work is not None and work.status == "DONE" and work.external_id == ext_id
+        assert work.parent_id == parent_id
+        if content_hash is not None:
+            assert work.content_hash == content_hash
+        if url is not None:
+            assert work.url == url
+        with connect() as conn:
+            (stored_run_id,) = conn.execute(
+                "select run_id from external_resources where operation_key = %s",
+                (op_key,),
+            ).fetchone()  # type: ignore[misc]
+        assert stored_run_id == case.run_id
 
 
 @needs_db
@@ -431,6 +485,40 @@ def test_idempotent_retry_creates_no_duplicates(case: Case) -> None:
     assert case.drive.calls.count("generateIds") == 2
     assert len(case.notion.created) == 1
     assert len(case.notion.tables["Storyboards"]) == 1
+
+
+@needs_db
+def test_mark_stored_failure_recovers_without_reuploading_json(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board = case.board()
+    case.reserve(board)
+    real_mark_stored = storyboards.mark_stored
+
+    def fail_once(candidate_id: str, version: int, drive_file_id: str) -> None:
+        raise RetryableError("임시 DB 오류")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storyboards, "mark_stored", fail_once)
+        with pytest.raises(RetryableError, match="임시 DB 오류"):
+            case.records.save(board)
+
+    assert len(case.drive_files("application/json")) == 1
+    assert len(case.drive_files("text/markdown")) == 0
+    assert case.notion.created == []
+    before = storyboards.read(case.candidate_id, 1)
+    assert before is not None and before.status == "RESERVED" and before.drive_file_id is None
+
+    monkeypatch.setattr(storyboards, "mark_stored", real_mark_stored)
+    recovered = case.records.save(board)
+    assert recovered.json_file_id == case.drive_files("application/json")[0]["id"]
+    assert case.drive.calls.count("upload") == 2
+    assert len(case.drive_files("application/json")) == 1
+    assert len(case.drive_files("text/markdown")) == 1
+    assert len(case.notion.created) == 1
+    after = storyboards.read(case.candidate_id, 1)
+    assert after is not None and after.status == "STORED"
+    assert after.drive_file_id == recovered.json_file_id
 
 
 @needs_db
@@ -638,8 +726,14 @@ def test_missing_exact_source_til_version_never_guesses_latest(
 
 
 @needs_db
-def test_raw_document_is_rejected_as_source_til(case: Case) -> None:
-    case.notion.tables["Documents"][0]["Type"] = "RAW"
+@pytest.mark.parametrize("doc_type", ["RAW", None, "OTHER"])
+def test_non_normalized_document_is_rejected_as_source_til(
+    case: Case, doc_type: str | None
+) -> None:
+    if doc_type is None:
+        case.notion.tables["Documents"][0].pop("Type")
+    else:
+        case.notion.tables["Documents"][0]["Type"] = doc_type
     board = case.board()
     case.reserve(board)
 
@@ -674,6 +768,71 @@ def test_unregistered_storyboard_is_blocked(case: Case) -> None:
         case.records.save(board)
     assert case.drive.files[2:] == []
     assert case.notion.created == []
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("mismatch", "expected_error", "match"),
+    [
+        ("stored_hash", FatalError, "본문이 다릅니다"),
+        ("stored_til", FatalError, "TIL 판본"),
+        ("db_hash", FatalError, "등록한 콘티와 다릅니다"),
+        ("db_speaker", FatalError, "등록한 콘티와 다릅니다"),
+        ("stored_drive_id", ManualRequiredError, "Drive 파일이 다릅니다"),
+        ("notion_run_id", ManualRequiredError, "Run ID"),
+    ],
+)
+def test_metadata_mismatches_are_blocked(
+    case: Case, mismatch: str, expected_error: type[Exception], match: str
+) -> None:
+    board = case.board()
+    reserved = case.reserve(board)
+    stored: StoredStoryboard | None = reserved
+    if mismatch == "stored_hash":
+        stored = replace(reserved, content_sha256="0" * 64)
+    elif mismatch == "stored_til":
+        stored = replace(reserved, til_version=f"{REF.document_id}@2")
+    elif mismatch == "db_hash":
+        with connect() as conn:
+            conn.execute(
+                "update storyboard_versions set content_sha256 = %s"
+                " where candidate_id = %s and version = 1",
+                ("0" * 64, case.candidate_id),
+            )
+    elif mismatch == "db_speaker":
+        with connect() as conn:
+            conn.execute(
+                "update storyboard_candidates set speaker_id = %s where candidate_id = %s",
+                ("doldori", case.candidate_id),
+            )
+    elif mismatch == "stored_drive_id":
+        storyboards.mark_stored(case.candidate_id, 1, "db-json-id")
+        stored = replace(reserved, status="STORED", drive_file_id="other-json-id")
+    elif mismatch == "notion_run_id":
+        case.notion.tables["Storyboards"].append(
+            {
+                "url": _page_url(SB_V1_ID),
+                "Title": board["title"],
+                "Candidate ID": case.candidate_id,
+                "Version": 1,
+                "Run ID": "other-run",
+                "Drive File ID": "stale-json-id",
+                "Drive URL": "https://drive.google.com/file/d/stale-md-id/view",
+                "Content Hash": board["content_sha256"],
+                "Template Version": board["template_version"],
+                "Mode": "pilot",
+                "Source TIL": [TIL_V1_PAGE],
+                "Persona": [PERSONA_V1_PAGE],
+            }
+        )
+
+    with pytest.raises(expected_error, match=match):
+        case.records.save(board, stored=stored)
+    if mismatch == "notion_run_id":
+        assert case.notion.created == []
+    else:
+        assert case.drive.files[2:] == []
+        assert case.notion.created == []
 
 
 @needs_db
@@ -719,6 +878,27 @@ def test_mismatched_notion_markdown_url_marks_unknown(case: Case) -> None:
     work = resources.read(resources.operation_key("notion", "storyboards", case.candidate_id, 1))
     assert work is not None and work.status == "UNKNOWN"
     assert work.external_id == saved.notion_page_id
+
+
+@needs_db
+def test_fresh_save_with_mismatched_existing_notion_url_marks_unknown(case: Case) -> None:
+    board = case.board()
+    case.reserve(board)
+    # Notion에 이미 같은 후보·판본 행이 있지만 Drive URL만 다른 파일을 가리키는 경우
+    case.records.save(board)
+    with connect() as conn:
+        conn.execute(
+            "delete from external_resources where operation_key = %s",
+            (resources.operation_key("notion", "storyboards", case.candidate_id, 1),),
+        )
+    case.notion.tables["Storyboards"][0]["Drive URL"] = (
+        "https://drive.google.com/file/d/wrong-md-id/view"
+    )
+    with pytest.raises(ManualRequiredError, match="Markdown"):
+        case.records.save(board)
+    work = resources.read(resources.operation_key("notion", "storyboards", case.candidate_id, 1))
+    assert work is not None and work.status == "UNKNOWN"
+    assert len(case.notion.created) == 1
 
 
 @needs_db
