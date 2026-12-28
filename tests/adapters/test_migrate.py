@@ -335,3 +335,33 @@ def test_0013_stops_before_invalidating_unsupported_accounts(
         migrate.run()
     assert rows("select user_id from login_sessions") == [("p",)]
     assert "signup_codes" not in tables()
+
+
+@needs_db
+def test_0014_keeps_existing_uploads(
+    empty_db: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new = "0014_upload_revises.sql"
+    run_before(new, tmp_path, monkeypatch)
+    digest = "0" * 64
+    with connect() as conn:
+        conn.execute(
+            "insert into users (user_id, email, google_sub) values ('p', 'p@a.test', 'sub')"
+        )
+        conn.execute(
+            "insert into uploaded_files (upload_id, file_number, file_name, status, sharing,"
+            " source_namespace, source_id, revision, sha256, uploaded_by)"
+            " values ('u1', 1, 'a.md', 'PENDING', 'UNKNOWN', 'upload', 'S01', 'r1', %s, 'p')",
+            (digest,),
+        )
+        conn.execute(
+            "insert into uploaded_files (upload_id, file_number, file_name, status, sharing,"
+            " original_upload_id, original_file_number, sha256, uploaded_by)"
+            " values ('u2', 1, 'a-dup.md', 'PENDING', 'UNKNOWN', 'u1', 1, %s, 'p')",
+            (digest,),
+        )
+    before = rows("select * from uploaded_files order by upload_id, file_number")
+    assert new in migrate.run()
+    assert rows("select * from uploaded_files order by upload_id, file_number") == [
+        (*row, None) for row in before
+    ]
