@@ -1,16 +1,20 @@
 """M02와 M03. 음성은 M01이 가짜 음성으로 만든 것이고, 그리는 일만 흉내 낸다."""
 
 import json
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
 
+import psycopg
 import pytest
 from pydantic import ValidationError
 from test_graph import TIL_SHA256, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+from test_runs import QUIET, first, on_db, reviewable  # type: ignore[import-not-found]
 from test_voice_node import (  # type: ignore[import-not-found]
     LINES,
     NAME,
@@ -21,10 +25,12 @@ from test_voice_node import (  # type: ignore[import-not-found]
     state,
 )
 
-from adapters import videos
+from adapters import migrate, videos
+from adapters.checkpoint import open_run
+from adapters.db import connect
 from adapters.video import Video
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
-from reelforge import video_node
+from reelforge import runs, video_node
 from reelforge.contracts.documents import DocumentRef
 from reelforge.contracts.publication import PublicationRequest
 from reelforge.contracts.video import RenderOutput, TimelineOutput, VoiceOutput
@@ -32,6 +38,7 @@ from reelforge.state import State
 from reelforge.storyboard_node import AdoptedTil
 from reelforge.video_node import RenderNode, TimelineNode
 
+ORIGINAL_ADD = videos.add_video
 KEY = f"{NAME}@1"
 TIL = AdoptedTil(
     DocumentRef(document_id="TIL-DOC-001", version=1),
@@ -292,17 +299,130 @@ def test_graph_goes_from_storyboard_to_approval(studio: Studio) -> None:
     assert request.digest() == s["approval_digest"]
 
 
-def test_resume_after_lost_commit_response(studio: Studio, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.skipif("CI" not in os.environ, reason="격리 PostgreSQL 필요")
+@pytest.mark.parametrize("failure", ["committed", "rollback", "changed", "conflict", "unreadable"])
+def test_video_commit_boundary(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch, made_runs: list[str], failure: str
+) -> None:
+    migrate.run()
+    run_id = "run-1"
+    made_runs.append(run_id)
+    build = on_db(graph(studio))
+    original_exit = psycopg.Transaction.__exit__
+    pending: Any = None
+
+    def lose_response(tx: Any, *args: Any) -> Any:
+        nonlocal pending
+        result = original_exit(tx, *args)
+        if pending is tx.connection:
+            pending = None
+            if failure == "changed":
+                path.write_bytes(b"changed")
+            raise psycopg.OperationalError("commit response lost")
+        return result
+
+    @contextmanager
+    def save() -> Iterator[Any]:
+        nonlocal pending
+        with connect() as conn:
+            yield conn
+            if failure == "rollback":
+                raise psycopg.OperationalError("before commit")
+            if failure in ("committed", "changed", "unreadable"):
+                pending = conn
+
+    path = studio.world.node.folder / run_id / "video-v001.mp4"
+    content = b"mock mp4"
+    digest = sha256(content).hexdigest()
+
+    def render(*args: Any) -> Video:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return Video(path, digest)
+
+    monkeypatch.setattr(video_node, "make_video", render)
+
+    def record(video: videos.Video) -> None:
+        with monkeypatch.context() as patch:
+            patch.setattr(psycopg.Transaction, "__exit__", lose_response)
+            patch.setattr(videos, "connect", save)
+            ORIGINAL_ADD(video)
+
+    def unavailable(run_id: str) -> list[videos.Video]:
+        raise RetryableError("재조회 실패")
+
+    read = videos.videos
+    if failure == "unreadable":
+        monkeypatch.setattr(videos, "videos", unavailable)
+
+    with reviewable(run_id):
+        with connect() as conn:
+            conn.execute(
+                "insert into storyboard_candidates (candidate_id, run_id, speaker_id)"
+                " values (%s,%s,%s)",
+                (NAME, run_id, "ieum"),
+            )
+            conn.execute(
+                "insert into storyboard_versions (candidate_id, version, content_sha256, status,"
+                " til_version) values (%s,1,%s,'RESERVED','til@1')",
+                (NAME, "c" * 64),
+            )
+        try:
+            expected = videos.Video(run_id, "run-1-video", 1, NAME, 1, digest)
+            if failure == "conflict":
+                ORIGINAL_ADD(replace(expected, sha256="a" * 64))
+            monkeypatch.setattr(videos, "add_video", record)
+            if failure == "committed":
+                snapshot = runs.start(first(run_id), build, QUIET)
+                assert runs.proceed(run_id, build, QUIET).interrupts
+            else:
+                error = {
+                    "changed": ManualRequiredError,
+                    "unreadable": ManualRequiredError,
+                    "conflict": FatalError,
+                    "rollback": RetryableError,
+                }[failure]
+                with pytest.raises(error):
+                    runs.start(first(run_id), build, QUIET)
+                with open_run(run_id) as saver:
+                    stopped = build(saver).get_state({"configurable": {"thread_id": run_id}})
+                assert stopped.next == ("M03",) and not stopped.interrupts
+                monkeypatch.setattr(videos, "videos", read)
+                monkeypatch.setattr(videos, "add_video", ORIGINAL_ADD)
+                if failure != "rollback":
+                    with pytest.raises((FatalError, ManualRequiredError)):
+                        runs.proceed(run_id, build, QUIET)
+                    assert videos.videos(run_id) == [
+                        replace(expected, sha256="a" * 64) if failure == "conflict" else expected
+                    ]
+                    return
+                assert videos.videos(run_id) == []
+                snapshot = runs.proceed(run_id, build, QUIET)
+            assert snapshot.interrupts[0].value["stage"] == "H02"
+            assert snapshot.values["preview_sha256"] == digest
+            assert videos.videos(run_id) == [expected]
+        finally:
+            with open_run(run_id) as saver:
+                saver.delete_thread(run_id)
+            with connect() as conn:
+                conn.execute("delete from videos where run_id = %s", (run_id,))
+                conn.execute("delete from storyboard_versions where candidate_id = %s", (NAME,))
+                conn.execute("delete from storyboard_candidates where candidate_id = %s", (NAME,))
+
+
+def test_repeated_save_uses_the_same_version(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch
+) -> None:
     saved: list[videos.Video] = []
 
     def record(video: videos.Video) -> None:
         saved.append(video)
         if len(saved) == 1:
-            raise ConnectionError("저장 응답 유실")
+            raise RetryableError("저장 전 실패")
 
     monkeypatch.setattr(videos, "add_video", record)
     run = graph(studio)
-    with pytest.raises(ConnectionError):
+    with pytest.raises(RetryableError):
         run.start()
     stopped = run.app.get_state(run.config)
     assert (stopped.next, stopped.interrupts) == (("M03",), ())
