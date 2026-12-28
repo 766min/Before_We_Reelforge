@@ -27,6 +27,7 @@ CHECK = dict(
         "GENERATE_STORYBOARD",
         "EVALUATE_STORYBOARD",
         "REVISE_STORYBOARD",
+        "SYNTHESIZE_VOICE",
         "LANGFUSE",
     ],
 )
