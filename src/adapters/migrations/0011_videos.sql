@@ -1,4 +1,7 @@
 -- 읽고 쓰는 코드는 adapters/videos.py에 있다. 영상 파일은 서버와 Drive에 있고 여기에는 찾고 대조할 값만 둔다
+-- 영상이 같은 실행의 콘티만 가리키게 하려고 둔다
+alter table storyboard_candidates add unique (candidate_id, run_id);
+
 create table videos (
     video_id text not null,
     version integer not null check (version >= 1),
@@ -9,8 +12,10 @@ create table videos (
     drive_file_id text unique check (drive_file_id ~ '\S'),  -- 승인한 뒤 Drive에 저장하면 채운다
     created_at timestamptz not null default now(),
     primary key (video_id, version),
+    unique (run_id, version),
     unique (run_id, video_id, version),
-    foreign key (candidate_id, candidate_version) references storyboard_versions
+    foreign key (candidate_id, candidate_version) references storyboard_versions,
+    foreign key (candidate_id, run_id) references storyboard_candidates (candidate_id, run_id)
 );
 
 -- 영상 검수에서 받아들인 답마다 한 행이다. 고치거나 지우지 않는다
@@ -50,6 +55,6 @@ create table publications (
     created_at timestamptz not null default now(),
     foreign key (run_id, review_round, approval_digest)
         references review_records (run_id, review_round, approval_digest),
-    check (status <> 'SCHEDULED' or buffer_post_id is not null),
+    check (status not in ('SCHEDULED', 'PUBLISHED') or buffer_post_id is not null),
     check (status = 'PUBLISHED' or num_nonnulls(published_at, permalink) = 0)
 );

@@ -18,7 +18,7 @@ from adapters.videos import (
     Video,
     add_review,
     add_video,
-    approved,
+    can_book,
     publication,
     reviews,
     save_publication,
@@ -121,10 +121,35 @@ def test_video_already_saved_is_not_replaced(run: str) -> None:
     add_video(video)  # 저장한 뒤 다시 불러도 파일 ID가 남는다
     with pytest.raises(FatalError, match="다른 영상"):
         add_video(replace(video, sha256="f" * 64))
+    with pytest.raises(FatalError, match="다른 영상"):
+        add_video(replace(video, drive_file_id=f"{run}-other"))
+    add_video(replace(video, drive_file_id=f"{run}-file"))
     for version, file in ((1, f"{run}-other"), (2, f"{run}-file")):
         with pytest.raises(FatalError, match="다른 파일"):
             stored(video.video_id, version, file)
     assert videos(run) == [replace(video, drive_file_id=f"{run}-file")]
+
+
+def test_video_of_another_run_storyboard_is_not_saved(run: str) -> None:
+    other = f"{run}-other"
+    run_records.set_status(other, "DRAFT")
+    try:
+        with pytest.raises(FatalError, match="ForeignKeyViolation"):
+            add_video(Video(other, f"{other}-video", 1, run, 1, "a" * 64))
+        assert videos(other) == []
+    finally:
+        with connect() as conn:
+            conn.execute("delete from videos where run_id = %s", (other,))
+            conn.execute("delete from workflow_runs where run_id = %s", (other,))
+
+
+@pytest.mark.parametrize(("name", "version"), [("a-video", 1), ("a-video", 2), ("video", 3)])
+def test_run_has_one_video_made_in_order(run: str, name: str, version: int) -> None:
+    video = made(run)
+    add_review(answer(video, 1))
+    with pytest.raises(FatalError, match="버전"):
+        add_video(replace(video, video_id=f"{run}-{name}", version=version, sha256="f" * 64))
+    assert videos(run) == [video] and can_book(asked(video))
 
 
 def test_same_answer_sent_together_is_one_round(run: str) -> None:
@@ -169,24 +194,37 @@ def test_rejection_needs_a_reason(run: str) -> None:
 def test_anything_changed_after_approval_needs_a_new_one(run: str, changed: dict[str, Any]) -> None:
     video = made(run)
     add_review(answer(video, 1))
-    assert approved(asked(video))
-    assert not approved(asked(video, **changed))
+    assert can_book(asked(video))
+    assert not can_book(asked(video, **changed))
     with pytest.raises(FatalError, match="다시 승인"):
         save_publication(asked(video, **changed), "SCHEDULED", buffer_post_id=run)
     assert publication(run) is None
 
 
+def test_approval_with_another_saved_digest_cannot_be_booked(run: str) -> None:
+    video = made(run)
+    add_review(answer(video, 1))
+    with connect() as conn:  # 복원이나 손으로 채워 저장한 해시만 다른 경우
+        conn.execute(
+            "update review_records set approval_digest = %s where run_id = %s", ("a" * 64, run)
+        )
+    assert not can_book(asked(video))
+    with pytest.raises(FatalError, match="다시 승인"):
+        save_publication(asked(video), "UNKNOWN")
+    assert publication(run) is None
+
+
 def test_old_approval_is_not_used(run: str) -> None:
     video = made(run)
-    assert not approved(asked(video))
+    assert not can_book(asked(video))
     add_review(answer(video, 1))
     later: dict[str, Any] = {"publish_at": "2099-01-02T00:00:00+00:00"}
     add_review(answer(video, 2, **later))  # 시각이 지나 같은 영상을 다시 승인했다
-    assert not approved(asked(video)) and approved(asked(video, **later))
+    assert not can_book(asked(video)) and can_book(asked(video, **later))
     made(run, 2)
-    assert not approved(asked(video, **later))
+    assert not can_book(asked(video, **later))
     add_review(answer(video, 3, "discard"))
-    assert not approved(asked(video, **later))
+    assert not can_book(asked(video, **later))
 
 
 def test_unknown_time_stays_empty_until_it_is_known(run: str) -> None:
@@ -203,17 +241,20 @@ def test_unknown_time_stays_empty_until_it_is_known(run: str) -> None:
     assert save_publication(request, "PUBLISHED") == full
     with pytest.raises(FatalError, match="permalink"):
         save_publication(request, "PUBLISHED", permalink=REEL + "other")
-    with pytest.raises(FatalError, match="되돌리지"):
-        save_publication(request, "SCHEDULED")
-    assert publication(run) == full
+    for status in ("SCHEDULED", "UNKNOWN"):
+        with pytest.raises(FatalError, match="되돌리지"):
+            save_publication(request, status)
+    assert publication(run) == full and not can_book(request)
 
 
 def test_unknown_booking_blocks_another_one(run: str) -> None:
     video = made(run)
     add_review(answer(video, 1))
     save_publication(asked(video), "UNKNOWN")
+    assert not can_book(asked(video))
     again: dict[str, Any] = {"publish_at": "2099-01-02T00:00:00+00:00"}
     add_review(answer(video, 2, **again))
+    assert not can_book(asked(video, **again))
     with pytest.raises(FatalError, match="이미 예약"):
         save_publication(asked(video, **again), "SCHEDULED", buffer_post_id=f"{run}-post")
     found = save_publication(asked(video), "SCHEDULED", buffer_post_id=f"{run}-post")
@@ -226,6 +267,7 @@ def test_unknown_booking_blocks_another_one(run: str) -> None:
         ("SCHEDULED", {}),
         ("SCHEDULED", {"buffer_post_id": ""}),
         ("SCHEDULED", {"buffer_post_id": "post", "published_at": SENT}),
+        ("PUBLISHED", {"published_at": SENT, "permalink": REEL}),
         ("FAILED", {"permalink": REEL}),
     ],
 )

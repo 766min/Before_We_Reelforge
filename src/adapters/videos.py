@@ -1,6 +1,7 @@
 """영상 판본, 검수, 게시 결과를 DB에 남긴다. 규칙은 docs/schema.md의 "영상"부터 "게시 상태"까지다.
 
-add_video → add_review → approved → Buffer 예약 → save_publication 순서로 부른다.
+add_video → add_review → can_book → save_publication(UNKNOWN) → Buffer 예약 → save_publication
+순서로 부른다.
 같은 값으로 다시 불러도 행이 늘지 않고, 이미 적은 값과 다르면 FatalError를 낸다.
 """
 
@@ -57,17 +58,22 @@ class Publication:
 
 
 def add_video(video: Video) -> None:
-    """만든 영상을 남긴다. 다시 만들면 새 버전으로 부르고 이전 행은 그대로 둔다."""
+    """만든 영상을 남긴다. 실행 하나에 영상 ID는 하나고, 다시 만들면 버전만 1 올려 부른다."""
     with connect() as conn:
         _lock(conn, video.run_id)
-        saved = _videos(conn, "(video_id, version) = (%s, %s)", video.video_id, video.version)
+        made = _videos(conn, video.run_id)
+        saved = made[video.version - 1 : video.version]
         if not saved:
+            if video.version != len(made) + 1 or (made and made[0].video_id != video.video_id):
+                raise FatalError(
+                    f"이 실행의 다음 버전이 아닙니다: {video.video_id}@{video.version}"
+                )
             conn.execute(
                 "insert into videos (run_id, video_id, version, candidate_id, candidate_version,"
                 " sha256, drive_file_id) values (%s, %s, %s, %s, %s, %s, %s)",
                 _values(video),
             )
-        elif replace(saved[0], drive_file_id=video.drive_file_id) != video:
+        elif video not in (saved[0], replace(saved[0], drive_file_id=None)):
             raise FatalError(f"같은 버전에 다른 영상이 있습니다: {video.video_id}@{video.version}")
 
 
@@ -117,9 +123,14 @@ def add_review(review: Review) -> None:
             )
 
 
-def approved(request: PublicationRequest) -> bool:
-    """지금 영상과 게시 조건이 마지막 승인 그대로인지. 거짓이면 예약하지 말고 다시 승인받는다."""
+def can_book(request: PublicationRequest) -> bool:
+    """예약을 시도한 적이 없고, 지금 영상과 게시 조건이 마지막 승인 그대로인지.
+
+    동시에 부른 둘 다 참일 수 있다. 부르는 쪽이 resources.claim으로 작업을 맡은 뒤에 확인한다.
+    """
     with connect() as conn:
+        if _publication(conn, request.run_id):
+            return False
         return _approved_round(conn, request) is not None
 
 
@@ -174,7 +185,7 @@ def save_publication(
 def videos(run_id: str) -> list[Video]:
     """이 실행에서 만든 모든 판본. 오래된 순서다."""
     with connect() as conn:
-        return _videos(conn, "run_id = %s", run_id)
+        return _videos(conn, run_id)
 
 
 def reviews(run_id: str) -> list[Review]:
@@ -202,11 +213,11 @@ def _lock(conn: Connection[tuple[Any, ...]], run_id: str) -> None:
         raise FatalError(f"없는 실행입니다: {run_id}")
 
 
-def _videos(conn: Connection[tuple[Any, ...]], where: str, *values: str | int) -> list[Video]:
+def _videos(conn: Connection[tuple[Any, ...]], run_id: str) -> list[Video]:
     rows = conn.execute(
         "select run_id, video_id, version, candidate_id, candidate_version, sha256, drive_file_id"
-        f" from videos where {where} order by video_id, version",
-        values,
+        " from videos where run_id = %s order by version",
+        (run_id,),
     )
     return [Video(*row) for row in rows]
 
@@ -240,11 +251,16 @@ def _request(row: tuple[Any, ...]) -> PublicationRequest:
 
 def _approved_round(conn: Connection[tuple[Any, ...]], request: PublicationRequest) -> int | None:
     last = _reviews(conn, request.run_id)[-1:]
-    made = _videos(conn, "run_id = %s", request.run_id)
+    made = _videos(conn, request.run_id)
     # 승인한 뒤 영상을 다시 만들었으면 옛 영상의 승인을 쓰지 않는다
-    if last and last[0].request == request and made[-1].version == request.video_version:
-        return last[0].review_round
-    return None
+    if not (last and last[0].request == request and made[-1].version == request.video_version):
+        return None
+    # 복원이나 채워 넣기로 저장한 해시만 다를 수 있다. 예약한 뒤 publications의 외래키에서 알면 늦다
+    same = conn.execute(
+        "select 1 from review_records where (run_id, review_round, approval_digest) = (%s, %s, %s)",
+        (request.run_id, last[0].review_round, request.digest()),
+    ).rowcount
+    return last[0].review_round if same else None
 
 
 def _publication(conn: Connection[tuple[Any, ...]], run_id: str) -> Publication | None:
