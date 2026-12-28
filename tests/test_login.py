@@ -24,7 +24,6 @@ from reelforge.schedule import schedule_router
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 PASSWORD = "correct-horse-battery"
-NAME = "돌돌이"
 SCHEDULE = "/admin/schedule"
 SIX = {"scan_cron": "0 6 * * *"}
 
@@ -66,7 +65,7 @@ def _login(client: TestClient, email: str, password: str = PASSWORD) -> int:
 
 def _join(email: str, role: users.Role | None = None) -> str:
     """가입하고 역할을 정한 계정의 ID."""
-    assert users.signup(email, PASSWORD, "별명" + os.urandom(4).hex())
+    assert users.signup(email, PASSWORD)
     user_id: str = next(u["user_id"] for u in users.everyone() if u["email"] == email)
     if role:
         with connect() as conn:
@@ -81,14 +80,12 @@ def _join(email: str, role: users.Role | None = None) -> str:
 def test_new_account_waits_until_an_admin_approves(email: str) -> None:
     admin_id = _join("boss-" + email, "ADMIN")
     with _client() as admin, _client() as member:
-        body = {"email": email.upper(), "password": PASSWORD, "name": NAME}
+        body = {"email": email.upper(), "password": PASSWORD}
         assert member.post("/auth/signup", json=body).status_code == 204
         assert member.post("/auth/signup", json=body | {"email": email}).status_code == 409
-        same_name = body | {"email": "other-" + email}
-        assert member.post("/auth/signup", json=same_name).json()["detail"] == auth.NAME_TAKEN
         assert _login(member, email) == 204
         me = member.get("/auth/me").json()
-        assert (me["email"], me["role"], me.pop("name")) == (email, None, NAME)
+        assert (me["email"], me["role"], me.pop("name")) == (email, None, None)
         assert email not in me["user_id"]
         # 헤더로 역할을 속여도 쓰지 않는다
         assert member.get(SCHEDULE, headers={"X-Role": "ADMIN"}).status_code == 403
@@ -282,23 +279,45 @@ def test_google_account_is_found_by_sub(email: str, monkeypatch: pytest.MonkeyPa
 
 
 @needs_db
-def test_missing_name_is_asked_and_saved(email: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    with _client() as client:
-        assert client.put("/auth/me/name", json={"name": NAME}).status_code == 401
-        _google(client, monkeypatch, GoogleUser("sub-" + email, email))
-        assert client.get("/auth/me").json()["name"] is None
-        for wrong in ("", " 가 \n", "가" * 21, "돌돌\u200b이", "돌\0이"):
-            assert client.put("/auth/me/name", json={"name": wrong}).status_code == 422
-        # 승인을 기다리는 동안에도 정할 수 있다
-        assert client.put("/auth/me/name", json={"name": "  돌돌이   kim "}).status_code == 204
-        assert client.get("/auth/me").json()["name"] == "돌돌이 kim"
+def test_name_is_set_once_after_approval(email: str) -> None:
+    def save(client: TestClient, name: str) -> int:
+        return client.put("/auth/me/name", json={"name": name}).status_code
 
+    member_id, other_id = _join(email, "USER"), _join("other-" + email)
+    with _client() as member, _client() as other:
+        assert save(member, "돌돌이 kim") == 401
+        _login(member, email)
+        _login(other, "other-" + email)
+        # 승인 전에는 이름을 차지할 수 없다
+        assert save(other, "돌돌이 kim") == 403
+        assert users.set_name(other_id, "돌돌이 kim") is False
+        for wrong in ("", " 가 \n", "가" * 21, "돌돌\u200b이", "돌\0이"):
+            assert save(member, wrong) == 422
+        assert save(member, "  돌돌이   kim ") == 204
+        # 답을 못 받아 같은 이름을 다시 보낸 것은 괜찮고, 다른 이름으로는 못 바꾼다
+        assert [save(member, name) for name in ("돌돌이 kim", "새 이름")] == [204, 409]
+        assert member.get("/auth/me").json()["name"] == "돌돌이 kim"
+
+        with connect() as conn:
+            conn.execute(
+                "update users set role = 'USER', verify_code = null where user_id = %s", (other_id,)
+            )
+        users.set_role(member_id, None)  # 승인을 취소해도 전에 쓴 이름은 남는다
         # 대소문자만 다르거나 한글을 나눠 적어도 같은 이름이다
-        users.google_login("sub2-" + email, "other-" + email)
-        _google(client, monkeypatch, GoogleUser("sub2-" + email, "other-" + email))
-        same = normalize("NFD", "돌돌이 KIM")
-        assert client.put("/auth/me/name", json={"name": same}).status_code == 409
-        assert client.get("/auth/me").json()["name"] is None
+        assert save(other, normalize("NFD", "돌돌이 KIM")) == 409
+        assert other.get("/auth/me").json()["name"] is None
+
+
+@needs_db
+def test_two_people_cannot_take_a_name_at_once(email: str) -> None:
+    first, second = _join(email, "USER"), _join("b-" + email, "USER")
+    name = os.urandom(4).hex()
+    with ThreadPoolExecutor(1) as pool:
+        with connect() as conn:
+            conn.execute("update users set name = %s where user_id = %s", (name, first))
+            late = pool.submit(users.set_name, second, name)
+            _wait_for_locks(1)
+        assert isinstance(late.exception(timeout=10), users.NameTaken)
 
 
 @needs_db
@@ -385,7 +404,7 @@ def test_google_answers(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_invalid_request_does_not_echo_the_password() -> None:
     client = TestClient(_client().app)
     for body in ({"email": "bad", "password": PASSWORD}, {"email": "a@b.test", "password": "짧다"}):
-        answer = client.post("/auth/signup", json=body | {"name": NAME})
+        answer = client.post("/auth/signup", json=body)
         assert answer.status_code == 422
         assert body["password"] not in answer.text
 

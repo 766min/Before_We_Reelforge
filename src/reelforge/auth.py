@@ -21,7 +21,6 @@ logger = logging.getLogger(__name__)
 
 COOKIE = "reelforge_session"
 STATE_COOKIE = "reelforge_google_state"
-NAME_TAKEN = "다른 사람이 쓰는 이름입니다. 다른 이름을 적어 주세요."
 Token = Annotated[str | None, Cookie(alias=COOKIE)]
 
 
@@ -56,7 +55,6 @@ class Signup(BaseModel, extra="forbid"):
     password: Annotated[
         str, Field(min_length=users.MIN_PASSWORD, max_length=users.MAX_PASSWORD, repr=False)
     ]
-    name: Name
 
 
 class Login(BaseModel, extra="forbid"):
@@ -64,7 +62,7 @@ class Login(BaseModel, extra="forbid"):
     password: Annotated[str, Field(max_length=users.MAX_PASSWORD, repr=False)]
 
 
-class NameChange(BaseModel, extra="forbid"):
+class NewName(BaseModel, extra="forbid"):
     name: Name
 
 
@@ -83,11 +81,7 @@ def _remember(response: Response, name: str, value: str, seconds: int) -> None:
 
 @router.post("/auth/signup", status_code=204)
 def signup(body: Signup) -> None:
-    try:
-        added = users.signup(body.email, body.password, body.name)
-    except users.NameTaken:
-        raise HTTPException(409, NAME_TAKEN) from None
-    if not added:
+    if not users.signup(body.email, body.password):
         raise HTTPException(409, "이미 가입한 이메일입니다.")
 
 
@@ -161,11 +155,13 @@ def me(user: Annotated[User, Depends(logged_in)]) -> dict[str, Any]:
 
 
 @router.put("/auth/me/name", status_code=204)
-def change_name(body: NameChange, user: Annotated[User, Depends(logged_in)]) -> None:
+def set_name(body: NewName, user: Annotated[User, Depends(current_user)]) -> None:
     try:
-        users.set_name(user.user_id, body.name)
+        saved = users.set_name(user.user_id, body.name)
     except users.NameTaken:
-        raise HTTPException(409, NAME_TAKEN) from None
+        raise HTTPException(409, "다른 사람이 쓰는 이름입니다. 다른 이름을 적어 주세요.") from None
+    if not saved:
+        raise HTTPException(409, "이미 이름을 정했습니다. 화면을 새로고침해 주세요.")
 
 
 @router.get("/admin/users", dependencies=[Depends(current_admin)])

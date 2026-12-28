@@ -1,31 +1,29 @@
 import { type FormEvent, useState } from "react";
 import { api, ApiError, type Run } from "./api";
 
-type Props = { run: Run; enter: () => Promise<unknown> };
-
-export function Login({ run, enter }: Props) {
+export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> }) {
   const [joining, setJoining] = useState(false);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const { name, ...account } = Object.fromEntries(new FormData(event.currentTarget));
+    const body = Object.fromEntries(new FormData(event.currentTarget));
     run(async () => {
       let joined = false;
       try {
         if (joining) {
-          await api("POST", "/auth/signup", { ...account, name });
+          await api("POST", "/auth/signup", body);
           // 이제 계정이 있으니 다시 누르면 가입이 아니라 로그인을 한다
           joined = true;
           setJoining(false);
         }
-        await api("POST", "/auth/login", account);
+        await api("POST", "/auth/login", body);
       } catch (error) {
         if (!(error instanceof ApiError)) throw error;
         if (joined) {
           throw new ApiError(error.status, "가입은 됐지만 로그인하지 못했어요. 다시 로그인해 주세요.");
         }
         if (error.status === 422) {
-          throw new ApiError(422, "입력한 내용의 형식을 확인해 주세요.");
+          throw new ApiError(422, "이메일과 비밀번호 형식을 확인해 주세요.");
         }
         // 답을 받지 못했거나 서버 오류면 계정이 만들어졌는지 알 수 없다
         if (joining && (error.status === 0 || error.status >= 500)) {
@@ -49,7 +47,6 @@ export function Login({ run, enter }: Props) {
         <p>오늘 배운 내용을 짧은 영상으로 만들어 보세요.</p>
       </div>
       <form className="stack" onSubmit={submit}>
-        {joining && <NameField />}
         <div className="field">
           <label htmlFor="email">이메일</label>
           <input
@@ -89,54 +86,6 @@ export function Login({ run, enter }: Props) {
         </button>
       </p>
     </section>
-  );
-}
-
-/** 구글로 처음 로그인했거나 전에 가입해 이름이 없는 사람에게 한 번 묻는다. */
-export function AskName({ run, enter }: Props) {
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const body = Object.fromEntries(new FormData(event.currentTarget));
-    run(async () => {
-      try {
-        await api("PUT", "/auth/me/name", body);
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 422) {
-          throw new ApiError(422, "쓸 수 없는 이름이에요. 다른 이름을 적어 주세요.");
-        }
-        throw error;
-      }
-      await enter();
-    });
-  }
-
-  return (
-    <section className="panel narrow stack">
-      <h1 className="center">이름을 알려 주세요</h1>
-      <form className="stack" onSubmit={submit}>
-        <NameField />
-        <button className="primary">저장하고 계속하기</button>
-      </form>
-    </section>
-  );
-}
-
-function NameField() {
-  return (
-    <div className="field">
-      <label htmlFor="name">이름(별명)</label>
-      <input
-        id="name"
-        name="name"
-        required
-        maxLength={20}
-        pattern=".*\S.*\S.*"
-        title="빈칸을 빼고 2자 이상 적어 주세요."
-        autoComplete="nickname"
-        aria-describedby="name-rule"
-      />
-      <small id="name-rule">2~20자. TIL 정리 문서에 작성자로 들어가요. 별명도 괜찮아요.</small>
-    </div>
   );
 }
 

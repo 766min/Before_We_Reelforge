@@ -29,7 +29,7 @@ class User(NamedTuple):
     email: str
     role: Role | None  # None은 승인 대기
     verify_code: str | None  # 본인에게만 보여 준다. None은 확인을 마친 계정
-    name: str | None  # None이면 화면이 묻는다
+    name: str | None  # None이면 승인된 뒤에 화면이 묻는다
 
 
 def _hash(password: str, salt: str) -> str:
@@ -66,20 +66,17 @@ class NameTaken(Exception):
     """다른 사람이 쓰는 이름이다."""
 
 
-def signup(email: str, password: str, name: str) -> bool:
+def signup(email: str, password: str) -> bool:
     """승인을 기다리는 계정을 만든다. 이미 가입한 이메일이면 False."""
     if not re.fullmatch(EMAIL, email):
         raise FatalError("이메일 형식이 아닙니다.")
     hashed = _new_hash(password)
     with connect() as conn:
-        try:
-            added = conn.execute(
-                "insert into users (user_id, email, password_hash, verify_code, name)"
-                " values (%s, %s, %s, %s, %s) on conflict (email) do nothing",
-                (_new_id(), email.lower(), hashed, secrets.token_hex(4), name),
-            )
-        except UniqueViolation:
-            raise NameTaken from None
+        added = conn.execute(
+            "insert into users (user_id, email, password_hash, verify_code)"
+            " values (%s, %s, %s, %s) on conflict (email) do nothing",
+            (_new_id(), email.lower(), hashed, secrets.token_hex(4)),
+        )
         return added.rowcount == 1
 
 
@@ -149,12 +146,22 @@ def find(token: str) -> User | None:
     return User(*row) if row else None
 
 
-def set_name(user_id: str, name: str) -> None:
+def set_name(user_id: str, name: str) -> bool:
+    """승인받은 사람의 이름을 한 번만 정한다. 승인 전이거나 다른 이름이 이미 있으면 False.
+
+    승인 전에 받으면 모르는 사람이 팀원의 이름을 먼저 차지하고, 바꾸게 하면 비운 이름을 다른
+    사람이 써서 전에 만든 정제본의 작성자와 구분할 수 없다.
+    """
     with connect() as conn:
         try:
-            conn.execute("update users set name = %s where user_id = %s", (name, user_id))
+            changed = conn.execute(
+                "update users set name = %s where user_id = %s and role is not null"
+                " and (name is null or name = %s)",  # 답을 못 받아 다시 보낸 것은 성공이다
+                (name, user_id, name),
+            )
         except UniqueViolation:
             raise NameTaken from None
+        return changed.rowcount == 1
 
 
 def logout(token: str) -> None:
