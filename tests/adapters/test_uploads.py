@@ -80,6 +80,7 @@ def test_each_file_gets_its_own_result(me: str) -> None:
     found = find(first.source_namespace, first.source_id, first.revision)
     assert found == replace(first, status="SAVED", drive_file_id=f"{me}-file")
     assert found.sharing_decided_at and found.sharing_decided_at.tzinfo
+    assert found.sharing_decided_by == me
     assert find(first.source_namespace, first.source_id, "r2") is None
 
 
@@ -108,8 +109,10 @@ def test_uploading_again_never_lifts_a_ban(
 ) -> None:
     first = upload(me, 1, md(me, before))
     assert (first.sharing, first.sharing_decided_at is None) == (before, before == "UNKNOWN")
+    assert first.sharing_decided_by == (None if before == "UNKNOWN" else me)
     second = upload(me, 2, md(me, again), by=f"{me}-other")
     assert second.sharing == after
+    assert second.sharing_decided_by == (me if after == before else f"{me}-other")
     assert (second.source_id, second.upload_id) == (first.source_id, first.upload_id)
     with connect() as conn:
         row = conn.execute(

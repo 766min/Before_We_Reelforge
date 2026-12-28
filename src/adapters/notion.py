@@ -258,7 +258,15 @@ class NotionRecords:
         _check_source(database, query, source_id)
         return _run(work)
 
-    def set_status(self, database: Database, key: Key, column: str, value: str) -> None:
+    def set_status(
+        self,
+        database: Database,
+        key: Key,
+        column: str,
+        value: str,
+        *,
+        page_id: str | None = None,
+    ) -> None:
         kind, *options = COLUMNS[_env_name(database)].get(column, "없음").split()
         if kind not in ("select", "status") or value not in options:
             raise FatalError(f"{database}의 {column}에 넣을 수 없는 값입니다: {value}")
@@ -270,6 +278,7 @@ class NotionRecords:
             row = await _find(client, query, key)
             if row is None:
                 raise FatalError(f"{database}에서 상태를 바꿀 행을 찾지 못했습니다.")
+            _check_page(row, page_id)
             if row.get(column) == value:
                 return
             # 같은 값을 다시 넣어도 결과가 같아, 응답을 잃으면 다시 해도 된다
@@ -290,7 +299,13 @@ class NotionRecords:
 
         _run(work)
 
-    def set_publish_info(self, key: Key, values: Mapping[str, str | datetime | None]) -> None:
+    def set_publish_info(
+        self,
+        key: Key,
+        values: Mapping[str, str | datetime | None],
+        *,
+        page_id: str | None = None,
+    ) -> None:
         database: Database = "Publications"
         if _identity(database, key) != key:
             raise FatalError("게시 정보를 적을 행은 ID와 버전으로만 찾습니다.")
@@ -314,6 +329,7 @@ class NotionRecords:
             row = await _find(client, query, key)
             if row is None:
                 raise FatalError(f"{database}에서 게시 정보를 적을 행을 찾지 못했습니다.")
+            _check_page(row, page_id)
             wanted = {column: value for column, value in values.items() if value is not None}
             new = {
                 column: value for column, value in wanted.items() if not _holds(row, column, value)
@@ -496,6 +512,23 @@ def _page_id(row: dict[str, Any], place: str) -> str:
     if not isinstance(url, str) or others or not re.fullmatch(r"[0-9a-f]{32}", page_id):
         raise ManualRequiredError(f"{place}의 행에서 페이지 ID를 알 수 없습니다. 확인하세요.")
     return page_id
+
+
+# 하이픈 없는 ID나 UUID, 또는 그 ID로 끝나는 Notion 주소. 주소 뒤에는 ?나 #만 더 붙을 수 있다
+_PAGE = re.compile(
+    r"(https://(?:app\.notion\.com/p|www\.notion\.so)/)?"
+    r"((?i:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}))"
+    r"(?(1)(?:[?#].*)?)"
+)
+
+
+def _check_page(row: dict[str, Any], page_id: str | None) -> None:
+    """키가 같아도 부르는 쪽이 아는 페이지가 아니면 쓰지 않는다. page_id가 None이면 보지 않는다."""
+    if page_id is None:
+        return
+    found = _PAGE.fullmatch(page_id)
+    if found is None or _same_id(found[2]) != _page_id(row, "Notion"):
+        raise ManualRequiredError("Notion에서 찾은 행이 요청한 페이지와 다른 행입니다. 확인하세요.")
 
 
 def _query(database: Database, key: Key) -> dict[str, Any]:

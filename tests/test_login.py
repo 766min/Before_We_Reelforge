@@ -284,7 +284,7 @@ def test_google_does_not_open_a_password_account(
     _join(email, "ADMIN")
     with _client() as client:
         answer = _google(client, monkeypatch, GoogleUser("sub-" + email, email))
-        assert answer.status_code == 409
+        assert answer.headers["location"] == "/?error=password"
         assert auth.COOKIE not in client.cookies
 
 
@@ -294,13 +294,39 @@ def test_google_callback_needs_the_browser_that_started(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(google_login, "identify", never)
     client = TestClient(_client().app, base_url="https://testserver", follow_redirects=False)
-    url = "/auth/google/callback"
-    assert client.get(url, params={"code": "c"}).status_code == 400
-    assert client.get(url, params={"code": "c", "state": "다른 값"}).status_code == 400
+
+    def back(**params: str) -> str:
+        return client.get("/auth/google/callback", params=params).headers["location"]
+
+    assert back(code="c") == "/?error=retry"
+    assert back(code="c", state="다른 값") == "/?error=retry"
     client.get("/auth/google")
-    assert client.get(url, params={"code": "c", "state": "다른 값"}).status_code == 400
+    assert back(code="c", state="다른 값") == "/?error=retry"
     state = client.cookies[auth.STATE_COOKIE]
-    assert client.get(url, params={"error": "access_denied", "state": state}).status_code == 401
+    assert back(error="access_denied", state=state) == "/?error=google"
+
+
+def test_google_trouble_returns_to_the_login_screen(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    private = "비공개 문구"
+
+    def broken(*_: str) -> None:
+        raise RetryableError(private)
+
+    client = _client()
+    # 구글에 연결하지 못했을 때, 그다음에는 DB에 저장하지 못했을 때
+    for target, name in ((google_login, "identify"), (users, "google_login")):
+        with monkeypatch.context() as patch:
+            patch.setattr(google_login, "identify", lambda code: GoogleUser("1", "a@b.test"))
+            patch.setattr(target, name, broken)
+            client.get("/auth/google")
+            state = client.cookies[auth.STATE_COOKIE]
+            answer = client.get("/auth/google/callback", params={"code": "c", "state": state})
+        assert (answer.status_code, answer.headers["location"]) == (303, "/?error=unavailable")
+        assert auth.COOKIE not in client.cookies
+    assert "RetryableError" in caplog.text
+    assert private not in caplog.text
 
 
 def _answer(token: httpx.Response, user: httpx.Response) -> Callable[[], httpx.Client]:
