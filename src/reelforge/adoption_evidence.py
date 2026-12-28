@@ -23,6 +23,7 @@ from .contracts.base import Text
 from .contracts.documents import DocumentRef, StoredTil
 from .evaluation import EvaluationEvent, EvaluationFindings, TilIdentity, til
 from .evaluation.domain import Evidence as EvaluationEvidence
+from .preflight import _same_uploader
 from .refine_node import FACT_HEADER, HANDOFF, RECORDS, _file_name, _table
 
 _SUPPORT_BY_DECISION: dict[
@@ -91,6 +92,8 @@ class AdoptionEvidenceReader:
     read_comparison: Callable[
         [StoredTil, tuple[AdoptionSource, ...]], OriginalComparison | None
     ] = _no_comparison
+    # 외부 전송 전 검사(TilPreflight)와 같은 규칙이어야 한다
+    allow_decider: Callable[[uploads.Source], bool] = _same_uploader
 
     def __call__(self, run_id: str, ref: DocumentRef) -> Evidence | None:
         record = self.read_evaluation(ref)
@@ -182,6 +185,9 @@ class AdoptionEvidenceReader:
             sharing: Sharing = (
                 found.sharing if (found.status == "SAVED" and found.drive_file_id) else "UNKNOWN"
             )
+            # 권한이 확인되지 않은 사람의 허용은 확인하지 않은 것으로 본다
+            if sharing == "ALLOWED" and not self.allow_decider(found):
+                sharing = "UNKNOWN"
             decided_at = (
                 found.sharing_decided_at.astimezone(UTC).isoformat()
                 if found.sharing_decided_at is not None

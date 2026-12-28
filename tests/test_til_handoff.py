@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -32,6 +32,7 @@ from reelforge.original_comparison import Clearance, ComparisonCheck
 from reelforge.refine_node import CATEGORIES, RawSource, RawTopic, RefineModel, RefineNode
 from reelforge.review_node import ReviewNode
 from reelforge.state import AdoptionCheck, AdoptionTarget, Result, State
+from reelforge.til_reader import TilReader
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 
@@ -229,6 +230,7 @@ class InMemoryLedger:
             sharing=sharing,
             sharing_decided_at=None if sharing == "UNKNOWN" else DECIDED_AT,
             uploaded_by="user-1",
+            sharing_decided_by=None if sharing == "UNKNOWN" else "user-1",
         )
         entry = _SourceEntry(
             requested=f"{namespace}/{source_id}@r1",
@@ -246,6 +248,7 @@ class InMemoryLedger:
         *,
         status: uploads.Status = "SAVED",
         namespace: str = "upload",
+        decided_by: str | None = "user-1",
     ) -> None:
         key = (namespace, f"S{number:02}", "r1")
         entry = self.sources[key]
@@ -259,6 +262,7 @@ class InMemoryLedger:
                 sharing_decided_at=(
                     None if sharing == "UNKNOWN" else DECIDED_AT + timedelta(hours=1)
                 ),
+                sharing_decided_by=None if sharing == "UNKNOWN" else decided_by,
             ),
         )
 
@@ -976,16 +980,22 @@ def test_unresolved_unsupported_rejects_before_adopt(ledger: InMemoryLedger) -> 
 
 
 @pytest.mark.parametrize(
-    ("sharing", "status"),
-    [("FORBIDDEN", "SAVED"), ("UNKNOWN", "SAVED"), ("ALLOWED", "PENDING")],
+    ("sharing", "status", "decided_by"),
+    [
+        ("FORBIDDEN", "SAVED", "user-1"),
+        ("UNKNOWN", "SAVED", None),
+        ("ALLOWED", "PENDING", "user-1"),
+        ("ALLOWED", "SAVED", "user-2"),  # 올린 사람이 아닌 사람이 허용했다
+        ("ALLOWED", "SAVED", None),
+    ],
 )
 def test_source_sharing_revoked_after_p02_blocks_adopt(
-    ledger: InMemoryLedger, sharing: Sharing, status: uploads.Status
+    ledger: InMemoryLedger, sharing: Sharing, status: uploads.Status, decided_by: str | None
 ) -> None:
     ledger.add_source(1, BODY_1)
 
     def revoke() -> None:
-        ledger.set_source_sharing(1, sharing, status=status)
+        ledger.set_source_sharing(1, sharing, status=status, decided_by=decided_by)
 
     run = _build_handoff(ledger, after_p02=revoke).start()
     assert run.status == "HELD"
@@ -1231,6 +1241,11 @@ class _FakeDrive:
         if sha256(self.read_document(**values)).hexdigest() != digest:
             raise ManualRequiredError("해시가 다릅니다.")
 
+    def read_til(self, file_id: str, digest: str, sharing: Sharing) -> str:
+        content = bytes(self.files[file_id]["content"])
+        assert (sha256(content).hexdigest(), sharing) == (digest, "ALLOWED")
+        return content.decode("utf-8")
+
 
 @needs_db
 def test_db_backed_p01_p02_adopt_handoff(
@@ -1239,7 +1254,7 @@ def test_db_backed_p01_p02_adopt_handoff(
     migrate.run()
     suffix = os.urandom(4).hex()
     code = f"T{suffix.upper()}"
-    user_id = f"user-{suffix}"
+    user_id, other_id = f"user-{suffix}", f"other-{suffix}"
     upload_id = f"up-{suffix}"
     run_id = f"handoff-{suffix}"
     topic_id = f"topic-{suffix}"
@@ -1248,10 +1263,11 @@ def test_db_backed_p01_p02_adopt_handoff(
     drive = _FakeDrive()
 
     with connect() as conn:
-        conn.execute(
-            "insert into users (user_id, email, google_sub) values (%s, %s, %s)",
-            (user_id, f"{user_id}@example.com", user_id),
-        )
+        for each in (user_id, other_id):
+            conn.execute(
+                "insert into users (user_id, email, google_sub) values (%s, %s, %s)",
+                (each, f"{each}@example.com", each),
+            )
     run_records.set_status(run_id, "DRAFT")
 
     try:
@@ -1415,6 +1431,26 @@ def test_db_backed_p01_p02_adopt_handoff(
         assert len(saved) == 1
         assert saved[0].actor == "SYSTEM"
         assert saved[0].comparison_id == f"cmp-{suffix}"
+
+        load_til = TilReader(reader, drive)  # type: ignore[arg-type]
+        adopted = cast(State, out)
+        assert load_til(adopted).ref.key == out["normalized_ref"]
+        # 올린 사람은 확인하지 않았고, 같은 파일을 다시 올린 다른 사람이 허용한 원문이다
+        with connect() as conn:
+            conn.execute(
+                "update uploaded_files set sharing = 'UNKNOWN', sharing_decided_by = null,"
+                " sharing_decided_at = null where upload_id = %s",
+                (upload_id,),
+            )
+        again = uploads.NewFile("volume.md", BODY_1.encode("utf-8"), "ALLOWED")
+        uploads.add(f"{upload_id}-2", other_id, [again])
+        found = uploads.find(source.source_namespace, source.source_id, source.revision)
+        assert found and (found.sharing, found.sharing_decided_by) == ("ALLOWED", other_id)
+        checked = adoption.check(adopted)
+        assert checked["result"] == "BLOCK"
+        assert checked["reason"] == "공유가 허용되지 않은 원문이 있습니다."
+        with pytest.raises(ManualRequiredError, match="근거가 바뀐"):
+            load_til(adopted)
     finally:
         with connect() as conn:
             conn.execute("delete from til_adoptions where run_id = %s", (run_id,))
@@ -1422,5 +1458,6 @@ def test_db_backed_p01_p02_adopt_handoff(
             conn.execute("delete from external_resources where run_id = %s", (run_id,))
             for table in ("document_version_requests", "document_versions", "document_registry"):
                 conn.execute(f"delete from {table} where document_id like %s", (f"TIL-{code}%",))
-            conn.execute("delete from uploaded_files where uploaded_by = %s", (user_id,))
-            conn.execute("delete from users where user_id = %s", (user_id,))
+            for each in (other_id, user_id):  # 나중에 올린 행이 처음 행을 참조한다
+                conn.execute("delete from uploaded_files where uploaded_by = %s", (each,))
+            conn.execute("delete from users where user_id in (%s, %s)", (user_id, other_id))
