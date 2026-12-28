@@ -182,6 +182,23 @@ def test_changed_file_is_not_rendered(studio: Studio, name: str, error: str) -> 
     assert studio.rendered == []
 
 
+@pytest.mark.parametrize(
+    "other", [{"candidate_id": "run-1-suseong"}, {"version": 2}, {"timings_sha256": "0" * 64}]
+)
+def test_timeline_of_another_storyboard_is_not_rendered(
+    studio: Studio, other: dict[str, Any]
+) -> None:
+    """음성이 같고 파일도 멀쩡하지만 다른 콘티로 만든 시간표."""
+    s = studio.timed()
+    path = Path(s["visual_refs"][0])
+    content = json.dumps(json.loads(path.read_bytes()) | other).encode()
+    path = path.with_name(f"timeline-{sha256(content).hexdigest()}.json")
+    path.write_bytes(content)
+    with pytest.raises(FatalError, match="지금 고른 콘티로 만든 것이 아닙니다"):
+        studio.render(cast(State, {**s, "visual_refs": [str(path)]}))
+    assert studio.rendered == []
+
+
 @pytest.mark.parametrize(("node", "name"), [("timeline", "timings_ref"), ("render", "visual_refs")])
 def test_missing_file_of_the_step_before_stops(studio: Studio, node: str, name: str) -> None:
     s = cast(dict[str, Any], studio.timed())

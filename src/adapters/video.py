@@ -128,6 +128,10 @@ def make_timeline(
             }
         )
     return {
+        # 화면에는 쓰지 않는다. M03이 지금 고른 콘티와 음성의 것인지 확인한다
+        "candidate_id": board.candidate_id,
+        "version": board.version,
+        "timings_sha256": timings_sha256,
         "speaker": board.speaker_id,
         "background": background,
         "width": WIDTH,

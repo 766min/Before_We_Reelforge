@@ -84,9 +84,15 @@ class RenderNode(_Producing):
         content = _read(path)
         if path.stem != f"timeline-{sha256(content).hexdigest()}":
             raise FatalError("영상 시간표가 만든 뒤에 바뀌었습니다.")
+        timeline = json.loads(content)
+        selected = s["results"][s["selected_id"]]
+        # 콘티의 내용은 timings.json에 해시로 들어 있어 timings_sha256이 같으면 내용도 같다
+        made_from = [timeline[name] for name in ("candidate_id", "version", "timings_sha256")]
+        if made_from != [selected["candidate_id"], selected["revision"], s["timings_sha256"]]:
+            raise FatalError("영상 시간표가 지금 고른 콘티로 만든 것이 아닙니다.")
         version = s.get("video_retry", 0) + 1  # M01의 음성 폴더와 같은 번호
         audio = [Path(name) for name in s["audio_refs"]]
-        made = make_video(json.loads(content), audio, s["run_id"], version, self.folder)
+        made = make_video(timeline, audio, s["run_id"], version, self.folder)
         self._check_production(s)  # 그리는 사이에 금지됐을 수 있다
         return {
             "video_id": f"{s['run_id']}-video",
