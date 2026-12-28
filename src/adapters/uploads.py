@@ -107,17 +107,13 @@ def add(upload_id: str, user_id: str, files: list[NewFile]) -> list[Source | Non
         # 아직 없는 원문은 행으로 잠글 수 없다. 한 번에 하나씩만 등록해 번호가 겹치지 않게 한다
         conn.execute("lock table uploaded_files in share row exclusive mode")
         earlier = conn.execute(
-            "select uploaded_by, file_name, sha256, source_id, revision from uploaded_files"
+            "select uploaded_by, file_name, sha256, revises_source_id from uploaded_files"
             " where upload_id = %s order by file_number",
             (upload_id,),
         ).fetchall()
-        if earlier:
-            expected = [(user_id, file.name, file.sha256) for file in files]
-            if [row[:3] for row in earlier] != expected:
-                raise FatalError("같은 업로드 ID를 다른 사람이나 파일에 썼습니다.")
-            for row, file in zip(earlier, files, strict=True):
-                if row[4] is not None and file.revises != (None if row[4] == "r1" else row[3]):
-                    raise FatalError("같은 업로드 ID를 다른 사람이나 파일에 썼습니다.")
+        expected = [(user_id, file.name, file.sha256, file.revises) for file in files]
+        if earlier and earlier != expected:
+            raise FatalError("같은 업로드 ID를 다른 사람이나 파일에 썼습니다.")
         decided = [_inherit(conn, user_id, file) for file in files]
         if not earlier:
             for number, (file, decided_by) in enumerate(decided, start=1):
@@ -264,9 +260,10 @@ def _insert(
         "insert into uploaded_files (upload_id, file_number, file_name, status, failure_reason,"
         " sharing, sharing_decided_by, sharing_decided_at,"
         " source_namespace, source_id, revision,"
-        " original_upload_id, original_file_number, sha256, drive_file_id, uploaded_by)"
+        " original_upload_id, original_file_number, sha256, drive_file_id, uploaded_by,"
+        " revises_source_id)"
         " values (%s, %s, %s, %s, %s, %s, %s, case when %s then now() end,"
-        " %s, %s, %s, %s, %s, %s, %s, %s)",
+        " %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
             upload_id,
             number,
@@ -282,6 +279,7 @@ def _insert(
             file.sha256,
             first and first.drive_file_id,
             user_id,
+            file.revises,
         ),
     )
 

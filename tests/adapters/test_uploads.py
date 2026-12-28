@@ -219,6 +219,37 @@ def test_retry_or_same_content_adds_no_revision(me: str) -> None:
     assert find(first.source_namespace, first.source_id, "r3") is None
 
 
+def test_retry_of_reused_content_rejects_changed_revises(me: str) -> None:
+    first = upload(me, 1, md(me))
+    second = upload(me, 2, replace(md(me, body="고침"), revises=first.source_id))
+    other_mine = upload(me, 3, md(me, body="다른 글"))
+
+    reused_rev = replace(md(me, body="고침"), revises=first.source_id)
+    assert upload(me, 4, reused_rev) == second
+    assert upload(me, 4, reused_rev) == second
+    for changed in (None, other_mine.source_id):
+        with pytest.raises(FatalError, match="같은 업로드 ID"):
+            add(f"{me}-4", me, [replace(reused_rev, revises=changed)])
+
+    plain_dup = md(me, body="고침")
+    assert upload(me, 5, plain_dup) == second
+    assert upload(me, 5, plain_dup) == second
+    with pytest.raises(FatalError, match="같은 업로드 ID"):
+        add(f"{me}-5", me, [replace(plain_dup, revises=first.source_id)])
+
+    reused_r1 = replace(md(me), revises=first.source_id)
+    assert upload(me, 6, reused_r1) == first
+    assert upload(me, 6, reused_r1) == first
+    with pytest.raises(FatalError, match="같은 업로드 ID"):
+        add(f"{me}-6", me, [replace(reused_r1, revises=None)])
+
+    pdf_rev = NewFile("메모.pdf", b"x", "ALLOWED", revises=first.source_id)
+    assert add(f"{me}-7", me, [pdf_rev]) == [None]
+    assert add(f"{me}-7", me, [pdf_rev]) == [None]
+    with pytest.raises(FatalError, match="같은 업로드 ID"):
+        add(f"{me}-7", me, [replace(pdf_rev, revises=None)])
+
+
 @pytest.mark.parametrize("asked", ["ALLOWED", "UNKNOWN", "FORBIDDEN"])
 def test_ban_on_any_earlier_revision_continues(me: str, asked: Sharing) -> None:
     first = upload(me, 1, md(me))
