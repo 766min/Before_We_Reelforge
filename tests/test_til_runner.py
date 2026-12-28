@@ -19,7 +19,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Interrupt, StateSnapshot
 from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 
-from adapters import migrate, settings
+from adapters import migrate, run_records, settings
 from adapters.checkpoint import open_run
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.notifier import Notifier
@@ -36,6 +36,7 @@ from reelforge.til_runner import (
     TilBatchRunner,
     TopicBatch,
     batch_dedup_key,
+    is_run_recorded,
 )
 
 
@@ -613,4 +614,65 @@ def test_same_batch_makes_one_run_across_rounds_and_at_the_same_time(made_runs: 
         ("FAILED", run_id, "RetryableError")
     ]
     assert again == first
+    assert run.calls == calls
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["", "   ", "\n", "INVALID-KEY", "abc def" + "0" * 30, "UPPER" + "0" * 30],
+)
+def test_is_run_recorded_skips_db_for_blank_or_invalid_key(
+    monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    def fail(run_id: str) -> bool:
+        raise AssertionError("DB should not be called for an invalid dedup_key")
+
+    monkeypatch.setattr(run_records, "exists", fail)
+    assert is_run_recorded(key) is False
+
+
+def test_is_run_recorded_checks_first_32_chars(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+    answers = iter([True, False])
+
+    def fake_exists(run_id: str) -> bool:
+        seen.append(run_id)
+        return next(answers)
+
+    key = "a1" * 32
+    monkeypatch.setattr(run_records, "exists", fake_exists)
+    assert is_run_recorded(key) is True
+    assert is_run_recorded(key) is False
+    assert seen == [key[:32], key[:32]]
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+def test_recorded_batch_is_skipped_on_next_db_run(made_runs: list[str]) -> None:
+    migrate.run()
+    config_rev = "cfg-rec-" + os.urandom(4).hex()
+    refs = ("upload/S01@r1", "upload/S02@r1")
+    run_id = batch_dedup_key("topic-a", refs, config_rev)[:32]
+    made_runs.append(run_id)
+    run = Run((80, 59, 58))
+
+    def scan(order: tuple[str, ...]) -> RunOutcome:
+        return TilBatchRunner(
+            discover=lambda: (TopicBatch("topic-a", order),),
+            build=lambda saver: run.app.builder.compile(checkpointer=saver),
+            notifier=QUIET,
+            config_rev=config_rev,
+            is_already_started=is_run_recorded,
+        )().outcomes[0]
+
+    try:
+        first = scan(refs)
+        calls = list(run.calls)
+        second = scan(refs[::-1])
+    finally:
+        with open_run(run_id) as saver:
+            saver.delete_thread(run_id)
+
+    assert (first.status, first.run_id, first.run_status) == ("STARTED", run_id, "PENDING_APPROVAL")
+    assert run_records.exists(run_id) is True
+    assert second == RunOutcome("topic-a", "", first.dedup_key, "SKIPPED")
     assert run.calls == calls

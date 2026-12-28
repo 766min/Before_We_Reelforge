@@ -1,6 +1,7 @@
 """웹 서버. 화면과 로그인, 가입 승인, TIL 올리기 API를 켠다."""
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -12,16 +13,14 @@ from adapters.drive import DriveFiles
 from common.config import optional
 from common.exception_handlers import register_exception_handlers
 from common.logger import setup_logging
+from ports.files import FileStore
 
 from . import auth
+from .schedule import schedule_router
 from .upload_api import limit_body, upload_router
 
 logger = logging.getLogger(__name__)
 WEB = Path(__file__).parents[2] / "web" / "out"
-
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-register_exception_handlers(app)
-app.middleware("http")(limit_body)
 
 
 def _origin() -> str:
@@ -42,42 +41,57 @@ def _origin() -> str:
 ORIGIN = _origin()
 
 
-# 나중에 붙인 것이 먼저 돈다. 크기로 거절한 답에도 보안 헤더가 붙게 limit_body 뒤에 둔다
-@app.middleware("http")
-async def protect(request: Request, call_next: RequestResponseEndpoint) -> Response:
-    hosts = request.headers.getlist("host")
-    origins = request.headers.getlist("origin")
-    if len(hosts) != 1 or hosts[0].lower() != urlsplit(ORIGIN).netloc:
-        response = Response(status_code=400)
-    elif origins and origins != [ORIGIN]:
-        response = Response(status_code=403)
-    elif (
-        request.method not in ("GET", "HEAD")
-        and request.headers.get("sec-fetch-site") == "cross-site"
-    ):
-        response = Response(status_code=403)
-    else:
-        response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-    response.headers["Content-Security-Policy"] = (
-        "frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
-    )
-    if ORIGIN.startswith("https://"):
-        response.headers["Strict-Transport-Security"] = "max-age=31536000"
-    if request.url.path.startswith(("/auth/", "/admin/")):
-        response.headers["Cache-Control"] = "no-store"
-    return response
+def create_app(
+    *,
+    files: FileStore | None = None,
+    scheduled_run: Callable[[], object] | None = None,
+) -> FastAPI:
+    """웹 앱을 조립한다. scheduled_run을 줄 때만 스케줄 라우터를 붙인다."""
+    application = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    register_exception_handlers(application)
+    application.middleware("http")(limit_body)
+
+    # 나중에 붙인 것이 먼저 돈다. 크기로 거절한 답에도 보안 헤더가 붙게 limit_body 뒤에 둔다
+    @application.middleware("http")
+    async def protect(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        hosts = request.headers.getlist("host")
+        origins = request.headers.getlist("origin")
+        if len(hosts) != 1 or hosts[0].lower() != urlsplit(ORIGIN).netloc:
+            response = Response(status_code=400)
+        elif origins and origins != [ORIGIN]:
+            response = Response(status_code=403)
+        elif (
+            request.method not in ("GET", "HEAD")
+            and request.headers.get("sec-fetch-site") == "cross-site"
+        ):
+            response = Response(status_code=403)
+        else:
+            response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Content-Security-Policy"] = (
+            "frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
+        )
+        if ORIGIN.startswith("https://"):
+            response.headers["Strict-Transport-Security"] = "max-age=31536000"
+        if request.url.path.startswith(("/auth/", "/admin/")):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    application.include_router(auth.router)
+    application.include_router(upload_router(files if files is not None else DriveFiles()))
+    # schedule_router는 정제 작업이 생기면 붙인다. 먼저 붙이면 하지 않은 회차도 실행한 것으로 남는다
+    if scheduled_run is not None:
+        application.include_router(schedule_router(scheduled_run))
+    # 화면을 만들지 않아도 API는 쓸 수 있다. API 주소를 먼저 찾고, 없을 때만 화면 파일을 찾는다
+    if WEB.is_dir():
+        application.frontend("/", directory=WEB, fallback=None)
+    return application
 
 
-app.include_router(auth.router)
-app.include_router(upload_router(DriveFiles()))
-# schedule_router는 정제 작업이 생기면 붙인다. 먼저 붙이면 하지 않은 회차도 실행한 것으로 남는다
-# 화면을 만들지 않아도 API는 쓸 수 있다. API 주소를 먼저 찾고, 없을 때만 화면 파일을 찾는다
-if WEB.is_dir():
-    app.frontend("/", directory=WEB, fallback=None)
+app = create_app()
 
 
 def main() -> None:

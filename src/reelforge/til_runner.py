@@ -8,7 +8,7 @@ from typing import Literal, Protocol
 
 from langgraph.types import StateSnapshot
 
-from adapters import documents
+from adapters import documents, run_records
 from common.exceptions import FatalError
 from ports.notifier import Notifier
 
@@ -108,6 +108,16 @@ def _never_started(dedup_key: str) -> bool:
     return False
 
 
+def is_run_recorded(dedup_key: str) -> bool:
+    """같은 중복 방지 키로 만든 실행 기록이 DB에 있는지 확인한다."""
+    if not dedup_key or not dedup_key.strip():
+        return False
+    run_id = dedup_key[:32]
+    if not _RUN_ID.fullmatch(run_id):
+        return False
+    return run_records.exists(run_id)
+
+
 def _run_id_from_key(batch: TopicBatch, dedup_key: str) -> str:
     """같은 키면 같은 ID라, 다음 회차나 다른 프로세스가 또 시작해도 runs.start가 하나만 돌린다."""
     return dedup_key[:32]
@@ -115,7 +125,10 @@ def _run_id_from_key(batch: TopicBatch, dedup_key: str) -> str:
 
 @dataclass(frozen=True)
 class TilBatchRunner:
-    """ScanSchedule이 호출할 진입점. 배치 하나가 실패해도 나머지 배치는 계속 시작한다."""
+    """ScanSchedule이 호출할 진입점. 배치 하나가 실패해도 나머지 배치는 계속 시작한다.
+
+    DB의 실행 기록으로 이미 시작한 배치를 건너뛰려면 is_already_started=is_run_recorded를 준다.
+    """
 
     discover: Callable[[], Sequence[TopicBatch]]
     build: Build
