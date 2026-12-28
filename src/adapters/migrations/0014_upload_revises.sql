@@ -5,5 +5,5 @@ alter table uploaded_files
     add check (
         source_id is null
         or (revision = 'r1' and revises_source_id is null)
-        or (revision <> 'r1' and revises_source_id = source_id)
+        or (revision <> 'r1' and revises_source_id is not distinct from source_id)
     );

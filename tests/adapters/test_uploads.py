@@ -250,6 +250,41 @@ def test_retry_of_reused_content_rejects_changed_revises(me: str) -> None:
         add(f"{me}-7", me, [replace(pdf_rev, revises=None)])
 
 
+def test_db_requires_the_revised_source_on_later_revisions(me: str) -> None:
+    source_id = upload(me, 1, md(me)).source_id
+    revised = replace(md(me, body="고침"), revises=source_id)
+    upload(me, 2, revised)
+    upload(me, 3, revised)  # 원문 번호가 없는 중복 행
+    other = upload(me, 4, md(me, body="다른 글")).source_id
+
+    def update(number: int, target: str | None) -> None:
+        with connect() as conn:
+            conn.execute(
+                "update uploaded_files set revises_source_id = %s where upload_id = %s",
+                (target, f"{me}-{number}"),
+            )
+
+    def insert(revision: str, target: str | None) -> None:
+        with connect() as conn:
+            conn.execute(
+                "insert into uploaded_files (upload_id, file_number, file_name, status, sharing,"
+                " source_namespace, source_id, revision, sha256, uploaded_by, revises_source_id)"
+                " values (%s, 1, 'a.md', 'PENDING', 'UNKNOWN', 'upload', %s, %s, %s, %s, %s)",
+                (f"{me}-{revision}", source_id, revision, os.urandom(32).hex(), me, target),
+            )
+
+    for target in (None, other):
+        with pytest.raises(FatalError, match="CheckViolation"):
+            insert("r3", target)
+        with pytest.raises(FatalError, match="CheckViolation"):
+            update(2, target)
+        update(3, target)
+    with pytest.raises(FatalError, match="CheckViolation"):
+        update(1, source_id)
+    update(1, None)
+    insert("r3", source_id)
+
+
 @pytest.mark.parametrize("asked", ["ALLOWED", "UNKNOWN", "FORBIDDEN"])
 def test_ban_on_any_earlier_revision_continues(me: str, asked: Sharing) -> None:
     first = upload(me, 1, md(me))
