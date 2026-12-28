@@ -22,14 +22,16 @@ from test_voice_node import (  # type: ignore[import-not-found]
     _not_producible,
     _reevaluated,
     board,
+    sound,
     state,
 )
 
 from adapters import migrate, videos
 from adapters.checkpoint import open_run
 from adapters.db import connect
-from adapters.video import Video
+from adapters.video import Video, make_timeline
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from ports.speech import Speech
 from reelforge import runs, video_node
 from reelforge.contracts.documents import DocumentRef
 from reelforge.contracts.publication import PublicationRequest
@@ -100,6 +102,20 @@ def studio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Studio:
 
     monkeypatch.setattr(video_node, "publishing_channel", channel)
     made = Studio(tmp_path / "videos")
+    speak = made.world.speak
+
+    def slow_speech(text: str, voice_id: str) -> Speech:
+        """짧은 시험 대사를 늘려 실제 M03 제작 길이에 맞춘다."""
+        speech: Speech = speak(text, voice_id)
+        return replace(
+            speech,
+            wav=sound(len(made.world.spoken), speech.duration * 7),
+            duration=speech.duration * 7,
+            starts=[t * 7 for t in speech.starts],
+            ends=[t * 7 for t in speech.ends],
+        )
+
+    monkeypatch.setattr(made.world, "speak", slow_speech)
     monkeypatch.setattr(videos, "add_video", lambda video: None)
     monkeypatch.setattr(video_node, "make_video", made.make_video)
     return made
@@ -263,6 +279,29 @@ def graph(studio: Studio) -> Run:
         E01=evaluate,
         **video_node.video_nodes(studio.world.node, load_til=lambda s: studio.til),
     )
+
+
+@pytest.mark.parametrize("frames", [1349, 1350, 2700, 2701])
+def test_production_duration_includes_pauses(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch, frames: int
+) -> None:
+    def timed_board(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        timeline = make_timeline(*args, **kwargs)
+        first, *rest = timeline["scenes"]
+        first["frames"] = frames - sum(scene["frames"] for scene in rest)
+        return timeline
+
+    monkeypatch.setattr(video_node, "make_timeline", timed_board)
+    run = graph(studio)
+    if frames in (1350, 2700):
+        assert run.start().waiting["stage"] == "H02"
+        assert len(studio.rendered) == 1
+    else:
+        with pytest.raises(FatalError, match="45~90초"):
+            run.start()
+        assert studio.rendered == []
+        assert "preview_ref" not in run.state
+        assert "H02" not in run.calls
 
 
 def test_graph_goes_from_storyboard_to_approval(studio: Studio) -> None:
