@@ -78,7 +78,7 @@ class BufferPublisher:
     def result(self, post_id: str) -> PostResult:
         post = run(connect, lambda client: call(client, "get_post", {"postId": post_id}))
         if post.get("id") != post_id:
-            raise FatalError("Buffer가 다른 게시물을 돌려줬습니다.")
+            raise ManualRequiredError("Buffer가 다른 게시물을 돌려줬습니다. 확인하세요.")
         url = post.get("externalLink")
         match post.get("status"):
             case "scheduled" | "sending":
