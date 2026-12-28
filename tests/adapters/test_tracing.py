@@ -219,7 +219,7 @@ def test_values_returned_by_the_provider_are_limited(
     }
     answer = AIMessage(ANSWER, usage_metadata=usage, response_metadata={"model_name": returned})
     model = GenericFakeChatModel(messages=iter([answer]))
-    monkeypatch.setattr("adapters.llm.get_llm", lambda tier: model)
+    monkeypatch.setattr("adapters.llm.get_llm", lambda tier, project: model)
 
     assert LangChainGenerator(trace="generate-storyboard").generate("질문") == ANSWER
 
