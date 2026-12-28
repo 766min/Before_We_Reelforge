@@ -20,7 +20,9 @@ from .settings import LOCK_TIMEOUT
 
 Status = Literal["PENDING", "SAVED", "FAILED"]
 NAMESPACE = "upload"
+# 실패 이유는 같은 파일을 올린 다른 사람에게도 보인다. 오류 문구가 섞이지 않게 이 둘만 쓴다
 NOT_MARKDOWN = ".md 파일만 올릴 수 있습니다."
+NOT_SAVED = "파일을 저장하지 못했습니다. 다시 올려 주세요."
 
 
 @dataclass(frozen=True)
@@ -84,7 +86,10 @@ def add(upload_id: str, user_id: str, files: list[NewFile]) -> list[Source | Non
         if not earlier:
             for number, file in enumerate(files, start=1):
                 _insert(conn, upload_id, number, user_id, file)
-        return [_share(conn, user_id, file) for file in files]
+        for file in files:
+            _share(conn, user_id, file)
+        # 같은 파일이 두 번 있으면 뒤의 결정이 앞의 원문도 바꾸므로 모두 반영한 뒤에 읽는다
+        return [_same(conn, file) for file in files]
 
 
 def saved(source: Source, drive_file_id: str) -> None:
@@ -95,12 +100,9 @@ def saved(source: Source, drive_file_id: str) -> None:
         raise FatalError(f"다른 파일로 저장했거나 등록하지 않은 원문입니다: {source.source_id}")
 
 
-def failed(source: Source, reason: str) -> None:
-    """저장하지 못한 이유를 적는다. 그사이 저장이 끝났으면 바꾸지 않는다.
-
-    reason은 올린 사람에게 그대로 보인다. 예외 문구나 본문을 넣지 않는다.
-    """
-    _finish(source, "FAILED", None, reason)
+def failed(source: Source) -> None:
+    """저장하지 못했다고 적는다. 그사이 저장이 끝났으면 바꾸지 않는다. 오류 내용은 받지 않는다."""
+    _finish(source, "FAILED", None, NOT_SAVED)
 
 
 def find(source_namespace: str, source_id: str, revision: str) -> Source | None:
@@ -165,7 +167,7 @@ def _insert(
     )
 
 
-def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> Source | None:
+def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> None:
     """직접 확인한 값만 처음 행에 반영한다. 금지는 다시 올려서 풀 수 없다."""
     conn.execute(
         "update uploaded_files set sharing = %s, sharing_decided_by = %s,"
@@ -181,7 +183,6 @@ def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> So
             ],
         ),
     )
-    return _same(conn, file)
 
 
 def _finish(source: Source, status: Status, drive_file_id: str | None, reason: str | None) -> int:
