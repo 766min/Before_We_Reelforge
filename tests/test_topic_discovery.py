@@ -11,8 +11,6 @@ from typing import Any, cast
 
 import pytest
 from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.base import BaseCheckpointSaver
-from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import StateSnapshot
 from test_graph import Run  # type: ignore[import-not-found]
 from test_til_pipeline import (  # type: ignore[import-not-found]
@@ -22,7 +20,6 @@ from test_til_pipeline import (  # type: ignore[import-not-found]
     EVAL_DEST,
     MemoryFiles,
     ScriptedLLM,
-    _default_author,
     _default_evaluator,
     _draft_payload,
 )
@@ -40,7 +37,7 @@ from reelforge.graph import RunStatus, run_status
 from reelforge.pipeline import til_build
 from reelforge.refine_node import CATEGORIES
 from reelforge.runs import Build, Graph
-from reelforge.state import Input, State
+from reelforge.state import Input
 from reelforge.til_pipeline import ModelBinding, build_til_nodes
 from reelforge.til_runner import TilBatchRunner, TopicBatch, batch_dedup_key
 from reelforge.topic_discovery import (
@@ -49,9 +46,6 @@ from reelforge.topic_discovery import (
     DiscoveryResult,
     EmptyTopic,
     TopicDiscoveryRunner,
-    build_discovery_runner,
-    build_discovery_schedule,
-    discover_batches,
     discover_topics,
     is_batch_started,
     mark_topic_completed,
@@ -97,16 +91,6 @@ def _source(
     )
 
 
-def _in_memory_start(saver: InMemorySaver) -> Any:
-    def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
-        graph = build(saver)
-        config: RunnableConfig = {"configurable": {"thread_id": first["run_id"]}}
-        graph.invoke(cast(State, first), config)
-        return graph.get_state(config)
-
-    return start
-
-
 # ---- 단위 테스트 (DB 없음) ----
 
 
@@ -140,13 +124,6 @@ def test_discover_topics_excludes_invalid_latest_revisions_without_fallback() ->
     assert result.empty_topics[0].topic_id == "topic-2"
     assert result.empty_topics[0].change_id == 11
     assert [s.source_id for s in result.empty_topics[0].latest_sources] == ["S20", "S21"]
-    assert (
-        discover_batches(
-            read_changed=lambda: [("topic-1", 10), ("topic-2", 11)],
-            read_latest=lambda tid: latest_by_topic[tid],
-        )
-        == result.batches
-    )
 
 
 def test_discover_topics_propagates_db_errors() -> None:
@@ -289,99 +266,6 @@ def test_adoption_evidence_treats_deleted_source_as_unknown() -> None:
     assert shared.sharing == "UNKNOWN"
 
 
-def test_wiring_helper_preserves_a01_p01_and_stops_before_b01_on_re_refinement(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    saver = InMemorySaver()
-    b01_called = False
-    schedule_rows: dict[str, str] = {}
-
-    def write(key: str, value: str, updated_by: str) -> None:
-        schedule_rows.update({key: value, "updated_by": updated_by})
-
-    def advance(key: str, value: str, updated_by: str, *, given: tuple[str, str, str]) -> bool:
-        other, expected, default = given
-        new = schedule_rows.get(key, "") < value and schedule_rows.get(other, default) == expected
-        if new:
-            schedule_rows[key] = value
-        return new
-
-    monkeypatch.setattr(settings_mod(), "read", schedule_rows.get)
-    monkeypatch.setattr(settings_mod(), "write", write)
-    monkeypatch.setattr(settings_mod(), "advance", advance)
-    monkeypatch.delenv("SCAN_CRON", raising=False)
-    monkeypatch.setattr(schedule, "_slot", lambda cron, now: "2026-12-28T00:00:00+09:00")
-
-    def guard_b01(s: State) -> dict[str, object]:
-        nonlocal b01_called
-        b01_called = True
-        return {}
-
-    run = Run((80, 59, 58), B01=guard_b01)
-
-    def build_graph_with_a01_p01(checkpointer: BaseCheckpointSaver[Any]) -> Graph:
-        return cast(Graph, run.app.builder.compile(checkpointer=checkpointer))
-
-    til = build_til_nodes(
-        files=MemoryFiles(),
-        drafts_folder_id=DRAFTS_FOLDER,
-        runtime_folder=tmp_path / "runtime",
-        category=lambda _: "docker",
-        contributor=lambda _: "작성자",
-        author=ModelBinding(ScriptedLLM(_default_author), "tera", *AUTHOR_DEST),
-        evaluator=ModelBinding(ScriptedLLM(_default_evaluator), "sol", *EVAL_DEST),
-        approved_destinations=APPROVED,
-    )
-    # til_build는 A01과 P01/P02를 그대로 두고 P04부터 끊어 B01 전에 멈춘다
-    til_only_runner = build_discovery_runner(
-        notifier=QUIET,
-        config_rev="cfg-1",
-        til=til,
-        discover=lambda: DiscoveryResult((), ()),
-        is_already_started=lambda _: False,
-    )
-    assert til_only_runner() == til_only_runner()
-
-    rounds = iter(
-        [
-            DiscoveryResult(
-                topics=(
-                    DiscoveredTopic(
-                        TopicBatch("topic-a", ("upload/S10@r1",)), 1, (_source("S10", "r1"),)
-                    ),
-                ),
-                empty_topics=(),
-            ),
-            DiscoveryResult(
-                topics=(
-                    DiscoveredTopic(
-                        TopicBatch("topic-a", ("upload/S10@r2",)), 2, (_source("S10", "r2"),)
-                    ),
-                ),
-                empty_topics=(),
-            ),
-        ]
-    )
-    scan = build_discovery_schedule(
-        notifier=QUIET,
-        config_rev="cfg-1",
-        build=build_graph_with_a01_p01,
-        discover=lambda: next(rounds),
-        is_already_started=lambda _: False,
-        start_run=_in_memory_start(saver),
-        complete_topic=lambda *_: False,
-        read_run_status=lambda _: None,
-    )
-    scan.sync()
-    scan._fire("0 0 * * *")
-    # 두 번째 회차에서 재정제가 돌아도 H02에서 멈추고 B01은 호출되지 않는다
-    monkeypatch.setattr(schedule, "_slot", lambda cron, now: "2026-12-28T06:00:00+09:00")
-    scan._fire("0 0 * * *")
-
-    assert "A01" in run.calls and "P01" in run.calls and "M03" in run.calls
-    assert b01_called is False
-
-
 def settings_mod() -> Any:
     from adapters import settings
 
@@ -521,7 +405,7 @@ def test_five_round_regression_and_exact_refs_on_pg16(pg_world: PgWorld) -> None
             {**first, "publication": "PUBLISHED"}, (), config, None, None, None, (), ()
         )
 
-    runner = build_discovery_runner(
+    runner = TopicDiscoveryRunner(
         notifier=QUIET,
         config_rev="cfg-5round",
         build=lambda saver: cast(Graph, Run((80, 59, 58)).app.builder.compile(checkpointer=saver)),
@@ -595,7 +479,7 @@ def test_no_fallback_on_pg16_and_unlinked_and_topic_move(pg_world: PgWorld) -> N
     # 미연결(topic_id IS NULL) 원문은 탐지되지 않는다
     unlinked = pg_world.upload_saved(1, pg_world.md("미연결 원문", topic_id=None))
     assert unlinked.topic_id is None
-    assert all(unlinked.source_id not in b.source_refs for b in discover_batches())
+    assert all(unlinked.source_id not in b.source_refs for b in discover_topics().batches)
 
     # r1은 ALLOWED/SAVED, r2가 PENDING/FAILED/FORBIDDEN/DELETED면 r1으로 대체하지 않는다
     s_keep = pg_world.upload_saved(2, pg_world.md("유지 원문", topic_id=topic_old))
@@ -676,7 +560,7 @@ def test_cursor_monotone_and_non_terminal_and_duplicate_delivery_pg16(pg_world: 
         raise AssertionError("already started batch must not start again")
 
     summary = TilBatchRunner(
-        discover=discover_batches,
+        discover=lambda: discover_topics().batches,
         build=lambda saver: cast(Graph, Run((80, 59, 58)).app.builder.compile(checkpointer=saver)),
         notifier=QUIET,
         config_rev="cfg-cursor",
@@ -747,17 +631,13 @@ def test_re_refinement_via_scan_schedule_stops_before_b01_on_pg16(
         approved_destinations=APPROVED,
     )
 
-    runner = build_discovery_runner(
-        notifier=QUIET,
-        config_rev="cfg-pg-pipeline",
-        til=til,
+    scan = schedule.ScanSchedule(
+        TopicDiscoveryRunner(
+            build=til_build(til, config_rev="cfg-pg-pipeline"),
+            notifier=QUIET,
+            config_rev="cfg-pg-pipeline",
+        )
     )
-    scan = build_discovery_schedule(
-        notifier=QUIET,
-        config_rev="cfg-pg-pipeline",
-        til=til,
-    )
-    assert callable(runner)
     scan.sync()
     scan._fire("0 0 * * *")
 

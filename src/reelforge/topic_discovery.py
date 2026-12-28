@@ -15,11 +15,8 @@ from ports.notifier import Notifier
 
 from . import runs
 from .graph import RunStatus
-from .pipeline import til_build
 from .preflight import _same_uploader
 from .runs import Build
-from .schedule import ScanSchedule
-from .til_pipeline import TilNodes
 from .til_runner import BatchSummary, StartRun, TilBatchRunner, TopicBatch
 from .upload_service import source_ref
 
@@ -130,14 +127,6 @@ def discover_topics(
     return DiscoveryResult(topics=tuple(topics), empty_topics=tuple(empty_topics))
 
 
-def discover_batches(
-    read_changed: Callable[[], Sequence[tuple[str, int]]] = changed_topics,
-    read_latest: Callable[[str], Sequence[Source]] = uploads.latest_for_topic,
-) -> tuple[TopicBatch, ...]:
-    """TilBatchRunner.discover에 바로 넘길 수 있는 배치 목록만 돌려준다."""
-    return discover_topics(read_changed=read_changed, read_latest=read_latest).batches
-
-
 def is_batch_started(dedup_key: str) -> bool:
     """같은 중복 방지 키로 이미 시작한 실행이 workflow_runs에 있는지 확인한다."""
     if not dedup_key.strip():
@@ -206,7 +195,6 @@ class TopicDiscoveryRunner:
     start_run: StartRun = runs.start
     complete_topic: Callable[[str, int, RunStatus | str | None], bool] = mark_topic_completed
     read_run_status: Callable[[str], RunStatus | None] | None = None
-    complete_empty_topics: bool = True
 
     def __call__(self) -> BatchSummary:
         found = self.discover()
@@ -236,71 +224,6 @@ class TopicDiscoveryRunner:
                 existing = status_reader(outcome.dedup_key)
                 if existing in TERMINAL_STATUSES:
                     self.complete_topic(outcome.topic_id, change_id, existing)
-        if self.complete_empty_topics:
-            for empty in found.empty_topics:
-                self.complete_topic(empty.topic_id, empty.change_id, "DISCARDED")
+        for empty in found.empty_topics:
+            self.complete_topic(empty.topic_id, empty.change_id, "DISCARDED")
         return summary
-
-
-def build_discovery_runner(
-    *,
-    notifier: Notifier,
-    config_rev: str,
-    til: TilNodes | None = None,
-    build: Build | None = None,
-    discover: Callable[[], DiscoveryResult] = discover_topics,
-    is_already_started: Callable[[str], bool] = is_batch_started,
-    start_run: StartRun = runs.start,
-    complete_topic: Callable[[str, int, RunStatus | str | None], bool] = mark_topic_completed,
-    read_run_status: Callable[[str], RunStatus | None] | None = None,
-    complete_empty_topics: bool = True,
-) -> TopicDiscoveryRunner:
-    """A01·P01을 유지하고 재정제 시 B01 전에 멈추는 그래프를 실행기에 연결한다."""
-    if (til is None) == (build is None):
-        raise FatalError("til 또는 build 중 하나를 지정해야 합니다.")
-    if build is None:
-        if til is None:
-            raise FatalError("til 또는 build 중 하나를 지정해야 합니다.")
-        resolved_build = til_build(til, config_rev=config_rev)
-    else:
-        resolved_build = build
-    return TopicDiscoveryRunner(
-        build=resolved_build,
-        notifier=notifier,
-        config_rev=config_rev,
-        discover=discover,
-        is_already_started=is_already_started,
-        start_run=start_run,
-        complete_topic=complete_topic,
-        read_run_status=read_run_status,
-        complete_empty_topics=complete_empty_topics,
-    )
-
-
-def build_discovery_schedule(
-    *,
-    notifier: Notifier,
-    config_rev: str,
-    til: TilNodes | None = None,
-    build: Build | None = None,
-    discover: Callable[[], DiscoveryResult] = discover_topics,
-    is_already_started: Callable[[str], bool] = is_batch_started,
-    start_run: StartRun = runs.start,
-    complete_topic: Callable[[str, int, RunStatus | str | None], bool] = mark_topic_completed,
-    read_run_status: Callable[[str], RunStatus | None] | None = None,
-    complete_empty_topics: bool = True,
-) -> ScanSchedule:
-    """탐지 실행기를 ScanSchedule에 연결한다."""
-    runner = build_discovery_runner(
-        notifier=notifier,
-        config_rev=config_rev,
-        til=til,
-        build=build,
-        discover=discover,
-        is_already_started=is_already_started,
-        start_run=start_run,
-        complete_topic=complete_topic,
-        read_run_status=read_run_status,
-        complete_empty_topics=complete_empty_topics,
-    )
-    return ScanSchedule(runner)
