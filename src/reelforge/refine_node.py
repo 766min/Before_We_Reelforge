@@ -5,7 +5,7 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from hashlib import sha256
@@ -25,6 +25,7 @@ from .contracts.adoption import AdoptionSource
 from .contracts.base import Contract, Text, Version
 from .contracts.documents import DocumentRef, SourceRef
 from .contracts.preflight import RefinementBatch, TransmissionCheck, check_fields
+from .evaluation.domain import EvaluationFindings
 from .evaluation.til import _restricted
 from .graph import Update
 from .state import State
@@ -42,6 +43,7 @@ CATEGORIES = {
 }
 # 외부 AI에 보내는 항목. 전송 검사의 allowed_fields에 모두 있어야 한다
 FIELDS = {"topic_id", "category", "original"}
+REVISE_FIELDS = FIELDS | {"draft", "requests"}
 KST = timezone(timedelta(hours=9))
 
 
@@ -195,12 +197,20 @@ class _Written(_Json):
     changes: tuple[_Change, ...]
 
 
+class _Revised(_Json):
+    """어느 판을, 어느 평가의 고칠 점으로 고쳤는가."""
+
+    version: Version
+    evaluation_id: str
+
+
 class _Local(_Json):
     """서버 폴더에 남기는 파일. 다시 실행해도 같은 바이트가 나오게 날짜도 고정한다."""
 
     basis: str
     created_at: str
     written: _Written
+    revised: _Revised | None = None
 
 
 PROMPT = """\
@@ -226,9 +236,15 @@ PROMPT = """\
 - evidence의 observation에는 인용한 줄에 있는 내용만 쓴다.
 - 개인정보, 비밀키, 내부 링크는 옮기지 않는다. 제목(#), 표, 코드 블록, HTML도 쓰지 않는다.
 
-## 출력 형식(JSON Schema)
-
 """
+REVISE = """\
+- 입력의 draft는 앞서 쓴 초안이고, requests는 그 초안을 원문과 대조해 찾은 고칠 점이다. requests를
+  모두 반영해 초안 전체를 다시 쓴다. 고치면서 원문에 없는 내용을 넣지 않는다.
+- 고칠 점과 상관없는 사실, 수치, 조건, 예외, 실패 기록은 빼거나 바꾸지 않는다.
+- 고친 곳은 changes에 "정정", "보완", "범위 축소" 가운데 하나로 남긴다. draft의 changes도 지우지
+  않는다.
+"""
+SCHEMA = "\n## 출력 형식(JSON Schema)\n\n"
 
 
 @dataclass(frozen=True)
@@ -259,11 +275,7 @@ class RefineNode:
             raise FatalError("주제 ID의 형식을 확인하세요.")
         open_folder(self.folder, s["run_id"])
         topic = read_sources(self.load, s)
-        local = self._read_local(s, topic)
-        if local is None:
-            local = self._ask(s, topic)
-            # AI가 쓰는 사이에 공유가 금지되거나 원문이 바뀌었을 수 있다
-            self._recheck(s, local)
+        local = self._write(s, topic, None, {})
         if not local.written.facts:
             raise ManualRequiredError("원문에서 확인된 사실을 찾지 못했습니다.")
         ref = self._save(s, topic, local)
@@ -272,41 +284,73 @@ class RefineNode:
             "evidence_refs": [e.evidence_id for e in local.written.evidence],
         }
 
+    def revise(self, s: State, ref: DocumentRef, found: EvaluationFindings) -> DocumentRef:
+        """P02가 부른다. 이 실행이 쓴 ref를 고칠 점대로 한 번 다시 써서 새 판으로 저장한다.
+
+        고친 내용이 그대로거나 확인된 사실이 남지 않았으면 새 판을 만들지 않고 ref를 돌려준다.
+        """
+        topic = read_sources(self.load, s)
+        first = read_private(self._path(s, None), _Local, "초안")
+        if first is None or first.basis != _basis(s, topic):
+            raise ManualRequiredError("고칠 초안이 없거나 지금과 다른 원문으로 쓴 초안입니다.")
+        revised = _Revised(version=ref.version, evaluation_id=found.event.evaluation_id)
+        more = {"draft": first.written.model_dump(mode="json"), "requests": requested(found)}
+        local = self._write(s, topic, revised, more)
+        return self._save(s, topic, local) if local.written.facts else ref
+
+    def _write(
+        self,
+        s: State,
+        topic: RawTopic,
+        revised: _Revised | None,
+        more: Mapping[str, object],
+    ) -> _Local:
+        """앞서 돌다가 멈춘 이 실행의 글이 있으면 AI를 다시 부르지 않고 그것을 쓴다."""
+        path = self._path(s, revised)
+        local = read_private(path, _Local, "초안")
+        if local is None:
+            local = self._ask(s, topic, revised, more)
+            write_private(path, local.model_dump_json())
+            # AI가 쓰는 사이에 공유가 금지되거나 원문이 바뀌었을 수 있다
+            self._recheck(s, local)
+        elif local.basis != _basis(s, topic) or local.revised != revised:
+            raise ManualRequiredError("지금과 다른 원문이나 고칠 점으로 쓴 초안입니다.")
+        return local
+
     def _recheck(self, s: State, local: _Local) -> None:
         if _basis(s, read_sources(self.load, s)) != local.basis:
             raise ManualRequiredError("정제하는 사이에 원문이 바뀌었습니다.")
 
-    def _ask(self, s: State, topic: RawTopic) -> _Local:
+    def _ask(
+        self, s: State, topic: RawTopic, revised: _Revised | None, more: Mapping[str, object]
+    ) -> _Local:
         data = {
+            **more,
             "topic_id": s["topic_id"],
             "category": topic.category,
             "originals": numbered(topic),
         }
         schema = json.dumps(_Written.model_json_schema(), ensure_ascii=False)
-        text = f"{PROMPT}{schema}\n\n## 입력\n\n{json.dumps(data, ensure_ascii=False)}"
+        guide = f"{PROMPT}{REVISE if revised else ''}{SCHEMA}{schema}"
+        text = f"{guide}\n\n## 입력\n\n{json.dumps(data, ensure_ascii=False)}"
         refs = tuple(raw.ref for raw in topic.sources)
         started = datetime.now(UTC)
         model = self.model
         batch = self.check(text, sources=refs, service=model.service, project=model.project)
-        if not batch_passed(batch, refs, model, FIELDS, started):
+        if not batch_passed(batch, refs, model, REVISE_FIELDS if revised else FIELDS, started):
             raise ManualRequiredError("원문을 외부 AI에 보낼 수 없습니다.")
         answer = model.llm.generate(text)
         written = parse_answer(_Written, answer, lambda w: _check_evidence(w, topic), "초안")
-        local = _Local(
-            basis=_basis(s, topic), created_at=f"{datetime.now(KST):%Y-%m-%d}", written=written
+        return _Local(
+            basis=_basis(s, topic),
+            created_at=f"{datetime.now(KST):%Y-%m-%d}",
+            written=written,
+            revised=revised,
         )
-        write_private(self._path(s), local.model_dump_json())
-        return local
 
-    def _path(self, s: State) -> Path:
-        return self.folder / f"{s['run_id']}.json"
-
-    def _read_local(self, s: State, topic: RawTopic) -> _Local | None:
-        """앞서 돌다가 멈춘 이 실행의 초안. 있으면 AI를 다시 부르지 않는다."""
-        local = read_private(self._path(s), _Local, "초안")
-        if local and local.basis != _basis(s, topic):
-            raise ManualRequiredError("지금과 다른 원문으로 쓴 초안입니다.")
-        return local
+    def _path(self, s: State, revised: _Revised | None) -> Path:
+        # 실행 ID에는 점이 없어 다른 실행의 파일과 겹치지 않는다
+        return self.folder / f"{s['run_id']}{'.revised' if revised else ''}.json"
 
     def _save(self, s: State, topic: RawTopic, local: _Local) -> DocumentRef:
         """DB에서 버전 발급 → Drive → DB에 파일 ID 순서로 남긴다 (docs/schema.md 1절)."""
@@ -314,7 +358,7 @@ class RefineNode:
             s["topic_id"],
             CATEGORIES[topic.category],
             _content_sha256(s["topic_id"], topic, local.written),
-            f"p01:{s['run_id']}",
+            f"{'p02' if local.revised else 'p01'}:{s['run_id']}",
         )
         ref = DocumentRef(document_id=issued.document_id, version=issued.version)
         content = _markdown(ref, s["topic_id"], topic, local).encode()
@@ -424,6 +468,20 @@ def numbered(topic: RawTopic) -> list[dict[str, object]]:
             "lines": [f"{n}: {line}" for n, line in enumerate(raw.body.splitlines(), 1)],
         }
         for number, raw in enumerate(topic.sources, 1)
+    ]
+
+
+def requested(found: EvaluationFindings) -> list[dict[str, str]]:
+    """AI에 보낼 고칠 점."""
+    findings = {finding.finding_id: finding for finding in found.findings}
+    return [
+        {
+            "request_id": r.request_id,
+            "problem": findings[r.finding_id].error_type,
+            "text": findings[r.finding_id].description,
+            "instruction": r.instruction,
+        }
+        for r in found.requests
     ]
 
 
@@ -626,6 +684,11 @@ def _markdown(ref: DocumentRef, topic_id: str, topic: RawTopic, local: _Local) -
     keywords = _unique(map(_line, w.keywords))
     types = _unique(t for e in w.evidence for t in e.confirmation_types)
     draft_ref = f"{topic_id}@draft-{ref.version}"
+    before = local.revised.version if local.revised else ref.version - 1
+    previous = f"{topic_id}@draft-{before}" if before else None
+    # 고친 판이면 이 실행이 처음 쓴 초안은 앞의 판이다
+    first = previous if local.revised else draft_ref
+    reason = "원문을 다시 정제" if previous else "최초 작성"
     places = [
         {
             "source_id": raws[e.source - 1].ref.source_id,
@@ -650,8 +713,8 @@ def _markdown(ref: DocumentRef, topic_id: str, topic: RawTopic, local: _Local) -
         "title": _line(w.title),
         "question": question,
         "version": ref.version,
-        "previous_draft_ref": f"{topic_id}@draft-{ref.version - 1}" if ref.version > 1 else None,
-        "change_reason": "원문을 다시 정제" if ref.version > 1 else "최초 작성",
+        "previous_draft_ref": previous,
+        "change_reason": "판정에서 나온 고칠 점 반영" if local.revised else reason,
         "source_refs": [p for n, p in enumerate(places) if p not in places[:n]],
         "source_count": len(source_ids),
         "contributors": _unique(_line(raw.contributor) for raw in raws),
@@ -699,11 +762,12 @@ def _markdown(ref: DocumentRef, topic_id: str, topic: RawTopic, local: _Local) -
             [(c.claim, _ids(c.evidence), c.result, c.note) for c in w.cross_checks],
         )
     ]
-    changes = [("P01", c.kind, c.location, c.before, c.after, _ids(c.evidence)) for c in w.changes]
+    stage = "P02" if local.revised else "P01"
+    changes = [(stage, c.kind, c.location, c.before, c.after, _ids(c.evidence)) for c in w.changes]
     originals = _ids(_unique(f"{raw.ref.source_id}@{raw.ref.revision}" for raw in raws))
     records = _ids(f"{r['source_id']} {r['record']}" for r in learned)
     pending = [
-        ("수정 전 버전", f"원문 {originals} / {draft_ref}", "Frontmatter source_refs"),
+        ("수정 전 버전", f"원문 {originals} / {first}", "Frontmatter source_refs"),
         *((item, "미실시", "해당 없음") for item in ("최초 사실 판정", "수정 요청")),
         ("보존 목록", "미확정", "해당 없음"),
         *(
@@ -794,9 +858,9 @@ def _markdown(ref: DocumentRef, topic_id: str, topic: RawTopic, local: _Local) -
         RECORDS,
         "\n".join(
             [
-                f"- P01 · 원문 {originals} · 최초 통합 초안 {draft_ref}",
+                f"- P01 · 원문 {originals} · 최초 통합 초안 {first}",
                 "- 과거 대본 비교(overlap) · unknown · 비교하지 않음",
-                "- P02 · 미실시",
+                f"- P02 · {f'{first}의 고칠 점 반영' if local.revised else '미실시'}",
             ]
         ),
         "### 통합·정정·보완 이력",

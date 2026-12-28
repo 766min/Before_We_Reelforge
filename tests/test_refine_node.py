@@ -23,7 +23,7 @@ from reelforge import refine_node
 from reelforge.contracts.adoption import AdoptionSource
 from reelforge.contracts.documents import SourceRef
 from reelforge.contracts.preflight import RefinementBatch, TransmissionCheck
-from reelforge.refine_node import CATEGORIES, FIELDS, RawSource, RawTopic, RefineModel, RefineNode
+from reelforge.refine_node import CATEGORIES, RawSource, RawTopic, RefineModel, RefineNode
 from reelforge.state import State
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
@@ -115,6 +115,7 @@ class World:
     check: Callable[..., RefinementBatch] | None = None
     safe: Callable[[str], Any] = lambda text: True
     inspected: list[str] = field(default_factory=list)  # may_save가 본 글
+    revised: dict[str, Any] | None = None  # 고쳐 달라고 했을 때의 답. 없으면 처음과 같다
     named: int = 0  # 새 파일 ID를 받은 횟수
 
     @property
@@ -132,7 +133,8 @@ class World:
     def generate(self, prompt: str) -> str:
         self.asked.append(prompt)
         self.after_ask()
-        return self.answer if isinstance(self.answer, str) else json.dumps(self.answer)
+        answer = self.revised if self.revised and refine_node.REVISE in prompt else self.answer
+        return answer if isinstance(answer, str) else json.dumps(answer)
 
     def may_save(self, text: str) -> Any:
         self.inspected.append(text)
@@ -167,7 +169,7 @@ def checked(ref: SourceRef, **change: Any) -> TransmissionCheck:
         "source": ref,
         "purpose": "REFINE_TIL",
         "checked_at": datetime.now(UTC).isoformat(),
-        "allowed_fields": tuple(FIELDS),
+        "allowed_fields": tuple(refine_node.REVISE_FIELDS),
         "sharing_ok": True,
         "fields_ok": True,
         "redaction_ok": True,
