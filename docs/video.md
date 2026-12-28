@@ -37,10 +37,9 @@ nodes.update(video_nodes(voice, load_til=load_til))
 
 `uv run pytest -q tests/test_voice_node.py tests/test_video_node.py tests/adapters/test_video.py tests/adapters/test_buffer.py tests/test_graph.py tests/contracts tests/test_text_encoding.py`로 노드 반환값과 재개, 검수, 게시 요청을 다시 확인할 수 있습니다. 실행을 재개할 때 M03은 음성·시간표 필수값을 다시 검사합니다. 값이 없거나 형식이 다르면 렌더링 전에 중단합니다.
 
-기존 로컬 이미지 `reelforge:bef63`에 이 브랜치의 Python 코드와 [검사 스크립트](../scripts/check_video.py)를 읽기 전용으로 연결해 네트워크 없이 실행했습니다. 네 배경 모두 MP4 규격 검사를 통과했고 화면을 넘는 콘티는 거부했습니다. 이 검사는 이미지에 포함된 Remotion 빌드를 사용했습니다.
+이 브랜치로 만든 Docker 이미지에서 [검사 스크립트](../scripts/check_video.py)를 네트워크 없이 실행했습니다. 네 배경 모두 MP4 규격 검사를 통과했고 화면을 넘는 콘티는 거부했습니다.
 
-
-- [영상 노드 테스트](../tests/test_video_node.py)는 모의 음성·렌더러·채널로 M01부터 H02, 재제작, 승인 해시와 게시 요청의 일치를 확인합니다. [Buffer 테스트](../tests/adapters/test_buffer.py)는 로컬 모의 서버에서 채널 검사를 실행합니다. 아래 Docker 검사는 시험음으로 MP4를 만들며 실제 발음이나 게시를 확인하지 않습니다.
+- [영상 노드 테스트](../tests/test_video_node.py)는 모의 음성·렌더러·채널로 M01부터 H02, 재제작, 승인 해시와 게시 요청의 일치를 확인합니다. [파일럿 시험](../tests/pilot/test_offline_pilot.py)은 채널을 다시 확인하는 예약부터 게시 기록과 재개까지 모의 응답으로 확인합니다. [Buffer 테스트](../tests/adapters/test_buffer.py)는 로컬 모의 서버에서 채널 검사를 실행합니다. 아래 Docker 검사는 시험음으로 MP4를 만들며 실제 발음이나 게시를 확인하지 않습니다.
 - [PR #167 리뷰](https://github.com/766min/Before_We_Reelforge/pull/167)에서 확인한 영상 확정과 해시 기록 순서를 유지합니다. 여러 프로세스가 동시에 기록하는 상황과 긴 렌더링 중 DB 잠금은 운영 환경에서 검증하지 않았습니다.
 - 현재 시간표는 `visual_refs`의 유일한 항목입니다. [State 설계 표](architecture/state-design.md)와 달리 `caption`은 M02에서 채우고 M03은 그대로 유지합니다. 별도 시간표 필드 도입과 실행 기록에 저장한 해시를 이용한 독립 대조는 구현하지 않았습니다. 영상 길이·용량·렌더 비용 상한은 팀 결정이 남아 있습니다.
 
