@@ -524,6 +524,17 @@ def test_production_can_be_registered_over_an_unapproved_text(
     assert get_prompt_source().get(NAME).text == PROMPT
 
 
+def test_empty_label_resumes_the_saved_bundled_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REELFORGE_PROMPT_LABEL", "")
+    first, template, production = prompts.start_pilot_prompt()
+    assert first.source_id == "bundled"
+    saved = json.loads(json.dumps(asdict(first.ref)))
+
+    resumed = prompts.resume_pilot_prompt(saved, template, started_in_production=production)
+
+    assert resumed == first
+
+
 def test_resume_before_first_board_uses_starting_prompt(
     server: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -598,6 +609,46 @@ def test_invalid_pilot_ref_stops_before_lookup(
     monkeypatch.setattr(prompts, "_source_for_label", lambda _: pytest.fail("조회하면 안 됨"))
     with pytest.raises(FatalError):
         prompts.resume_pilot_prompt(ref | invalid, TEMPLATE_VERSION, started_in_production=False)
+
+
+@pytest.mark.parametrize("label", ["", "dev"])
+def test_invalid_saved_version_is_not_exposed(
+    label: str, monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    _use(monkeypatch, server.url, label)
+    first, template, production = prompts.start_pilot_prompt()
+    requests_at_start = server.requests.copy()
+    invalid_version = "malformed-persisted-version"
+    saved = asdict(first.ref) | {"version": invalid_version}
+
+    with pytest.raises(FatalError) as caught:
+        prompts.resume_pilot_prompt(saved, template, started_in_production=production)
+
+    assert invalid_version not in str(caught.value)
+    assert server.requests == requests_at_start
+
+
+def test_retrying_a_failed_resume_still_requests_the_pinned_version(
+    monkeypatch: pytest.MonkeyPatch, server: Server
+) -> None:
+    _use(monkeypatch, server.url, "dev")
+    first, template, production = prompts.start_pilot_prompt()
+    saved = json.loads(json.dumps(asdict(first.ref)))
+    server.versions[4], server.label_version = "새 라벨의 글", 4
+    server.get_status = 503
+
+    with pytest.raises(RetryableError):
+        prompts.resume_pilot_prompt(saved, template, started_in_production=production)
+
+    server.get_status = 200
+    resumed = prompts.resume_pilot_prompt(saved, template, started_in_production=production)
+    assert resumed == first
+    assert server.methods == ["GET"] * 3
+    assert [parse_qs(urlsplit(path).query) for _, path, _ in server.requests] == [
+        {"label": ["dev"]},
+        {"version": ["3"]},
+        {"version": ["3"]},
+    ]
 
 
 def test_trial_pilot_cannot_resume_in_production(
