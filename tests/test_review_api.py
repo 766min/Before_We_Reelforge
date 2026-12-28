@@ -57,7 +57,9 @@ class Site:
         self.login("USER")
 
     def login(self, role: Role) -> None:
-        self.app.dependency_overrides[current_user] = lambda: User("u1", "u1@x.test", role, None)
+        self.app.dependency_overrides[current_user] = lambda: User(
+            "u1", "u1@x.test", role, None, "유"
+        )
 
     def request(self) -> dict[str, Any]:
         found: dict[str, Any] = self.client.get(self.url).json()["request"]
@@ -202,7 +204,9 @@ def test_loser_of_two_answers_is_told(run_id: str, tmp_path: Path) -> None:
     first.start()
     try:
         assert saving.wait(20)
-        site.app.dependency_overrides[current_user] = lambda: User("u2", "u2@x", "ADMIN", None)
+        site.app.dependency_overrides[current_user] = lambda: User(
+            "u2", "u2@x", "ADMIN", None, "나"
+        )
         body = {"request_id": asked, "decision": "discard", "feedback": "이유"}
         assert site.client.post(site.url, json=body).status_code == 409
     finally:

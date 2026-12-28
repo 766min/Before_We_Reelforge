@@ -5,7 +5,7 @@ import Page from "../app/page";
 
 afterEach(cleanup);
 
-const MEMBER = { user_id: "u", email: "me@b.test", role: "USER", verify_code: null };
+const MEMBER = { user_id: "u", email: "me@b.test", role: "USER", verify_code: null, name: "유" };
 const ADMIN = { ...MEMBER, role: "ADMIN" };
 const asked = (id: string, more = {}) => ({
   request_id: id,

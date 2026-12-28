@@ -28,6 +28,7 @@ REQUIRED = {
     "0009_uploads.sql",
     "0010_til_evaluations.sql",
     "0011_videos.sql",
+    "0012_user_names.sql",
 }
 
 # 지금 스키마에 있는 표의 컬럼과 제약. 저장된 데이터는 읽지 않는다

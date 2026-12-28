@@ -11,7 +11,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Response
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 from adapters import google_login, users
 from adapters.users import Role, User
@@ -47,6 +47,7 @@ def current_admin(user: Annotated[User, Depends(current_user)]) -> str:
 
 
 Email = Annotated[str, Field(pattern=users.EMAIL, max_length=254)]
+Name = Annotated[str, AfterValidator(users.clean_name)]
 
 
 class Signup(BaseModel, extra="forbid"):
@@ -59,6 +60,10 @@ class Signup(BaseModel, extra="forbid"):
 class Login(BaseModel, extra="forbid"):
     email: Email
     password: Annotated[str, Field(max_length=users.MAX_PASSWORD, repr=False)]
+
+
+class NewName(BaseModel, extra="forbid"):
+    name: Name
 
 
 class RoleChange(BaseModel, extra="forbid"):
@@ -147,6 +152,16 @@ def logout(response: Response, token: Token = None) -> None:
 @router.get("/auth/me")
 def me(user: Annotated[User, Depends(logged_in)]) -> dict[str, Any]:
     return user._asdict()
+
+
+@router.put("/auth/me/name", status_code=204)
+def set_name(body: NewName, user: Annotated[User, Depends(current_user)]) -> None:
+    try:
+        saved = users.set_name(user.user_id, body.name)
+    except users.NameTaken:
+        raise HTTPException(409, "다른 사람이 쓰는 이름입니다. 다른 이름을 적어 주세요.") from None
+    if not saved:
+        raise HTTPException(409, "이미 이름을 정했습니다. 화면을 새로고침해 주세요.")
 
 
 @router.get("/admin/users", dependencies=[Depends(current_admin)])
