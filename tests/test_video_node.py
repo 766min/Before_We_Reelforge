@@ -1,0 +1,294 @@
+"""M02와 M03. 음성은 M01이 가짜 음성으로 만든 것이고, 그리는 일만 흉내 낸다."""
+
+import json
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from test_graph import TIL_SHA256, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+from test_voice_node import (  # type: ignore[import-not-found]
+    LINES,
+    NAME,
+    World,
+    _not_producible,
+    _reevaluated,
+    board,
+    state,
+)
+
+from adapters.video import Video
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from reelforge import video_node
+from reelforge.contracts.documents import DocumentRef
+from reelforge.state import State
+from reelforge.storyboard_node import AdoptedTil
+from reelforge.video_node import RenderNode, TimelineNode
+
+KEY = f"{NAME}@1"
+TIL = AdoptedTil(
+    DocumentRef(document_id="TIL-DOC-001", version=1),
+    TIL_SHA256,
+    "컨테이너를 지우면 파일은 어떻게 되나?",
+    "답",
+    "화면",
+    (),
+)
+
+
+class Studio:
+    """M01부터 M03까지. rendered에는 make_video가 받은 값이 남는다."""
+
+    def __init__(self, folder: Path) -> None:
+        self.world = World(folder)
+        self.til = TIL
+        self.rendered: list[dict[str, Any]] = []
+        self.while_rendering: Callable[[], None] = lambda: None
+        node = self.world.node
+        self.timeline = TimelineNode(
+            can_produce=node.can_produce,
+            reevaluated=node.reevaluated,
+            store=node.store,
+            find_body=node.find_body,
+            load_til=lambda s: self.til,
+        )
+        self.render = RenderNode(
+            can_produce=node.can_produce,
+            reevaluated=node.reevaluated,
+            channel_id="channel-1",
+            folder=folder,
+        )
+
+    def make_video(
+        self, timeline: dict[str, Any], audio: list[Path], run_id: str, version: int, folder: Path
+    ) -> Video:
+        self.rendered.append(
+            {"timeline": timeline, "audio": audio, "version": version, "folder": folder / run_id}
+        )
+        self.while_rendering()
+        return Video(folder / run_id / f"video-v{version:03}.mp4", f"{version:064x}")
+
+    def spoken(self, **changed: Any) -> State:
+        """M01까지 마친 상태."""
+        s = state(normalized_ref=TIL.ref.key, til_sha256=TIL_SHA256, **changed)
+        return cast(State, {**s, **self.world.node(s)})
+
+    def timed(self) -> State:
+        """M02까지 마친 상태."""
+        s = self.spoken()
+        return cast(State, {**s, **self.timeline(s)})
+
+
+@pytest.fixture
+def studio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Studio:
+    made = Studio(tmp_path / "videos")
+    monkeypatch.setattr(video_node, "make_video", made.make_video)
+    return made
+
+
+def test_timeline_is_written_next_to_the_voice(studio: Studio) -> None:
+    s = studio.spoken()
+    update = studio.timeline(s)
+
+    (name,) = update["visual_refs"]
+    path = Path(name)
+    timeline = json.loads(path.read_bytes())
+    assert path.parent == Path(s["timings_ref"]).parent
+    assert path.name == f"timeline-{sha256(path.read_bytes()).hexdigest()}.json"
+    assert (timeline["speaker"], timeline["background"]) == ("ieum", "warehouse")
+    assert [scene["captions"][0]["text"] for scene in timeline["scenes"]] == [
+        " ".join(line.split()) for line in LINES
+    ]
+    assert update["caption"] == studio.world.body["caption"]
+    assert studio.timeline(s) == update  # 멈췄다 다시 돌아도 같은 파일이다
+
+
+def test_video_gets_the_timeline_and_voice_of_this_run(studio: Studio) -> None:
+    s = studio.timed()
+    update = studio.render(s)
+
+    (given,) = studio.rendered
+    assert given["timeline"] == json.loads(Path(s["visual_refs"][0]).read_bytes())
+    assert given["audio"] == [Path(name) for name in s["audio_refs"]]
+    assert given["folder"] == studio.world.node.folder / "run-1"
+    assert update == {
+        "video_id": "run-1-video",
+        "video_version": 1,
+        "preview_ref": str(given["folder"] / "video-v001.mp4"),
+        "preview_sha256": f"{1:064x}",
+        "qc": True,
+        "channel_id": "channel-1",
+        "publish_at": "",
+    }
+
+
+@pytest.mark.parametrize(
+    "til",
+    [
+        replace(TIL, sha256="0" * 64),
+        replace(TIL, ref=DocumentRef(document_id="TIL-DOC-001", version=2)),
+    ],
+)
+def test_background_is_not_chosen_from_another_til(studio: Studio, til: AdoptedTil) -> None:
+    studio.til = til
+    with pytest.raises(ManualRequiredError, match="채택한 정제본이 아닙니다"):
+        studio.timeline(studio.spoken())
+
+
+def _no_row(world: World) -> None:
+    world.row = None
+
+
+def _not_clear(world: World) -> None:
+    world.row = replace(world.row, release="BLOCK")
+
+
+@pytest.mark.parametrize("change", [_no_row, _not_clear])
+def test_storyboard_that_cannot_be_used_is_refused(
+    studio: Studio, change: Callable[[World], None]
+) -> None:
+    s = studio.spoken()
+    change(studio.world)
+    with pytest.raises(ManualRequiredError, match="콘티 원문이 없습니다"):
+        studio.timeline(s)
+
+
+def test_missing_storyboard_body_is_refused(studio: Studio) -> None:
+    s = studio.spoken()
+    node = replace(studio.timeline, find_body=lambda row: None)
+    with pytest.raises(ManualRequiredError, match="콘티 원문이 없습니다"):
+        node(s)
+
+
+def test_storyboard_changed_after_the_voice_is_refused(studio: Studio) -> None:
+    s = studio.spoken()
+    studio.world.body = board(("다른 대사", "둘째 장면", "셋째"))
+    with pytest.raises(FatalError, match="이 콘티로 만든 것이 아닙니다"):
+        studio.timeline(s)
+
+
+@pytest.mark.parametrize(
+    ("name", "error"), [("timings_ref", "음성 시간표가"), ("visual_refs", "영상 시간표가")]
+)
+def test_changed_file_is_not_rendered(studio: Studio, name: str, error: str) -> None:
+    s = cast(dict[str, Any], studio.timed())
+    path = Path(s[name][0] if name == "visual_refs" else s[name])
+    path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(FatalError, match=f"{error} 만든 뒤에 바뀌었습니다"):
+        studio.render(cast(State, s))
+    assert studio.rendered == []
+
+
+@pytest.mark.parametrize(
+    "other", [{"candidate_id": "run-1-suseong"}, {"version": 2}, {"timings_sha256": "0" * 64}]
+)
+def test_timeline_of_another_storyboard_is_not_rendered(
+    studio: Studio, other: dict[str, Any]
+) -> None:
+    """음성이 같고 파일도 멀쩡하지만 다른 콘티로 만든 시간표."""
+    s = studio.timed()
+    path = Path(s["visual_refs"][0])
+    content = json.dumps(json.loads(path.read_bytes()) | other).encode()
+    path = path.with_name(f"timeline-{sha256(content).hexdigest()}.json")
+    path.write_bytes(content)
+    with pytest.raises(FatalError, match="지금 고른 콘티로 만든 것이 아닙니다"):
+        studio.render(cast(State, {**s, "visual_refs": [str(path)]}))
+    assert studio.rendered == []
+
+
+@pytest.mark.parametrize(("node", "name"), [("timeline", "timings_ref"), ("render", "visual_refs")])
+def test_missing_file_of_the_step_before_stops(studio: Studio, node: str, name: str) -> None:
+    s = cast(dict[str, Any], studio.timed())
+    path = Path(s[name][0] if name == "visual_refs" else s[name])
+    path.unlink()
+    with pytest.raises(FatalError, match=f"파일이 없습니다: {path.name}"):
+        getattr(studio, node)(s)
+    assert studio.rendered == []
+
+
+@pytest.mark.parametrize("stop", [_not_producible, _reevaluated])
+@pytest.mark.parametrize("node", ["timeline", "render"])
+def test_production_is_checked_again_when_resumed(
+    studio: Studio, stop: Callable[[World], None], node: str
+) -> None:
+    s = studio.timed()
+    stop(studio.world)
+    with pytest.raises(ManualRequiredError, match="제작 조건"):
+        getattr(studio, node)(s)
+    assert studio.rendered == []
+
+
+@pytest.mark.parametrize("stop", [_not_producible, _reevaluated])
+def test_video_is_not_handed_over_if_production_stopped_while_rendering(
+    studio: Studio, stop: Callable[[World], None]
+) -> None:
+    s = studio.timed()
+    studio.while_rendering = lambda: stop(studio.world)
+    with pytest.raises(ManualRequiredError, match="제작 조건"):
+        studio.render(s)
+
+
+def graph(studio: Studio) -> Run:
+    row = state()["results"][KEY]
+
+    def evaluate(s: State) -> Any:
+        others = {k: {**row, "candidate_id": k[:-2], "score": 50} for k in s["expected"]}
+        return {"results": {**others, KEY: row}}
+
+    return Run(
+        P04=lambda s: {
+            "phase": "GENERAL",
+            "expected": [KEY, "b@1", "c@1"],
+            "candidates": {KEY: "file-1"},
+        },
+        E01=evaluate,
+        M01=studio.world.node,
+        M02=studio.timeline,
+        M03=studio.render,
+    )
+
+
+def test_graph_goes_from_storyboard_to_approval(studio: Studio) -> None:
+    """실제 그래프의 M01, M02, M03 자리에 넣는다. 다시 만들면 음성부터 새 버전으로 만든다."""
+    run = graph(studio).start()
+    assert run.waiting["stage"] == "H02"
+    assert (run.waiting["caption"], run.waiting["channel_id"]) == ("설명", "channel-1")
+
+    # 재평가해도 영상만 다시 만들 때는 같은 콘티를 쓴다
+    _reevaluated(studio.world)
+    run.resume(run.answer(decision="redo_video", feedback="다시"))
+    assert [given["version"] for given in studio.rendered] == [1, 2]
+    assert "voice-v002" in str(studio.rendered[1]["audio"][0])
+    assert "voice-v002" in run.state["visual_refs"][0]
+
+    # 게시 시각은 승인하는 사람이 정해야 한다
+    assert run.waiting["publish_at_passed"] is True
+    run.approve()
+    assert "게시 시각" in run.waiting["error"]
+    later = (datetime.now(UTC) + timedelta(days=1)).replace(microsecond=0).isoformat()
+    run.resume(run.answer(decision="approve", role="USER", publish_at=later))
+    assert (run.state["publish_at"], run.state["video_version"]) == (later, 2)
+    assert run.state["publication"] == "PUBLISHED"
+
+
+def test_failed_render_does_not_reach_the_approval(studio: Studio) -> None:
+    """영상을 그리지 못하거나 규격이 틀리면 make_video가 오류를 낸다. 이어서 돌리면 M03부터 한다."""
+
+    def fail() -> None:
+        raise RetryableError("영상이 정한 규격과 다릅니다.")
+
+    studio.while_rendering = fail
+    run = graph(studio)
+    with pytest.raises(RetryableError):
+        run.start()
+    stopped = run.app.get_state(run.config)
+    assert (stopped.next, stopped.interrupts) == (("M03",), ())
+    assert "preview_ref" not in run.state
+
+    studio.while_rendering = lambda: None
+    run.app.invoke(None, run.config)
+    assert run.waiting["stage"] == "H02"
+    assert (run.calls.count("M01"), run.calls.count("M02")) == (1, 1)
