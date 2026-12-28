@@ -55,18 +55,29 @@ function Row({ user, me, run, refresh }: Actions & { user: Account }) {
     event.preventDefault();
     const code = new FormData(event.currentTarget).get("code")?.toString().trim() ?? null;
     run(async () => {
-      await api("PUT", `/admin/users/${user.user_id}`, { role: role || null, code });
-      const saved = role
-        ? `${user.email} 님을 ${ROLES[role]}으로 정했어요.`
-        : `${user.email} 님의 승인을 취소했어요.`;
+      let unclear = false;
       try {
+        await api("PUT", `/admin/users/${user.user_id}`, { role: role || null, code });
+      } catch (error) {
+        // 답을 못 받았거나 서버 오류면 저장됐을 수도 있다. 4xx는 저장하지 않고 거절한 것이다
+        if (!(error instanceof ApiError) || (error.status > 0 && error.status < 500)) throw error;
+        unclear = true;
+      }
+      const result = unclear
+        ? `${user.email} 님의 변경이 저장됐는지 알 수 없어요.`
+        : role
+          ? `${user.email} 님을 ${ROLES[role]}으로 정했어요.`
+          : `${user.email} 님의 승인을 취소했어요.`;
+      try {
+        // 실패하면 목록이 지워져, 다시 불러오기 전에는 같은 변경을 또 보낼 수 없다
         await refresh();
       } catch (error) {
         if (!(error instanceof ApiError) || [401, 403].includes(error.status)) throw error;
-        // 저장은 끝났으므로 실패로 알리지 않는다. 다시 누를 목록도 남지 않는다
-        return { text: `${saved} 바뀐 목록은 아직 불러오지 못했어요.` };
+        // 저장이 끝났으면 실패로 알리지 않는다
+        return { text: `${result} 최신 목록은 아직 불러오지 못했어요.`, error: unclear };
       }
-      return { text: saved };
+      if (unclear) return { text: `${result} 목록에서 지금 역할을 확인해 주세요.`, error: true };
+      return { text: result };
     });
   }
 

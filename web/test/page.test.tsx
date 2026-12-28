@@ -21,6 +21,7 @@ function server(answers: Record<string, [status: number, body?: unknown][]>) {
     const next = answers[call]?.shift();
     if (!next) throw new Error(`정하지 않은 요청: ${call}`);
     const [status, body] = next;
+    if (status === 0) throw new TypeError("답을 받지 못함");
     return new Response(status === 204 ? null : JSON.stringify(body ?? {}), { status });
   });
   return (call: string) => calls.filter((made) => made === call).length;
@@ -88,10 +89,50 @@ test("역할을 저장한 뒤 목록만 못 불러오면 목록만 다시 불러
   });
   render(<Page />);
   await press("승인하기");
-  await screen.findByText(/팀원으로 정했어요\. 바뀐 목록은/);
+  await screen.findByText(/팀원으로 정했어요\. 최신 목록은/);
   expect(screen.queryByRole("button", { name: "승인하기" })).toBeNull();
   await press("목록 다시 불러오기");
   await screen.findByText("new@b.test");
+  expect(count("PUT /admin/users/w")).toBe(1);
+});
+
+const APPROVED = [MEMBERS[0], { ...MEMBERS[1], role: "USER" }];
+
+test.each([
+  ["답을 받지 못하면", [0]],
+  ["MANUAL_REQUIRED를 받으면", [500, { code: "MANUAL_REQUIRED" }]],
+] as [string, [number, unknown?]][])(
+  "역할 저장의 %s 다시 보내지 않고 지금 목록을 보여 준다",
+  async (_, lost) => {
+    const count = server({
+      "GET /auth/me": [[200, ADMIN]],
+      "GET /admin/users": [
+        [200, MEMBERS],
+        [200, APPROVED],
+      ],
+      "PUT /admin/users/w": [lost],
+    });
+    render(<Page />);
+    await press("승인하기");
+    await screen.findByText(/저장됐는지 알 수 없어요\. 목록에서/);
+    screen.getByRole("button", { name: "바꾸기" });
+    expect(screen.queryByRole("button", { name: "승인하기" })).toBeNull();
+    expect(count("PUT /admin/users/w")).toBe(1);
+  },
+);
+
+test("저장됐는지 모르는데 목록도 못 불러오면 목록을 불러올 때까지 바꾸지 못한다", async () => {
+  const count = server({
+    "GET /auth/me": [[200, ADMIN]],
+    "GET /admin/users": [[200, MEMBERS], [503], [200, APPROVED]],
+    "PUT /admin/users/w": [[0]],
+  });
+  render(<Page />);
+  await press("승인하기");
+  await screen.findByText(/저장됐는지 알 수 없어요\. 최신 목록은/);
+  expect(screen.queryByRole("button", { name: "승인하기" })).toBeNull();
+  await press("목록 다시 불러오기");
+  await screen.findByRole("button", { name: "바꾸기" });
   expect(count("PUT /admin/users/w")).toBe(1);
 });
 
