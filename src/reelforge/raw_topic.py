@@ -16,15 +16,13 @@ from .state import State
 
 # State의 source_refs 값. 예: upload/S01@r1
 REF = re.compile(r"([^/@\s]+)/(S[0-9]{2,})@(r[1-9][0-9]*)")
-# 닉네임 자리에 이메일이 섞여 정제본이나 외부로 나가지 않게 막는다
-_EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 
 
 def _safe_contributor(value: str) -> str:
-    cleaned = " ".join(value.split())
-    if not cleaned or not cleaned.isprintable() or _EMAIL.search(cleaned):
-        raise ManualRequiredError("작성자 이름에 쓸 수 없는 값이 있습니다.")
-    return cleaned
+    try:
+        return users.clean_name(value)
+    except ValueError:
+        raise ManualRequiredError("작성자 이름에 쓸 수 없는 값이 있습니다.") from None
 
 
 def contributor_name(user_id: str) -> str:

@@ -202,7 +202,9 @@ def test_email_in_contributor_name_is_blocked_without_leaking(
     assert world.opened == []
 
 
-@pytest.mark.parametrize("bad", ["user@example.com", "", "   ", "서인\x00", "서인\x1b"])
+@pytest.mark.parametrize(
+    "bad", ["user@example.com", "", "   ", "가", "가" * 21, "서인\x00", "서인\x1b"]
+)
 def test_custom_contributor_is_also_validated_before_reading(world: World, bad: str) -> None:
     loader = LoadTopic(
         world,  # type: ignore[arg-type]  # 쓰는 함수만 있다
@@ -267,3 +269,51 @@ def test_users_name_of_and_load_topic_contributor_with_real_db(world: World) -> 
             conn.execute("delete from uploaded_files where uploaded_by = %s", (me,))
             conn.execute("delete from role_changes where user_id = %s", (me,))
             conn.execute("delete from users where user_id = %s", (me,))
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+def test_legacy_invalid_name_blocks_then_recovers_after_fix(world: World) -> None:
+    """기존에 잘못 저장된 이메일형 이름은 차단하고, 관리자 정정 후에만 정제를 재개한다."""
+    me = "user-" + os.urandom(4).hex()
+    admin = "admin-" + os.urandom(4).hex()
+    email = f"{me}@example.com"
+    legacy_name = f"{os.urandom(3).hex()}@a.co"
+    nickname = f"별명{os.urandom(3).hex()}"
+    file = NewFile("til.md", f"{me} 본문".encode(), "ALLOWED")
+    migrate.run()
+    with connect() as conn:
+        conn.execute(
+            "insert into users (user_id, email, role, google_sub, name)"
+            " values (%s, %s, 'USER', %s, %s)",
+            (me, email, me, legacy_name),
+        )
+        conn.execute(
+            "insert into users (user_id, email, role, google_sub) values (%s, %s, 'ADMIN', %s)",
+            (admin, f"{admin}@example.com", admin),
+        )
+    try:
+        first = uploads.add(f"{me}-1", me, [file])[0]
+        assert first
+        uploads.saved(first, f"{me}-file")
+        ref = f"upload/{first.source_id}@{first.revision}"
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(uploads, "find", REAL_FIND)
+            with pytest.raises(
+                ManualRequiredError, match="작성자 이름에 쓸 수 없는 값이 있습니다"
+            ) as err:
+                default_load(world)(state(ref))
+            assert legacy_name not in str(err.value)
+            assert email not in str(err.value)
+            assert world.opened == []
+
+            assert users.fix_invalid_name(me, nickname, admin_id=admin) is True
+            topic = default_load(world)(state(ref))
+            (raw,) = topic.sources
+            assert raw.contributor == nickname
+            serialized = topic.model_dump_json()
+            assert legacy_name not in serialized
+            assert email not in serialized
+    finally:
+        with connect() as conn:
+            conn.execute("delete from uploaded_files where uploaded_by = %s", (me,))
+            conn.execute("delete from users where user_id in (%s, %s)", (me, admin))

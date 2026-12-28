@@ -332,6 +332,86 @@ def test_two_people_cannot_take_a_name_at_once(email: str) -> None:
 
 
 @needs_db
+def test_email_like_name_is_rejected_and_preserves_existing(email: str) -> None:
+    member_id = _join(email, "USER")
+    bad_names = ("a@b.co", "user@example.com", "팀원 a@b.co")
+    with _client() as member:
+        _login(member, email)
+        for bad in bad_names:
+            assert member.put("/auth/me/name", json={"name": bad}).status_code == 422
+            with pytest.raises(ValueError, match="쓸 수 없는 이름"):
+                users.set_name(member_id, bad)
+            assert member.get("/auth/me").json()["name"] is None
+            assert users.name_of(member_id) is None
+
+        assert member.put("/auth/me/name", json={"name": "정상 별명"}).status_code == 204
+        for bad in bad_names:
+            assert member.put("/auth/me/name", json={"name": bad}).status_code == 422
+            with pytest.raises(ValueError, match="쓸 수 없는 이름"):
+                users.set_name(member_id, bad)
+            assert member.get("/auth/me").json()["name"] == "정상 별명"
+
+
+@needs_db
+def test_fix_invalid_name_rules_and_cli(
+    email: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    admin_id = _join("boss-" + email, "ADMIN")
+    member_id = _join(email, "USER")
+    other_id = _join("other-" + email, "USER")
+    cli_email = "cli-" + email
+    cli_id = _join(cli_email, "USER")
+    taken = f"사용중{os.urandom(2).hex()}"
+    fixed = f"정정됨{os.urandom(2).hex()}"
+    cli_fixed = f"명령수정{os.urandom(2).hex()}"
+    legacy = f"{os.urandom(3).hex()}@a.co"
+    cli_legacy = f"{os.urandom(3).hex()}@a.co"
+
+    assert users.set_name(other_id, taken) is True
+    assert users.fix_invalid_name(member_id, fixed, admin_id=admin_id) is False
+    assert users.name_of(member_id) is None
+
+    with connect() as conn:
+        conn.execute("update users set name = %s where user_id = %s", (legacy, member_id))
+        conn.execute("update users set name = %s where user_id = %s", (cli_legacy, cli_id))
+
+    with pytest.raises(users.NotAdmin):
+        users.fix_invalid_name(member_id, fixed, admin_id=other_id)
+    with pytest.raises(users.NotAdmin):
+        users.fix_invalid_name(member_id, fixed, admin_id="missing-admin")
+    with pytest.raises(ValueError, match="쓸 수 없는 이름"):
+        users.fix_invalid_name(member_id, "a@b.co", admin_id=admin_id)
+    with pytest.raises(users.NameTaken):
+        users.fix_invalid_name(member_id, taken, admin_id=admin_id)
+    assert users.name_of(member_id) == legacy
+
+    assert users.fix_invalid_name("missing-user", fixed, admin_id=admin_id) is False
+    assert users.fix_invalid_name(member_id, fixed, admin_id=admin_id) is True
+    assert users.name_of(member_id) == fixed
+    assert users.fix_invalid_name(member_id, "다른 이름", admin_id=admin_id) is False
+    assert users.name_of(member_id) == fixed
+
+    def run(*args: str) -> None:
+        monkeypatch.setattr(sys, "argv", ["users", *args])
+        users._main()
+
+    with pytest.raises(SystemExit, match="다른 사람이 쓰는 이름"):
+        run(cli_email, "--fix-name", taken)
+    with pytest.raises(SystemExit, match="쓸 수 없는 이름"):
+        run(cli_email, "--fix-name", "")
+    assert users.name_of(cli_id) == cli_legacy
+
+    run(cli_email, "--fix-name", cli_fixed)
+    assert users.name_of(cli_id) == cli_fixed
+    with pytest.raises(SystemExit, match="고칠 수 없는 이름 상태"):
+        run(cli_email, "--fix-name", "다른 이름")
+    assert users.name_of(cli_id) == cli_fixed
+    output = capsys.readouterr()
+    assert legacy not in output.out + output.err
+    assert cli_legacy not in output.out + output.err
+
+
+@needs_db
 def test_google_does_not_open_a_password_account(
     email: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
