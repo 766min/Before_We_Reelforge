@@ -52,6 +52,7 @@ class Source:
     sharing: Sharing  # 지금의 공유 결정
     sharing_decided_at: datetime | None
     uploaded_by: str
+    sharing_decided_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -209,7 +210,7 @@ def _same(conn: Connection[tuple[Any, ...]], file: NewFile) -> Source | None:
 def _source(conn: Connection[tuple[Any, ...]], where: str, *values: str | None) -> Source | None:
     row = conn.execute(
         "select source_namespace, source_id, revision, upload_id, file_number, sha256, status,"
-        " drive_file_id, sharing, sharing_decided_at, uploaded_by"
+        " drive_file_id, sharing, sharing_decided_at, uploaded_by, sharing_decided_by"
         f" from uploaded_files where {where}",
         values,
     ).fetchone()
