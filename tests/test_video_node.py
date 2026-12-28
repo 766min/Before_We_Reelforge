@@ -21,6 +21,7 @@ from test_voice_node import (  # type: ignore[import-not-found]
     state,
 )
 
+from adapters import videos
 from adapters.video import Video
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge import video_node
@@ -92,6 +93,7 @@ def studio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Studio:
 
     monkeypatch.setattr(video_node, "publishing_channel", channel)
     made = Studio(tmp_path / "videos")
+    monkeypatch.setattr(videos, "add_video", lambda video: None)
     monkeypatch.setattr(video_node, "make_video", made.make_video)
     return made
 
@@ -288,6 +290,35 @@ def test_graph_goes_from_storyboard_to_approval(studio: Studio) -> None:
         publish_at=s["publish_at"],
     )
     assert request.digest() == s["approval_digest"]
+
+
+def test_resume_after_lost_commit_response(studio: Studio, monkeypatch: pytest.MonkeyPatch) -> None:
+    saved: list[videos.Video] = []
+
+    def record(video: videos.Video) -> None:
+        saved.append(video)
+        if len(saved) == 1:
+            raise ConnectionError("저장 응답 유실")
+
+    monkeypatch.setattr(videos, "add_video", record)
+    run = graph(studio)
+    with pytest.raises(ConnectionError):
+        run.start()
+    stopped = run.app.get_state(run.config)
+    assert (stopped.next, stopped.interrupts) == (("M03",), ())
+    assert "preview_ref" not in run.state
+    run.app.invoke(None, run.config)
+    assert run.waiting["stage"] == "H02"
+    s = run.state
+    row = s["results"][s["selected_id"]]
+    expected = videos.Video(
+        s["run_id"], s["video_id"], 1, row["candidate_id"], row["revision"], s["preview_sha256"]
+    )
+    assert saved == [expected, expected]
+    run.resume(run.answer(decision="redo_video", feedback="다시"))
+    assert saved[2].version == 2
+    assert saved[2].video_id == expected.video_id
+    assert saved[2].sha256 == run.state["preview_sha256"]
 
 
 def test_failed_render_does_not_reach_the_approval(studio: Studio) -> None:
