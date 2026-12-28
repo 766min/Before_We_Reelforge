@@ -1,7 +1,5 @@
-"""TIL 올리기 API. 파일을 등록하고 Drive에 한 번만 저장한 뒤 파일마다 결과를 돌려준다."""
+"""TIL 올리기 API. 받을 수 있는 파일인지 확인하고 UploadService의 파일별 결과를 돌려준다."""
 
-import logging
-import traceback
 from collections.abc import Awaitable, Callable
 from typing import Annotated
 from uuid import UUID
@@ -9,17 +7,13 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 
-from adapters import resources, uploads
-from adapters.save_once import save_document
-from adapters.uploads import NewFile, Result, Source
+from adapters.uploads import NewFile, Result
 from adapters.users import User
 from common.config import require
-from common.exceptions import FatalError, ReelforgeError
 from ports.files import FileStore, Sharing
 
 from .auth import current_user
-
-logger = logging.getLogger(__name__)
+from .upload_service import UploadService
 
 # 임시값. 한 번에 받는 양은 팀에서 아직 정하지 않았다
 MAX_FILES = 20
@@ -67,15 +61,8 @@ def upload_router(files: FileStore) -> APIRouter:
         for one in received:
             _check(one)
 
-        sources = uploads.add(str(upload_id), user.user_id, received)
-        contents = {
-            source.source_id: (source, one.content)
-            for source, one in zip(sources, received, strict=True)
-            if source and not source.drive_file_id
-        }
-        for source, content in contents.values():
-            _save(files, folder_id, source, content)
-        return uploads.results(str(upload_id), user.user_id)
+        outcome = UploadService(files, folder_id).upload(str(upload_id), user.user_id, received)
+        return list(outcome.results)  # 원문 번호와 Drive 파일 ID는 화면에 보내지 않는다
 
     return router
 
@@ -86,36 +73,9 @@ def _check(file: NewFile) -> None:
     if len(file.content) > MAX_BYTES:
         raise HTTPException(413, f"{file.name}: 1MB보다 큰 파일은 올릴 수 없어요.")
     try:
-        file.content.decode("utf-8")
+        text = file.content.decode("utf-8")
     except UnicodeDecodeError:
         # 그대로 받으면 한참 뒤 정제할 때 읽지 못해 멈춘다
         raise HTTPException(422, f"{file.name}: UTF-8로 저장한 뒤 다시 올려 주세요.") from None
-
-
-def _save(files: FileStore, folder_id: str, source: Source, content: bytes) -> None:
-    """하나가 실패해도 나머지는 저장한다. 저장됐는지 모르면 FAILED가 아니라 PENDING으로 적는다."""
-    # 누가 몇 번 올려도 같은 원문이면 같은 작업이다
-    target_id = f"{source.source_namespace}/{source.source_id}"
-    version = int(source.revision.removeprefix("r"))
-    try:
-        file_id = save_document(
-            files,
-            content,
-            kind="text/markdown",
-            folder_id=folder_id,
-            name=f"{source.source_namespace}-{source.source_id}-{source.revision}.md",
-            resource_type="til_raw",
-            target_id=target_id,
-            version=version,
-        )
-        uploads.saved(source, file_id)
-    except ReelforgeError as error:
-        # 이번에 거절됐어도 앞서 보낸 요청이 저장했을 수 있다. 그때는 작업 기록이 SENT로 남아 있다
-        record = resources.read(resources.operation_key("drive", "til_raw", target_id, version))
-        if isinstance(error, FatalError) and (record is None or record.status == "PENDING"):
-            uploads.failed(source)
-        else:
-            uploads.pending(source)
-        # 예외 문구에는 비공개 자료가 섞일 수 있어 종류와 코드 위치만 남긴다
-        where = "".join(traceback.format_tb(error.__traceback__))
-        logger.error("원문 저장 실패: %s %s\n%s", source.source_id, type(error).__name__, where)
+    if not text.strip():
+        raise HTTPException(422, f"{file.name}: 내용이 없는 파일은 올릴 수 없어요.")

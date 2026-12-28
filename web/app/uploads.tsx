@@ -33,9 +33,13 @@ export function Uploads({ run }: { run: Run }) {
         setResults(await api<Result[]>("POST", "/uploads", body));
       } catch (error) {
         if (error instanceof ApiError && (error.status === 0 || error.status >= 500)) {
+          // 코드가 없으면 서버의 답을 받지 못한 것이다. 다른 코드는 다시 보내도 풀리지 않는다
+          const again = !error.code || error.code === "RETRYABLE";
           throw new ApiError(
             error.status,
-            "올라갔는지 확인하지 못했어요. 그대로 다시 보내도 두 번 저장되지 않아요.",
+            again
+              ? "올라갔는지 확인하지 못했어요. 그대로 다시 보내도 두 번 저장되지 않아요."
+              : "올라갔는지 확인하지 못했어요. 다시 보내지 말고 팀장에게 알려 주세요.",
           );
         }
         throw error;
