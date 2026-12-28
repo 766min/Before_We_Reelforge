@@ -282,8 +282,12 @@ def _voice(path: Path, scene: dict[str, Any], number: int) -> bytes:
     try:
         with wave.open(io.BytesIO(voice)) as wav:
             frames = wav.getnframes() / wav.getframerate() * FPS
+            size = wav.getnframes() * wav.getnchannels() * wav.getsampwidth()
+            whole = len(wav.readframes(wav.getnframes())) == size
     except (wave.Error, EOFError):
         raise FatalError(f"{number}번째 장면의 음성을 WAV로 읽을 수 없습니다.") from None
+    if not whole:  # 뒤가 잘려도 헤더에는 원래 길이가 남는다
+        raise FatalError(f"{number}번째 장면의 음성이 중간에 잘렸습니다.")
     # 길면 ffmpeg가 뒤를 자르고 짧으면 무음으로 채운다. 마지막 자막은 반올림한 프레임에 끝난다
     if abs(frames - scene["captions"][-1]["to"]) > 1:
         raise FatalError(f"{number}번째 장면의 음성 길이가 시간표와 다릅니다.")

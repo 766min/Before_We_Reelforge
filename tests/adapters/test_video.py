@@ -277,11 +277,12 @@ def test_voice_changed_after_the_timeline_is_rejected(
 @pytest.mark.parametrize(
     ("content", "message"),
     [
-        (sound(2, 4.01), "2번째 장면의 음성 길이가"),  # 두면 끝이 잘린다
-        (sound(2, 0.1), "2번째 장면의 음성 길이가"),  # 두면 나머지가 무음이 된다
+        (sound(2, 3.04), "2번째 장면의 음성 길이가"),  # 두면 끝이 잘린다
+        (sound(2, 2.96), "2번째 장면의 음성 길이가"),  # 두면 나머지가 무음이 된다
+        (SOUNDS[1][:-2], "2번째 장면의 음성이 중간에 잘렸"),  # 헤더의 길이는 그대로다
         (b"not a wav", "2번째 장면의 음성을 WAV로"),
     ],
-    ids=["long", "short", "not wav"],
+    ids=["long", "short", "cut", "not wav"],
 )
 def test_voice_unlike_its_timeline_is_not_rendered(
     tools: Tools, audio: list[Path], tmp_path: Path, content: bytes, message: str
@@ -292,6 +293,17 @@ def test_voice_unlike_its_timeline_is_not_rendered(
     with pytest.raises(FatalError, match=message):
         make_video(made, audio, "run-1", 1, tmp_path)
     assert tools.calls == []
+
+
+@pytest.mark.parametrize("seconds", [2.97, 3.03])
+def test_voice_within_a_frame_of_its_timeline_is_rendered(
+    tools: Tools, audio: list[Path], tmp_path: Path, seconds: float
+) -> None:
+    made = timeline()  # 둘째 장면의 자막은 90프레임에 끝난다
+    audio[1].write_bytes(sound(2, seconds))
+    made["scenes"][1]["audio_sha256"] = sha256(sound(2, seconds))
+    make_video(made, audio, "run-1", 1, tmp_path)
+    assert tools.count("node") == 1
 
 
 def test_voice_changed_while_rendering_is_not_used(
