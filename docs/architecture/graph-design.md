@@ -71,6 +71,7 @@ E02는 일반과 마스터 단계를 구별한다. 일반 후보를 모두 평�
 | 80 / 79 / 62 | 없음 | 첫 후보 자동 제작 → H02 |
 | 95 / 84 / 62 | 없음 | 최고점인 첫 후보 자동 제작 → H02 |
 | 80 / 80 / 79 | 없음 | 최고점이 같은 두 편 중에서만 관리자가 H01 선택 → 제작 → H02 |
+| 관리자가 수정을 요청한 일반 콘티 통과 (예: 수정본 80 / 다른 통과작 95) | 없음 | 점수 순위를 비교하지 않고 수정본 제작(`HUMAN_CHOICE`, 수정을 요청한 관리자 기록) → H02 |
 | 79 / 75 / 60 | 80 | 마스터 자동 제작 → H02 |
 | 79 / 75 / 60 | 최종 79 | 관리자 H01 지정 → 현행 인계 조건 미충족으로 제작 차단 |
 | 79 / 75 / 응답 없음 | 대기 | 집계 미완료. 미달로 간주하지 않음 |
@@ -172,7 +173,7 @@ P02의 READY는 자료 판정이고 채택이 아니다. P04로 가기 직전에
 - 관리자의 승인과 반려는 넣지 않는다. 넣으면 승인할 때마다 값이 바뀌어 계속 다시 묻는다.
 - 이 TIL의 평가 ID와 파일 해시는 따로 대조하므로 넣지 않는다.
 
-**실제 저장소를 연결할 때의 조건** — 기본 항목은 `schema.md`의 "TIL 채택 결정"과 `TilAdoption`에 이미 있다. 연결하는 작업에서 아래를 갖추고 시험한다.
+**실제 저장소를 연결할 때의 조건** — 기본 항목은 `schema.md`의 "TIL 채택 결정"과 `TilAdoption`([`adoption.py`](../../src/reelforge/contracts/adoption.py))에 이미 있다. [PR #81](https://github.com/766min/Before_We_Reelforge/pull/81)에 따라 `TilAdoption.matches()`는 평가 원장의 `evaluated_sha256`, 채택 기록의 `sha256`, 현재 파일의 `sha256` 3자를 모두 대조하고 `OriginalComparison`이 최초 정제본·원문과 일치하는지 확인한다. 여러 원문을 합쳐 정제할 때는 `RefinementBatch`([`preflight.py`](../../src/reelforge/contracts/preflight.py))로 실제 입력 원문과 `TransmissionCheck`가 1:1로 일치하고 전원 `ALLOWED`인지 전송 직전에 확인한다. 연결하는 작업에서 아래를 갖추고 시험한다.
 
 - `adoption_id`는 중복될 수 없다. 시스템 채택에만 (`run_id`, `document_id`, `version`, `evaluation_id`)의 조건부 고유 제약을 둔다.
 - 관리자의 승인과 반려 이력을 모두 보존한다. 반려는 answers뿐 아니라 테이블에도 저장하고, 다음 실행은 이전 반려가 있으면 자동 채택하지 않고 관리자에게 묻는다.
@@ -241,8 +242,8 @@ P02의 READY는 자료 판정이고 채택이 아니다. P04로 가기 직전에
 
 ### 연결 조건과 재개
 
-- judge, can_override, can_produce, reevaluated, check_adoption, save_adoption은 밖에서 받는 함수다. 콘티 평가를 저장하고 찾는 코드는 [`src/adapters/storyboards.py`](../../src/adapters/storyboards.py)에 있지만 그래프와 연결하는 방식은 미합의다. judge는 평가 ID와 대상 버전을 대조한 뒤 PASS, REVISE, EXCLUDE를 돌려주고 어긋나면 예외를 낸다. can_produce는 자동 선정과 H01 모두에서 위 제작 인계 검증과 콘티의 공유 판정을 확인한다.
-- TIL은 문제가 있을 때만 관리자가 확인한다(12/25 팀 합의). 원문과 첫 정제본의 비교를 포함한 자동 검사를 모두 통과하면 사람을 기다리지 않고 P04로 간다. 공유 금지와 파일 변경은 관리자도 승인할 수 없다.
+- judge, can_override, can_produce, reevaluated, check_adoption, save_adoption은 밖에서 받는 함수다. 콘티 평가를 저장하고 찾는 코드는 [`src/adapters/storyboards.py`](../../src/adapters/storyboards.py)에 있지만 그래프와 연결하는 방식은 미합의다. judge는 평가 ID와 대상 버전을 대조한 뒤 PASS, REVISE, EXCLUDE를 돌려주고 어긋나면 예외를 낸다. can_produce는 자동 선정과 H01 모두에서 위 제작 인계 검증과 콘티의 공유 판정을 확인한다. 단계 간 공통 계약(`SourceRef`, `DocumentRef`, `StoredTil`, `SelectionRecord`, `VideoRef`, `PublicationRequest`, `Approval`, `PublicationState`, `TransmissionCheck`, `RefinementBatch`, `TilAdoption`)은 `src/reelforge/contracts/`에 있다.
+- TIL은 문제가 있을 때만 관리자가 확인하기로 합의했다(12/25 팀 합의). 설계상 원문과 첫 정제본의 비교를 포함한 자동 검사를 모두 통과하면 사람을 기다리지 않고 P04로 간다. 다만 원문·최초 정제본 자동 비교([#99](https://github.com/766min/Before_We_Reelforge/issues/99))는 아직 구현되지 않아, 비교 기록이 없는 현재는 정상 TIL도 `H00`에서 관리자를 기다린다. 공유 금지와 파일 변경은 관리자도 승인할 수 없다.
 - 자동 검사 결과와 채택 결정은 따로 남긴다. 자동으로 통과해도 시스템이 채택했다는 기록이 있어야 P04로 간다. 기록 형식은 `schema.md`의 "TIL 채택 결정"을 따른다. 시스템 채택과 관리자 결정이 같은 형식을 쓴다.
 - 실제 `check_adoption`과 `save_adoption`을 연결할 때 세 경우를 다시 시험한다. 정상인 최초 정제본은 사람을 기다리지 않고 채택 기록을 남긴 뒤 P04로 간다. 원문의 사실이 빠진 최초 정제본은 관리자를 기다린다. 공유 금지이거나 해시가 다른 판본은 관리자가 승인해도 P04로 가지 않는다.
 - P02가 READY가 아니면 지금처럼 END로 마친다. 자료 부족(HOLD)은 관리자 확인 대상이 아니다.
