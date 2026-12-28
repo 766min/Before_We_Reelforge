@@ -377,7 +377,8 @@ def test_production_is_checked_again_whatever_was_made(
 @pytest.mark.parametrize("stop", [_not_producible, _reevaluated])
 @pytest.mark.parametrize(
     ("moment", "spoken"),
-    [("셋째 전송 확인", 2), ("둘째 합성", 2), ("셋째 합성", 3)],
+    # 전송 확인이 보내기 직전의 마지막 검사라, 그 사이에 바뀌면 그 장면까지만 만들고 결과는 막는다
+    [("셋째 전송 확인", 3), ("둘째 합성", 2), ("셋째 합성", 3)],
 )
 def test_production_stopped_midway_pays_for_no_more(
     world: World,

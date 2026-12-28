@@ -97,8 +97,9 @@ class VoiceNode:
             zip(board.scenes, lines, requests, made, strict=True), start=1
         ):
             if old is None:
-                self._check(line, board)  # 앞 장면을 만드는 사이에 금지됐을 수 있다
                 self._check_production(s)
+                # 앞 장면이나 제작 조건을 확인하는 사이에 금지됐을 수 있어 보내기 직전에 본다
+                self._check(line, board)
                 old = _save(folder, n, request, self.speech.speak(line, voice))
             scenes.append(
                 {

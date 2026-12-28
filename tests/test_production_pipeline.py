@@ -43,6 +43,7 @@ from reelforge.pipeline import Services, production_build, scheduled_runner, ser
 from reelforge.runs import Build, answer, proceed, start
 from reelforge.server import ORIGIN, create_app
 from reelforge.state import State
+from reelforge.storyboard_selection import StoryboardSelection
 from reelforge.til_pipeline import ModelBinding, TilNodes, build_til_nodes
 from reelforge.til_runner import TopicBatch, lookup_recorded_run, resume_recorded_run
 from storyboard.generate import PERSONAS
@@ -517,10 +518,30 @@ def test_master_is_written_when_no_general_storyboard_passes(studio: Studio) -> 
 @needs_db
 def test_sources_forbidden_while_speaking_stop_the_next_scene(studio: Studio) -> None:
     studio.outside.while_speaking = studio.forbid
-    # 제작 조건보다 먼저 보는 음성 전송 검사가 막는다
-    with pytest.raises(ManualRequiredError, match="음성 서비스에 보낼 수 없는"):
+    # 음성 전송 검사보다 먼저 보는 제작 조건이 막는다
+    with pytest.raises(ManualRequiredError, match="제작 조건"):
         studio.reply(studio.start())
     assert len(studio.outside.spoken) == 1
+
+
+@needs_db
+def test_storyboard_blocked_during_the_last_production_check_is_not_spoken(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check, calls = StoryboardSelection.can_produce, []
+
+    def blocked_meanwhile(self: StoryboardSelection, s: State) -> bool:
+        allowed = check(self, s)
+        calls.append(allowed)
+        if len(calls) == 3:  # CHECK, M01을 시작할 때, 첫 장면을 보내기 직전
+            row = s["results"][s["selected_id"]]
+            storyboards.block(row["candidate_id"], row["revision"])
+        return allowed
+
+    monkeypatch.setattr(StoryboardSelection, "can_produce", blocked_meanwhile)
+    with pytest.raises(ManualRequiredError, match="음성 서비스에 보낼 수 없는"):
+        studio.reply(studio.start())
+    assert (calls, studio.outside.spoken) == ([True] * 3, [])
 
 
 @needs_db
