@@ -121,6 +121,18 @@ def test_uploading_again_never_lifts_a_ban(
     assert row == (me if after == before else f"{me}-other",)
 
 
+def test_first_uploader_can_confirm_what_another_person_allowed(me: str) -> None:
+    other = f"{me}-other"
+    deciders = []
+    for number, user in enumerate([me, other, me, other], start=1):
+        source = upload(me, number, md(me, "UNKNOWN" if number == 1 else "ALLOWED"), by=user)
+        deciders.append(source.sharing_decided_by)
+    assert deciders == [None, other, me, me]  # 다른 사람이 되가져가지는 못한다
+    upload(me, 5, md(me, "FORBIDDEN"), by=other)
+    banned = upload(me, 6, md(me))
+    assert (banned.sharing, banned.sharing_decided_by) == ("FORBIDDEN", other)
+
+
 @pytest.mark.parametrize("order", [("ALLOWED", "FORBIDDEN"), ("FORBIDDEN", "ALLOWED")])
 def test_same_file_twice_in_one_upload_shows_the_final_decision(
     me: str, order: tuple[Sharing, Sharing]

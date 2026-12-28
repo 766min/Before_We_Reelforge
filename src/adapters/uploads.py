@@ -106,6 +106,11 @@ def failed(source: Source) -> None:
     _finish(source, "FAILED", None, NOT_SAVED)
 
 
+def pending(source: Source) -> None:
+    """저장됐는지 모른다고 적는다. 전에 실패했어도 이번 결과를 모르면 실패가 아니다."""
+    _finish(source, "PENDING", None, None)
+
+
 def find(source_namespace: str, source_id: str, revision: str) -> Source | None:
     """원문과 지금의 공유 결정. 없으면 None이고, 공유 여부를 모르는 것으로 다뤄야 한다."""
     with connect() as conn:
@@ -169,11 +174,17 @@ def _insert(
 
 
 def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> None:
-    """직접 확인한 값만 처음 행에 반영한다. 금지는 다시 올려서 풀 수 없다."""
+    """직접 확인한 값만 처음 행에 반영한다. 금지는 다시 올려서 풀 수 없다.
+
+    다른 사람이 허용한 것을 처음 올린 사람이 다시 허용하면 확인한 사람을 바꾼다. preflight가 처음
+    올린 사람의 확인만 인정한다.
+    """
     conn.execute(
         "update uploaded_files set sharing = %s, sharing_decided_by = %s,"
         " sharing_decided_at = now()"
-        " where source_namespace = %s and sha256 = %s and sharing = any(%s)",
+        " where source_namespace = %s and sha256 = %s and (sharing = any(%s)"
+        " or (sharing = 'ALLOWED' and %s = 'ALLOWED'"
+        " and uploaded_by = %s and sharing_decided_by <> uploaded_by))",
         (
             file.sharing,
             user_id,
@@ -182,6 +193,8 @@ def _share(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> No
             {"UNKNOWN": [], "ALLOWED": ["UNKNOWN"], "FORBIDDEN": ["UNKNOWN", "ALLOWED"]}[
                 file.sharing
             ],
+            file.sharing,
+            user_id,
         ),
     )
 
