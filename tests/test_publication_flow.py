@@ -1,0 +1,980 @@
+"""S01/S02와 운영 B01/V01/F01 조립을 격리한 PostgreSQL에서 확인한다."""
+
+import os
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+from typing import Any, cast
+
+import httpx
+import pytest
+from fastmcp import Client
+from test_publication_nodes import CONTENT, DUE, HASH, REVIEWED, SENT, Publisher, selected_result  # type: ignore[import-not-found]
+from test_publication_nodes import run_id as run_id
+from test_publish_record_node import PAGE, REEL  # type: ignore[import-not-found]
+
+from adapters import drive, videos
+from adapters.db import connect
+from common.exceptions import FatalError, ManualRequiredError
+from ports.publisher import PostResult
+from ports.records import RecordStore
+from reelforge.contracts.publication import PublicationRequest, VideoRef
+from reelforge.graph import approval_digest
+from reelforge.publication_flow import build_publication_nodes
+from reelforge.state import Input, State
+
+pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="격리한 시험용 DB가 필요하다")
+BOARD = "b" * 32
+
+
+@pytest.fixture(autouse=True)
+def _clean_graph_events(run_id: str) -> Iterator[None]:
+    yield
+    with connect() as conn:
+        conn.execute("delete from execution_events where run_id = %s", (run_id,))
+
+
+class FakeDrive:
+    def __init__(self) -> None:
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.bodies: dict[str, bytes] = {}
+        self.uploads: list[dict[str, Any]] = []
+        self.pending: dict[str, Any] = {}
+        self.ids = iter(("run-folder", "video-file"))
+        self.lose_response = False
+        self.reject_ids: set[str] = set()
+        self.after_upload: Callable[[], None] = lambda: None
+
+    def http(self, request: httpx.Request) -> httpx.Response:
+        import json
+
+        path = request.url.path
+        if path.endswith("generateIds"):
+            return httpx.Response(200, json={"ids": [next(self.ids)]})
+        if request.method == "POST":
+            metadata = json.loads(request.content)
+            self.uploads.append(metadata)
+            if path.startswith("/upload/"):
+                self.pending = metadata
+                return httpx.Response(200, headers={"Location": drive.API + "upload-session"})
+            self.rows[metadata["id"]] = metadata | {"trashed": False}
+            return httpx.Response(200, json={"id": metadata["id"]})
+        if request.method == "PUT":
+            metadata = self.pending
+            self.rows[metadata["id"]] = metadata | {
+                "trashed": False,
+                "sha256Checksum": sha256(request.content).hexdigest(),
+            }
+            self.bodies[metadata["id"]] = request.content
+            self.after_upload()
+            if self.lose_response:
+                raise httpx.ReadTimeout("synthetic lost upload reply")
+            return httpx.Response(200, json={"id": metadata["id"]})
+        file_id = path.rsplit("/", 1)[-1]
+        if file_id in self.reject_ids or file_id not in self.rows:
+            return httpx.Response(404, json={})
+        if request.url.params.get("alt") == "media":
+            return httpx.Response(200, content=self.bodies[file_id])
+        fields = request.url.params.get("fields", "").split(",")
+        return httpx.Response(
+            200, json={k: v for k, v in self.rows[file_id].items() if k in fields}
+        )
+
+    async def call(self, client: Any, tool: str, arguments: dict[str, Any], **kw: Any) -> Any:
+        assert tool == "search_files"
+        query = arguments["query"]
+        folders = {"root": ("05_media", "media"), "media": ("pending", "pending")}
+        for parent, (title, file_id) in folders.items():
+            if f"parentId = '{parent}'" in query and f"title = '{title}'" in query:
+                return {"files": [{"id": file_id, "title": title, "mimeType": drive._FOLDER}]}
+        found = [
+            {"id": key, "title": row["name"], "mimeType": row["mimeType"]}
+            for key, row in self.rows.items()
+            if f"parentId = '{row['parents'][0]}'" in query and f"title = '{row['name']}'" in query
+        ]
+        return {"files": found}
+
+
+def install_transport(monkeypatch: pytest.MonkeyPatch) -> FakeDrive:
+    fake = FakeDrive()
+
+    @asynccontextmanager
+    async def connect() -> AsyncIterator[Client[Any]]:
+        yield cast(Client[Any], object())
+
+    monkeypatch.setattr(drive, "connect", connect)
+    monkeypatch.setattr(drive, "call", fake.call)
+    monkeypatch.setattr(
+        drive,
+        "api",
+        lambda: httpx.AsyncClient(base_url=drive.API, transport=httpx.MockTransport(fake.http)),
+    )
+    return fake
+
+
+class Storage:
+    def __init__(self) -> None:
+        self.saved = 0
+        self.content: bytes = CONTENT
+
+    def save(self, path: Path, video: videos.Video, *, before_write: Callable[[], None]) -> str:
+        before_write()
+        assert path.read_bytes() == CONTENT
+        self.saved += 1
+        return "drive-" + video.run_id
+
+    def read(self, video: VideoRef) -> bytes:
+        assert video.drive_file_id == "drive-" + video.run_id
+        return self.content
+
+
+class Cards:
+    def __init__(self, run_id: str) -> None:
+        self.run_id = run_id
+        self.card: dict[str, Any] | None = None
+        self.creates = 0
+        self.writes: list[Any] = []
+
+    def source_id(self, database: str) -> str:
+        assert database == "Publications"
+        return "source-publications"
+
+    def find(self, database: str, key: object, *, source_id: str | None = None) -> Any:
+        if database == "Storyboards":
+            assert key == {"Candidate ID": self.run_id, "Version": 1}
+            return {"url": "https://www.notion.so/" + BOARD, "Run ID": self.run_id}
+        assert database == "Publications"
+        return self.card
+
+    def create(
+        self, database: str, values: Any, *, source_id: str | None = None, before_write: Any = None
+    ) -> Any:
+        assert source_id == "source-publications"
+        if before_write:
+            before_write()
+        self.creates += 1
+        self.card = dict(values) | {"url": "https://www.notion.so/" + PAGE}
+        return self.card
+
+    def set_publish_info(self, key: object, values: object, *, page_id: str) -> None:
+        assert page_id == PAGE
+        self.writes.append(values)
+        if self.card is not None and isinstance(values, dict):
+            scheduled = values.get("Scheduled At")
+            if isinstance(scheduled, datetime):
+                self.card["date:Scheduled At:start"] = scheduled.isoformat()
+
+    def set_status(
+        self, database: str, key: object, column: str, value: str, *, page_id: str
+    ) -> None:
+        assert (database, page_id) == ("Publications", PAGE)
+        self.writes.append((column, value))
+
+
+def approved(run_id: str, tmp_path: Path) -> State:
+    path = tmp_path / "video.mp4"
+    path.write_bytes(CONTENT)
+    s: State = {
+        "run_id": run_id,
+        "dedup_key": run_id,
+        "topic_id": "topic",
+        "config_rev": "1",
+        "source_refs": ["source"],
+        "selected_id": run_id + "@1",
+        "results": {run_id + "@1": selected_result(run_id)},
+        "video_id": run_id,
+        "video_version": 1,
+        "preview_ref": str(path),
+        "preview_sha256": HASH,
+        "decision": "approve",
+        "qc": True,
+        "reviewer_id": run_id,
+        "reviewed_at": REVIEWED,
+        "caption": "문구",
+        "channel_id": "channel",
+        "publish_at": DUE,
+    }
+    s["approval_digest"] = approval_digest(s)
+    videos.add_video(videos.Video(run_id, run_id, 1, run_id, 1, HASH))
+    request = PublicationRequest(
+        run_id=run_id,
+        video_id=run_id,
+        video_version=1,
+        video_sha256=HASH,
+        caption="문구",
+        channel_id="channel",
+        publish_at=DUE,
+    )
+    videos.add_review(
+        videos.Review(
+            run_id,
+            1,
+            run_id,
+            1,
+            "approve",
+            run_id,
+            datetime.fromisoformat(REVIEWED),
+            request=request,
+        )
+    )
+    return s
+
+
+def nodes(
+    storage: Storage,
+    cards: Cards,
+    publisher: Publisher,
+    share: Callable[[State], bool] = lambda s: True,
+) -> Any:
+    return build_publication_nodes(
+        storage=storage, records=cast(RecordStore, cards), publisher=publisher, can_share=share
+    ).as_graph_nodes()
+
+
+def test_publication_flow_stores_approved_video_card_and_uses_real_booking_nodes(
+    run_id: str, tmp_path: Path
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    assert set(flow) == {"S01", "S02", "B01", "V01", "F01"}
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    assert videos.videos(run_id)[-1].drive_file_id == s["drive_file_id"]
+    assert cards.card and cards.card["Storyboard"] == [BOARD]
+    assert s["notion_id"] == PAGE
+    cards.writes.clear()
+    s.update(flow["B01"](s))
+    assert publisher.schedule_calls == 1 and s["publication"] == "PENDING"
+    publisher.post = PostResult("PUBLISHED", REEL, SENT)
+    s.update(flow["V01"](s))
+    s.update(flow["F01"](s))
+    assert cards.writes[-1] == ("Publish Status", "PUBLISHED")
+    assert cards.writes[0]["Instagram URL"] == REEL
+    restarted = nodes(storage, cards, publisher)
+    assert restarted["S01"](s)["drive_file_id"] == s["drive_file_id"]
+    assert restarted["S02"](s)["notion_id"] == PAGE
+    assert restarted["B01"](s)["buffer_post_id"] == "post"
+    assert (storage.saved, cards.creates, publisher.schedule_calls) == (1, 1, 1)
+
+
+@pytest.mark.parametrize("change", ["approval", "revision", "bytes", "sharing", "drive"])
+def test_publication_storage_rejects_changes_before_external_write(
+    run_id: str, tmp_path: Path, change: str
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    match change:
+        case "approval":
+            s["caption"] = "changed"
+        case "revision":
+            s["results"][s["selected_id"]]["revision"] = 2
+        case "bytes":
+            Path(s["preview_ref"]).write_bytes(b"changed")
+        case "drive":
+            s["drive_file_id"] = "other-file"
+    with pytest.raises((FatalError, ManualRequiredError)):
+        nodes(storage, cards, publisher, lambda s: change != "sharing")["S01"](s)
+    assert (storage.saved, cards.creates, publisher.schedule_calls) == (0, 0, 0)
+
+
+def test_publication_booking_rejects_card_ownership_change(run_id: str, tmp_path: Path) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    assert cards.card
+    cards.card["Storyboard"] = ["c" * 32]
+    with pytest.raises(ManualRequiredError):
+        flow["B01"](s)
+    assert publisher.schedule_calls == 0 and videos.publication(run_id) is None
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "published",
+        "unknown-booking",
+        "record-retry",
+        "stored-retry",
+        "s02-time-same",
+        "s02-time-equivalent",
+        "s02-time-changed",
+        "s02-initial-time-retry",
+        "reapproved-time",
+        "reapproved-manual-time",
+        "reapproved-cleared-time",
+        "reapproved-time-retry",
+        "reapproved-unresolved",
+    ],
+)
+def test_publication_production_nodes_reopen_postgres_graph_without_repeating_effects(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    from test_graph import Clock, Run  # type: ignore[import-not-found]
+
+    from adapters import resources, run_records
+    from adapters.approved_video import ApprovedVideos
+    from common.exceptions import RetryableError
+    from reelforge import runs
+
+    fake: FakeDrive = install_transport(monkeypatch)
+    path = tmp_path / "approved.mp4"
+    path.write_bytes(CONTENT)
+    cards, publisher = Cards(run_id), Publisher()
+    effects: list[str] = []
+    reapproval = scenario.startswith("reapproved-")
+    new_due = (datetime.fromisoformat(DUE) + timedelta(hours=2)).isoformat()
+    expire_time = reapproval
+    lose_reapproval_checkpoint = scenario == "reapproved-time-retry"
+    if reapproval:
+        monkeypatch.setattr("reelforge.graph.datetime", Clock)
+        monkeypatch.setattr(Clock, "current", datetime.fromisoformat(DUE) - timedelta(minutes=30))
+    lose_card_checkpoint = scenario.startswith("s02-time-")
+    fail_initial_time = scenario == "s02-initial-time-retry"
+    set_initial_time = cards.set_publish_info
+
+    def initial_time(key: object, values: Any, *, page_id: str) -> None:
+        nonlocal fail_initial_time
+        if fail_initial_time:
+            fail_initial_time = False
+            raise RetryableError("synthetic interruption before first schedule write")
+        set_initial_time(key, values, page_id=page_id)
+
+    monkeypatch.setattr(cards, "set_publish_info", initial_time)
+
+    class Notifier:
+        def send(self, text: str) -> None:
+            effects.append(text)
+
+    def build(saver: Any) -> Any:
+        flow = build_publication_nodes(
+            storage=ApprovedVideos(root_folder_id="root"),
+            records=cast(RecordStore, cards),
+            publisher=publisher,
+            can_share=lambda s: True,
+        )
+        graph_nodes = flow.as_graph_nodes()
+        card_node = graph_nodes["S02"]
+
+        def card_then_stop(s: State) -> Any:
+            nonlocal lose_card_checkpoint, expire_time, lose_reapproval_checkpoint
+            update = card_node(s)
+            if expire_time:
+                expire_time = False
+                Clock.current = datetime.fromisoformat(DUE) + timedelta(hours=1)
+            if lose_reapproval_checkpoint and s["publish_at"] == new_due:
+                lose_reapproval_checkpoint = False
+                raise RetryableError("synthetic lost reapproved S02 checkpoint")
+            if lose_card_checkpoint:
+                lose_card_checkpoint = False
+                raise RetryableError("synthetic lost S02 checkpoint after schedule write")
+            return update
+
+        graph_nodes["S02"] = card_then_stop
+        selection = run_id + "@1"
+        assessed = {
+            selection: selected_result(run_id),
+            "b@1": {**selected_result("b"), "score": 59},
+            "c@1": {**selected_result("c"), "score": 58},
+        }
+        return Run(
+            saver=saver,
+            P04=lambda s: {"phase": "GENERAL", "expected": list(assessed)},
+            E01=lambda s: {"results": assessed},
+            M03=lambda s: {
+                "video_id": run_id,
+                "video_version": 1,
+                "preview_ref": str(path),
+                "preview_sha256": HASH,
+                "qc": True,
+                "caption": "문구",
+                "channel_id": "channel",
+                "publish_at": DUE,
+            },
+            **graph_nodes,
+        ).app
+
+    first: Input = {
+        "run_id": run_id,
+        "dedup_key": run_id,
+        "config_rev": "1",
+        "topic_id": "topic",
+        "source_refs": ["source"],
+    }
+    notifier = Notifier()
+    pending = runs.start(first, build, notifier)
+    assert pending.interrupts[0].value["stage"] == "H02"
+    assert publisher.schedule_calls == cards.creates == len(fake.uploads) == 0
+    if scenario == "unknown-booking":
+        publisher.error = ManualRequiredError("synthetic lost booking reply")
+    original = videos.stored
+    fail_stored = scenario == "stored-retry"
+
+    def store(*args: Any) -> None:
+        nonlocal fail_stored
+        if fail_stored:
+            fail_stored = False
+            raise RetryableError("synthetic DB result loss after Drive DONE")
+        original(*args)
+
+    monkeypatch.setattr(videos, "stored", store)
+    reply = {
+        "request_id": pending.interrupts[0].value["request_id"],
+        "decision": "approve",
+        "reviewer_id": run_id,
+        "role": "USER",
+    }
+    if reapproval:
+        pending = runs.answer(run_id, reply, build, notifier)
+        assert pending.interrupts[0].value["stage"] == "H02"
+        assert pending.interrupts[0].value["publish_at_passed"]
+        assert pending.values["notion_id"] == PAGE
+        assert cards.card and cards.card["date:Scheduled At:start"] == DUE
+        assert cards.creates == len(cards.writes) == 1 and publisher.schedule_calls == 0
+        previous = videos.reviews(run_id)[-1].request
+        assert previous
+        if scenario == "reapproved-manual-time":
+            cards.card["date:Scheduled At:start"] = (
+                datetime.fromisoformat(DUE) + timedelta(minutes=30)
+            ).isoformat()
+        if scenario == "reapproved-cleared-time":
+            cards.card["date:Scheduled At:start"] = None
+        if scenario == "reapproved-unresolved":
+            claim = resources.claim(
+                "buffer",
+                "publication",
+                f"{run_id}:{previous.digest()}",
+                1,
+                content_hash=previous.digest(),
+                run_id=run_id,
+            )
+            resources.mark_sent(claim)
+            resources.unknown(claim)
+        existing_time = cards.card["date:Scheduled At:start"]
+        monkeypatch.setattr("test_publication_nodes.DUE", new_due)
+        again = {
+            **reply,
+            "request_id": pending.interrupts[0].value["request_id"],
+            "publish_at": new_due,
+        }
+        if scenario == "reapproved-time-retry":
+            with pytest.raises(RetryableError):
+                runs.answer(run_id, again, build, notifier)
+            checkpoint = runs.start(first, build, notifier)
+            assert checkpoint.next == ("S02",) and checkpoint.values["notion_id"] == PAGE
+            assert cards.card["date:Scheduled At:start"] == new_due
+            assert len(cards.writes) == 2 and publisher.schedule_calls == 0
+            pending = runs.proceed(run_id, build, notifier)
+        else:
+            pending = runs.answer(run_id, again, build, notifier)
+        current = videos.reviews(run_id)[-1].request
+        assert current and current.publish_at == new_due and current.digest() != previous.digest()
+        if scenario in (
+            "reapproved-manual-time",
+            "reapproved-cleared-time",
+            "reapproved-unresolved",
+        ):
+            assert pending.interrupts[0].value["stage"] == "CONFIRM"
+            assert pending.interrupts[0].value["node"] == "S02"
+            assert cards.card["date:Scheduled At:start"] == existing_time
+            assert len(cards.writes) == 1 and publisher.schedule_calls == 0
+            assert videos.publication(run_id) is None
+            return
+        assert cards.card["date:Scheduled At:start"] == new_due and len(cards.writes) == 2
+    elif scenario.startswith("s02-"):
+        with pytest.raises(RetryableError):
+            runs.answer(run_id, reply, build, notifier)
+        checkpoint = runs.start(first, build, notifier)
+        assert checkpoint.next == ("S02",) and not checkpoint.values.get("notion_id")
+        assert cards.card and cards.creates == 1 and publisher.schedule_calls == 0
+        assert videos.publication(run_id) is None
+        if scenario == "s02-initial-time-retry":
+            assert not cards.writes and not cards.card.get("date:Scheduled At:start")
+        else:
+            assert len(cards.writes) == 1 and cards.card["date:Scheduled At:start"] == DUE
+            changed = {
+                "s02-time-same": DUE,
+                "s02-time-equivalent": "2099-12-25T09:00:00+09:00",
+                "s02-time-changed": "2099-12-25T01:00:00+00:00",
+            }[scenario]
+            cards.card["date:Scheduled At:start"] = changed
+        writes_before_resume = len(cards.writes)
+        pending = runs.proceed(run_id, build, notifier)
+        if scenario == "s02-time-changed":
+            assert pending.interrupts[0].value["stage"] == "CONFIRM"
+            assert pending.interrupts[0].value["node"] == "S02"
+            assert cards.card["date:Scheduled At:start"] == changed
+            assert len(cards.writes) == writes_before_resume
+            assert publisher.schedule_calls == 0 and videos.publication(run_id) is None
+            assert runs.proceed(run_id, build, notifier).interrupts == pending.interrupts
+            assert (len(fake.uploads), cards.creates, publisher.schedule_calls) == (2, 1, 0)
+            return
+        if scenario != "s02-initial-time-retry":
+            assert cards.card["date:Scheduled At:start"] == changed
+            assert len(cards.writes) == writes_before_resume
+    elif scenario == "stored-retry":
+        with pytest.raises(RetryableError):
+            runs.answer(run_id, reply, build, notifier)
+        assert len(fake.uploads) == 2 and publisher.schedule_calls == 0
+        pending = runs.proceed(run_id, build, notifier)
+    else:
+        pending = runs.answer(run_id, reply, build, notifier)
+    assert len(fake.uploads) == 2 and cards.creates == 1 and publisher.schedule_calls == 1
+    journal = resources.read(resources.operation_key("drive", "approved_video", run_id, 1))
+    assert journal and journal.status == "DONE" and journal.external_id == "video-file"
+    assert len(videos.reviews(run_id)) == (2 if reapproval else 1)
+    if scenario == "unknown-booking":
+        assert pending.values["publication"] == "UNKNOWN"
+        assert not pending.interrupts
+        assert runs.proceed(run_id, build, notifier).values["publication"] == "UNKNOWN"
+        assert publisher.schedule_calls == 1
+        saved = videos.publication(run_id)
+        assert saved and saved.status == "UNKNOWN"
+        from common.notifications import Alert
+
+        assert any(Alert.CHECK_POST in message for message in effects)
+        return
+    assert pending.interrupts[0].value == {
+        "stage": "V01",
+        "next_check_at": new_due if reapproval else DUE,
+    }
+    publisher.post = PostResult("PUBLISHED", REEL, SENT)
+    set_info = cards.set_publish_info
+    fail_record = scenario == "record-retry"
+
+    def publish_info(key: object, values: Any, *, page_id: str) -> None:
+        nonlocal fail_record
+        if fail_record and "Buffer Post ID" in values:
+            fail_record = False
+            raise RetryableError("synthetic Notion write failure")
+        set_info(key, values, page_id=page_id)
+
+    monkeypatch.setattr(cards, "set_publish_info", publish_info)
+    if scenario == "record-retry":
+        with pytest.raises(RetryableError):
+            runs.proceed(run_id, build, notifier)
+        saved = videos.publication(run_id)
+        assert saved and (saved.status, saved.permalink, saved.published_at) == (
+            "PUBLISHED",
+            REEL,
+            SENT,
+        )
+    finished = runs.proceed(run_id, build, notifier)
+    assert finished.values["publication"] == "PUBLISHED" and not finished.next
+    assert cards.writes[-1] == ("Publish Status", "PUBLISHED")
+    assert (len(fake.uploads), cards.creates, publisher.schedule_calls) == (2, 1, 1)
+    history = run_records.read(run_id)
+    assert any(event.node == "H02" and event.decision == "approve" for event in history)
+    assert any(event.node == "S01" and event.status == "SUCCEEDED" for event in history)
+    assert any(event.node == "F01" and event.status == "SUCCEEDED" for event in history)
+
+
+@pytest.mark.parametrize("reference", [None, "", "unrelated-booking"])
+def test_publication_finish_rejects_invalid_reference_before_any_external_io(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reference: str | None
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    s.update(flow["B01"](s))
+    publisher.post = PostResult("PUBLISHED", REEL, SENT)
+    s.update(flow["V01"](s))
+    if reference is None:
+        del s["verification_ref"]
+    else:
+        s["verification_ref"] = reference
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("invalid verification_ref reached an external service")
+
+    monkeypatch.setattr(cards, "find", forbidden)
+    monkeypatch.setattr(cards, "source_id", forbidden)
+    monkeypatch.setattr(publisher, "result", forbidden)
+    with pytest.raises(ManualRequiredError):
+        flow["F01"](s)
+
+
+def test_publication_finish_preserves_late_fields_before_extended_card_lookup_retry(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from common.exceptions import RetryableError
+
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    s.update(flow["B01"](s))
+    publisher.post = PostResult("PUBLISHED", None)
+    s.update(flow["V01"](s))
+    publisher.post = PostResult("PUBLISHED", REEL, SENT)
+    find = cards.find
+
+    def unavailable(*args: Any, **kwargs: Any) -> Any:
+        raise RetryableError("synthetic Notion outage before expanded card check")
+
+    monkeypatch.setattr(cards, "find", unavailable)
+    with pytest.raises(RetryableError):
+        flow["F01"](s)
+    saved = videos.publication(run_id)
+    assert saved and (saved.status, saved.permalink, saved.published_at) == (
+        "PUBLISHED",
+        REEL,
+        SENT,
+    )
+    monkeypatch.setattr(cards, "find", find)
+    publisher.post = PostResult("PUBLISHED", None)
+    flow["F01"](s)
+    assert cards.writes[-2]["Instagram URL"] == REEL
+    assert cards.writes[-2]["Published At"] == SENT
+    assert publisher.schedule_calls == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "allow",
+        "sharing",
+        "card",
+        "caption",
+        "channel",
+        "review",
+        "booked",
+        "time",
+        "time-tz",
+        "time-minute",
+    ],
+)
+def test_publication_real_notion_adapter_inside_buffer_async_guard(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    import json
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+
+    import httpx
+    from fastmcp import Client
+
+    from adapters import buffer, notion
+
+    s = approved(run_id, tmp_path)
+    storage = Storage()
+    sharing = True
+    operations: list[str] = []
+    card: dict[str, Any] | None = None
+    source = "notion_publications_data_source_id"
+    board_source = "notion_storyboards_data_source_id"
+    board = {
+        "Candidate ID": run_id,
+        "Version": 1,
+        "Run ID": run_id,
+        "url": "https://www.notion.so/Chosen-storyboard-" + BOARD,
+    }
+    for name in notion.DATA_SOURCES:
+        monkeypatch.setenv(name, name.lower())
+    monkeypatch.setenv("BUFFER_ORGANIZATION_ID", "organization-fake")
+    monkeypatch.setenv("BUFFER_CHANNEL_ID", "channel")
+
+    @asynccontextmanager
+    async def connection() -> AsyncIterator[Client[Any]]:
+        yield cast(Client[Any], object())
+
+    async def notion_call(client: Any, tool: str, arguments: dict[str, Any], **kw: Any) -> Any:
+        nonlocal card
+        if "put" in operations:
+            operations.append("notion-after-upload")
+        if tool == "notion-query-data-sources":
+            query = arguments["data"]
+            row = board if query["data_source_url"] == "collection://" + board_source else card
+            expected = {f["property"]: f["value"]["value"] for f in query["filter"]["filters"]}
+            matched = row is not None and all(row.get(k) == v for k, v in expected.items())
+            return {"results": [row] if matched else [], "has_more": False}
+        if tool == "notion-fetch":
+            is_board = arguments["id"].endswith(BOARD)
+            row = board if is_board else card
+            assert row
+            owner = board_source if is_board else source
+            return {
+                "metadata": {"type": "page"},
+                "url": row["url"],
+                "text": (
+                    f'<page url="{row["url"]}"><ancestor-path>'
+                    f'<parent-data-source url="collection://{owner}"></parent-data-source>'
+                    "</ancestor-path><properties>" + json.dumps(row) + "</properties></page>"
+                ),
+            }
+        if tool == "notion-create-pages":
+            assert arguments["parent"] == {"type": "data_source_id", "data_source_id": source}
+            card = dict(arguments["pages"][0]["properties"])
+            # 실제 Notion MCP의 fetch는 relation을 JSON 문자열로 돌려줄 수 있다.
+            card["Storyboard"] = json.dumps(["https://www.notion.so/Chosen-storyboard-" + BOARD])
+            card["Previous Version"] = "[]"
+            card["url"] = "https://www.notion.so/" + PAGE
+            return {"pages": [{"id": PAGE}]}
+        if tool == "notion-update-page":
+            assert card
+            card.update(arguments["properties"])
+            return {}
+        pytest.fail("unexpected Notion tool " + tool)
+
+    async def buffer_call(client: Any, tool: str, arguments: dict[str, Any], **kw: Any) -> Any:
+        operations.append(tool)
+        match tool:
+            case "list_posts":
+                return {"edges": [], "pageInfo": {"hasNextPage": False}}
+            case "get_channel":
+                return {
+                    "id": "channel",
+                    "organizationId": "organization-fake",
+                    "service": "instagram",
+                    "isDisconnected": False,
+                    "isLocked": False,
+                    "type": "business",
+                }
+            case "upload_asset":
+                return {"id": "asset", "upload": {"url": "https://uploads.buffer.com/fake"}}
+            case "create_post":
+                return {"id": "post"}
+            case _:
+                pytest.fail("unexpected Buffer tool " + tool)
+
+    def put(request: httpx.Request) -> httpx.Response:
+        nonlocal sharing
+        operations.append("put")
+        assert request.content == CONTENT and card
+        if change == "sharing":
+            sharing = False
+        elif change == "card":
+            card["Storyboard"] = json.dumps(["c" * 32])
+        elif change == "caption":
+            card["Caption"] = "changed during upload"
+        elif change == "channel":
+            card["Buffer Channel ID"] = "other-channel"
+        elif change == "review":
+            card["Review Decision"] = "REJECTED"
+        elif change == "booked":
+            card["Buffer Post ID"] = "already-scheduled"
+        elif change == "time":
+            card["date:Scheduled At:start"] = "2099-12-25T01:00:00+00:00"
+        elif change == "time-tz":
+            card["date:Scheduled At:start"] = "2099-12-25T09:00:00+09:00"
+        elif change == "time-minute":
+            card["date:Scheduled At:start"] = "2099-12-25T00:00:59+00:00"
+        return httpx.Response(200, json={"status": "ready"})
+
+    monkeypatch.setattr(notion, "connect", connection)
+    monkeypatch.setattr(notion, "call", notion_call)
+    monkeypatch.setattr(buffer, "connect", connection)
+    monkeypatch.setattr(buffer, "call", buffer_call)
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: original_client(transport=httpx.MockTransport(put), **kw)
+    )
+    flow = build_publication_nodes(
+        storage=storage,
+        records=notion.NotionRecords(),
+        publisher=buffer.BufferPublisher(),
+        can_share=lambda s: sharing,
+    ).as_graph_nodes()
+    s["drive_file_id"] = flow["S01"](s)["drive_file_id"]
+    s["notion_id"] = flow["S02"](s)["notion_id"]
+    assert card and card["Review Decision"] == "APPROVED"
+    assert card["date:Scheduled At:start"] == DUE
+    accepted = change in ("allow", "time-tz", "time-minute")
+    if change in ("card", "caption", "channel", "review", "booked", "time"):
+        with pytest.raises(ManualRequiredError):
+            flow["B01"](s)
+    else:
+        outcome = flow["B01"](s)
+        assert outcome["publication"] == ("PENDING" if accepted else "FAILED")
+    assert "notion-after-upload" in operations
+    assert operations.count("create_post") == (1 if accepted else 0)
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("Buffer Post ID", "already-scheduled"),
+        ("Instagram URL", REEL),
+        ("Published At", SENT.isoformat()),
+        ("date:Published At:start", SENT.isoformat()),
+        ("Publish Status", "SCHEDULED"),
+        ("Publish Status", "PUBLISHED"),
+        ("Publish Status", "UNKNOWN"),
+        ("Publish Status", "FAILED"),
+        ("Publish Status", "CANCELLED"),
+    ],
+)
+def test_publication_new_booking_rejects_remote_booking_evidence(
+    run_id: str, tmp_path: Path, column: str, value: str
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    assert cards.card
+    cards.card["date:Scheduled At:start"] = DUE
+    cards.card[column] = value
+    with pytest.raises(ManualRequiredError):
+        flow["B01"](s)
+    assert publisher.schedule_calls == 0
+    assert videos.publication(run_id) is None
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("Caption", "different caption"),
+        ("Buffer Channel ID", "other-channel"),
+        ("Review Decision", "REJECTED"),
+    ],
+)
+@pytest.mark.parametrize("stage", ["existing-card", "before-upload"])
+def test_publication_card_requires_current_approval_fields(
+    run_id: str, tmp_path: Path, column: str, value: str, stage: str
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    assert cards.card
+    cards.card[column] = value
+    with pytest.raises(ManualRequiredError):
+        flow["S02" if stage == "existing-card" else "B01"](s)
+    assert publisher.schedule_calls == 0
+
+
+@pytest.mark.parametrize("lost_ledger", [False, True])
+def test_publication_done_booking_recovers_without_external_io_before_v01(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost_ledger: bool
+) -> None:
+    from adapters import resources
+    from common.exceptions import RetryableError
+    from reelforge.publication_nodes import read_booking
+
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    original = videos.save_publication
+
+    def fail_ledger(*args: Any, **kw: Any) -> Any:
+        if args[1] == "SCHEDULED":
+            raise RetryableError("synthetic loss after resources.done")
+        return original(*args, **kw)
+
+    if lost_ledger:
+        with monkeypatch.context() as patch:
+            patch.setattr(videos, "save_publication", fail_ledger)
+            with pytest.raises(RetryableError):
+                flow["B01"](s)
+    else:
+        assert flow["B01"](s)["buffer_post_id"] == "post"
+    before = read_booking(s)
+    assert before and (before.status, before.external_id) == ("DONE", "post")
+    assert cards.card
+    cards.card["date:Scheduled At:start"] = "2099-12-25T01:00:00+00:00"
+
+    def forbidden(*args: Any, **kw: Any) -> Any:
+        pytest.fail("DONE recovery performed external I/O or a fresh authorization read")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cards, "find", forbidden)
+        patch.setattr(cards, "source_id", forbidden)
+        patch.setattr(storage, "read", forbidden)
+        patch.setattr(publisher, "schedule", forbidden)
+        recovered = nodes(storage, cards, publisher, forbidden)["B01"](s)
+    assert recovered["buffer_post_id"] == "post"
+    assert recovered["publication"] == "PENDING"
+    assert resources.read(before.operation_key) == before
+    assert publisher.schedule_calls == 1
+    saved = videos.publication(run_id)
+    assert saved and (saved.status, saved.buffer_post_id) == ("SCHEDULED", "post")
+    s.update(recovered)
+    assert flow["V01"](s)["publication"] == "PENDING"
+    assert publisher.lookups == ["post"]
+
+
+def test_publication_f01_accepts_legitimate_published_card_evidence(
+    run_id: str, tmp_path: Path
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    s.update(flow["B01"](s))
+    publisher.post = PostResult("PUBLISHED", REEL, SENT)
+    s.update(flow["V01"](s))
+    assert cards.card
+    cards.card.update(
+        {
+            "Buffer Post ID": "post",
+            "Instagram URL": REEL,
+            "date:Published At:start": SENT.isoformat(),
+            "Publish Status": "PUBLISHED",
+            "date:Scheduled At:start": "2099-12-25T01:00:00+00:00",
+        }
+    )
+    flow["F01"](s)
+    assert cards.writes[-1] == ("Publish Status", "PUBLISHED")
+    assert publisher.schedule_calls == 1
+
+
+@pytest.mark.parametrize(
+    "dates",
+    [
+        {"date:Scheduled At:start": "2099-12-25T01:00:00+00:00"},
+        {"Scheduled At": "2099-12-25T01:00:00+00:00"},
+        {},
+        {"date:Scheduled At:start": "2099-12-25T00:00:00"},
+        {"date:Scheduled At:start": "not-a-date"},
+        {"date:Scheduled At:start": DUE, "date:Scheduled At:end": "2099-12-25T01:00:00+00:00"},
+    ],
+    ids=["changed", "raw-changed", "missing", "naive", "malformed", "range"],
+)
+def test_publication_schedule_mismatch_never_sends(
+    run_id: str, tmp_path: Path, dates: dict[str, str]
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    assert cards.card
+    for column in ("Scheduled At", "date:Scheduled At:start", "date:Scheduled At:end"):
+        cards.card.pop(column, None)
+    cards.card.update(dates)
+    with pytest.raises(ManualRequiredError):
+        flow["B01"](s)
+    assert publisher.schedule_calls == 0 and videos.publication(run_id) is None
+
+
+@pytest.mark.parametrize("column", ["Scheduled At", "date:Scheduled At:start"])
+@pytest.mark.parametrize(
+    "due",
+    [DUE, "2099-12-25T09:00:00+09:00", "2099-12-25T00:00:59+00:00"],
+    ids=["exact", "same-instant-other-zone", "notion-minute"],
+)
+def test_publication_schedule_accepts_notion_timezone_and_minute_precision(
+    run_id: str, tmp_path: Path, column: str, due: str
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    assert cards.card
+    cards.card.pop("date:Scheduled At:start", None)
+    cards.card[column] = due
+    assert flow["B01"](s)["buffer_post_id"] == "post"
+    assert publisher.schedule_calls == 1

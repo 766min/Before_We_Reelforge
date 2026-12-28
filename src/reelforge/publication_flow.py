@@ -1,0 +1,440 @@
+"""승인 후 S01/S02 저장과 운영 B01/V01/F01을 같은 경계로 조립한다."""
+
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, Protocol, cast
+
+from adapters import resources, save_once, videos
+from adapters.mcp_call import read_approved
+from common.exceptions import FatalError, ManualRequiredError
+from ports.publisher import Publisher
+from ports.records import Database, Key, RecordStore, Values
+
+from .contracts.publication import VideoRef
+from .graph import Node, Update
+from .publication_nodes import BookingNode, PublicationResultNode, _approved_request
+from .publish_record_node import PublishRecordNode, _page_id
+from .state import State
+
+
+class ApprovedVideoStore(Protocol):
+    """운영 구현은 adapters.approved_video.ApprovedVideos다. 시험용 저장소도 주입할 수 있다.
+
+    save는 전송 전 ID 예약을 영구 기록하고 결과 불명 시 재전송을 금지한다.
+    read는 참조의 실행·판본·ID·위치·메타데이터와 실제 바이트를 새로 검증한다.
+    """
+
+    def save(self, path: Path, video: videos.Video, *, before_write: Callable[[], None]) -> str: ...
+
+    def read(self, video: VideoRef) -> bytes: ...
+
+
+def _reviewed(s: State) -> videos.Video:
+    request, approval = _approved_request(s)
+    made, reviews = videos.videos(request.run_id), videos.reviews(request.run_id)
+    if not made or not reviews:
+        raise FatalError("저장된 영상과 승인 이력이 필요합니다.")
+    video, review = made[-1], reviews[-1]
+    selected = s.get("results", {}).get(s.get("selected_id", ""))
+    if (
+        (video.video_id, video.version, video.sha256)
+        != (request.video_id, request.video_version, request.video_sha256)
+        or review.request != request
+        or review.decision != "approve"
+        or review.reviewer_id != approval.reviewer_id
+        or review.reviewed_at != datetime.fromisoformat(approval.reviewed_at)
+        or not selected
+        or (selected["candidate_id"], selected["revision"])
+        != (video.candidate_id, video.candidate_version)
+    ):
+        raise FatalError("현재 승인·선택한 콘티 판본과 저장 이력이 다릅니다.")
+    if s.get("drive_file_id") not in (None, "", video.drive_file_id):
+        raise ManualRequiredError("현재 Drive ID와 영상 저장 기록이 다릅니다.")
+    return video
+
+
+def _ref(video: videos.Video, file_id: str | None = None) -> VideoRef:
+    return VideoRef(
+        run_id=video.run_id,
+        video_id=video.video_id,
+        version=video.version,
+        candidate_id=video.candidate_id,
+        candidate_version=video.candidate_version,
+        drive_file_id=file_id or video.drive_file_id or "",
+        sha256=video.sha256,
+    )
+
+
+def _page(value: object) -> str:
+    if not isinstance(value, str):
+        raise ManualRequiredError("Notion 카드의 ID를 확인할 수 없습니다.")
+    value = re.split(r"[?#]", value)[0]
+    if value.startswith(("https://www.notion.so/", "https://app.notion.com/p/")):
+        value = _page_id(value)
+    else:
+        value = value.replace("-", "").lower()
+    if not re.fullmatch(r"[0-9a-f]{32}", value):
+        raise ManualRequiredError("Notion 카드의 ID를 확인할 수 없습니다.")
+    return value
+
+
+@dataclass(frozen=True)
+class StoreApprovedVideoNode:
+    storage: ApprovedVideoStore
+    can_share: Callable[[State], bool]
+
+    def guard(self, s: State) -> None:
+        _reviewed(s)
+        if self.can_share(s) is not True:
+            raise FatalError("원문·TIL·콘티의 현재 공유 조건을 확인하세요.")
+
+    def __call__(self, s: State) -> Update:
+        video = _reviewed(s)
+        self.guard(s)
+        file_id = video.drive_file_id
+        if not file_id:
+            content = read_approved(Path(s["preview_ref"]), video.sha256)
+            if not content:
+                raise FatalError("빈 영상은 저장할 수 없습니다.")
+            # 저장 중 원본 변경이 섞이지 않도록 확인한 바이트의 별도 파일을 넘긴다.
+            with TemporaryDirectory(prefix="reelforge-approved-") as directory:
+                path = Path(directory) / "approved.mp4"
+                path.write_bytes(content)
+                file_id = self.storage.save(path, video, before_write=lambda: self.guard(s))
+        if not isinstance(file_id, str) or not re.fullmatch(r"\S+", file_id):
+            raise ManualRequiredError("저장한 Drive 파일 ID를 확인할 수 없습니다.")
+        self.verify(_ref(video, file_id))
+        self.guard(s)
+        videos.stored(video.video_id, video.version, file_id)
+        return {"drive_file_id": file_id}
+
+    def verify(self, video: VideoRef) -> None:
+        content = self.storage.read(video)
+        if not content or sha256(content).hexdigest() != video.sha256:
+            raise ManualRequiredError("Drive 영상 바이트가 승인본과 다릅니다.")
+
+
+@dataclass(frozen=True)
+class _CardWriter:
+    records: RecordStore
+    guard: Callable[[], None]
+
+    def source_id(self, database: Database) -> str:
+        return self.records.source_id(database)
+
+    def find(self, database: Database, key: Key, *, source_id: str | None = None) -> Any:
+        return self.records.find(database, key, source_id=source_id)
+
+    def create(
+        self,
+        database: Database,
+        values: Values,
+        *,
+        source_id: str | None = None,
+        before_write: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        def guard() -> None:
+            self.guard()
+            if before_write:
+                before_write()
+
+        return self.records.create(database, values, source_id=source_id, before_write=guard)
+
+
+@dataclass(frozen=True)
+class PublicationCardNode:
+    stored: StoreApprovedVideoNode
+    records: RecordStore
+
+    def values(self, s: State) -> Values:
+        video = _reviewed(s)
+        if not video.drive_file_id or s.get("drive_file_id") != video.drive_file_id:
+            raise FatalError("S01에서 확인한 영상의 Drive ID가 필요합니다.")
+        board = self.records.find(
+            "Storyboards", {"Candidate ID": video.candidate_id, "Version": video.candidate_version}
+        )
+        if board is None or board.get("Run ID") != video.run_id:
+            raise ManualRequiredError("선택한 콘티의 Notion 카드가 실행과 다릅니다.")
+        values: dict[str, Any] = {
+            "Title": f"{video.video_id} v{video.version}",
+            "Run ID": video.run_id,
+            "Video ID": video.video_id,
+            "Video Version": video.version,
+            "Drive File ID": video.drive_file_id,
+            "Video Hash": video.sha256,
+            "Video URL": f"https://drive.google.com/file/d/{video.drive_file_id}/view",
+            "Storyboard": [_page(board.get("url"))],
+            "Review Decision": "APPROVED",
+            "Storage Status": "PENDING",
+            "Sync Status": "SYNCED",
+            "Publish Status": "READY_TO_SCHEDULE",
+            "Caption": s["caption"],
+            "Buffer Channel ID": s["channel_id"],
+        }
+        previous = videos.videos(video.run_id)[:-1]
+        if previous:
+            old = previous[-1]
+            row = self.records.find(
+                "Publications", {"Video ID": old.video_id, "Video Version": old.version}
+            )
+            if row is not None:
+                if (row.get("Drive File ID"), row.get("Video Hash"), row.get("Run ID")) != (
+                    old.drive_file_id,
+                    old.sha256,
+                    old.run_id,
+                ):
+                    raise ManualRequiredError("이전 판본의 카드와 영상 기록이 다릅니다.")
+                values["Previous Version"] = [_page(row.get("url"))]
+        return values
+
+    def __call__(self, s: State) -> Update:
+        self.stored.guard(s)
+        values = self.values(s)
+        self.stored.verify(_ref(_reviewed(s)))
+        if s.get("notion_id"):
+            self.check(s)
+        guarded = cast(RecordStore, _CardWriter(self.records, lambda: self.stored.guard(s)))
+        row = save_once.create_row(guarded, "Publications", values, run_id=s["run_id"])
+        page_id = _page(row.get("url"))
+        row = self.check({**s, "notion_id": page_id})
+        # 재개 중 이미 있는 시각을 승인값으로 덮으면 운영자의 변경을 숨기게 된다.
+        initial_time = not s.get("notion_id") and not any(
+            row.get(column) not in (None, "")
+            for column in ("Scheduled At", "date:Scheduled At:start", "date:Scheduled At:end")
+        )
+        if initial_time or (
+            not _scheduled_at_matches(row, s["publish_at"]) and self._reapproved_time(s, row)
+        ):
+            self.stored.guard(s)
+            self.records.set_publish_info(
+                {"Video ID": s["video_id"], "Video Version": s["video_version"]},
+                {"Scheduled At": datetime.fromisoformat(s["publish_at"])},
+                page_id=page_id,
+            )
+            row = self.check({**s, "notion_id": page_id})
+        if not _scheduled_at_matches(row, s["publish_at"]):
+            raise ManualRequiredError(
+                "Notion 예약 시각이 승인받은 시각과 다릅니다. 값을 유지하고 다시 승인받으세요."
+            )
+        return {"notion_id": page_id}
+
+    def _reapproved_time(self, s: State, row: dict[str, Any]) -> bool:
+        if not s.get("notion_id") or _page(s["notion_id"]) != _page(row.get("url")):
+            return False
+        request, approval = _approved_request(s)
+        history = videos.reviews(request.run_id)
+        if len(history) < 2:
+            return False
+        previous, current = history[-2:]
+        if (
+            previous.decision != "approve"
+            or previous.request is None
+            or current.decision != "approve"
+            or current.request != request
+            or current.reviewer_id != approval.reviewer_id
+            or current.reviewed_at != datetime.fromisoformat(approval.reviewed_at)
+            or current.review_round != previous.review_round + 1
+            or previous.request == request
+            or previous.request.model_copy(update={"publish_at": request.publish_at}) != request
+            or not _scheduled_at_matches(row, previous.request.publish_at)
+            or not videos.can_book(request)
+            or row.get("Publish Status") not in ("NOT_STARTED", "READY_TO_SCHEDULE")
+            or any(
+                row.get(name) not in (None, "")
+                for name in (
+                    "Buffer Post ID",
+                    "Instagram URL",
+                    "Published At",
+                    "date:Published At:start",
+                    "date:Published At:end",
+                )
+            )
+        ):
+            return False
+        # 이전 승인으로 예약을 시도했다면 새 승인으로 우회해 다시 보내지 않는다.
+        return all(
+            resources.read(
+                resources.operation_key(
+                    "buffer",
+                    "publication",
+                    f"{past.request.run_id}:{past.request.digest()}",
+                    past.request.video_version,
+                )
+            )
+            is None
+            for past in history
+            if past.request is not None
+        )
+
+    def check(self, s: State) -> dict[str, Any]:
+        values = self.values(s)
+        key: Key = {"Video ID": s["video_id"], "Video Version": s["video_version"]}
+        row = self.records.find("Publications", key)
+        work = resources.read(
+            resources.operation_key("notion", "publications", s["video_id"], s["video_version"])
+        )
+        if (
+            row is None
+            or work is None
+            or work.status != "DONE"
+            or work.parent_id != self.records.source_id("Publications")
+            or work.external_id != _page(s.get("notion_id"))
+            or _page(row.get("url")) != work.external_id
+        ):
+            raise ManualRequiredError("Notion 카드가 S02의 소유 기록과 다릅니다.")
+        for name in (
+            "Run ID",
+            "Video ID",
+            "Video Version",
+            "Drive File ID",
+            "Video Hash",
+            "Caption",
+            "Buffer Channel ID",
+            "Review Decision",
+        ):
+            if row.get(name) != values[name]:
+                raise ManualRequiredError("Notion 카드와 승인한 영상이 다릅니다.")
+        for name in ("Storyboard", "Previous Version"):
+            if _relations(row.get(name)) != _relations(values.get(name)):
+                raise ManualRequiredError("Notion 카드의 콘티 또는 이전 판본이 다릅니다.")
+        return row
+
+    def check_new_booking(self, s: State) -> None:
+        """새 예약 전용 검사. 같은 시각이어도 기존 예약·게시 근거를 무시하지 않는다."""
+        row = self.check(s)
+        evidence = (
+            "Buffer Post ID",
+            "Instagram URL",
+            "Published At",
+            "date:Published At:start",
+            "date:Published At:end",
+        )
+        if row.get("Publish Status") not in ("NOT_STARTED", "READY_TO_SCHEDULE") or any(
+            row.get(name) not in (None, "") for name in evidence
+        ):
+            raise ManualRequiredError(
+                "Notion 카드에 기존 예약·게시 근거가 있습니다. 새로 예약하지 않고 확인하세요."
+            )
+        if not _scheduled_at_matches(row, s["publish_at"]):
+            raise ManualRequiredError(
+                "Notion 예약 시각이 승인받은 시각과 다릅니다. 다시 승인받으세요."
+            )
+
+
+def _scheduled_at_matches(row: dict[str, Any], publish_at: str) -> bool:
+    # Notion 날짜 확인과 동일하게 펼친 날짜를 우선하고 시간대를 포함해 분까지만 비교한다.
+    shown = row.get("date:Scheduled At:start") or row.get("Scheduled At")
+    try:
+        current = datetime.fromisoformat(str(shown))
+        approved = datetime.fromisoformat(publish_at)
+    except ValueError:
+        return False
+    return (
+        current.utcoffset() is not None
+        and approved.utcoffset() is not None
+        and current.replace(second=0, microsecond=0) == approved.replace(second=0, microsecond=0)
+        and not row.get("date:Scheduled At:end")
+    )
+
+
+def _relations(value: object) -> set[str]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = [value] if value else []
+    if value is None:
+        return set()
+    if not isinstance(value, list):
+        raise ManualRequiredError("Notion 관계 값의 형식을 확인하세요.")
+    return {_page(page) for page in value}
+
+
+@dataclass(frozen=True)
+class _ResultCards:
+    card: PublicationCardNode
+    state: State
+
+    def find(self, database: Database, key: Key) -> dict[str, Any]:
+        if database != "Publications" or key != {
+            "Video ID": self.state["video_id"],
+            "Video Version": self.state["video_version"],
+        }:
+            raise ManualRequiredError("결과를 기록할 카드가 현재 영상과 다릅니다.")
+        return self.card.check(self.state)
+
+    def set_publish_info(self, key: Key, values: Any, *, page_id: str | None = None) -> None:
+        self.card.records.set_publish_info(key, values, page_id=page_id)
+
+    def set_status(
+        self,
+        database: Database,
+        key: Key,
+        column: str,
+        value: str,
+        *,
+        page_id: str | None = None,
+    ) -> None:
+        self.card.records.set_status(database, key, column, value, page_id=page_id)
+
+
+@dataclass(frozen=True)
+class PublicationNodes:
+    stored: StoreApprovedVideoNode
+    card: PublicationCardNode
+    booking: BookingNode
+    result: PublicationResultNode
+    record: PublishRecordNode
+
+    def as_graph_nodes(self) -> dict[str, Node]:
+        return {
+            "S01": self.stored,
+            "S02": self.card,
+            "B01": self.book,
+            "V01": self.result,
+            "F01": self.finish,
+        }
+
+    def book(self, s: State) -> Update:
+        # DONE 복구는 DB 원장만으로 먼저 끝낸다. 새 전송의 검사는 gate가 전후로 수행한다.
+        return self.booking(s)
+
+    def finish(self, s: State) -> Update:
+        # F01의 원장 검증 → Buffer 조회 → 카드 확인 순서를 유지한다.
+        # 카드 조회가 일시 실패해도 F01은 방금 확인한 게시값부터 원장에 남긴다.
+        records = cast(RecordStore, _ResultCards(self.card, s))
+        return replace(self.record, records=records)(s)
+
+
+def build_publication_nodes(
+    *,
+    storage: ApprovedVideoStore,
+    records: RecordStore,
+    publisher: Publisher,
+    can_share: Callable[[State], bool],
+) -> PublicationNodes:
+    """build_graph에 넣을 다섯 노드. 공유 판정은 매번 최신 기록을 읽는 함수를 넘긴다.
+
+    runs.start/answer/proceed로 실행하면 H02의 승인과 단계 이력을 영구 기록한다.
+    storage는 운영에서 ApprovedVideos를 쓴다. 검증된 리더를 생략하는 기본값은 없다.
+    """
+    stored = StoreApprovedVideoNode(storage, can_share)
+    card = PublicationCardNode(stored, records)
+
+    def gate(s: State) -> bool:
+        card.check_new_booking(s)
+        return can_share(s)
+
+    return PublicationNodes(
+        stored,
+        card,
+        BookingNode(publisher, storage.read, gate),
+        PublicationResultNode(publisher),
+        PublishRecordNode(publisher, records, require_ledger=True),
+    )

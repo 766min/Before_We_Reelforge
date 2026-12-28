@@ -1,6 +1,167 @@
-# Booking and publication results
+# Approved video storage and publication
 
-[BookingNode and PublicationResultNode](../src/reelforge/publication_nodes.py) supply B01 and V01 to [the existing graph](../src/reelforge/graph.py). The graph handles approval and routing. [PublishRecordNode](../src/reelforge/publish_record_node.py) handles the Notion update after V01 confirms publication.
+[`build_publication_nodes`](../src/reelforge/publication_flow.py) assembles S01, S02,
+B01, V01 and F01 for the existing graph. It uses the booking/result nodes from
+[#205](https://github.com/766min/Before_We_Reelforge/pull/205), the durable human
+review records from [#196](https://github.com/766min/Before_We_Reelforge/pull/196),
+and the video handoff fields from
+[#202](https://github.com/766min/Before_We_Reelforge/pull/202).
+
+## Composition
+
+```python
+from adapters.approved_video import ApprovedVideos
+from adapters.buffer import BufferPublisher
+from adapters.notion import NotionRecords
+from reelforge.publication_flow import build_publication_nodes
+
+publication = build_publication_nodes(
+    storage=ApprovedVideos(root_folder_id=approved_drive_root_id),
+    records=NotionRecords(),
+    publisher=BufferPublisher(),
+    can_share=read_current_sharing_gate,
+)
+nodes = {**other_nodes, **publication.as_graph_nodes()}
+# Pass nodes to the existing build_graph(..., checkpointer=saver).
+# Execute it through reelforge.runs.start / answer / proceed.
+```
+
+`other_nodes`, the Drive root and the sharing reader belong to the application
+composition. This factory does not start services, read credentials at construction,
+replace the graph, or implement the M03 producer and recovery nodes.
+The sharing reader is required: it must reread the current source, TIL and selected
+storyboard sharing conditions and return exactly `True` only when all allow the
+transfer. A cached flag or an unconditional production callback does not satisfy
+this contract. It runs before storage and card creation, before Buffer transfer,
+and again after the Buffer asset upload immediately before creating a post.
+S02 also invokes it inside the Notion create callback; use a policy/DB reader
+that does not reenter the same Notion connection lock.
+
+The production storage implementation is
+[`ApprovedVideos`](../src/adapters/approved_video.py). Tests can inject an
+`ApprovedVideoStore` with the same durable-write and verified-read guarantees.
+There is no default reader that trusts a local preview instead of Drive.
+
+## Required input and ownership
+
+The current state must contain the H02 approval, its digest, reviewer and timestamp,
+video ID/version/hash, caption, channel and publish time. The latest DB video and
+review must match that exact request and the selected storyboard candidate/version.
+Use the existing [`runs` execution API](../src/reelforge/runs.py) so the accepted H02
+answer is stored before S01. S01 does not invent a video or an approval record.
+
+S01 reads the local preview once, checks its SHA-256 and supplies a temporary copy
+of those same bytes to storage. A restarted S01 with a stored Drive ID verifies
+that file instead of uploading it again. It records the verified ID through
+`videos.stored` only after the Drive reader succeeds and approval/sharing are
+checked again.
+
+S02 finds the selected Storyboards row by candidate ID/version and checks its run.
+It creates a Publications row through `save_once.create_row`, with video ID/version,
+Drive ID/hash, the storyboard relation and an existing previous-version relation
+when available. Its initial review is `APPROVED`, physical storage is `PENDING`,
+sync is `SYNCED`, and publication is `READY_TO_SCHEDULE`. The approved schedule is
+written with `set_publish_info`; actual publication time remains unset.
+
+S02 writes the initial approved schedule only when no card ID is checkpointed and
+the card has no schedule yet, including a retry interrupted before that first
+write. A saved card whose schedule was cleared requires manual confirmation.
+After a lost S02 checkpoint, an
+existing scheduled time is read and compared instead of written again. An
+equivalent instant (including another time zone or the existing minute precision)
+is reused as stored. A different or unreadable existing time is preserved and
+routes S02 to manual confirmation before any Buffer booking, except for a verified
+time-only reapproval on the same saved card. That update requires consecutive
+persisted approvals for the same video, bytes, caption and channel; the existing
+card time must match the immediately previous approval. The current approval and
+sharing conditions are rechecked, and no booking evidence or prior Buffer attempt
+may exist. After a successful update, a retry verifies the new time without
+writing it again. This permits a new approved time after expiry without hiding
+an operator's unapproved change or replaying an unresolved booking.
+
+Before a fresh booking and every F01 card lookup, the flow checks the row's page ID,
+run, video/version, Drive ID/hash, storyboard and previous-version relations.
+The caption, Buffer channel and `Review Decision=APPROVED` must also agree with
+the persisted approval, including in the Buffer after-upload callback.
+The completed Notion resource journal must name that same page and current data
+source. Relation arrays and the JSON-string relation format returned by the real
+Notion adapter are supported. Inconsistent or unresolved ownership stops the flow.
+
+## Drive layout and restart rules
+
+The root must already contain `05_media/pending`. The adapter never creates those
+shared folders. An existing run folder or same-version file is adopted only after
+its exact metadata and bytes are verified; a mismatch stops without uploading a
+replacement. The run folder and `video-vNNN.mp4` use IDs reserved in
+`external_resources` **before** any create request. Transport and metadata helpers
+remain inside the adapters package; neither `FileStore` nor shared Drive code is
+changed.
+
+| Journal operation | Key target | Version | Content hash | Parent |
+| --- | --- | --- | --- | --- |
+| `drive:approved_video_folder` | Run ID | 1 | SHA-256 of UTF-8 run ID | Pending folder ID |
+| `drive:approved_video` | Video ID | Video version | Approved MP4 SHA-256 | Run folder ID |
+| `notion:publications` | Video ID | Video version | Existing `save_once` fixed-field digest | Publications data source ID |
+
+| Stored status | Behavior |
+| --- | --- |
+| `PENDING` | Reserve or reuse the ID, check authorization/lease, mark sent, then upload. A definite refusal releases the sent attempt through the existing journal API. |
+| `SENT` | Read the reserved ID only. If metadata and bytes match, finish the journal. Do not resend an unresolved attempt. |
+| `DONE` | Verify the same ID, metadata and bytes; do not create a replacement. |
+| `UNKNOWN` | Stop for human reconciliation. Do not create a new file, folder or card. |
+
+The underlying Drive upload helper may repeat the **same reserved ID** within its
+bounded transport attempt. That cannot create another ID. Across invocations,
+`SENT` is read-only; a missing or conflicting result becomes `UNKNOWN`. Transient
+verification failures retain the journal for another read. A new object or process
+must use the same root, run, video ID/version and database journal.
+
+The reader checks the journal, run-folder identity/location, video name/version,
+MIME type, trash flag and Drive checksum, then downloads and hashes the actual
+bytes. It checks metadata again after download and rejects journal changes during
+verification. It does not move or trash files; they remain in `pending` under this
+composition.
+
+## Booking and result boundaries
+
+B01 remains the existing `BookingNode`. The injected live gate also rechecks the
+card from the actual Buffer `before_create` callback. The original buffer claim,
+publication intent and unknown-outcome rules remain authoritative: an uncertain
+reservation is never sent again.
+
+For a **new** booking, the live pre-upload and after-upload guards require a card
+with `NOT_STARTED` or `READY_TO_SCHEDULE` and no Buffer post ID, Instagram URL or
+actual publication date. An unchanged scheduled time does not clear remote booking
+evidence. Both fresh-send guards also compare the card's Scheduled At against the
+approved publish_at. The comparison uses the existing Notion date rules: prefer
+`date:Scheduled At:start`, fall back to `Scheduled At`, require a timezone and no
+end date, and compare to minute precision. Equivalent instants in different time
+zones are accepted. A changed, missing or unreadable date requires reapproval and
+sends no new booking request; a change during asset upload prevents create_post.
+Other publish states, including failed/cancelled/unknown, require human
+reconciliation before a new reservation. This check does not run in F01, where
+matching published evidence is legitimate and must still be recorded.
+
+B01 delegates directly to the existing node before doing card I/O. A completed
+booking journal can therefore restore its exact post ID and ledger after a lost
+checkpoint or ledger write, even while Notion or the current sharing reader is
+unavailable. This DONE path does not upload, schedule, or read Drive/Notion first;
+V01 then verifies that same post. Fresh sends still perform both live guards.
+
+V01 remains `PublicationResultNode`. F01 uses `PublishRecordNode` with
+`require_ledger=True`. Its extended card checks are injected at the RecordStore
+lookup boundary, preserving this order:
+
+1. Validate `verification_ref` against the confirmed DB publication, approval and
+   Buffer resource. Missing or wrong references fail before Notion or Buffer I/O.
+2. Refresh the same Buffer post, then validate the Publications card.
+3. Preserve newly confirmed URL/time in the publication ledger even if a transient
+   card lookup/write failure prevents Notion synchronization.
+4. Write publication fields, check ownership again and mark the card `PUBLISHED`.
+
+A retry after Notion failure repeats result synchronization, not booking. The
+existing run recorder and injected notifier deliver manual-check or published-link
+notices; this module does not add a second notification sender.
 
 ## Before booking
 
@@ -25,6 +186,32 @@ V01 accepts an ID only when the checkpoint, publication ledger and completed jou
 
 F01 verifies the same approval, video revision and Buffer ID and checks the existing Notion card. It ignores links that cannot be stored and saves a late, validated same-post link or actual timestamp to the ledger before writing the Notion card. If the first card lookup fails with a retryable error, F01 still saves those verified fields and returns the error without writing to Notion. A later retry uses the committed fields even when the refresh leaves them out. A mismatched card blocks enrichment and card writes. Conflicting post identities still require manual verification. The scheduled time belongs to the approved request and is never written as the actual timestamp.
 
-## Production dependencies
+## Validation and remaining verification
 
-The composition root still needs to provide S01 and S02 implementations, a public verified video reader for Drive and the current sharing check. The approval persistence in #196 and video generation and channel configuration in #202 remain with their respective owners. Operational wiring for these dependencies and verification with real accounts remain pending for #47.
+[`test_approved_video.py`](../tests/adapters/test_approved_video.py) uses real
+PostgreSQL journals and isolated fake Drive HTTP/MCP transports. It covers reserved
+IDs, sent markers before effects, folder/video interruption, read-only recovery,
+unknown outcomes and identity/location/byte mismatches.
+
+[`test_publication_flow.py`](../tests/test_publication_flow.py) covers approval and
+selection changes, card ownership, F01 reference validation before external I/O,
+late-field preservation and the real Notion adapter inside the real Buffer async
+callback. Its graph tests use PostgreSQL checkpointers, the existing runs API,
+production S01/S02/B01/V01/F01, and fake external services. New graph/storage objects
+resume the persisted run after Drive/DB and Notion failures without another upload,
+card or booking.
+
+No live Drive, Notion, Buffer or Instagram account was exercised for this change.
+The application must supply its current sharing reader and other graph nodes.
+Changes to sharing after a successful booking/publication, UI scheduling choices,
+file movement, recovery operations and the M03 producer are outside this module.
+Issue #47 remains open pending the project's real-account verification and remaining
+integration; use `Refs BEF-41` and `Refs #47` when publishing its PR.
+
+## Running the publication tests alone
+
+`uv run --locked pytest -q tests/test_publication_flow.py` works without an extra
+`PYTHONPATH`. The fake Drive transport is defined in that root test module and
+reused by the owned adapter tests, so the flow file does not depend on collection
+of a sibling test directory. Tests still require the isolated CI-style database
+environment described above; no real external account is used.
