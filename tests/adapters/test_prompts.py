@@ -528,6 +528,7 @@ def test_empty_label_resumes_the_saved_bundled_prompt(monkeypatch: pytest.Monkey
     monkeypatch.setenv("REELFORGE_PROMPT_LABEL", "")
     first, template, production = prompts.start_pilot_prompt()
     assert first.source_id == "bundled"
+    assert first.version == f"local-{first.ref.content_sha256[:12]}"
     saved = json.loads(json.dumps(asdict(first.ref)))
 
     resumed = prompts.resume_pilot_prompt(saved, template, started_in_production=production)
@@ -611,27 +612,41 @@ def test_invalid_pilot_ref_stops_before_lookup(
         prompts.resume_pilot_prompt(ref | invalid, TEMPLATE_VERSION, started_in_production=False)
 
 
-@pytest.mark.parametrize("label", ["", "dev"])
+@pytest.mark.parametrize(
+    ("label", "invalid_version"),
+    [
+        pytest.param("", "malformed-persisted-version", id="bundled-malformed"),
+        pytest.param("", "local-" + "a" * 11, id="bundled-short-hash"),
+        pytest.param("", "local-" + "a" * 13, id="bundled-long-hash"),
+        pytest.param("dev", "malformed-persisted-version", id="remote-malformed"),
+        pytest.param("dev", "0", id="remote-zero"),
+        pytest.param("dev", "03", id="remote-leading-zero"),
+        pytest.param("dev", "1" * 21, id="remote-too-long"),
+        pytest.param("dev", "٣", id="remote-unicode-digit"),
+        pytest.param("dev", "1٣", id="remote-mixed-digits"),
+    ],
+)
 def test_invalid_saved_version_is_not_exposed(
-    label: str, monkeypatch: pytest.MonkeyPatch, server: Server
+    label: str, invalid_version: str, monkeypatch: pytest.MonkeyPatch, server: Server
 ) -> None:
     _use(monkeypatch, server.url, label)
     first, template, production = prompts.start_pilot_prompt()
     requests_at_start = server.requests.copy()
-    invalid_version = "malformed-persisted-version"
     saved = asdict(first.ref) | {"version": invalid_version}
 
     with pytest.raises(FatalError) as caught:
         prompts.resume_pilot_prompt(saved, template, started_in_production=production)
 
-    assert invalid_version not in str(caught.value)
+    assert str(caught.value) == "저장된 콘티 프롬프트 버전 형식이 잘못됐습니다."
     assert server.requests == requests_at_start
 
 
+@pytest.mark.parametrize("initial_version", [1, 3, 10**19])
 def test_retrying_a_failed_resume_still_requests_the_pinned_version(
-    monkeypatch: pytest.MonkeyPatch, server: Server
+    initial_version: int, monkeypatch: pytest.MonkeyPatch, server: Server
 ) -> None:
     _use(monkeypatch, server.url, "dev")
+    server.versions[initial_version], server.label_version = "글", initial_version
     first, template, production = prompts.start_pilot_prompt()
     saved = json.loads(json.dumps(asdict(first.ref)))
     server.versions[4], server.label_version = "새 라벨의 글", 4
@@ -646,8 +661,8 @@ def test_retrying_a_failed_resume_still_requests_the_pinned_version(
     assert server.methods == ["GET"] * 3
     assert [parse_qs(urlsplit(path).query) for _, path, _ in server.requests] == [
         {"label": ["dev"]},
-        {"version": ["3"]},
-        {"version": ["3"]},
+        {"version": [str(initial_version)]},
+        {"version": [str(initial_version)]},
     ]
 
 
