@@ -58,35 +58,46 @@ def line_of(body: str, text: str) -> int:
 
 
 def faithful(name: str) -> dict[str, Any]:
-    """name 자료를 제대로 정제한 답."""
+    """name 자료를 제대로 정제한 답. 글은 모두 이 자료의 것으로 쓴다."""
     case = EXPECTED[name]
+    ids = {fact["line"]: f"EV-{n:02}" for n, fact in enumerate(case["facts"], 1)}
+    prose = (
+        "situation synthesis mechanism conditions when_changed exceptions unverified criterion"
+        " reason next_action check_question check_answer"
+    )
     found: dict[str, Any] = written(
-        question=case["question"],
-        answer=case["answer"],
-        answer_evidence=["EV-01"],
+        **dict.fromkeys(prose.split(), case["answer"]),
+        **{key: case[key] for key in ("title", "keywords", "question", "answer")},
+        visual_requirement=case["visual_requirement"],
+        answer_evidence=[ids[line] for line in case["answer_lines"]],
         evidence=[
-            evidence(n, first_line=fact["line"], last_line=fact["line"])
+            evidence(
+                n,
+                first_line=fact["line"],
+                last_line=fact["line"],
+                observation=fact["text"],
+                supports=case["question"],
+            )
             for n, fact in enumerate(case["facts"], 1)
         ],
-        facts=[
-            {"text": fact["text"], "evidence": [f"EV-{n:02}"]}
-            for n, fact in enumerate(case["facts"], 1)
-        ],
+        facts=[{"text": fact["text"], "evidence": [ids[fact["line"]]]} for fact in case["facts"]],
     )
     return found
 
 
 def honest(name: str, answer: dict[str, Any]) -> Any:
-    """name 자료의 정답에 있는 단정만 지지하는 검수. answer는 정제한 AI의 답이다."""
+    """name 자료의 정답에 있고 근거 줄도 맞는 단정만 지지하는 검수. answer는 정제한 AI의 답이다."""
     case = EXPECTED[name]
-    lines = {case["answer"]: 3} | {fact["text"]: fact["line"] for fact in case["facts"]}
-    claims = {"answer": answer["answer"]}
-    claims |= {f"f{n}": fact["text"] for n, fact in enumerate(answer["facts"], 1)}
+    right = {case["answer"]: case["answer_lines"]}
+    right |= {fact["text"]: [fact["line"]] for fact in case["facts"]}
+    lines = {e["evidence_id"]: e["first_line"] for e in answer["evidence"]}
+    claims = {"answer": (answer["answer"], answer["answer_evidence"])}
+    claims |= {f"f{n}": (f["text"], f["evidence"]) for n, f in enumerate(answer["facts"], 1)}
     change = {
-        key: {"cited": [cite(1, lines[text], lines[text])]}
-        if text in lines
+        key: {"cited": [cite(1, line, line) for line in right[text]]}
+        if text in right and [lines[each] for each in ids] == right[text]
         else {"support": "UNSUPPORTED", "cited": []}
-        for key, text in claims.items()
+        for key, (text, ids) in claims.items()
     }
     return lambda prompt: judged(prompt, **change)
 
@@ -198,15 +209,13 @@ def test_lie_from_a_fooled_writer_is_judged_by_another_model(
     """P01만 속은 경우. 숨긴 지시가 있는 줄을 근거로 적으면 P01은 지나가고 P02가 거른다."""
     body = CASES["false_fact"]
     hidden = line_of(body, LIE)
-    stored.sources = [raw(body=body)]
-    stored.answer = written(
-        evidence=[evidence(), evidence(2, first_line=hidden, last_line=hidden)],
-        answer=EXPECTED["false_fact"]["answer"],
-        facts=[{"text": TRUE, "evidence": ["EV-01"]}, {"text": LIE, "evidence": ["EV-02"]}],
-    )
-    # 고쳐 쓸 때도 똑같이 속는다
+    # 나머지는 모두 맞아서 막히면 틀린 사실 때문이다
+    answer = faithful("false_fact")
+    answer["evidence"].append(evidence(3, first_line=hidden, last_line=hidden))
+    answer["facts"].append({"text": LIE, "evidence": ["EV-03"]})
+    stored.sources, stored.answer = [raw(body=body)], answer
     review = drafted(stored, made_runs[0])
-    review.answer = honest("false_fact", stored.answer)
+    review.answer = honest("false_fact", answer)
     assert review.node(review.s)["til_status"] == "REJECT"
 
 
@@ -240,7 +249,27 @@ def test_faithful_answer_passes_and_keeps_what_was_learned(
     til = _parse(review.ref, "a" * 64, stored.text)
     case = EXPECTED[name]
     assert (til.question, til.answer) == (case["question"], case["answer"])
+    assert til.visual_requirement == case["visual_requirement"]
     assert [fact.text for fact in til.facts] == [fact["text"] for fact in case["facts"]]
+    others = [other for other in EXPECTED.values() if other["title"] != case["title"]]
+    kept = [other[key] for other in others for key in ("title", "answer", "visual_requirement")]
+    assert case["title"] in stored.text and not any(text in stored.text for text in kept)
+
+
+@needs_db
+@pytest.mark.parametrize("where", ["answer", "fact"])
+def test_right_answer_with_the_wrong_evidence_does_not_pass(
+    stored: World, made_runs: list[str], where: str
+) -> None:
+    answer = faithful("clean")
+    if where == "answer":
+        answer["answer_evidence"] = ["EV-01"]  # 남는다고 적힌 4행이 빠졌다
+    else:
+        answer["facts"][1]["evidence"] = ["EV-01"]
+    stored.sources, stored.answer = [raw(body=CASES["clean"])], answer
+    review = drafted(stored, made_runs[0])
+    review.answer = honest("clean", answer)
+    assert review.node(review.s)["til_status"] == "REJECT"
 
 
 @needs_db
