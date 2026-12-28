@@ -275,7 +275,7 @@ Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 
 | `0013_auth_limits.sql` | `auth_limits`, `signup_codes`, `users.email_verified` 추가 | 구현됨 |
 | `0014_upload_revises.sql` | `uploaded_files.revises_source_id` 및 수정 판본 제약 추가 | 구현됨 |
 | `0015_learning_topics.sql` | `learning_topics`, `learning_topic_changes`, `uploaded_files.topic_id` 추가 | 구현됨 |
-| `0016_topic_discovery.sql` | `uploaded_files.deleted_at`, `learning_topic_discoveries` 추가 | 구현됨 |
+| `0016_topic_discovery.sql` | `uploaded_files.deleted_at`, `learning_topic_discoveries`, `learning_topic_runs` 추가 | 구현됨 |
 | LangGraph 체크포인트 표 | 공식 PostgreSQL checkpointer 관리 (`python -m adapters.migrate`가 함께 생성) | 구현됨 |
 | `run_manifests` | 실행 당시 입력·설정 버전 고정 테이블 | **미구현** |
 | 원문·최초 정제본 비교 저장소([#99](https://github.com/766min/Before_We_Reelforge/issues/99)) | `OriginalComparison` 영속 테이블 | **미구현** (준비 전에는 정상 TIL도 `H00` 대기) |

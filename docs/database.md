@@ -128,10 +128,12 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
 
 ### 변경 질문 탐지와 완료 커서 (`0016_topic_discovery.sql`)
 
-- `0016_topic_discovery.sql`은 `uploaded_files.deleted_at`(nullable `timestamptz`, 기존 행은 `NULL` 보존)과 `learning_topic_discoveries(topic_id, completed_change_id, updated_at)`를 추가합니다.
+- `0016_topic_discovery.sql`은 `uploaded_files.deleted_at`(nullable `timestamptz`, 기존 행은 `NULL` 보존)과 `learning_topic_discoveries(topic_id, completed_change_id, updated_at)`, `learning_topic_runs(run_id, topic_id, dedup_key)`를 추가합니다.
 - [`topic_discovery.py`](../src/reelforge/topic_discovery.py)는 `learning_topic_changes`에서 `max(change_id) > coalesce(completed_change_id, 0)`인 질문만 골라 `latest_for_topic`으로 원문별 최신 판본을 읽습니다. 최신 판본이 삭제(`deleted_at`)·공유 금지(`FORBIDDEN`/`UNKNOWN`)·저장 실패/대기(`status <> 'SAVED'`)·Drive ID 누락이면 과거 허용 판본으로 대체하지 않고 제외하며, 남은 유효 원문이 없는 빈 주제는 빈 배치를 만들지 않습니다.
-- `completed_change_id`는 `mark_topic_completed()`가 `greatest(...)`로 단조 증가시키되 실제 종료 상태(`PUBLISHED`, `DISCARDED`, `COMPENSATED`)일 때만 올립니다. `FAILED`나 대기 상태(`HELD`, `PENDING_APPROVAL` 등)에서는 커서를 올리지 않으며, 이미 시작한 배치(`workflow_runs`)는 `is_batch_started()`로 중복 시작을 막습니다.
-- 되돌려야 할 때는 앱 코드를 내린 뒤 `learning_topic_discoveries`와 `uploaded_files.deleted_at`을 제거합니다. 완료 커서와 논리 삭제 시각이 사라지므로 필요하면 먼저 [백업](#백업)합니다.
+- `completed_change_id`는 `mark_topic_completed()`가 `greatest(...)`로 단조 증가시키되 실제 종료 상태(`PUBLISHED`, `DISCARDED`, `COMPENSATED`)일 때만 올립니다. `FAILED`나 대기 상태(`HELD`, `PENDING_APPROVAL` 등)에서는 커서를 올리지 않습니다.
+- `topic_run_id()`는 시작하기 전에 실행 ID와 원문 구성을 `learning_topic_runs`에 적습니다. 같은 구성의 끝나지 않은 실행이 있거나 마지막으로 끝난 실행의 구성이 같으면 그 실행을 다시 써서 중복 시작을 막습니다. 마지막으로 끝난 실행과 구성이 다르면 예전에 끝난 구성이라도 새로 실행합니다.
+- 일시 오류로 `FAILED`가 된 실행은 다음 회차에 이어 갑니다. 사람의 확인이나 승인을 기다리는 실행은 자동으로 잇지 않습니다.
+- 되돌려야 할 때는 앱 코드를 내린 뒤 `learning_topic_runs`, `learning_topic_discoveries`와 `uploaded_files.deleted_at`을 제거합니다. 완료 커서와 논리 삭제 시각이 사라지므로 필요하면 먼저 [백업](#백업)합니다.
 
 화면, API, Drive 저장은 [TIL 올리기](screens.md#til-올리기)에 있습니다. 고친 파일은 `NewFile.revises`에 본인이 처음 등록한 원문 ID를 넣어 올리면 같은 `source_id`의 다음 판본(`r2`, `r3`, …)으로 등록합니다. 기존 판본의 파일 ID와 해시는 바꾸지 않고, 앞선 판본 중 하나라도 `FORBIDDEN`이면 새 판본과 뒤 판본도 `FORBIDDEN`을 이어받습니다(뒤 판본을 금지해도 앞선 판본은 바꾸지 않습니다). API는 `GET /uploads/originals`로 고를 원문을 돌려주고 `POST /uploads`의 `revises`로 받습니다. 화면에서 고르는 연결은 #45에서 이어서 합니다. 등록한 뒤 공유 여부만 따로 바꾸는 기능도 없습니다. 확인하지 않은(`UNKNOWN`) 원문은 같은 파일을 다시 올린 다른 사람도 `ALLOWED`로 바꿀 수 있습니다. 그 뒤 처음 올린 사람이 직접 허용하면 확인한 사람이 그 사람으로 바뀝니다. 이 경우 P01을 연결하기 전에 확인할 전송 권한은 [공통 스키마의 공유 여부 확인](schema.md#업로드한-파일)에 정리했습니다.
 
