@@ -309,8 +309,10 @@ def test_google_callback_needs_the_browser_that_started(monkeypatch: pytest.Monk
 def test_google_trouble_returns_to_the_login_screen(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    private = "비공개 문구"
+
     def broken(*_: str) -> None:
-        raise RetryableError("비공개 문구")
+        raise RetryableError(private)
 
     client = _client()
     # 구글에 연결하지 못했을 때, 그다음에는 DB에 저장하지 못했을 때
@@ -324,7 +326,7 @@ def test_google_trouble_returns_to_the_login_screen(
         assert (answer.status_code, answer.headers["location"]) == (303, "/?error=unavailable")
         assert auth.COOKIE not in client.cookies
     assert "RetryableError" in caplog.text
-    assert "비공개 문구" not in caplog.text
+    assert private not in caplog.text
 
 
 def _answer(token: httpx.Response, user: httpx.Response) -> Callable[[], httpx.Client]:
