@@ -112,6 +112,8 @@ class RenderNode(_Producing):
         channel_id = self.check_channel()
         made = make_video(timeline, audio, s["run_id"], version, self.folder)
         self._check_production(s)  # 그리는 사이에 금지됐을 수 있다
+        if self.check_channel() != channel_id:
+            raise ManualRequiredError("렌더링 중 게시 채널이 변경됐습니다. 다시 확인하세요.")
         return RenderOutput(
             video_id=f"{s['run_id']}-video",
             video_version=version,

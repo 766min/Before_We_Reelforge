@@ -373,3 +373,17 @@ def test_empty_publish_time_must_be_explicit_on_redo(studio: Studio) -> None:
     del preview["publish_at"]
     with pytest.raises(ValidationError):
         RenderOutput.model_validate(preview)
+
+
+def test_channel_changed_during_render_blocks_review(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    channels = iter(["first", "changed"])
+    monkeypatch.setattr(video_node, "publishing_channel", lambda: next(channels))
+    run = graph(studio)
+    with pytest.raises(ManualRequiredError, match="게시 채널"):
+        run.start()
+    assert len(studio.rendered) == 1
+    assert "preview_ref" not in run.state
+    assert not run.app.get_state(run.config).interrupts
+    assert "B01" not in run.calls

@@ -24,7 +24,14 @@ from reelforge.video_node import video_nodes
 nodes.update(video_nodes(voice, load_til=load_til))
 ```
 
-`voice`는 설정한 `VoiceNode`, `load_til`은 콘티 생성에 쓰는 정제본 조회 함수입니다. 위 노드 목록을 `build_graph`에 전달합니다. M03은 렌더링 전에 [Buffer 어댑터](../src/adapters/buffer.py)로 `BUFFER_CHANNEL_ID`의 Instagram 비즈니스 계정 연결·잠금 상태와 게시물 목록 조회를 확인합니다. `BUFFER_API_KEY`와 `BUFFER_ORGANIZATION_ID`도 필요합니다. ID가 비었거나 공백이 섞인 경우, 조회 결과에 다른 ID가 포함된 경우, 채널 상태나 목록을 확인하지 못한 경우에는 H02로 진행하지 않습니다. 이 조회는 읽기 전용입니다.
+`voice`는 설정한 `VoiceNode`, `load_til`은 콘티 생성에 쓰는 정제본 조회 함수입니다. 위 노드 목록을 `build_graph`에 전달합니다.
+
+### 게시 채널 확인
+
+- [Buffer 어댑터](../src/adapters/buffer.py)는 `BUFFER_API_KEY`로 조회합니다. M03은 렌더링 전후에 `get_channel` 응답의 `id`, `organizationId`를 각각 `BUFFER_CHANNEL_ID`, `BUFFER_ORGANIZATION_ID`와 대조합니다. 두 값이 모두 일치하고 Instagram 비즈니스 계정이 연결돼 있으며 잠기지 않아야 합니다. 게시물 목록도 읽을 수 있어야 합니다.
+- 조회 실패나 필수값 누락 시 H02로 넘기지 않습니다. 렌더링 도중 채널이 바뀌면 사람이 확인해야 합니다. M03에서 외부 게시물을 만들지는 않습니다.
+- B01에서 쓰는 `BufferPublisher.schedule`은 영상 업로드 전과 예약 요청 직전에 승인한 채널을 다시 조회합니다. 설정과 승인 대상이 다르면 새 채널로 자동 전환하지 않습니다. 대상을 변경하려면 새 승인이 필요합니다. 업로드 후 확인이 실패하면 Buffer에 영상 자산이 남을 수 있지만 예약 요청은 보내지 않습니다.
+- 실제 Buffer의 읽기 전용 조회에서 두 ID 필드와 설정값 일치를 확인했습니다. [모의 서버 시험](../tests/adapters/test_service_adapters.py)에서는 승인 후 채널 잠금·연결 해제·대상 변경, 업로드 후 상태 변경 시 예약 요청이 0회인지 확인합니다. 실제 계정으로 업로드하거나 예약하지 않았습니다.
 
 ### 검증 범위와 남은 결정
 
