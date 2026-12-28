@@ -115,7 +115,7 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
 아직 화면과 API, Drive 저장에는 연결하지 않았습니다. 고친 파일을 올리면 지금은 새 원문으로 등록합니다. 어느 원문을 고친 것인지 확인하는 방법이 정해지지 않아 `r2`는 발급하지 않습니다. 등록한 뒤 공유 여부만 따로 바꾸는 기능도 없습니다. 확인하지 않은(`UNKNOWN`) 원문은 같은 파일을 다시 올린 다른 사람도 `ALLOWED`로 바꿀 수 있습니다. 이 경우 P01을 연결하기 전에 확인할 전송 권한은 [공통 스키마의 공유 여부 확인](schema.md#업로드한-파일)에 정리했습니다.
 
 ## 표를 추가하거나 바꾸기
-1. [마이그레이션 폴더](../src/adapters/migrations/)의 마지막 번호를 확인해 그다음 번호로 파일을 만듭니다. 예를 들어 마지막 번호가 `0009`라면 `0010_videos.sql`입니다.
+1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0012_이름.sql`
 2. SQL을 적습니다. 컬럼과 규칙은 [공통 스키마](schema.md)에서 정한 것을 따릅니다.
 3. `src/adapters/migrate.py`의 `REQUIRED`에 파일 이름을 넣습니다. 배포에서 그 파일이 빠지면 DB에 연결하기 전에 멈춥니다. 넣지 않으면 테스트가 실패합니다.
 4. 표를 읽고 쓰는 코드의 테스트는 먼저 `migrate.run()`을 부릅니다.
@@ -128,7 +128,7 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
 - `begin`, `commit`, `rollback`, `create index concurrently`를 쓰지 않습니다. 파일 하나를 한꺼번에 저장하거나 취소하도록, 이런 문장이 있으면 실행이 거절됩니다. 함수 본문의 `begin … end`는 써도 됩니다.
 - 데이터를 지우거나 옮기는 SQL이면 PR에 적고, 적용하기 전에 아래처럼 백업합니다.
 
-2026년 12월 28일 [#166](https://github.com/766min/Before_We_Reelforge/pull/166)이 병합될 때 업로드 SQL과 평가 SQL이 둘 다 `0009`를 사용하고 있었습니다. 병합된 `0009_uploads.sql`을 보존하고, [#168](https://github.com/766min/Before_We_Reelforge/pull/168)은 평가 SQL을 `0010_til_evaluations.sql`로 옮겨 병합했습니다. [#172](https://github.com/766min/Before_We_Reelforge/pull/172)처럼 동일한 평가 SQL을 포함하는 후속 PR은 합친 결과에 평가 마이그레이션과 `REQUIRED` 항목이 각각 한 번씩 있는지 확인합니다.
+2026년 12월 28일 [#166](https://github.com/766min/Before_We_Reelforge/pull/166)이 병합될 때 업로드 SQL과 평가 SQL이 둘 다 `0009`를 사용하고 있었습니다. 병합된 `0009_uploads.sql`을 보존하고, [#168](https://github.com/766min/Before_We_Reelforge/pull/168)은 평가 SQL을 `0010_til_evaluations.sql`로 옮겨 병합했습니다. [#172](https://github.com/766min/Before_We_Reelforge/pull/172)가 병합된 뒤에도 이 평가 SQL은 [마이그레이션 폴더](../src/adapters/migrations/)와 `REQUIRED`에 각각 한 번씩 들어 있습니다.
 
 ## 실패했을 때
 실패한 파일은 전부 취소되고, 앞에서 끝난 파일과 원래 데이터는 남습니다. 원인을 고치고 같은 명령을 다시 실행합니다.
