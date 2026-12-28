@@ -358,7 +358,7 @@ class ReviewNode:
         path = self.refine.folder / f"{s['run_id']}.{second.ref.version}.compare.json"
         local = read_private(path, _LocalComparison, "비교")
         if local is None:
-            topic, record = read_sources(self.refine.load, s), first.found.record
+            topic, record = self._unchanged(s, first, second), first.found.record
             data = {
                 "originals": numbered(topic),
                 "previous": first.draft.lines,

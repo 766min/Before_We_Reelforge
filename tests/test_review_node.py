@@ -1303,6 +1303,36 @@ def test_rewriting_is_cleared_for_the_model_that_rewrites(weak: Review) -> None:
 
 
 @needs_db
+@pytest.mark.parametrize("what", ["원문", 1, 2])
+def test_change_before_the_comparison_is_not_sent(weak: Review, what: Any) -> None:
+    """새 판을 판정하고 다시 확인한 뒤, 비교를 부르기 전에 바뀐다."""
+    read, reads = World.read_document, 0
+
+    def change() -> None:
+        if what == "원문":
+            weak.world.sources = [raw(body=BODY + "더\n")]
+        else:
+            for each in weak.world.drive.values():
+                if each["name"].endswith(f"v{what:03}.md"):
+                    each["content"] += b"x"
+
+    def late(self: World, **values: Any) -> bytes:
+        nonlocal reads
+        content = bytes(read(self, **values))
+        if len(weak.asked) == 2 and values["name"].endswith("v002.md"):
+            reads += 1
+            if reads == 1:
+                change()
+        return content
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(World, "read_document", late)
+        with pytest.raises(ManualRequiredError):
+            weak.node(weak.s)
+    assert reads and len(weak.asked) == 2 and [r.version for r in weak.kept] == [1]
+
+
+@needs_db
 def test_first_draft_of_this_run_must_still_be_here(weak: Review) -> None:
     (weak.world.folder / f"{weak.s['run_id']}.json").unlink()
     with pytest.raises(ManualRequiredError):
