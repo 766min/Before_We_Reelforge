@@ -151,18 +151,32 @@ def test_request_during_a_save_is_unclear_and_follows_the_first_result(world: Wo
     assert len(world.drive.stored) == 1
 
 
-def test_upload_is_finished_by_sending_again_when_the_result_was_not_recorded(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def disconnected(*_: object) -> int:
-        raise RetryableError("비공개")
+def _disconnected(*_: object) -> int:
+    raise RetryableError("비공개")
 
+
+def _different_file(*_: object) -> int:
+    return 0  # 다른 Drive 파일로 기록돼 있어 바꾸지 못했다
+
+
+@pytest.mark.parametrize(
+    ("finish", "status", "code"),
+    [(_disconnected, 503, "RETRYABLE"), (_different_file, 500, "FATAL")],
+)
+def test_upload_can_be_finished_after_the_result_was_not_recorded(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    finish: Callable[..., int],
+    status: int,
+    code: str,
+) -> None:
     upload_id, files = str(uuid4()), (("a.md", "하나"), ("b.md", "둘"))
     with monkeypatch.context() as patch:
-        patch.setattr(uploads, "_finish", disconnected)
+        patch.setattr(uploads, "_finish", finish)
         answer = world.send(*files, upload_id=upload_id)
-    # Drive에는 첫 파일이 저장됐지만 결과를 적지 못했다. 화면은 5xx를 받으면 다시 보내게 한다
-    assert answer.status_code >= 500 and "비공개" not in answer.text
+    # Drive에는 첫 파일이 저장됐지만 결과를 적지 못했다. 화면은 code를 보고 다시 보내게 할지 정한다
+    assert (answer.status_code, answer.json()["code"]) == (status, code)
+    assert "비공개" not in answer.text
     assert len(world.drive.stored) == 1
     assert [row[0] for row in world.rows("status")] == ["PENDING", "PENDING"]
 
