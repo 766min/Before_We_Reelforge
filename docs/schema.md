@@ -29,7 +29,8 @@ TIL부터 게시까지 각 단계가 주고받는 데이터의 이름과 형식�
 | 영상 판본, 검수·승인·게시 이력 | PostgreSQL | 승인한 결과는 Notion에 표시 | [#103](https://github.com/766min/Before_We_Reelforge/issues/103)에서 저장 구현 예정 |
 | 실행 상태, 확정된 승인 | PostgreSQL | Notion에 반영 | V1.1, [저장 설계](architecture/data-storage-schema.md) |
 | 계정, 역할, 로그인 | PostgreSQL | 이용자·관리자 화면 | 제안. [#126](https://github.com/766min/Before_We_Reelforge/issues/126)에서 구현 |
-| 업로드 결과, 실행 시각 설정 | PostgreSQL | 이용자·관리자 화면 | 제안 |
+| 업로드 결과 | PostgreSQL | 이용자·관리자 화면 | [저장·조회 구현](#업로드한-파일). 화면 연결은 후속 |
+| 실행 시각 설정 | PostgreSQL | 이용자·관리자 화면 | [앱 설정](#앱-설정) 참고 |
 | 콘티 평가 요청·결과 | PostgreSQL | 평가 기록에서 조회 | Langfuse에는 3절에서 허용한 실행 정보만 보낸다 |
 
 ### 콘티 저장과 수정
@@ -219,38 +220,39 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 
 ### 업로드한 파일
 
-업로드 결과 저장은 BEF-57에서 다룬다. V1은 `.md` 파일만 받는다. 화면에는 저장 여부, 들어온 파일 수, 실패 사유를 보여 준다 (12/24 회의). 파일 하나에 행 하나를 만들고, 파일 수는 같은 `upload_id`의 행을 센다.
+[#166](https://github.com/766min/Before_We_Reelforge/pull/166)에서 [`uploaded_files` 테이블](../src/adapters/migrations/0009_uploads.sql)과 [업로드 저장·조회 코드](../src/adapters/uploads.py)를 추가했다. 파일 하나마다 행을 만들고, 파일 수는 같은 `upload_id`의 행을 센다. V1 화면에는 저장 여부, 들어온 파일 수, 실패 사유를 보여 주기로 했다 (12/24 회의). 조회 방법과 API·화면·Drive 연결 상태는 [업로드 기록 보기](database.md#업로드-기록-보기)를 참고한다.
 
 | 이름 | 형식 | 필수 | 원본 | 근거 |
 |---|---|---|---|---|
-| `upload_id`, `file_number` | 문자열, 1 이상의 정수 | 예. 둘을 묶어 중복 불가 | PostgreSQL | 제안 |
-| `file_name` | 문자열 | 예 | PostgreSQL | 제안 |
+| `upload_id`, `file_number` | 문자열, 1 이상의 정수 | 예. 둘을 묶어 중복 불가 | PostgreSQL | 업로드 테이블의 기본 키 |
+| `file_name` | 문자열 | 예 | PostgreSQL | 업로드 테이블 |
 | `status` | `PENDING`, `SAVED`, `FAILED` | 예 | PostgreSQL | 회의의 저장 여부 |
 | `failure_reason` | 문자열 | `FAILED`일 때 | PostgreSQL | 회의의 실패 사유 |
-| `sharing` | `ALLOWED`, `FORBIDDEN`, `UNKNOWN` | 예. 확인 전에는 `UNKNOWN` | PostgreSQL | 제안. 외부 AI로 보내고 공개해도 되는지 |
-| `sharing_decided_by`, `sharing_decided_at` | 문자열, 시각 | `sharing`이 `UNKNOWN`이 아닐 때 | PostgreSQL | 제안. 공유 여부를 확인한 사람과 시각 |
-| `source_namespace`, `source_id`, `revision` | "원문 참조"와 같다 | 원문으로 새로 등록했을 때. 셋을 묶어 중복 불가 | PostgreSQL | 제안. 원문을 Drive 파일과 연결한다 |
-| `original_upload_id`, `original_file_number` | 문자열, 1 이상의 정수 | 이미 등록한 원문을 다시 올렸을 때 | PostgreSQL | 제안. 처음 등록한 행 |
-| `sha256` | 소문자 16진수 64자 | `.md` 파일일 때 | PostgreSQL | 제안. 파일을 받자마자 계산한다 |
-| `drive_file_id` | 문자열 | `SAVED`일 때 | Drive | 제안 |
-| `uploaded_by`, `uploaded_at` | 문자열, 시각 | 예 | PostgreSQL | 제안 |
+| `sharing` | `ALLOWED`, `FORBIDDEN`, `UNKNOWN` | 예. 확인 전에는 `UNKNOWN` | PostgreSQL | 공유 가능 여부. 현재 판단에는 처음 등록한 행의 값을 쓴다 |
+| `sharing_decided_by`, `sharing_decided_at` | 문자열, 시각 | `sharing`이 `UNKNOWN`이 아닐 때 | PostgreSQL | 공유 여부를 확인한 사람과 시각 |
+| `source_namespace`, `source_id`, `revision` | "원문 참조"와 같다 | 원문으로 새로 등록했을 때. 셋을 묶어 중복 불가 | PostgreSQL | 원문 조회 키 |
+| `original_upload_id`, `original_file_number` | 문자열, 1 이상의 정수 | 이미 등록한 원문을 다시 올렸을 때 | PostgreSQL | 처음 등록한 행을 참조 |
+| `sha256` | 소문자 16진수 64자 | `.md` 파일일 때 | PostgreSQL | 업로드 파일 바이트의 해시 |
+| `drive_file_id` | 문자열 | `SAVED`일 때 | Drive | 확인된 저장 파일의 ID |
+| `uploaded_by`, `uploaded_at` | 문자열, 시각 | 예 | PostgreSQL | 업로더와 업로드 시각 |
 
 `.md`가 아닌 파일은 `FAILED`로 남기고 이유를 적는다.
 
-- 정제 TIL의 원문 참조에서 세 값으로 이 행을 찾고, 행의 `drive_file_id`, `sha256`, `sharing`을 쓴다. Notion의 숫자 `Version`으로는 `r2` 같은 `revision`을 되찾을 수 없다.
-- `source_id`와 `revision`은 업로드한 파일을 원문으로 등록할 때 시스템이 발급한다. 서인님 동의 (2026-12-25).
-- 같은 원문의 내용이 바뀐 것을 확인했을 때만 새 `revision`을 발급한다. 기존 행의 파일 ID와 해시는 고치지 않는다. 어느 원문을 고친 파일인지는 파일만 보고 알 수 없으므로, 확인하는 방법은 BEF-39에서 정한다. 이전 `revision`이 `FORBIDDEN`이면 새 `revision`도 `FORBIDDEN`으로 시작한다.
+- `uploads.find()`는 원문 참조 세 값으로 처음 등록한 행을 찾아 `drive_file_id`, `sha256`, 현재 `sharing` 등을 돌려준다. Notion의 숫자 `Version`으로는 `r2` 같은 `revision`을 되찾을 수 없다.
+- 현재 [P01 정제 노드](../src/reelforge/refine_node.py)는 호출부가 전달한 원문 목록을 요청 목록과 대조한다. 각 원문의 내용 해시가 일치하고, 공유 상태가 `ALLOWED`이며, 공유 금지 표시가 없어야 정제를 진행한다. 업로드 결과를 조회해 이 입력을 만드는 연결은 후속 작업이다.
+- 처음 등록하는 원문의 번호는 `upload`, `S01`, `r1` 형식으로 발급한다. 내용이 달라진 파일을 올리면 현재 저장 코드는 새 원문 번호를 발급한다.
+- **수정한 원문을 잇는 제안** · 같은 원문의 수정본임을 확인했을 때 기존 `source_id`에 새 `revision`을 발급하고 기존 행의 파일 ID와 해시를 보존한다. 이전 `revision`이 `FORBIDDEN`이면 새 판에도 금지를 이어 준다. 어느 원문의 수정본인지 확인하는 방법은 BEF-39에 남아 있다.
 
 **같은 원문을 다시 올렸을 때**
 
 - 원문 번호가 있는 행 중에 `source_namespace`와 `sha256`이 같은 행이 있으면 같은 원문으로 본다. 이 둘도 묶어 중복을 막아, 동시에 올려도 원문이 하나만 등록되게 한다.
-- 새 ID를 발급하거나 Drive에 파일을 더 만들지 않는다. 처음 행의 Drive 저장이 끝나지 않았으면 그 저장을 이어서 한다.
-- 업로드 행은 하나 만들되 원문 번호 세 값은 비우고, 처음 등록한 행을 `original_upload_id`, `original_file_number`로 가리킨다. 처음 행의 저장이 끝나면 `drive_file_id`를 옮겨 적고 `SAVED`로 바꾼다.
-- 공유 여부는 처음 등록한 행의 `sharing`만 보고 판단한다. 다시 올린 사람이 직접 확인했을 때만 처음 행을 바꾼다. `UNKNOWN`이면 확인한 값으로, `ALLOWED`인데 금지를 골랐으면 `FORBIDDEN`으로 바꾸고 `sharing_decided_by`, `sharing_decided_at`도 함께 바꾼다. `FORBIDDEN`은 다시 올려서 풀 수 없다.
+- 원문 ID는 재사용한다. Drive에 중복 파일을 만들지 않으려면 [Drive 연결 작업 #84](https://github.com/766min/Before_We_Reelforge/issues/84)에서 처음 행의 저장 작업을 이어 쓰는지 확인해야 한다.
+- 업로드 행은 하나 만들되 원문 번호 세 값은 비우고, 처음 등록한 행을 `original_upload_id`, `original_file_number`로 가리킨다. 저장 성공을 기록할 때 처음 행과 중복 행에 같은 `drive_file_id`와 `SAVED` 상태를 적는다.
+- 공유 여부는 처음 등록한 행의 `sharing`을 기준으로 판단한다. 저장 코드는 다시 올린 사람의 확인값에 따라 `UNKNOWN`을 `ALLOWED` 또는 `FORBIDDEN`으로, `ALLOWED`를 `FORBIDDEN`으로 바꾼다. 이때 확인한 사람과 시각도 갱신한다. 같은 파일을 다시 올려도 `FORBIDDEN`은 유지된다. 다른 사람이 처음 등록한 원문의 `UNKNOWN`을 누가 `ALLOWED`로 바꿀 수 있는지는 논의 중이다.
 
 **공유 여부 확인**
 
-- 업로드 화면에서는 "공유 허용"을 미리 골라 둔다. 하지만 미리 골라 둔 값만으로는 확인한 것으로 보지 않는다. 올리는 사람이 확인란을 누르는 등 직접 확인한 기록이 있어야 `ALLOWED`로 저장하고, 그 전에는 `UNKNOWN`이다. 기본으로 허용하기로 한 것은 성수 결정 (2026-12-24)이고, 확인하기 전에 `UNKNOWN`으로 두는 것은 제안이다.
+- 업로드 화면에서는 "공유 허용"을 미리 골라 두기로 했다 (성수 결정, 2026-12-24). 화면을 연결할 때는 올리는 사람이 직접 확인한 값을 저장 코드에 전달한다. 미리 골라 둔 상태에서 확인을 받지 못했으면 `UNKNOWN`을 전달한다.
 - 원문을 외부로 보내기 전에 앱 안에서 "공유 금지" 같은 표시를 찾는다. 있으면 `sharing`이 `ALLOWED`여도 보내지 않고 사람에게 알린다.
 - `UNKNOWN`은 공유 여부를 확인하지 않았거나 확인할 수 없다는 뜻이다. 행을 찾지 못하거나 파일의 해시가 다를 때도 `UNKNOWN`으로 다루고, 사람이 확인할 때까지 외부로 보내지 않는다.
 
@@ -283,26 +285,29 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 
 ### TIL 평가 기록
 
-[PR #53](https://github.com/766min/Before_We_Reelforge/pull/53)의 결과를 저장한다. 판정, 공유 허용, 채택은 서로 다른 값이라 하나로 합치지 않는다.
+[평가 코드](../src/reelforge/evaluation/til.py)는 판정과 공유 결과를, [판본 비교 코드](../src/reelforge/evaluation/revision.py)는 수정 전후 비교 결과를 계산한다. [#168](https://github.com/766min/Before_We_Reelforge/pull/168)에서 [`til_evaluations` 테이블](../src/adapters/migrations/0010_til_evaluations.sql)과 [저장·조회 코드](../src/adapters/til_evaluations.py)를 추가했다. 판정, 공유 허용, 판본 비교 결과와 [TIL 채택 결정](#til-채택-결정)은 각각 기록한다.
 
 | 이름 | 형식 | 필수 | 원본 | 근거 |
 |---|---|---|---|---|
 | `evaluation_id` | 문자열 | 예. 중복 불가 | PostgreSQL | 평가 코드 |
-| `run_id`, `rubric_version`, `evaluator` | 문자열 | 예 | PostgreSQL | 평가 코드 |
-| `document_id`, `version` | 2절의 형식 | 예 | PostgreSQL | 평가 코드의 `til_version`을 나눈 값 |
+| `run_id`, `rubric_version`, `evaluator` | 문자열 | 예 | PostgreSQL | `run_id`는 `workflow_runs`를 참조 |
+| `document_id`, `version` | 2절의 형식 | 예 | PostgreSQL | 평가 코드의 `til_version`을 나눈 값. 두 값을 묶어 `document_versions` 참조 |
 | `sha256` | 소문자 16진수 64자 | 예 | PostgreSQL | [저장 설계](architecture/data-storage-schema.md) 5절. 평가한 파일의 해시 |
 | `decision` | `READY`, `REJECT`, `HOLD` | 예 | PostgreSQL | PR #53 |
 | `release` | `CLEAR`, `BLOCK` | 예 | PostgreSQL | PR #53 |
-| `compared_evaluation_id` | 문자열 | 이전 판과 비교했을 때 | PostgreSQL | 제안. 이전 판의 평가 |
-| `requests_resolved`, `facts_and_limits_preserved`, `new_errors`, `adopted` | 참 또는 거짓 | 이전 판과 비교했을 때 | PostgreSQL | PR #53 |
-| `created_at` | 시각 | 예 | PostgreSQL | 제안 |
+| `compared_evaluation_id` | 문자열 또는 `null` | 이전 판과 비교했을 때 | PostgreSQL | 같은 표의 이전 판 평가 ID 참조 |
+| `requests_resolved`, `facts_and_limits_preserved`, `new_errors` | 불리언 또는 `null` | 확인한 항목만 | PostgreSQL | 필수 요청 반영, 사실·조건 보존, 새 오류 여부 |
+| `adopted` | 불리언 또는 `null` | 비교 결과가 `ACCEPT` 또는 `REJECT`일 때 | PostgreSQL | 각각 `true`, `false` |
+| `created_at` | 시각 | 예 | PostgreSQL | DB가 기록한 평가 저장 시각 |
 
-- `adopted`는 자동 검사 결과다. 아래 "TIL 채택 결정"의 조건을 함께 적용한다. `READY`나 `adopted`만으로는 넘기지 않는다.
+- [P02 평가 노드](../src/reelforge/review_node.py)는 첫 초안의 판정을 저장하고, `READY`와 `CLEAR`인 판정의 정제본 참조, 파일 해시, 평가 ID를 다음 단계에 넘긴다. 저장 함수는 `document_versions`의 `STORED` 판본과 `external_resources`의 `DONE` Drive 작업에서 평가 대상 파일 ID와 파일 해시를 대조한다. 파일 해시는 문서 판본 발급용 해시와 구분한다.
+- 비교를 하지 않았으면 비교 ID와 네 비교 필드를 모두 `null`로 둔다. 비교를 시도했지만 결과가 `HOLD`면 비교 ID와 확인된 관찰값을 남기고 `adopted`를 `null`로 둔다. 현재 `RevisionReview`는 미확인 값을 보류로 처리하고, `til.Comparison`은 세 관찰값이 모두 확인된 경우의 불리언만 받는다.
+- `adopted`는 판본 비교 결과다. 콘티에 넘기기 전 아래 "TIL 채택 결정"의 조건을 함께 적용한다.
 - [수정 전후 비교](evaluation-examples.md#reviewing-a-revision-after-independent-evaluation)는 이전·현재 평가 이벤트를 각각 저장해 둔 결과와 대조한다. 이전 평가 안의 `request_id`별로 `fixed`를 기록하고, 사실·조건 보존(`preserved`)과 새 오류(`new_error`)를 따로 기록한다. 중복되거나 이전 평가에 없는 요청 ID는 거부한다.
 - 필수 요청 결과가 빠지거나 미확인인 경우, 보존·새 오류 여부가 미확인인 경우, 현재 평가가 보류된 경우에는 비교도 `HOLD`다. 미확인을 거짓으로 저장하지 않는다. 선택 조언은 필수 요청에서 제외한다.
 - 그 외에는 현재 TIL이 `READY`이거나 현재 콘티가 `PASS`이고, 필수 요청을 모두 반영하고 기존 조건을 보존했으며 새 오류가 없어야 `ACCEPT`다. 나머지는 `REJECT`다. 이 결과로 기존 평가 판정이나 공유 권한을 바꾸지 않는다.
 - 판마다 가장 최근 평가를 쓴다.
-- 비교하는 두 판은 `run_id`, `document_id`, `rubric_version`이 같고 뒤의 `version`이 더 커야 한다. 이전 판을 다른 실행에서 평가했어도 비교를 건너뛰지 않는다. 이전 판을 지금 실행에서 같은 평가표로 다시 평가한 뒤 비교하거나, 이전 실행을 이어서 한다. 다시 평가할 때도 이전 평가에서 나온 고칠 점이 해결됐는지 함께 확인한다.
+- 비교하는 두 판은 `run_id`, `document_id`, `rubric_version`이 같고 뒤의 `version`이 더 커야 한다. 비교 코드와 저장 함수가 이 조건을 검사하며, SQL의 비교 평가 외래키는 참조한 행이 있는지만 확인한다. 이전 판을 다른 실행에서 평가했어도 비교를 건너뛰지 않는다. 이전 판을 지금 실행에서 같은 평가표로 다시 평가한 뒤 비교하거나, 이전 실행을 이어서 한다. 다시 평가할 때도 이전 평가에서 나온 고칠 점이 해결됐는지 함께 확인한다.
 - 업로드한 원문은 `document_id`가 없으므로 정제 초안과 그 뒤의 판을 비교한다.
 - **공유 제한은 뒤의 모든 판에 이어진다.** 원문이나 이전 판 중 하나라도 공유 금지면 다음 판을 평가할 때마다 함께 넘겨 `BLOCK`이 되게 한다. PR #53은 비교하는 두 판만 확인하므로 이 값은 부르는 쪽이 넘겨야 한다.
 - 원문 중 하나라도 `sharing`이 `ALLOWED`가 아니면 정제나 평가를 위해 외부 AI나 Langfuse로 보내기 전에 막는다. 프롬프트를 Langfuse에서 관리해도 TIL 본문은 AI 서비스로 전송되므로 이 확인은 필요하다.
@@ -553,18 +558,20 @@ TIL 정제·평가, 콘티 생성·평가·수정, Langfuse 기록은 매번 따
 
 ### 게시 요청과 승인
 
-M03까지 준비한 게시안을 H02에서 확인한다. 아래는 승인 시점에 남길 저장 기준이다. Notion 행은 승인 후 S02에서 만든다.
+M03까지 준비한 게시안을 [H02](../src/reelforge/graph.py)에서 확인한다. 게시안의 `publish_at`은 비어 있을 수 있다. H02는 승인 답변에 담긴 시각이나 게시안의 기존 시각이 시간대가 있는 미래 시각인지 검사하고, 통과한 시각으로 승인 해시를 계산한다. [#167의 렌더링 제안](https://github.com/766min/Before_We_Reelforge/pull/167)은 시각을 비워 H02로 넘긴다.
+
+아래 표는 [게시 요청과 승인 타입](../src/reelforge/contracts/publication.py)의 필드와 H02의 승인 조건을 정리한다. H02의 `reviewed_at`은 시스템이 기록한 승인 응답 시각(`answered_at`)이다. 영상 렌더 완료 시각은 현재 [State](../src/reelforge/state.py)와 `VideoRef`에 별도 필드가 없다. 그래프는 승인 후 S01, S02 순으로 영상과 Notion 행을 저장하는 단계를 호출하도록 구성돼 있다.
 
 | 이름 | 형식 | 필수 | 원본 | 근거 |
 |---|---|---|---|---|
 | `caption` | 문자열 | 예 | PostgreSQL | 검수한 게시 문구. 승인 후 Notion에 표시 |
 | `channel_id` | 문자열 | 예 | PostgreSQL | 승인한 채널. Notion의 `Buffer Channel ID`에 표시 |
-| `publish_at` | 시각 | 예 | PostgreSQL | V1.1 |
+| `publish_at` | 시간대가 있는 시각 | 승인 시 필수. 그 시점의 미래 시각 | PostgreSQL | H02에서 확정하는 게시 예약 시각 |
 | `run_id`, `video_id`, `video_version` | 문자열, 문자열, 1 이상의 정수 | 예 | PostgreSQL | V1.1 |
 | `video_sha256` | 소문자 16진수 64자 | 예 | PostgreSQL | 승인 대상의 `sha256` |
 | `approval_digest` | 소문자 16진수 64자 | 승인했을 때 | PostgreSQL | V1.1 |
 | `reviewer_id` | 문자열 | 승인했을 때 | PostgreSQL | V1.1. 승인한 사람의 `users.user_id` |
-| `reviewed_at` | 시각 | 승인했을 때 | PostgreSQL | V1.1 |
+| `reviewed_at` | 시각 | 승인했을 때 | PostgreSQL | H02의 승인 응답 시각 |
 
 관리자와 팀원 모두 영상을 승인하고 게시 시각을 정할 수 있다. 누구도 승인받지 않은 영상을 예약할 수 없다.
 
@@ -580,6 +587,8 @@ M03까지 준비한 게시안을 H02에서 확인한다. 아래는 승인 시점
 ### 게시 상태
 
 예약 시각과 실제 게시 시각을 구분한다. [Buffer 조회](../src/adapters/buffer.py)의 `published_at`은 `sentAt`을 읽지 못하면 비워 둔다. 게시가 확인돼도 예약 시각이나 조회 시각을 대신 쓰지 않는다.
+
+현재 [Notion 어댑터](../src/adapters/notion.py)의 `set_publish_info`는 `Scheduled At`, `Published At`, `Buffer Post ID`, `Instagram URL`을 받는다. `None`은 쓰지 않고, 이미 기록된 게시 시각·게시물 ID·링크가 다르면 사람 확인을 요구한다. 그래프는 V01에서 게시가 확인되면 F01을 호출한다. [#171](https://github.com/766min/Before_We_Reelforge/pull/171)의 F01 노드 구현은 열린 제안이다.
 
 V1.1 3.4절처럼 네 상태를 따로 둔다. 게시는 됐지만 기록만 실패한 경우를 표시할 수 있다. Notion에 표시할 값이며 LangGraph의 실행 상태를 대신하지 않는다.
 
