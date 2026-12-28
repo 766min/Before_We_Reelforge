@@ -36,6 +36,94 @@ def test_message_shows_details_in_order() -> None:
     ]
 
 
+VIDEO = "https://example.com/video"
+REEL = "https://example.com/reel"
+# docs/slack.md "상황별 알림 보내기" 표의 "넣을 값"으로 만든 시험 메시지. 링크는 시험용 주소다
+SAMPLES: dict[Alert, tuple[dict[str, str], str]] = {
+    Alert.CHECK_TIL: ({"제목": "도커 볼륨", "이유": "결론이 달라요"}, "👀 *TIL을 확인해 주세요*"),
+    Alert.SELECT_STORYBOARD: (
+        {"후보 1": "콘티 A", "후보 2": "콘티 B"},
+        "👀 *콘티를 골라 주세요*",
+    ),
+    Alert.CHECK_STORYBOARD: (
+        {"제목": "도커 볼륨", "이유": "점수가 모자라요"},
+        "👀 *콘티를 확인해 주세요*\n마스터 콘티도 통과하지 못했어요.",
+    ),
+    Alert.STORYBOARD_SELECTED: ({"제목": "도커 볼륨", "콘티": "콘티 A"}, "📝 *콘티가 정해졌어요*"),
+    Alert.CHECK_VIDEO: (
+        {"제목": "도커 볼륨", "영상": VIDEO},
+        "👀 *영상을 확인해 주세요*\n확인해야 인스타그램에 올라가요.",
+    ),
+    Alert.SCHEDULED: (
+        {"제목": "도커 볼륨", "예약": "12월 25일 (금) 18:00", "영상": VIDEO},
+        "📅 *게시가 예약됐어요*",
+    ),
+    Alert.PUBLISHED: ({"제목": "도커 볼륨", "릴스": REEL}, "🎉 *인스타그램에 올라갔어요*"),
+    Alert.PUBLISH_FAILED: (
+        {"제목": "도커 볼륨", "이유": "인스타그램이 거절했어요", "영상": VIDEO},
+        "🚨 *인스타그램에 올리지 못했어요*",
+    ),
+    Alert.CHECK_POST: (
+        {"제목": "도커 볼륨", "영상": VIDEO},
+        "👀 *올라갔는지 확인해 주세요*\n"
+        "인스타그램에서 답이 안 왔어요. 두 번 올라갈 수 있으니 확인하기 전에 다시 올리지 마세요.",
+    ),
+    Alert.CHECK_RESULT: (
+        {"제목": "도커 볼륨", "확인할 것": "Drive에 영상이 저장됐는지"},
+        "👀 *제대로 됐는지 확인해 주세요*\n답이 안 와서 결과를 몰라요. 확인해야 다음으로 넘어가요.",
+    ),
+    Alert.CHECK_RECORD: (
+        {"제목": "도커 볼륨", "릴스": REEL},
+        "👀 *노션에 기록됐는지 확인해 주세요*\n"
+        "인스타그램에는 올라갔어요. 기록이 없을 때만 직접 적어 주세요.",
+    ),
+    Alert.RECORD_FAILED: (
+        {"제목": "도커 볼륨", "릴스": REEL, "이유": "잠시 안 된 거라 이어서 실행하면 돼요"},
+        "🚨 *노션에 기록하지 못했어요*\n인스타그램에는 올라갔어요. 영상을 다시 올리지 마세요.",
+    ),
+    Alert.FAILED: (
+        {"제목": "도커 볼륨", "이유": "원인을 고쳐야 이어서 할 수 있어요"},
+        "🚨 *작업이 중간에 멈췄어요*",
+    ),
+}
+
+
+def test_every_alert_has_a_sample_message() -> None:
+    assert set(SAMPLES) == set(Alert)
+
+
+@pytest.mark.parametrize("alert", list(Alert), ids=lambda alert: alert.name)
+def test_message_of_each_alert_has_its_text_values_and_run_id(alert: Alert) -> None:
+    details, head = SAMPLES[alert]
+    notifier = FakeNotifier()
+    notify(notifier, "run-9", alert, details)
+    lines = "\n".join(
+        f"⏰ *`{value}`*" if label == "예약" else f"{label}: {value}"
+        for label, value in details.items()
+    )
+    assert notifier.sent == [f"{head}\n\n{lines}\n\n`실행 ID: run-9`"]
+
+
+@pytest.mark.parametrize(
+    ("alert", "label", "value"),
+    [
+        (Alert.FAILED, "이유", "원인을 고쳐야 이어서 할 수 있어요"),
+        (Alert.PUBLISH_FAILED, "이유", "인스타그램이 거절했어요"),
+        (Alert.RECORD_FAILED, "이유", "잠시 안 된 거라 이어서 실행하면 돼요"),
+        (Alert.PUBLISHED, "릴스", REEL),
+        (Alert.CHECK_RESULT, "확인할 것", "Drive에 영상이 저장됐는지"),
+    ],
+)
+def test_missing_value_is_visible_in_the_message(alert: Alert, label: str, value: str) -> None:
+    """실패에는 이유, 게시에는 링크, 결과 확인에는 확인할 것이 있어야 받는 사람이 움직인다."""
+    details = SAMPLES[alert][0]
+    full, without = FakeNotifier(), FakeNotifier()
+    notify(full, "run-9", alert, details)
+    notify(without, "run-9", alert, {k: v for k, v in details.items() if k != label})
+    assert f"{label}: {value}" in full.sent[0]
+    assert label not in without.sent[0]
+
+
 def test_sends_again_until_connected(caplog: pytest.LogCaptureFixture, waits: list[float]) -> None:
     notifier = FakeNotifier(RetryableError("연결 안 됨"), RetryableError("연결 안 됨"))
     notify(notifier, "run-1", Alert.PUBLISHED)

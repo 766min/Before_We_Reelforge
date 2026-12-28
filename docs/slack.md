@@ -80,6 +80,8 @@ notify(
 | `RECORD_FAILED` | 게시했지만 Notion에 기록하다가 오류가 남 | 제목, 릴스, 이유 |
 | `FAILED` | 그 밖의 이유로 작업이 멈춤 | 제목, 이유. 이미 예약됐을 수 있으면 주의도 |
 
+`Alert`마다 완성된 메시지를 [`test_notifications.py`](../tests/common/test_notifications.py)에서 모두 비교합니다. `Alert`를 더하면 그 시험의 `SAMPLES`에도 넣어야 통과합니다.
+
 ### 아직 문구가 없는 알림
 보내기로 정했지만 `Alert`에 없고, 보내는 코드도 없습니다.
 
