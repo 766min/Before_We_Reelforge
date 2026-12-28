@@ -592,15 +592,13 @@ def test_next_round_resumes_only_temporary_failures_on_pg16(pg_world: PgWorld) -
         pg_world.upload_saved(number, pg_world.md(f"원문 {number}", topic_id=topic))
     calls: list[str] = []
 
-    def p01(s: State) -> dict[str, object]:
+    def a01(s: State) -> dict[str, object]:
         calls.append(s["topic_id"])
         if s["topic_id"] == topics["사람 확인"]:
             raise ManualRequiredError("사람 확인")
         if calls.count(s["topic_id"]) == 1:
             raise RetryableError("일시 오류")
-        if s["topic_id"] == topics["끝까지"]:
-            return {"til_status": "SKIP"}
-        return {"normalized_ref": "normalized"}
+        return {"intake": "SKIP" if s["topic_id"] == topics["끝까지"] else "NEW"}
 
     def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
         pg_world.created_runs.append(first["run_id"])
@@ -608,7 +606,7 @@ def test_next_round_resumes_only_temporary_failures_on_pg16(pg_world: PgWorld) -
 
     runner = TopicDiscoveryRunner(
         build=lambda saver: cast(
-            Graph, Run((80, 59, 58), P01=p01).app.builder.compile(checkpointer=saver)
+            Graph, Run((80, 59, 58), A01=a01).app.builder.compile(checkpointer=saver)
         ),
         notifier=QUIET,
         config_rev="cfg-resume",
