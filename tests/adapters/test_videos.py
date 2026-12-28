@@ -225,9 +225,10 @@ def test_unknown_time_stays_empty_until_it_is_known(run: str) -> None:
     assert save_publication(request, "PUBLISHED") == full
     with pytest.raises(FatalError, match="permalink"):
         save_publication(request, "PUBLISHED", permalink=REEL + "other")
-    with pytest.raises(FatalError, match="되돌리지"):
-        save_publication(request, "SCHEDULED")
-    assert publication(run) == full
+    for status in ("SCHEDULED", "UNKNOWN"):
+        with pytest.raises(FatalError, match="되돌리지"):
+            save_publication(request, status)
+    assert publication(run) == full and not can_book(request)
 
 
 def test_unknown_booking_blocks_another_one(run: str) -> None:
