@@ -13,6 +13,7 @@ type Purpose = Literal[
     "GENERATE_STORYBOARD",
     "EVALUATE_STORYBOARD",
     "REVISE_STORYBOARD",
+    "SYNTHESIZE_VOICE",
     "LANGFUSE",
 ]
 TRACE_FIELDS = frozenset(

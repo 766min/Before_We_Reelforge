@@ -4,7 +4,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from adapters import uploads, users
+from adapters import learning_topics, uploads, users
 from adapters.uploads import Source
 from common.exceptions import FatalError, ManualRequiredError
 from ports.files import FileStore
@@ -45,18 +45,55 @@ class LoadTopic:
     files: FileStore
     category: Callable[[str], str]
     contributor: Callable[[str], str] = contributor_name
+    find_source: Callable[[str, str, str], Source | None] | None = None
+    find_latest: Callable[[str], Source | None] | None = None
+    find_topic: Callable[[str], learning_topics.Topic] | None = None
 
     def __call__(self, s: State) -> RawTopic:
+        source_lookup = self.find_source if self.find_source is not None else uploads.find
+        latest_lookup = (
+            self.find_latest
+            if self.find_latest is not None
+            else (uploads.latest_for_source if source_lookup is uploads.find else None)
+        )
+        topic_lookup = self.find_topic if self.find_topic is not None else learning_topics.find
         requested = s["source_refs"]
-        sources = [_shareable(ref) for ref in requested]  # 하나라도 안 되면 본문을 읽지 않는다
+        # 하나라도 안 되면 본문을 읽지 않는다
+        sources = [
+            _shareable(ref, s["topic_id"], source_lookup, latest_lookup) for ref in requested
+        ]
+        registered: learning_topics.Topic | None = None
+        if any(source.topic_id is not None for source in sources):
+            if any(source.topic_id != s["topic_id"] for source in sources):
+                raise ManualRequiredError("원문의 질문 연결이 요청과 다릅니다.")
+            try:
+                registered = topic_lookup(s["topic_id"])
+            except learning_topics.TopicNotFound:
+                raise ManualRequiredError("원문의 질문 연결이 요청과 다릅니다.") from None
+            if (
+                registered.topic_id != s["topic_id"]
+                or self.category(s["topic_id"]) != registered.category
+            ):
+                raise ManualRequiredError("원문의 질문 연결이 요청과 다릅니다.")
         names = [_safe_contributor(self.contributor(source.uploaded_by)) for source in sources]
         topic = RawTopic(
             category=self.category(s["topic_id"]),
             sources=tuple(map(self._read, requested, sources, names)),
+            question=registered.question if registered else None,
         )
-        # 본문을 읽는 사이에 공유가 금지됐을 수 있다. 이 뒤에 바로 외부 AI로 보낸다
-        if [_shareable(ref) for ref in requested] != sources:
+        # 본문을 읽는 사이에 공유가 금지되거나 질문 연결·최신 판본이 바뀌었을 수 있다
+        after = [_shareable(ref, s["topic_id"], source_lookup, latest_lookup) for ref in requested]
+        if after != sources:
             raise ManualRequiredError("원문을 읽는 사이에 업로드 기록이 바뀌었습니다.")
+        if registered is not None:
+            try:
+                current = topic_lookup(s["topic_id"])
+            except learning_topics.TopicNotFound:
+                raise ManualRequiredError(
+                    "원문을 읽는 사이에 업로드 기록이 바뀌었습니다."
+                ) from None
+            if current != registered or self.category(s["topic_id"]) != registered.category:
+                raise ManualRequiredError("원문을 읽는 사이에 업로드 기록이 바뀌었습니다.")
         return topic
 
     def _read(self, requested: str, source: Source, contributor: str) -> RawSource:
@@ -79,14 +116,24 @@ class LoadTopic:
         )
 
 
-def _shareable(requested: str) -> Source:
+def _shareable(
+    requested: str,
+    topic_id: str | None = None,
+    find_source: Callable[[str, str, str], Source | None] = uploads.find,
+    find_latest: Callable[[str], Source | None] | None = None,
+) -> Source:
     """지금 외부 AI에 보내도 되고 Drive에 저장된 원문."""
     found = REF.fullmatch(requested)
     if not found:
         raise FatalError("원문 참조의 형식을 확인하세요.")
-    source = uploads.find(*found.groups())
+    source = find_source(*found.groups())
     if source is None:
         raise ManualRequiredError(f"등록하지 않은 원문입니다: {requested}")
+    if source.topic_id is not None and (
+        (topic_id is not None and source.topic_id != topic_id)
+        or (find_latest is not None and find_latest(source.source_id) != source)
+    ):
+        raise ManualRequiredError(f"원문의 질문이나 최신 판본이 바뀌었습니다: {requested}")
     if source.sharing != "ALLOWED":
         raise ManualRequiredError(f"공유가 허용되지 않은 원문입니다: {requested}")
     if source.status != "SAVED" or not source.drive_file_id:
