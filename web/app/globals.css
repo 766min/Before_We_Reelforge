@@ -118,6 +118,7 @@ main {
 button,
 .button,
 input,
+textarea,
 select {
   min-height: 48px;
   padding: 11px 16px;
@@ -214,4 +215,30 @@ li {
 }
 li input {
   width: 130px;
+}
+
+nav {
+  margin-bottom: 20px;
+}
+[aria-pressed="true"] {
+  background: var(--soft);
+  color: var(--blue);
+}
+.review {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: 28px;
+  align-items: start;
+}
+.review video {
+  width: 100%;
+  aspect-ratio: 9 / 16;
+  border-radius: 20px;
+  background: var(--ink);
+}
+.review input {
+  width: 100%;
+}
+.caption {
+  white-space: pre-wrap;
 }

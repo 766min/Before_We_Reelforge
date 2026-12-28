@@ -1,0 +1,192 @@
+"""영상 검수 API를 실제 DB로 확인한다. 노드는 test_graph의 가짜다. 시험용 DB는 CI에만 있다."""
+
+import os
+from collections.abc import Iterator
+from hashlib import sha256
+from pathlib import Path
+from threading import Event
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from test_graph import VIDEO, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+
+from adapters import migrate
+from adapters.checkpoint import open_run
+from adapters.users import Role, User
+from common.exception_handlers import register_exception_handlers
+from common.exceptions import FatalError
+from reelforge import review_api
+from reelforge.auth import current_user
+from reelforge.review_api import review_router
+from reelforge.runs import start
+
+needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+
+
+class Quiet:
+    def send(self, text: str) -> None:
+        pass
+
+
+class Site:
+    """영상 검수에서 멈춘 실행 하나와 그것을 보는 화면."""
+
+    def __init__(self, run_id: str, preview: Path, **nodes: Any) -> None:
+        preview.write_bytes(b"0123456789")
+        made = {
+            **VIDEO,
+            "preview_ref": str(preview),
+            "preview_sha256": sha256(b"0123456789").hexdigest(),
+            **nodes.pop("video", {}),
+        }
+        self.run = Run(M03=lambda s: made, **nodes)
+        self.run_id, self.url = run_id, f"/reviews/{run_id}"
+        self.app = FastAPI()
+        register_exception_handlers(self.app)
+
+        def build(saver: Any) -> Any:
+            return self.run.app.builder.compile(checkpointer=saver)
+
+        self.app.include_router(review_router(build, Quiet()))
+        first = {"dedup_key": run_id, "config_rev": "1", "topic_id": "t", "source_refs": ["s"]}
+        start({"run_id": run_id, **first}, build, Quiet())  # type: ignore[typeddict-item]
+        self.run.calls.clear()
+        self.client = TestClient(self.app)
+        self.login("USER")
+
+    def login(self, role: Role) -> None:
+        self.app.dependency_overrides[current_user] = lambda: User("u1", "u1@x.test", role, None)
+
+    def request(self) -> dict[str, Any]:
+        found: dict[str, Any] = self.client.get(self.url).json()["request"]
+        return found
+
+    def send(self, decision: str, **values: object) -> Any:
+        body = {"request_id": self.request()["request_id"], "decision": decision, **values}
+        return self.client.post(self.url, json=body)
+
+
+@pytest.fixture
+def run_id(made_runs: list[str]) -> Iterator[str]:
+    migrate.run()
+    name = "review_" + os.urandom(4).hex()
+    made_runs.append(name)
+    yield name
+    with open_run(name) as saver:
+        saver.delete_thread(name)
+
+
+def test_login_is_required() -> None:
+    app = FastAPI()
+    app.include_router(review_router(lambda saver: pytest.fail("열지 않는다"), Quiet()))
+    client = TestClient(app)
+    body = {"request_id": "x", "decision": "approve"}
+    assert client.get("/reviews").status_code == 401
+    assert client.get("/reviews/r/video", params={"request_id": "x"}).status_code == 401
+    assert client.post("/reviews/r", json=body).status_code == 401
+
+
+@needs_db
+def test_member_watches_and_approves_with_a_new_time(run_id: str, tmp_path: Path) -> None:
+    site = Site(run_id, tmp_path / "v.mp4", video={"publish_at": ""})
+    (shown,) = [row for row in site.client.get("/reviews").json() if row["run_id"] == run_id]
+    assert (shown["working"], shown["request"]["publish_at_passed"]) == (False, True)
+    assert str(tmp_path) not in str(shown)
+    watched = site.client.get(
+        site.url + "/video",
+        params={"request_id": shown["request"]["request_id"]},
+        headers={"Range": "bytes=2-4"},
+    )
+    assert (watched.status_code, watched.content) == (206, b"234")
+    done = site.send("approve", publish_at="2099-12-25T09:00:00+09:00").json()
+    assert (done["status"], done["request"]) == ("PUBLISHED", None)
+    with open_run(run_id) as saver:
+        saved = site.run.app.builder.compile(checkpointer=saver).get_state(
+            {"configurable": {"thread_id": run_id}}
+        )
+    assert saved.values["reviewer_id"] == "u1"
+    assert saved.values["publish_at"] == "2099-12-25T00:00:00+00:00"
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("video", "decision", "values", "error"),
+    [
+        ({}, "discard", {"feedback": "이유"}, "권한"),
+        ({}, "approve", {"publish_at": "2020-01-01T09:00:00+09:00"}, "미래 시각"),
+        ({"qc": False}, "approve", {}, "품질 검사"),
+    ],
+)
+def test_refused_answer_is_not_reported_as_done(
+    run_id: str,
+    tmp_path: Path,
+    video: dict[str, object],
+    decision: str,
+    values: dict[str, object],
+    error: str,
+) -> None:
+    site = Site(run_id, tmp_path / "v.mp4", video=video)
+    asked = site.request()["request_id"]
+    after = site.send(decision, **values).json()["request"]
+    assert after["request_id"] == asked
+    assert error in after["error"]
+    assert site.run.calls == []
+
+
+@needs_db
+def test_admin_sends_it_back_and_the_old_request_is_refused(run_id: str, tmp_path: Path) -> None:
+    site = Site(run_id, tmp_path / "v.mp4")
+    site.login("ADMIN")
+    old = site.request()["request_id"]
+    after = site.send("redo_video", feedback="자막이 잘려요").json()["request"]
+    assert after["request_id"] != old
+    body = {"request_id": old, "decision": "approve"}
+    assert site.client.post(site.url, json=body).status_code == 409
+    params = {"request_id": old}
+    assert site.client.get(site.url + "/video", params=params).status_code == 409
+    assert "S01" not in site.run.calls
+
+
+@needs_db
+def test_changed_or_missing_file_is_not_shown(run_id: str, tmp_path: Path) -> None:
+    preview = tmp_path / "v.mp4"
+    site = Site(run_id, preview)
+    params = {"request_id": site.request()["request_id"]}
+    preview.write_bytes(b"other")
+    assert site.client.get(site.url + "/video", params=params).status_code == 409
+    preview.unlink()
+    assert site.client.get(site.url + "/video", params=params).status_code == 404
+
+
+@needs_db
+def test_long_work_goes_on_after_the_reply(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(review_api, "WAIT_SECONDS", 1)
+    go = Event()
+
+    def save(s: Any) -> Any:
+        assert go.wait(20)
+        raise FatalError("저장하지 못함")
+
+    site = Site(run_id, tmp_path / "v.mp4", S01=save)
+    try:
+        assert site.send("approve").json()["working"] is True
+        # 보는 사람은 돌고 있는 실행을 막지 않고, 실행도 보는 것을 막지 않는다
+        assert site.client.get(site.url).json()["working"] is True
+    finally:
+        go.set()
+    for _ in range(100):
+        if not (found := site.client.get(site.url).json())["working"]:
+            break
+    assert (found["status"], found["request"]) == ("FAILED", None)
+
+
+@needs_db
+def test_unknown_run_and_extra_fields(run_id: str, tmp_path: Path) -> None:
+    site = Site(run_id, tmp_path / "v.mp4")
+    assert site.client.get("/reviews/none").status_code == 404
+    assert site.send("approve", role="ADMIN").status_code == 422
+    assert site.send("approve", reviewer_id="other").status_code == 422

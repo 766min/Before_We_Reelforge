@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { type Account, api, ApiError, type Me, type Notice, ROLES } from "./api";
 import { Login } from "./login";
 import { Members } from "./members";
+import { Reviews } from "./reviews";
 
 // 구글 로그인에 실패하면 서버가 /?error=이름 으로 돌려보낸다 (auth.py)
 const GOOGLE_ERRORS: Record<string, string> = {
@@ -13,6 +14,8 @@ const GOOGLE_ERRORS: Record<string, string> = {
   password: "비밀번호로 가입한 이메일이에요. 비밀번호로 로그인해 주세요.",
 };
 
+const TABS = { members: "팀원 관리", reviews: "영상 확인" };
+
 export default function Page() {
   // undefined는 아직 확인 중, null은 로그인하지 않은 상태
   const [me, setMe] = useState<Me | null>();
@@ -20,6 +23,7 @@ export default function Page() {
   const [accounts, setAccounts] = useState<Account[]>();
   const [notice, setNotice] = useState<Notice>();
   const [busy, setBusy] = useState(false);
+  const [tab, setTab] = useState<keyof typeof TABS>("members"); // 팀장이 고른 화면
 
   /** 로그인한 사람에게 맞는 화면을 연다. */
   async function enter(): Promise<Me | null> {
@@ -139,14 +143,20 @@ export default function Page() {
             }
           />
         )}
-        {me?.role === "USER" && (
-          <section className="panel narrow field center">
-            <h1>로그인했어요</h1>
-            <p>TIL 올리기와 영상 확인 화면은 준비하고 있어요.</p>
-          </section>
-        )}
         {me?.role === "ADMIN" && (
+          <nav className="row">
+            {(Object.keys(TABS) as (keyof typeof TABS)[]).map((name) => (
+              <button key={name} aria-pressed={tab === name} onClick={() => setTab(name)}>
+                {TABS[name]}
+              </button>
+            ))}
+          </nav>
+        )}
+        {me?.role === "ADMIN" && tab === "members" && (
           <Members me={me} accounts={accounts} busy={busy} run={run} refresh={refresh} />
+        )}
+        {(me?.role === "USER" || (me?.role === "ADMIN" && tab === "reviews")) && (
+          <Reviews role={me.role} busy={busy} run={run} />
         )}
       </main>
     </>
