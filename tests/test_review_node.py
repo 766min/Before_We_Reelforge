@@ -240,6 +240,7 @@ def test_prose_cannot_pose_as_the_conditions() -> None:
         ("남는다. | EV-01 |", "남는다. |"),
         ("- til_version · TIL-DOC-001@1", "- til_version · TIL-DOC-001@2"),
         ("| ref | text |", "| ref | 내용 |"),
+        ("- 주제 ID(topic_id) · ", "- 주제 · "),
         ("- topic · ", "- topic · 다른 "),
         ("- answer · ", "- answer: "),
         ("## 콘티 인계용 공통 학습 자료\n\n-", "## 콘티 인계용\n\n-"),
@@ -929,6 +930,14 @@ def test_improved_draft_points_at_the_one_it_fixed(weak: Review) -> None:
 
 
 @needs_db
+def test_version_taken_by_another_run_is_not_the_one_we_fixed(weak: Review) -> None:
+    documents.issue(weak.s["topic_id"], "DOC", "0" * 64, "other-run")  # 2판을 먼저 가져간 실행
+    assert weak.node(weak.s)["normalized_ref"].endswith("@3")
+    text = next(f["content"].decode() for f in weak.world.drive.values() if "v003" in f["name"])
+    assert f'previous_draft_ref: "{weak.s["topic_id"]}@draft-1"' in text
+
+
+@needs_db
 def test_every_problem_becomes_one_request(weak: Review) -> None:
     def answer(prompt: str) -> Any:
         if "처럼 사라진다" not in prompt:
@@ -1165,6 +1174,22 @@ def test_kept_answer_for_another_evaluation_is_not_reused(weak: Review, suffix: 
     with pytest.raises(ManualRequiredError):
         weak.node(weak.s)
     assert (len(weak.world.asked), len(weak.asked)) == (2, 3)
+
+
+@needs_db
+def test_sources_changed_before_the_rewriting_are_not_sent(
+    weak: Review, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    save = til_evaluations.save
+
+    def change(conn: Any, record: TilEvaluation) -> None:
+        save(conn, record)
+        weak.world.sources = [raw(body=BODY + "더\n")]
+
+    monkeypatch.setattr(til_evaluations, "save", change)
+    with pytest.raises(ManualRequiredError):
+        weak.node(weak.s)
+    assert len(weak.world.asked) == 1
 
 
 @needs_db
