@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type Role, type Run } from "./api";
+import { api, ApiError, type Role, type Run } from "./api";
 import type { Result } from "./uploads";
 
 // 서버가 주는 값 (upload_history.py)
@@ -26,8 +26,14 @@ export function UploadHistory({ role, busy, run }: { role: Role | null; busy: bo
 
   function more({ uploads, next }: History) {
     run(async () => {
-      const older = await api<History>("GET", `/admin/uploads?before=${next}`);
-      setFound({ uploads: [...uploads, ...older.uploads], next: older.next });
+      try {
+        const older = await api<History>("GET", `/admin/uploads?before=${next}`);
+        setFound({ uploads: [...uploads, ...older.uploads], next: older.next });
+      } catch (error) {
+        // 로그아웃했거나 권한을 잃었으면 이미 받은 목록도 지운다. 역할 재확인은 실패할 수 있다
+        if (error instanceof ApiError && [401, 403].includes(error.status)) setFound(undefined);
+        throw error;
+      }
     });
   }
 

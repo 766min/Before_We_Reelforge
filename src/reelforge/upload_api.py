@@ -15,7 +15,6 @@ from adapters.users import User
 from common.config import require
 from ports.files import FileStore, Sharing
 
-from . import upload_history
 from .auth import current_user
 from .upload_service import UploadService
 
@@ -46,7 +45,6 @@ async def limit_body(
 def upload_router(files: FileStore) -> APIRouter:
     """files: 원문을 저장할 곳. 폴더는 DRIVE_TIL_RAW_FOLDER_ID에 적은, 사람이 미리 만든 폴더다."""
     router = APIRouter()
-    router.include_router(upload_history.router)
 
     @router.get("/uploads/topics")
     def topics(

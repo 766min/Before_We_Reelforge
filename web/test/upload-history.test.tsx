@@ -113,3 +113,13 @@ test("다시 불러오지 못하면 옛 목록을 지우고, 다시 누르면 �
   press("다시 불러오기");
   await screen.findByText("rag.md");
 });
+
+// role이 ADMIN으로 남는 것은 page.tsx의 enter()가 실패한 경우다
+test.each([401, 403])("더 보기가 %i이면 역할을 다시 확인하지 못해도 목록을 지운다", async (status) => {
+  open("ADMIN", [200, { uploads: [NEW], next: "a" }], [status, { detail: "볼 수 없어요." }]);
+  await screen.findByText("rag.md");
+  press("더 보기");
+  await screen.findByText("볼 수 없어요.");
+  expect(screen.queryByText("rag.md")).toBeNull();
+  expect(screen.queryByRole("button", { name: "더 보기" })).toBeNull();
+});

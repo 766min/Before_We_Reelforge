@@ -13,6 +13,7 @@ from test_upload_api import Drive  # type: ignore[import-not-found]  # tests는 
 
 from adapters import migrate, uploads, users
 from adapters.db import connect
+from adapters.upload_history import Upload, recent
 from adapters.uploads import NOT_MARKDOWN, NewFile
 from common.exceptions import RetryableError
 from ports.files import FileStore
@@ -26,6 +27,7 @@ class World:
     def __init__(self) -> None:
         self.drive = Drive()
         self.app = server.create_app(files=cast(FileStore, self.drive))
+        self.app.include_router(upload_history.router)  # 기본 앱에는 아직 붙이지 않았다
 
     def join(self, name: str, role: users.Role | None = None) -> tuple[str, TestClient]:
         """가입하고 실제 세션으로 로그인한 사람의 ID와 브라우저."""
@@ -51,6 +53,13 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
         migrate.run()
         yield World()
         conn.execute(f"drop database {name} with (force)".encode())
+
+
+def test_default_app_does_not_serve_history_yet(world: World) -> None:
+    _, admin = world.join("lead", "ADMIN")
+    app = server.create_app(files=cast(FileStore, world.drive))
+    admin = TestClient(app, base_url=server.ORIGIN, headers={"Cookie": admin.headers["Cookie"]})
+    assert admin.get(URL).status_code == 404
 
 
 def test_admin_sees_each_result_once_even_after_a_retry(world: World) -> None:
@@ -137,3 +146,33 @@ def test_only_a_current_admin_can_read(world: World) -> None:
         assert users.set_role(user_id, None, admin_id=boss_id)
     assert lead.get(URL).status_code == 403
     assert [one["uploader"] for one in boss.get(URL).json()["uploads"]] == ["member"]
+
+
+@pytest.mark.parametrize("empty", [False, True])  # 없는 before는 404가 되는 길이다
+@pytest.mark.parametrize(
+    ("change", "status"), [("none", 200), ("demote", 403), ("revoke", 403), ("logout", 401)]
+)
+def test_rights_lost_while_reading_return_nothing(
+    world: World, monkeypatch: pytest.MonkeyPatch, change: str, status: int, empty: bool
+) -> None:
+    boss_id, _ = world.join("boss", "ADMIN")
+    lead_id, lead = world.join("lead", "ADMIN")
+    member_id, _ = world.join("member", "USER")
+    uploads.add(str(uuid4()), member_id, [NewFile("a.png", b"", "UNKNOWN")])
+    read = recent
+
+    def then_lose(limit: int, before: str | None = None) -> list[Upload]:
+        found = read(limit, before)
+        if change == "logout":
+            users.logout(lead.headers["Cookie"].split("=", 1)[1])
+        elif change != "none":
+            role: users.Role | None = "USER" if change == "demote" else None
+            assert users.set_role(lead_id, role, admin_id=boss_id)
+        return found
+
+    monkeypatch.setattr(upload_history, "recent", then_lose)
+    answer = lead.get(URL, params={"before": str(uuid4())} if empty else {})
+    assert answer.status_code == (404 if empty and status == 200 else status)
+    if status != 200:
+        assert set(answer.json()) == {"detail"}
+        assert "a.png" not in answer.text and "member" not in answer.text
