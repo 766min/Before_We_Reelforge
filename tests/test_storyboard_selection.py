@@ -164,11 +164,12 @@ def _selection(
     latest_map = (
         {(ev.candidate_id, ev.version): ev for ev in evals.values()} if latest is None else latest
     )
+    defaults: dict[str, Any] = {"expected_rubric": "v2", "expected_policy": "p1"}
     return StoryboardSelection(
         read_board=lambda cid, ver: boards.get((cid, ver)),
         read_evaluation=evals.get,
         latest_evaluation=lambda cid, ver: latest_map.get((cid, ver)),
-        **kwargs,
+        **(defaults | kwargs),
     )
 
 
@@ -923,7 +924,7 @@ def test_missing_or_revoked_check_til_blocks_production_with_real_db(
         til_shared = False
 
     if mode == "missing_check_til":
-        sel = StoryboardSelection()
+        sel = StoryboardSelection(expected_rubric="v2", expected_policy="p1")
         before_check = None
     else:
         sel = StoryboardSelection(
@@ -940,6 +941,145 @@ def test_missing_or_revoked_check_til_blocks_production_with_real_db(
     stored = storyboards.read(cand_a, 1)
     assert stored is not None and stored.release == "CLEAR"
     assert snap.values["production"] == "BLOCK"
+    assert [c for c in calls if c[0] == "M01"] == []
+
+
+@pytest.mark.parametrize(
+    ("expected_rubric", "expected_policy"),
+    [(None, None), ("v2", None), (None, "p1"), ("", "p1"), ("v2", " ")],
+)
+def test_expected_versions_are_required_and_fail_closed(
+    expected_rubric: str | None, expected_policy: str | None
+) -> None:
+    board = _stored_board()
+    pass_ev = _stored_eval(total=85, decision="PASS")
+    pass_row = _row(score=85)
+    revise_ev = _stored_eval(total=72, decision="REVISE")
+    revise_row = _row(score=72)
+    latest_ev = _stored_eval("ev-2", total=90, decision="PASS")
+    sel = _selection(
+        {("cand-a", 1): board},
+        {"ev-1": pass_ev},
+        {("cand-a", 1): latest_ev},
+        check_til=lambda s, til: True,
+        expected_rubric=expected_rubric,
+        expected_policy=expected_policy,
+    )
+    with pytest.raises(ManualRequiredError, match="버전"):
+        sel.judge(_base_state(pass_row), "k1", pass_row)
+    assert sel.can_produce(_base_state(pass_row)) is False
+    with pytest.raises(ManualRequiredError, match="버전"):
+        sel.reevaluated(_base_state(pass_row))
+
+    override_sel = _selection(
+        {("cand-a", 1): board},
+        {"ev-1": revise_ev},
+        check_til=lambda s, til: True,
+        expected_rubric=expected_rubric,
+        expected_policy=expected_policy,
+    )
+    assert override_sel.can_override(_base_state(revise_row), "k1") is False
+
+
+@pytest.mark.parametrize(
+    ("expected_rubric", "expected_policy"),
+    [(None, None), ("v2", None), (None, "p1")],
+)
+def test_graph_blocks_missing_expected_versions_at_e02(
+    expected_rubric: str | None, expected_policy: str | None
+) -> None:
+    boards = {
+        ("cand-a", 1): _stored_board("cand-a", 1),
+        ("cand-b", 1): _stored_board("cand-b", 1),
+        ("cand-c", 1): _stored_board("cand-c", 1),
+    }
+    evals = {
+        "ev-a": _stored_eval("ev-a", candidate_id="cand-a", total=82, decision="PASS"),
+        "ev-b": _stored_eval(
+            "ev-b",
+            candidate_id="cand-b",
+            total=95,
+            decision="PASS",
+            rubric_version="v1",
+            selection_policy_version="p0",
+        ),
+        "ev-c": _stored_eval("ev-c", candidate_id="cand-c", total=55, decision="EXCLUDE"),
+    }
+    rows = {
+        "a@1": _row("ev-a", candidate_id="cand-a", score=82),
+        "b@1": _row("ev-b", candidate_id="cand-b", score=95),
+        "c@1": _row("ev-c", candidate_id="cand-c", score=55),
+    }
+    sel = _selection(
+        boards,
+        evals,
+        check_til=lambda s, til: True,
+        expected_rubric=expected_rubric,
+        expected_policy=expected_policy,
+    )
+    calls: list[tuple[str, str]] = []
+    build = _build_with_selection(sel, rows, calls)
+    graph = build(InMemorySaver())
+    config: RunnableConfig = {"configurable": {"thread_id": "graph-missing-versions"}}
+    with pytest.raises(ManualRequiredError, match="버전"):
+        graph.invoke(_first_input("run-1"), config=config)
+
+    snap = graph.get_state(config)
+    assert snap.next == ("E02",)
+    assert not snap.values.get("selected_id")
+    assert [c for c in calls if c[0] == "P04"] == [("P04", "")]
+    assert [c for c in calls if c[0] == "P05"] == []
+    assert [c for c in calls if c[0] == "M01"] == []
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("expected_rubric", "expected_policy"),
+    [(None, None), ("v2", None), (None, "p1")],
+)
+def test_missing_expected_versions_block_e02_and_production_with_real_db(
+    run_id: str, expected_rubric: str | None, expected_policy: str | None
+) -> None:
+    cand_a, ev_a = _store_and_eval(run_id, "doldori", f"{run_id}-ra", f"{run_id}-ea", 82)
+    cand_b, ev_b = _store_and_eval(
+        run_id,
+        "susung",
+        f"{run_id}-rb",
+        f"{run_id}-eb",
+        95,
+        rubric_version="v1",
+        selection_policy_version="p0",
+    )
+    cand_c, ev_c = _store_and_eval(run_id, "cheong", f"{run_id}-rc", f"{run_id}-ec", 55)
+    rows = {
+        "a@1": _row(ev_a, candidate_id=cand_a, score=82),
+        "b@1": _row(ev_b, candidate_id=cand_b, score=95),
+        "c@1": _row(ev_c, candidate_id=cand_c, score=55),
+    }
+    sel = StoryboardSelection(
+        check_til=lambda s, til: True,
+        expected_rubric=expected_rubric,
+        expected_policy=expected_policy,
+    )
+    direct_state = cast(
+        State,
+        {
+            **_first_input(run_id),
+            "normalized_ref": TIL.key,
+            "til_adoption": "ADOPTED",
+            "expected": ["a@1", "b@1", "c@1"],
+            "results": rows,
+            "selected_id": "a@1",
+        },
+    )
+    assert sel.can_produce(direct_state) is False
+
+    calls: list[tuple[str, str]] = []
+    build = _build_with_selection(sel, rows, calls)
+    with pytest.raises(ManualRequiredError, match="버전"):
+        runs.start(_first_input(run_id), build, _SilentNotifier())
+    assert [c for c in calls if c[0] == "P04"] == [("P04", "")]
+    assert [c for c in calls if c[0] == "P05"] == []
     assert [c for c in calls if c[0] == "M01"] == []
 
 

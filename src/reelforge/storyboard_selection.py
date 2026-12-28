@@ -64,6 +64,8 @@ class StoryboardSelection:
 
     can_override와 can_produce는 명시적인 check_til 콜백이 필요하며,
     생략(None)되었거나 True를 돌려주지 않으면 False를 반환한다.
+    expected_rubric과 expected_policy도 모두 비어 있지 않은 값으로 지정해야 하며,
+    하나라도 생략(None)·빈 값이면 판정·예외·제작·재평가를 모두 차단한다.
     """
 
     read_board: Callable[[str, int], StoredStoryboard | None] = storyboards.read
@@ -74,11 +76,14 @@ class StoryboardSelection:
     expected_policy: str | None = None
 
     def _matches_versions(self, ev: StoredEvaluation) -> bool:
-        if not _non_empty(ev.rubric_version) or not _non_empty(ev.selection_policy_version):
-            return False
-        if self.expected_rubric is not None and ev.rubric_version != self.expected_rubric:
-            return False
-        return self.expected_policy is None or ev.selection_policy_version == self.expected_policy
+        return (
+            _non_empty(self.expected_rubric)
+            and _non_empty(self.expected_policy)
+            and _non_empty(ev.rubric_version)
+            and _non_empty(ev.selection_policy_version)
+            and ev.rubric_version == self.expected_rubric
+            and ev.selection_policy_version == self.expected_policy
+        )
 
     def _load(self, s: State, row: Result) -> tuple[StoredEvaluation, StoredStoryboard] | None:
         if row["verdict"] != "SCORED" or not _non_empty(row["evaluation_id"]):
