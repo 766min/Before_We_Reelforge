@@ -101,6 +101,13 @@ TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에
 docker compose exec db psql -U postgres -d reelforge -c "select file_number, file_name, status, failure_reason, sharing, source_id, original_upload_id from uploaded_files where upload_id = '업로드 ID' order by file_number"
 ```
 
+팀장은 `GET /admin/uploads`로 모든 사람의 지난 업로드 결과를 최신순으로 봅니다([`upload_history.py`](../src/reelforge/upload_history.py)). 화면 부품([`upload-history.tsx`](../web/app/upload-history.tsx))은 있지만 메뉴에는 아직 연결하지 않았습니다.
+
+- 업로드마다 ID, 올린 사람의 이름, 올린 시각과 파일별 순번·이름·상태·실패 이유를 줍니다. 이메일, 원문 번호, 해시, Drive 파일 ID는 주지 않습니다.
+- 한 번에 업로드 20개까지 줍니다. 임시로 정한 값입니다. 더 있으면 답의 `next`를 다음 요청의 `before`에 넣습니다.
+- 팀장이 아니면 `403`입니다. 팀원이 다른 사람의 결과를 보는 API는 없습니다.
+- 지난 기록을 90일만 보관하는 기능은 없습니다. 세기 시작하는 시점과, 숨길지 지울지를 아직 정하지 않았습니다 (#101).
+
 | 함수 | 언제 부르나 |
 |---|---|
 | `add` | 파일을 받은 직후. 한 번에 올린 파일을 모두 넘깁니다. `.md`가 아니면 `FAILED`로 남깁니다 |
