@@ -127,7 +127,7 @@ def select(admin_id: Annotated[str, Depends(current_admin)]) -> ...:  # 관리�
 - 이름을 TIL 정제본의 `contributors`에 넣는 연결. 업로드한 원문을 정제 작업에 넘기는 코드를 만들 때 붙입니다.
 - 잘못 정한 이름을 고치는 기능.
 - 실행 시각 API와 자동 실행. 시작할 TIL 정제 작업이 생기면 `server.py`에 `app.include_router(schedule_router(정제 함수))`로 붙입니다. 먼저 붙이면 작업 없이도 그 회차를 실행한 것으로 기록해, 나중에 다시 실행되지 않습니다.
-- `docker compose`로 서버 켜기. 지금은 위 명령으로 내 컴퓨터에서 켭니다.
+- `docker compose`로 서버 켜기. 지금은 위 명령으로 내 컴퓨터에서 켭니다. Docker 이미지에는 화면 파일도 아직 없습니다.
 
 ## 가입 인증과 시도 제한
 
