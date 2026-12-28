@@ -246,6 +246,7 @@ def test_clean_technical_markdown_is_allowed() -> None:
         "원문 S01@r1에서 react@18.2.0과 actions/checkout@v4.1을 비교했다.\n"
         "로컬 주소 http://localhost:8080, 컨테이너 172.17.0.2, 서비스 http://web:80은 정상이다.\n"
         "공식 문서는 https://docs.python.org/3/ 에서 확인했다.\n"
+        "Notion 안내는 https://developers.notion.com/guides/mcp , https://www.notion.com/help 다.\n"
     )
     assert is_safe_text(clean) is True
     assert may_save(clean) is True
@@ -290,6 +291,7 @@ def test_empty_or_non_string_text_is_blocked(bad: Any) -> None:
         "ntn_" + "A" * 24,
         "lin_api_" + "A" * 24,
         "https://www.notion.so/team/page-123",
+        "https://app.notion.com/p/" + "0" * 32,
         "https://drive.google.com/file/d/abc123/view",
         "https://docs.google.com/document/d/abc123/edit",
         "https://linear.app/team/issue/BEF-60",
@@ -321,6 +323,16 @@ def test_environment_secret_values_are_blocked(
     monkeypatch.setenv(env_name, val)
     assert is_safe_text(f"설정에 {val} 값이 섞였다.") is False
     assert may_save(val) is False
+
+
+def test_json_escaped_environment_secret_in_front_matter_is_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    val = 'fake"quoted' + "\\value-998877"
+    monkeypatch.setenv("TEST_DB_PASSWORD", val)
+    # 머리말 값은 JSON으로 적힌다 (refine_node.py)
+    assert may_save(f"---\nkeywords: {json.dumps([val])}\n---\n본문") is False
+    assert may_save(f"본문 {val}") is False
 
 
 def test_short_env_secret_value_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -362,6 +374,29 @@ def test_refine_rejects_bad_payload_and_extra_fields() -> None:
         assert not batch.allowed
         assert batch.checks[0].fields_ok is False
         assert batch.checks[0].allowed_fields == ()
+
+
+def test_leak_outside_payload_is_blocked() -> None:
+    src = raw()
+    guard = TilPreflight(destinations=frozenset({DEST}), find_source=lambda *_: None)
+    originals = [{"source": 1, "lines": ["1: ok"]}]
+    leak = "문의 alice@example.com "
+    batch = guard.refine(
+        leak + _prompt({"topic_id": "t", "category": "docker", "originals": originals}),
+        sources=(src.ref,),
+        service=DEST[0],
+        project=DEST[1],
+    )
+    clearance = guard.review(
+        leak + _prompt({"originals": originals, "draft": ["1: ok"], "items": ["ok"]}),
+        evaluation_id="eval-1",
+        sources=((src.ref, src.source),),
+        draft=_stored_til(),
+        service=DEST[0],
+        project=DEST[1],
+    )
+    for check in (*batch.checks, *clearance.checks):
+        assert check.fields_ok is True and check.redaction_ok is False
 
 
 def test_empty_sources_never_passes() -> None:
@@ -591,6 +626,8 @@ def test_unapproved_destination_blocks_refine_and_review(
         "연락처 alice@example.com",
         "토큰 " + "ghp_" + "a" * 36,
         "링크 https://www.notion.so/team/internal",
+        "카드 https://app.notion.com/p/" + "0" * 32,
+        '설정 {"api_token": "' + "dummy_value" + '"}',  # JSON에 넣으면 따옴표가 이스케이프된다
     ],
 )
 def test_sensitive_text_in_payload_blocks_before_llm_call(
@@ -603,10 +640,42 @@ def test_sensitive_text_in_payload_blocks_before_llm_call(
     assert not world.asked and not world.drive
 
 
+@pytest.mark.parametrize("sent", range(5))  # 작성, 1판 판정, 재작성, 2판 판정, 비교
+def test_json_escaped_environment_secret_blocks_every_llm_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sent: int
+) -> None:
+    val = 'fake"quoted' + "\\value-998877"
+
+    def judge_answer(prompt: str) -> Any:
+        if "처럼 사라진다" in prompt:
+            return judged(prompt, f1={"support": "UNSUPPORTED"})
+        return judged(prompt)
+
+    world, review, _, _, _ = _setup_pipeline(
+        tmp_path,
+        monkeypatch,
+        raw_body=f"{BODY}{val}\n",
+        revised_answer=written(facts=written()["facts"][1:]),
+        judge_answer=judge_answer,
+    )
+
+    def leak_after_sent() -> None:
+        if len(world.asked) + len(review.asked) == sent:
+            monkeypatch.setenv("TEST_DB_PASSWORD", val)
+
+    world.after_ask = review.after_ask = leak_after_sent
+    leak_after_sent()
+    with pytest.raises(ManualRequiredError):
+        review.s.update(world.node(state(world, "run-1")))
+        review.node(review.s)
+    assert len(world.asked) + len(review.asked) == sent
+
+
 @pytest.mark.parametrize(
     "leak",
     [
         "작성자 alice@example.com",
+        "내부 https://app.notion.com/p/" + "0" * 32,
         "내부 https://docs.google.com/document/d/abc/edit",
         "키 " + "sk-" + "generated12345",
     ],
@@ -623,10 +692,18 @@ def test_sensitive_text_generated_by_llm_blocks_save(
     assert len(world.inspected) == 1
 
 
+@pytest.mark.parametrize(
+    "leak",
+    [
+        "alice@example.com",
+        "https://app.notion.com/p/" + "0" * 32,
+        '{"api_token": "' + "dummy_value" + '"}',
+    ],
+)
 def test_sensitive_draft_in_review_blocks_before_llm_call(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leak: str
 ) -> None:
-    dirty_draft = written(reason="참고 alice@example.com [EV-01]")
+    dirty_draft = written(reason=f"참고 {leak} [EV-01]")
     world, review, _, _, _ = _setup_pipeline(tmp_path, monkeypatch, draft_answer=dirty_draft)
     world.safe = lambda text: True  # 저장 전 검사를 우회해 Drive에 올라갔다고 가정
     review.s.update(world.node(state(world, "run-1")))

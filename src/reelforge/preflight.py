@@ -49,7 +49,7 @@ _PII_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _INTERNAL_LINK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"https?://(?:www\.)?(?:notion\.so|drive\.google\.com|docs\.google\.com|linear\.app)/\S+",
+        r"https?://(?:www\.)?(?:notion\.so|app\.notion\.com|drive\.google\.com|docs\.google\.com|linear\.app)/\S+",
         re.IGNORECASE,
     ),
     re.compile(r"https?://[A-Za-z0-9-]+\.slack\.com/\S+", re.IGNORECASE),
@@ -92,18 +92,29 @@ _REVIEW_PAYLOAD_FIELDS: dict[frozenset[str], tuple[tuple[str, ...], tuple[str, .
 
 def _contains_env_secret(text: str) -> bool:
     for key, value in os.environ.items():
-        if key.endswith(_SECRET_ENV_SUFFIXES) and len(value) >= 8 and value in text:
-            return True
+        if key.endswith(_SECRET_ENV_SUFFIXES) and len(value) >= 8:
+            # 저장할 글의 머리말 값은 JSON으로 적혀 따옴표와 역슬래시가 이스케이프된다
+            if value in text or json.dumps(value, ensure_ascii=False)[1:-1] in text:
+                return True
     return False
+
+
+def _leaks(value: object) -> bool:
+    """글이나 JSON 값 안의 모든 글에 민감 정보·공유 금지 표시가 하나라도 있는지 본다."""
+    if isinstance(value, dict):
+        return any(_leaks(item) for pair in value.items() for item in pair)
+    if isinstance(value, list):
+        return any(_leaks(item) for item in value)
+    return isinstance(value, str) and (
+        _restricted(value)
+        or _contains_env_secret(value)
+        or any(pattern.search(value) for pattern in _ALL_BLOCK_PATTERNS)
+    )
 
 
 def is_safe_text(text: str) -> bool:
     """외부 전송이나 저장 전에 민감 정보·공유 금지 표시가 없는지 확인한다."""
-    if not isinstance(text, str) or not text.strip():
-        return False
-    if _restricted(text) or _contains_env_secret(text):
-        return False
-    return not any(pattern.search(text) for pattern in _ALL_BLOCK_PATTERNS)
+    return isinstance(text, str) and bool(text.strip()) and not _leaks(text)
 
 
 def may_save(markdown: str) -> bool:
@@ -219,7 +230,8 @@ class TilPreflight:
         if payload is not None and _originals_valid(payload, len(sources)):
             allowed_fields = _REFINE_PAYLOAD_FIELDS.get(frozenset(payload), ())
         fields_ok = bool(allowed_fields)
-        redaction_ok = is_safe_text(text)
+        # JSON으로 바뀐 글에서는 따옴표 등이 이스케이프돼 놓치므로 풀어 낸 값도 본다
+        redaction_ok = is_safe_text(text) and not _leaks(payload)
         checked_at = datetime.now(UTC).isoformat()
         checks = tuple(
             TransmissionCheck(
@@ -260,7 +272,8 @@ class TilPreflight:
         if payload is not None and _originals_valid(payload, len(sources)):
             orig_fields, draft_fields = _REVIEW_PAYLOAD_FIELDS.get(frozenset(payload), ((), ()))
         fields_ok = bool(orig_fields and draft_fields)
-        redaction_ok = is_safe_text(text)
+        # JSON으로 바뀐 글에서는 따옴표 등이 이스케이프돼 놓치므로 풀어 낸 값도 본다
+        redaction_ok = is_safe_text(text) and not _leaks(payload)
         checked_at = datetime.now(UTC).isoformat()
         orig_oks = [
             destination_ok
