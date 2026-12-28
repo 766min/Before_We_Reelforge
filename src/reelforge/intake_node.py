@@ -117,6 +117,8 @@ class IntakeNode:
                 raise ManualRequiredError(f"등록하지 않은 원문입니다: {ref}")
             if (source.source_namespace, source.source_id, source.revision) != key:
                 raise ManualRequiredError(f"요청과 다른 원문을 찾았습니다: {ref}")
+            if source.deleted_at is not None:
+                raise ManualRequiredError(f"삭제된 원문입니다: {ref}")
             if source.status != "SAVED" or not source.drive_file_id:
                 raise ManualRequiredError(f"Drive에 저장하지 못한 원문입니다: {ref}")
             if source.sharing != "ALLOWED":

@@ -179,6 +179,8 @@ def _source_sharing_ok(
     source = find_source(ref.source_namespace, ref.source_id, ref.revision)
     if source is None:
         return False
+    if source.deleted_at is not None:
+        return False
     if source.topic_id is not None and (
         (topic_id is not None and source.topic_id != topic_id)
         or (find_latest is not None and find_latest(source.source_id) != source)

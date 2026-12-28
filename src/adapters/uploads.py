@@ -69,6 +69,7 @@ class Source:
     uploaded_by: str
     sharing_decided_by: str | None = None
     topic_id: str | None = None
+    deleted_at: datetime | None = None
 
 
 SOURCE_COLUMNS = tuple(field.name for field in fields(Source))
@@ -190,7 +191,7 @@ def originals(user_id: str) -> list[Original]:
         rows = conn.execute(
             "select * from (select distinct on (source_id)"
             " source_id, file_name, revision, uploaded_at, topic_id from uploaded_files"
-            " where source_namespace = %s and uploaded_by = %s"
+            " where source_namespace = %s and uploaded_by = %s and deleted_at is null"
             " order by source_id, substr(revision, 2)::integer desc) latest"
             " order by uploaded_at desc, substr(source_id, 2)::integer desc",
             (NAMESPACE, user_id),
@@ -199,7 +200,7 @@ def originals(user_id: str) -> list[Original]:
 
 
 def latest_for_topic(topic_id: str) -> list[Source]:
-    """원문별 최신 판본을 돌려준다. 금지·실패 행도 포함하므로 호출부가 걸러서 쓴다."""
+    """원문별 최신 판본을 돌려준다. 삭제·금지·실패·대기 행도 포함하므로 호출부가 걸러서 쓴다."""
     with connect() as conn:
         rows = conn.execute(
             f"select {', '.join(SOURCE_COLUMNS)} from ("
@@ -243,17 +244,12 @@ def assign_topic(actor_id: str, source_id: str, topic_id: str, *, is_admin: bool
         learning_topics.get(conn, topic_id)
         rows = conn.execute(
             "select uploaded_by from uploaded_files where source_namespace = %s"
-            " and source_id = %s and source_id is not null",
+            " and source_id = %s and source_id is not null and deleted_at is null",
             (NAMESPACE, source_id),
         ).fetchall()
         if not rows or (not is_admin and any(row[0] != actor_id for row in rows)):
             raise SourceNotFound("연결할 원문을 찾을 수 없습니다.")
-        target = (
-            "(source_namespace = %s and source_id = %s)"
-            " or (original_upload_id, original_file_number) in ("
-            "select upload_id, file_number from uploaded_files"
-            " where source_namespace = %s and source_id = %s)"
-        )
+        target = _source_and_duplicates_where()
         params = (NAMESPACE, source_id, NAMESPACE, source_id)
         previous = {
             str(row[0])
@@ -269,6 +265,38 @@ def assign_topic(actor_id: str, source_id: str, topic_id: str, *, is_admin: bool
         )
         if previous != {topic_id}:
             _record_changes(conn, sorted(previous | {topic_id}))
+
+
+def delete_source(actor_id: str, source_id: str, *, is_admin: bool = False) -> None:
+    """소유자나 관리자가 원문의 모든 판본과 참조 행을 논리 삭제하고 영향받은 질문을 기록한다."""
+    with connect() as conn:
+        conn.execute(LOCK_TIMEOUT)
+        conn.execute("lock table uploaded_files in share row exclusive mode")
+        rows = conn.execute(
+            "select uploaded_by from uploaded_files where source_namespace = %s"
+            " and source_id = %s and source_id is not null",
+            (NAMESPACE, source_id),
+        ).fetchall()
+        if not rows or (not is_admin and any(row[0] != actor_id for row in rows)):
+            raise SourceNotFound("삭제할 원문을 찾을 수 없습니다.")
+        target = _source_and_duplicates_where()
+        params = (NAMESPACE, source_id, NAMESPACE, source_id)
+        changed = conn.execute(
+            f"update uploaded_files set deleted_at = now() where ({target}) and deleted_at is null"
+            " returning topic_id",
+            params,
+        ).fetchall()
+        topics = sorted({str(row[0]) for row in changed if row[0] is not None})
+        _record_changes(conn, topics)
+
+
+def _source_and_duplicates_where() -> str:
+    return (
+        "(source_namespace = %s and source_id = %s)"
+        " or (original_upload_id, original_file_number) in ("
+        "select upload_id, file_number from uploaded_files"
+        " where source_namespace = %s and source_id = %s)"
+    )
 
 
 def results(upload_id: str, user_id: str) -> list[Result]:
@@ -328,7 +356,8 @@ def _inherit(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> 
         return file, user_id
     owned = conn.execute(
         "select 1 from uploaded_files"
-        " where source_namespace = %s and source_id = %s and uploaded_by = %s limit 1",
+        " where source_namespace = %s and source_id = %s and uploaded_by = %s"
+        " and deleted_at is null limit 1",
         (NAMESPACE, file.revises, user_id),
     ).fetchone()
     if owned is None:
@@ -355,7 +384,8 @@ def _topic(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> st
             raise learning_topics.InvalidTopic("수정판의 질문은 원문에서 이어받습니다.")
         row = conn.execute(
             "select topic_id from uploaded_files where source_namespace = %s and source_id = %s"
-            " and uploaded_by = %s order by substr(revision, 2)::integer desc limit 1",
+            " and uploaded_by = %s and deleted_at is null"
+            " order by substr(revision, 2)::integer desc limit 1",
             (NAMESPACE, file.revises, user_id),
         ).fetchone()
         if row is None:

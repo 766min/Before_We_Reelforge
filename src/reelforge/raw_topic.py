@@ -129,6 +129,8 @@ def _shareable(
     source = find_source(*found.groups())
     if source is None:
         raise ManualRequiredError(f"등록하지 않은 원문입니다: {requested}")
+    if source.deleted_at is not None:
+        raise ManualRequiredError(f"삭제된 원문입니다: {requested}")
     if source.topic_id is not None and (
         (topic_id is not None and source.topic_id != topic_id)
         or (find_latest is not None and find_latest(source.source_id) != source)

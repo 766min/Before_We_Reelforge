@@ -23,6 +23,7 @@ from adapters.uploads import (
     _update,
     add,
     assign_topic,
+    delete_source,
     failed,
     find,
     latest_for_source,
@@ -695,3 +696,63 @@ def test_assign_topic_syncs_duplicates_and_guards_retry(me: str) -> None:
         add(f"{me}-6", other, [replace(g2, sharing="FORBIDDEN")])
     after_guard = find(s2.source_namespace, s2.source_id, s2.revision)
     assert after_guard and after_guard.sharing == "ALLOWED"
+
+
+def test_delete_source_marks_revisions_and_duplicates_records_changes_and_blocks_reuse(
+    me: str,
+) -> None:
+    other = f"{me}-other"
+    with connect() as conn:
+        topic = learning_topics.create(conn, f"{me} 삭제 질문", "docker")
+        other_topic = learning_topics.create(conn, f"{me} 다른 삭제 질문", "testing")
+    f1 = replace(md(me, sharing="ALLOWED", body="삭제 원문"), topic_id=topic.topic_id)
+    f2 = replace(md(me, sharing="ALLOWED", body="삭제 원문"), topic_id=topic.topic_id)
+    s1 = upload(me, 1, f1)
+    assert upload(me, 2, f2, by=other) == s1
+    s1_r2 = upload(
+        me, 3, replace(md(me, sharing="ALLOWED", body="삭제 수정판"), revises=s1.source_id)
+    )
+    s2 = upload(
+        me, 4, replace(md(me, sharing="ALLOWED", body="관리자 삭제 원문"), topic_id=topic.topic_id)
+    )
+
+    with pytest.raises(SourceNotFound):
+        delete_source(other, s1.source_id)
+
+    cursor = max((cid for cid, _ in topic_changes()), default=0)
+    delete_source(me, s1.source_id)
+    assert [tid for _, tid in topic_changes(after=cursor)] == [topic.topic_id]
+
+    # 재호출은 멱등이며 중복 변경 이력을 쌓지 않는다
+    cursor_after = max((cid for cid, _ in topic_changes()), default=0)
+    delete_source(me, s1.source_id)
+    assert topic_changes(after=cursor_after) == []
+
+    # find()와 latest_for_topic()은 삭제된 최신 판본을 그대로 돌려주어 과거 판본 대체가 안 된다
+    found_r1 = find(s1.source_namespace, s1.source_id, "r1")
+    found_r2 = find(s1.source_namespace, s1.source_id, s1_r2.revision)
+    assert found_r1 and found_r1.deleted_at is not None
+    assert found_r2 and found_r2.deleted_at is not None
+    with connect() as conn:
+        dup_deleted = conn.execute(
+            "select deleted_at from uploaded_files where upload_id = %s", (f"{me}-2",)
+        ).fetchone()
+    assert dup_deleted and dup_deleted[0] is not None
+
+    latest = latest_for_topic(topic.topic_id)
+    assert [(s.source_id, s.revision, s.deleted_at is not None) for s in latest] == sorted(
+        [(s1.source_id, "r2", True), (s2.source_id, "r1", False)]
+    )
+
+    # originals()에서는 제외되고, 수정판 추가나 질문 이동은 거부된다
+    assert [o.source_id for o in originals(me)] == [s2.source_id]
+    with pytest.raises(SourceNotFound):
+        add(f"{me}-5", me, [replace(md(me, body="삭제 후 수정"), revises=s1.source_id)])
+    with pytest.raises(SourceNotFound):
+        assign_topic(me, s1.source_id, other_topic.topic_id)
+
+    # 관리자는 다른 사용자의 원문을 삭제할 수 있다
+    delete_source(other, s2.source_id, is_admin=True)
+    assert originals(me) == []
+    found_s2 = find(s2.source_namespace, s2.source_id, "r1")
+    assert found_s2 and found_s2.deleted_at is not None

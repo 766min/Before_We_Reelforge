@@ -363,7 +363,7 @@ def test_0014_keeps_existing_uploads(
     before = rows("select * from uploaded_files order by upload_id, file_number")
     assert new in migrate.run()
     assert rows("select * from uploaded_files order by upload_id, file_number") == [
-        (*row, None, None) for row in before
+        (*row, None, None, None) for row in before
     ]
 
 
@@ -390,6 +390,43 @@ def test_0015_keeps_existing_uploads_unlinked(
     assert new in migrate.run()
     assert {"learning_topics", "learning_topic_changes"} <= tables()
     assert rows("select * from uploaded_files order by upload_id, file_number") == [
-        (*row, None) for row in before
+        (*row, None, None) for row in before
     ]
     assert rows("select topic_id from uploaded_files") == [(None,)]
+
+
+@needs_db
+def test_0016_keeps_existing_uploads_and_creates_discoveries(
+    empty_db: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new = "0016_topic_discovery.sql"
+    run_before(new, tmp_path, monkeypatch)
+    digest = "0" * 64
+    with connect() as conn:
+        conn.execute(
+            "insert into users (user_id, email, google_sub) values ('p', 'p@a.test', 'sub')"
+        )
+        conn.execute(
+            "insert into learning_topics (topic_id, question, category)"
+            " values ('topic-1', '질문', 'docker')"
+        )
+        conn.execute(
+            "insert into uploaded_files (upload_id, file_number, file_name, status, sharing,"
+            " sharing_decided_by, sharing_decided_at,"
+            " source_namespace, source_id, revision, sha256, drive_file_id, uploaded_by, topic_id)"
+            " values ('u1', 1, 'a.md', 'SAVED', 'ALLOWED', 'p', now(),"
+            " 'upload', 'S01', 'r1', %s, 'file-1', 'p', 'topic-1')",
+            (digest,),
+        )
+    before = rows("select * from uploaded_files order by upload_id, file_number")
+    assert new in migrate.run()
+    assert "learning_topic_discoveries" in tables()
+    assert rows("select * from uploaded_files order by upload_id, file_number") == [
+        (*row, None) for row in before
+    ]
+    assert rows("select deleted_at from uploaded_files") == [(None,)]
+    with connect() as conn:
+        conn.execute("insert into learning_topic_discoveries (topic_id) values ('topic-1')")
+    assert rows("select topic_id, completed_change_id from learning_topic_discoveries") == [
+        ("topic-1", 0)
+    ]

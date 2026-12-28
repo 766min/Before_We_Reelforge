@@ -6,7 +6,7 @@
 
 **확정** — Markdown 파일럿 입력, UI의 상태 변경을 Notion에 반영, 관리자와 이용자 구분, APScheduler 설정 저장, 콘티 선정과 최종 영상 검토, Slack 알림.
 
-**설계 제안** — 아래 저장 위치, 관계, 필드명, 제약, 처리 순서는 구현 검토안이다. PostgreSQL 물리 스키마는 현재 [SQL 파일 `0001`~`0013`](../../src/adapters/migrations/)으로 앱 설정, 문서 ID·버전 발급, `external_resources`, 콘티와 콘티 평가, TIL 채택 결정, 계정·로그인·이메일 인증·시도 제한, 실행 상태와 이벤트, 업로드 파일, TIL 평가 기록, 영상·검수·게시 테이블까지 만들었고, 체크포인트는 LangGraph 공식 체크포인터가 관리한다. `run_manifests`, 원문·최초 정제본 비교 기록([#99](https://github.com/766min/Before_We_Reelforge/issues/99)), `T-X3` 항목별 누락 근거 형식은 아직 없거나 미결정이다. 영상은 승인한 뒤 2절의 `pending`에 저장하고, 예약하면 `approved`, 승인 후 폐기하면 `rejected`로 옮긴다(12/25 서인·민지 합의). 저장, 이동, 휴지통 기능은 있지만 부르는 노드는 아직 없다. 자세한 규칙은 [영상 파일의 생명주기](../BEF-34-storage-mapping.md#영상-파일의-생명주기)에 있다.
+**설계 제안** — 아래 저장 위치, 관계, 필드명, 제약, 처리 순서는 구현 검토안이다. PostgreSQL 물리 스키마는 현재 [SQL 파일 `0001`~`0016`](../../src/adapters/migrations/)으로 앱 설정, 문서 ID·버전 발급, `external_resources`, 콘티와 콘티 평가, TIL 채택 결정, 계정·로그인·이메일 인증·시도 제한, 실행 상태와 이벤트, 업로드 파일(수정 판본·논리 삭제 포함), 학습 질문·변경 이력·탐지 커서, TIL 평가 기록, 영상·검수·게시 테이블까지 만들었고, 체크포인트는 LangGraph 공식 체크포인터가 관리한다. `run_manifests`, 원문·최초 정제본 비교 기록([#99](https://github.com/766min/Before_We_Reelforge/issues/99)), `T-X3` 항목별 누락 근거 형식은 아직 없거나 미결정이다. 영상은 승인한 뒤 2절의 `pending`에 저장하고, 예약하면 `approved`, 승인 후 폐기하면 `rejected`로 옮긴다(12/25 서인·민지 합의). 저장, 이동, 휴지통 기능은 있지만 부르는 노드는 아직 없다. 자세한 규칙은 [영상 파일의 생명주기](../BEF-34-storage-mapping.md#영상-파일의-생명주기)에 있다.
 
 ## 1. 저장소별 책임
 
@@ -256,7 +256,7 @@ Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 
 
 ## 4. PostgreSQL 논리 스키마 (구현 제안)
 
-아래 표는 12/24 논리 모델이며 실제 물리 컬럼의 정본은 [`src/adapters/migrations/`](../../src/adapters/migrations/)의 `0001`~`0013` SQL 파일과 [`src/adapters/migrate.py`](../../src/adapters/migrate.py)다. 현재 구현된 SQL 범위와 미구현·미결정 항목은 다음과 같다.
+아래 표는 12/24 논리 모델이며 실제 물리 컬럼의 정본은 [`src/adapters/migrations/`](../../src/adapters/migrations/)의 `0001`~`0016` SQL 파일과 [`src/adapters/migrate.py`](../../src/adapters/migrate.py)다. 현재 구현된 SQL 범위와 미구현·미결정 항목은 다음과 같다.
 
 | 마이그레이션 | 테이블 / 변경 | 상태 |
 |---|---|---|
@@ -273,6 +273,9 @@ Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 
 | `0011_videos.sql` | `videos`, `review_records`(H02 영상 검수 전용), `publications` 및 `storyboard_candidates (candidate_id, run_id)` 유일성 제약 | 구현됨 |
 | `0012_user_names.sql` | `users.name` 컬럼 추가 | 구현됨 |
 | `0013_auth_limits.sql` | `auth_limits`, `signup_codes`, `users.email_verified` 추가 | 구현됨 |
+| `0014_upload_revises.sql` | `uploaded_files.revises_source_id` 및 수정 판본 제약 추가 | 구현됨 |
+| `0015_learning_topics.sql` | `learning_topics`, `learning_topic_changes`, `uploaded_files.topic_id` 추가 | 구현됨 |
+| `0016_topic_discovery.sql` | `uploaded_files.deleted_at`, `learning_topic_discoveries` 추가 | 구현됨 |
 | LangGraph 체크포인트 표 | 공식 PostgreSQL checkpointer 관리 (`python -m adapters.migrate`가 함께 생성) | 구현됨 |
 | `run_manifests` | 실행 당시 입력·설정 버전 고정 테이블 | **미구현** |
 | 원문·최초 정제본 비교 저장소([#99](https://github.com/766min/Before_We_Reelforge/issues/99)) | `OriginalComparison` 영속 테이블 | **미구현** (준비 전에는 정상 TIL도 `H00` 대기) |
