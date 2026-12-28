@@ -92,7 +92,7 @@ TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에
 
 답을 적지 못했으면 `runs.py`가 멈출 때나 그 실행을 다시 열 때 체크포인트에 있는 답으로 채웁니다. 같은 번호에 이미 적힌 내용이 체크포인트의 답과 다르면 고치지 않습니다. 그 실행의 답은 더 채우지 않고 로그에 이유를 남기며, 제작과 게시는 계속합니다. 이미 한 예약은 다시 하지 않습니다. 나중에 채운 줄은 뒤에 쌓이므로, 답한 때는 `created_at`이 아니라 `answered_at`을 봅니다.
 
-`external_resources`, `storyboard_candidates`, `til_adoptions`에 새로 넣는 행은 `run_id`가 `workflow_runs`에 있어야 합니다. `runs.py`로 돌리면 먼저 만들어집니다. 테스트에서 직접 넣을 때는 `run_records.set_status(run_id, "DRAFT")`를 먼저 부르고, `made_runs` 픽스처에 실행 ID를 넣어 끝난 뒤 지웁니다.
+`external_resources`, `storyboard_candidates`, `til_adoptions`, `til_evaluations`에 새로 넣는 행은 `run_id`가 `workflow_runs`에 있어야 합니다. `runs.py`로 돌리면 먼저 만들어집니다. 테스트에서 직접 넣을 때는 `run_records.set_status(run_id, "DRAFT")`를 먼저 부릅니다. 테스트가 만든 평가 등 실행을 참조하는 행을 먼저 지우면 `made_runs` 픽스처가 등록된 실행 기록을 정리합니다.
 
 ## 업로드 기록 보기
 [`uploads.py`](../src/adapters/uploads.py)가 올린 파일마다 `uploaded_files`에 한 줄씩 남깁니다. 컬럼과 규칙은 [공통 스키마](schema.md#업로드한-파일)에 있습니다. 본문은 저장하지 않고 해시(`sha256`)만 남깁니다.
@@ -105,17 +105,17 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
 |---|---|
 | `add` | 파일을 받은 직후. 한 번에 올린 파일을 모두 넘깁니다. `.md`가 아니면 `FAILED`로 남깁니다 |
 | `saved`, `failed` | Drive 저장이 끝났거나 실패했을 때. 같은 원문을 다시 올린 줄도 함께 바뀝니다. 실패 이유는 다른 사람에게도 보여서 정해진 문구만 남기고, 자세한 오류는 부르는 쪽이 로그에 남깁니다 |
-| `results` | 올린 사람에게 결과를 보여 줄 때. 남이 올린 것이면 빈 목록을 돌려줍니다 |
+| `results` | 본인 결과 화면을 연결할 때. `upload_id`와 로그인한 사용자 ID가 모두 맞는 행의 파일 순번·이름·상태·실패 사유만 돌려줍니다. 다른 사용자의 업로드는 빈 목록입니다 |
 | `find` | 원문 번호로 파일과 지금의 공유 여부를 찾을 때. 공유 여부는 바뀔 수 있으므로 외부로 보내기 전에 매번 다시 부릅니다 |
 
 - 원문 번호는 `upload`, `S01`, `r1` 모양으로 발급합니다. 내용이 같은 파일을 다시 올리면 새 번호를 만들지 않고 처음 줄을 가리킵니다.
 - 응답을 받지 못해 다시 부를 때는 같은 `upload_id`를 씁니다. 줄이 늘지 않습니다. 다른 사람이나 다른 파일에 쓰면 거절합니다.
-- `user_id`는 화면이 보낸 값이 아니라 로그인한 사람의 것을 넣습니다. 공유 여부는 올린 사람이 직접 확인했을 때만 `ALLOWED`나 `FORBIDDEN`으로 넘기고, 아니면 `UNKNOWN`입니다.
+- `user_id`는 로그인한 사용자의 서버 측 인증 정보에서 가져옵니다. `uploaded_by`와 `sharing_decided_by`는 `users.user_id`를 참조합니다. 공유 여부는 올린 사람이 직접 확인했을 때만 `ALLOWED`나 `FORBIDDEN`으로 넘기고, 아니면 `UNKNOWN`입니다.
 
-아직 화면과 API, Drive 저장에는 연결하지 않았습니다. 고친 파일을 올리면 지금은 새 원문으로 등록합니다. 어느 원문을 고친 것인지 확인하는 방법이 정해지지 않아 `r2`는 발급하지 않습니다. 등록한 뒤 공유 여부만 따로 바꾸는 기능도 없습니다. 확인하지 않은(`UNKNOWN`) 원문은 같은 파일을 다시 올린 다른 사람도 `ALLOWED`로 바꿀 수 있습니다. 이대로 둘지는 아직 정하지 않았습니다.
+아직 화면과 API, Drive 저장에는 연결하지 않았습니다. 고친 파일을 올리면 지금은 새 원문으로 등록합니다. 어느 원문을 고친 것인지 확인하는 방법이 정해지지 않아 `r2`는 발급하지 않습니다. 등록한 뒤 공유 여부만 따로 바꾸는 기능도 없습니다. 확인하지 않은(`UNKNOWN`) 원문은 같은 파일을 다시 올린 다른 사람도 `ALLOWED`로 바꿀 수 있습니다. 이 경우 P01을 연결하기 전에 확인할 전송 권한은 [공통 스키마의 공유 여부 확인](schema.md#업로드한-파일)에 정리했습니다.
 
 ## 표를 추가하거나 바꾸기
-1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0010_videos.sql`
+1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0012_이름.sql`
 2. SQL을 적습니다. 컬럼과 규칙은 [공통 스키마](schema.md)에서 정한 것을 따릅니다.
 3. `src/adapters/migrate.py`의 `REQUIRED`에 파일 이름을 넣습니다. 배포에서 그 파일이 빠지면 DB에 연결하기 전에 멈춥니다. 넣지 않으면 테스트가 실패합니다.
 4. 표를 읽고 쓰는 코드의 테스트는 먼저 `migrate.run()`을 부릅니다.
@@ -127,6 +127,8 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
 - `if not exists`를 쓰지 않습니다. 모양이 다른 표가 이미 있어도 조용히 지나갑니다. 0001과 0002에만 예전 DB 때문에 들어 있습니다.
 - `begin`, `commit`, `rollback`, `create index concurrently`를 쓰지 않습니다. 파일 하나를 한꺼번에 저장하거나 취소하도록, 이런 문장이 있으면 실행이 거절됩니다. 함수 본문의 `begin … end`는 써도 됩니다.
 - 데이터를 지우거나 옮기는 SQL이면 PR에 적고, 적용하기 전에 아래처럼 백업합니다.
+
+2026년 12월 28일 [#166](https://github.com/766min/Before_We_Reelforge/pull/166)이 병합될 때 업로드 SQL과 평가 SQL이 둘 다 `0009`를 사용하고 있었습니다. 병합된 `0009_uploads.sql`을 보존하고, [#168](https://github.com/766min/Before_We_Reelforge/pull/168)은 평가 SQL을 `0010_til_evaluations.sql`로 옮겨 병합했습니다. [#172](https://github.com/766min/Before_We_Reelforge/pull/172)가 병합된 뒤에도 이 평가 SQL은 [마이그레이션 폴더](../src/adapters/migrations/)와 `REQUIRED`에 각각 한 번씩 들어 있습니다.
 
 ## 실패했을 때
 실패한 파일은 전부 취소되고, 앞에서 끝난 파일과 원래 데이터는 남습니다. 원인을 고치고 같은 명령을 다시 실행합니다.
