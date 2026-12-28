@@ -104,6 +104,8 @@ jobs:
           echo "$out" | grep -q "reelforge import ok"
       - name: 이미지로 표를 만들고 DB를 새로 켜도 남는지 확인
         run: |
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD" >> "$GITHUB_ENV"
           docker tag reelforge:test reelforge-app
           migrate() { docker compose -p reelforge run --rm -T --no-deps app python -m adapters.migrate; }
           query() { docker compose -p reelforge exec -T db psql -U postgres -d reelforge -Atc "$1"; }

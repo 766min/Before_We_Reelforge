@@ -16,9 +16,14 @@ from psycopg.errors import UniqueViolation
 from common.exceptions import FatalError
 
 from .db import connect
+from .signup_mail import digest
 
 Role = Literal["USER", "ADMIN"]
-EMAIL = r"^[^@\s\x00]+@[^@\s\x00]+\.[^@\s\x00]+$"
+# 0013의 기존 계정 검사와 동일한 단일 주소 형식. 점으로 구분되는 구간은 겹치지 않는다.
+EMAIL = (
+    r"^[A-Za-z0-9_!#$%&'*+/=?^{}|~-]+(?:[.][A-Za-z0-9_!#$%&'*+/=?^{}|~-]+)*"
+    r"@[A-Za-z0-9-]+(?:[.][A-Za-z0-9-]+)+$"
+)
 MIN_PASSWORD, MAX_PASSWORD = 10, 128
 MIN_NAME, MAX_NAME = 2, 20
 SESSION_HOURS = 12
@@ -66,46 +71,68 @@ class NameTaken(Exception):
     """다른 사람이 쓰는 이름이다."""
 
 
-def signup(email: str, password: str) -> bool:
+class InvalidEmailCode(Exception):
+    """가입 인증 코드가 없거나 만료됐다."""
+
+
+def _consume(conn: Any, email: str, email_code: str) -> None:
+    consumed = conn.execute(
+        "delete from signup_codes where email_hash = %s and code_hash = %s and expires_at > now()",
+        (digest(email.lower()), digest(email_code)),
+    )
+    if not consumed.rowcount:
+        raise InvalidEmailCode
+
+
+def signup(email: str, password: str, email_code: str) -> bool:
     """승인을 기다리는 계정을 만든다. 이미 가입한 이메일이면 False."""
-    if not re.fullmatch(EMAIL, email):
+    if len(email) > 254 or not re.fullmatch(EMAIL, email):
         raise FatalError("이메일 형식이 아닙니다.")
-    hashed = _new_hash(password)
     with connect() as conn:
+        _consume(conn, email, email_code)
+        hashed = _new_hash(password)
         added = conn.execute(
-            "insert into users (user_id, email, password_hash, verify_code)"
-            " values (%s, %s, %s, %s) on conflict (email) do nothing",
+            "insert into users (user_id, email, password_hash, verify_code, email_verified)"
+            " values (%s, %s, %s, %s, true) on conflict (email) do nothing",
             (_new_id(), email.lower(), hashed, secrets.token_hex(4)),
         )
         return added.rowcount == 1
 
 
-def login(email: str, password: str) -> str | None:
+def login(email: str, password: str, email_code: str = "") -> str | None:
     """맞으면 쿠키에 넣을 토큰을, 틀리면 None을 돌려준다."""
-    # shortcut: 가입과 로그인 시도 횟수를 제한하지 않는다. 인터넷에 공개하기 전에 추가한다
     with connect() as conn:
         row = conn.execute(
-            "select user_id, password_hash from users"
+            "select user_id, password_hash, email_verified from users"
             " where email = %s and password_hash is not null",
             (email.lower(),),
         ).fetchone()
     # 없는 이메일도 똑같이 계산해, 걸린 시간으로 가입했는지 알 수 없게 한다
-    user_id, saved = row or ("", "00" * 16 + "$")
+    user_id, saved, verified = row or ("", "00" * 16 + "$", False)
     if not secrets.compare_digest(_hash(password, saved.split("$")[0]), saved):
         return None
+    if not verified:
+        with connect() as conn:
+            _consume(conn, email, email_code)
+            updated = conn.execute(
+                "update users set email_verified = true where user_id = %s and password_hash = %s",
+                (user_id, saved),
+            )
+            if not updated.rowcount:
+                return None
     return _open_session(user_id, saved)
 
 
 def google_login(sub: str, email: str) -> str | None:
     """구글 계정으로 로그인하고, 처음이면 승인을 기다리는 계정을 만든다.
 
-    같은 이메일로 비밀번호 가입이 있으면 None. 비밀번호로 가입할 때는 이메일 주인인지 확인하지
-    않아서, 두 계정을 합치면 남의 이메일로 먼저 가입한 사람이 함께 쓰게 된다.
+    같은 이메일로 비밀번호 가입이 있으면 None. 기존 비밀번호 계정과 자동으로 합치지 않는다.
     """
     with connect() as conn:
         # 구글의 이메일은 바뀔 수 있어 sub로 찾는다
         conn.execute(
-            "insert into users (user_id, email, google_sub) values (%s, %s, %s)"
+            "insert into users (user_id, email, google_sub, email_verified)"
+            " values (%s, %s, %s, true)"
             " on conflict do nothing",
             (_new_id(), email.lower(), sub),
         )
@@ -140,7 +167,7 @@ def find(token: str) -> User | None:
         row = conn.execute(
             "select user_id, email, role, verify_code, name"
             " from login_sessions join users using (user_id)"
-            " where token_hash = %s and expires_at > now()",
+            " where token_hash = %s and expires_at > now() and email_verified",
             (_token_hash(token),),
         ).fetchone()
     return User(*row) if row else None

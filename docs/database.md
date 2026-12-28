@@ -9,17 +9,17 @@
 - 실제로 반영된 사용자 결정은 체크포인트의 `answers`에서 확인합니다. 응답 시각은 `answered_at`, 기록을 저장한 시각은 `created_at`입니다. [응답 복구 기준](schema.md#실행-이력과-응답-복구)에서 저장 중 중단된 경우와 이력만 누락된 경우를 구분해 확인하세요.
 
 ## 준비
-1. 저장소 루트에서 DB를 켭니다. PostgreSQL 16이고 데이터는 Docker 볼륨 `pgdata`에 남습니다.
+1. `.env`의 `POSTGRES_PASSWORD`에 DB 비밀번호를 정하고 저장소 루트에서 DB를 켭니다. PostgreSQL 16이고 데이터는 Docker 볼륨 `pgdata`에 남습니다. 비어 있으면 켜지지 않고, 이미 볼륨이 있으면 [그 DB에 설정된 비밀번호](login.md#서버-켜기)를 적습니다.
 
    ```bash
    docker compose up -d --wait db
    ```
 
-2. `.env`에 값을 넣습니다.
+2. `.env`에 나머지 값을 넣습니다.
 
 | 이름 | 필수 | 뜻 |
 |---|---|---|
-| `DATABASE_URL` | 예 | DB 주소. 내 컴퓨터에서는 `compose.yml`의 계정과 DB 이름, 주소 `127.0.0.1:5442`를 씁니다. |
+| `DATABASE_URL` | 예 | DB 주소. 내 컴퓨터에서는 계정 `postgres`, 위에서 정한 비밀번호, `compose.yml`의 DB 이름, 주소 `127.0.0.1:5442`를 씁니다. |
 | `DB_CONNECT_TIMEOUT` | 아니요 | 연결을 기다리는 시간(초). 비우면 5 |
 
 컨테이너 안의 앱은 `compose.yml`에 적힌 주소를 쓰고, CI는 시험용 DB를 따로 켭니다. 시험용이 아닌 DB의 비밀번호는 `.env`에만 적습니다. 오류 메시지에는 주소, 비밀번호, 저장하려던 값이 나오지 않습니다.
@@ -147,7 +147,7 @@ docker compose exec db psql -U postgres -d reelforge -c "select status, buffer_p
 - 한 실행에서 두 번째 예약은 기록하지 않습니다. 게시가 실패한 뒤 다시 예약할지는 [아직 정하지 않았습니다](storyboard/flow-nodes-state.md#아직-안-정한-것).
 
 ## 표를 추가하거나 바꾸기
-1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0013_이름.sql`
+1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0014_이름.sql`
 2. SQL을 적습니다. 컬럼과 규칙은 [공통 스키마](schema.md)에서 정한 것을 따릅니다.
 3. `src/adapters/migrate.py`의 `REQUIRED`에 파일 이름을 넣습니다. 배포에서 그 파일이 빠지면 DB에 연결하기 전에 멈춥니다. 넣지 않으면 테스트가 실패합니다.
 4. 표를 읽고 쓰는 코드의 테스트는 먼저 `migrate.run()`을 부릅니다.

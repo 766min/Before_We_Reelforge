@@ -9,11 +9,11 @@ import secrets
 import traceback
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Response
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import AfterValidator, BaseModel, Field
 
-from adapters import google_login, users
+from adapters import google_login, signup_mail, users
 from adapters.users import Role, User
 from common.exceptions import ReelforgeError
 
@@ -50,14 +50,19 @@ Email = Annotated[str, Field(pattern=users.EMAIL, max_length=254)]
 Name = Annotated[str, AfterValidator(users.clean_name)]
 
 
-class Signup(BaseModel, extra="forbid"):
+class MailRequest(BaseModel, extra="forbid"):
     email: Email
+
+
+class Signup(MailRequest):
+    email_code: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$", repr=False)]
     password: Annotated[
         str, Field(min_length=users.MIN_PASSWORD, max_length=users.MAX_PASSWORD, repr=False)
     ]
 
 
 class Login(BaseModel, extra="forbid"):
+    email_code: Annotated[str, Field(max_length=32, repr=False)] = ""
     email: Email
     password: Annotated[str, Field(max_length=users.MAX_PASSWORD, repr=False)]
 
@@ -79,15 +84,43 @@ def _remember(response: Response, name: str, value: str, seconds: int) -> None:
     response.set_cookie(name, value, max_age=seconds, httponly=True, secure=True, samesite="lax")
 
 
+def _limit(request: Request, action: str, email: str = "") -> None:
+    host = request.client.host if request.client else "unknown"
+    if not signup_mail.allowed(action, host, email):
+        raise HTTPException(429, "잠시 후 다시 시도해 주세요.", headers={"Retry-After": "600"})
+
+
+@router.post("/auth/email-code")
+def send_code(body: MailRequest, request: Request) -> dict[str, str]:
+    _limit(request, "mail", body.email)
+    try:
+        return {"mail_number": signup_mail.issue(body.email)}
+    except signup_mail.Superseded:
+        raise HTTPException(
+            409,
+            "이 요청의 코드는 이미 바뀌었거나 쓰였어요. 다른 화면에서 다시 요청했다면 그 화면의"
+            " 메일 번호와 같은 메일을 쓰고, 번호를 모르면 코드를 다시 받아 주세요.",
+        ) from None
+
+
 @router.post("/auth/signup", status_code=204)
-def signup(body: Signup) -> None:
-    if not users.signup(body.email, body.password):
+def signup(body: Signup, request: Request) -> None:
+    _limit(request, "signup", body.email)
+    try:
+        created = users.signup(body.email, body.password, body.email_code)
+    except users.InvalidEmailCode:
+        raise HTTPException(400, "이메일 인증 코드가 틀렸거나 만료됐습니다.") from None
+    if not created:
         raise HTTPException(409, "이미 가입한 이메일입니다.")
 
 
 @router.post("/auth/login", status_code=204)
-def login(body: Login, response: Response) -> None:
-    token = users.login(body.email, body.password)
+def login(body: Login, response: Response, request: Request) -> None:
+    _limit(request, "login", body.email)
+    try:
+        token = users.login(body.email, body.password, body.email_code)
+    except users.InvalidEmailCode:
+        raise HTTPException(403, "이메일 인증 코드를 받아 입력해 주세요.") from None
     if token is None:
         raise HTTPException(401, "이메일이나 비밀번호가 틀렸습니다.")
     _remember(response, COOKIE, token, users.SESSION_HOURS * 3600)
@@ -120,6 +153,7 @@ def _unavailable(error: ReelforgeError) -> RedirectResponse:
 
 @router.get("/auth/google/callback")
 def google_callback(
+    request: Request,
     code: str = "",
     state: str = "",
     saved: Annotated[str, Cookie(alias=STATE_COOKIE)] = "",
@@ -128,7 +162,10 @@ def google_callback(
     if not saved or not secrets.compare_digest(state.encode(), saved.encode()):
         return _failed("retry")
     try:
-        found = google_login.identify(code) if code else None  # 취소하면 code가 없다
+        if not code:
+            return _failed("google")
+        _limit(request, "google")
+        found = google_login.identify(code)
         if found is None:
             return _failed("google")
         token = users.google_login(found.sub, found.email)
