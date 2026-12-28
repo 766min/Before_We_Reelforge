@@ -229,16 +229,17 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 | `status` | `PENDING`, `SAVED`, `FAILED` | 예 | PostgreSQL | 회의의 저장 여부 |
 | `failure_reason` | 문자열 | `FAILED`일 때 | PostgreSQL | 회의의 실패 사유 |
 | `sharing` | `ALLOWED`, `FORBIDDEN`, `UNKNOWN` | 예. 확인 전에는 `UNKNOWN` | PostgreSQL | 공유 가능 여부. 현재 판단에는 처음 등록한 행의 값을 쓴다 |
-| `sharing_decided_by`, `sharing_decided_at` | 문자열, 시각 | `sharing`이 `UNKNOWN`이 아닐 때 | PostgreSQL | 공유 여부를 확인한 사람과 시각 |
+| `sharing_decided_by`, `sharing_decided_at` | 문자열, 시각 | `sharing`이 `UNKNOWN`이 아닐 때 | PostgreSQL | 공유 여부를 확인한 사람과 시각. `sharing_decided_by`는 `users.user_id` 참조 |
 | `source_namespace`, `source_id`, `revision` | "원문 참조"와 같다 | 원문으로 새로 등록했을 때. 셋을 묶어 중복 불가 | PostgreSQL | 원문 조회 키 |
 | `original_upload_id`, `original_file_number` | 문자열, 1 이상의 정수 | 이미 등록한 원문을 다시 올렸을 때 | PostgreSQL | 처음 등록한 행을 참조 |
 | `sha256` | 소문자 16진수 64자 | `.md` 파일일 때 | PostgreSQL | 업로드 파일 바이트의 해시 |
 | `drive_file_id` | 문자열 | `SAVED`일 때 | Drive | 확인된 저장 파일의 ID |
-| `uploaded_by`, `uploaded_at` | 문자열, 시각 | 예 | PostgreSQL | 업로더와 업로드 시각 |
+| `uploaded_by`, `uploaded_at` | 문자열, 시각 | 예 | PostgreSQL | 업로더와 업로드 시각. `uploaded_by`는 `users.user_id` 참조 |
 
 `.md`가 아닌 파일은 `FAILED`로 남기고 이유를 적는다.
 
 - `uploads.find()`는 원문 참조 세 값으로 처음 등록한 행을 찾아 `drive_file_id`, `sha256`, 현재 `sharing` 등을 돌려준다. Notion의 숫자 `Version`으로는 `r2` 같은 `revision`을 되찾을 수 없다.
+- 사용자용 업로드 결과를 연결할 때는 로그인한 사용자의 ID를 `uploads.results()`에 넘긴다. 이 함수는 그 사용자가 올린 해당 `upload_id`의 파일 순번·이름·상태·실패 사유만 돌려준다.
 - 현재 [P01 정제 노드](../src/reelforge/refine_node.py)는 호출부가 전달한 원문 목록을 요청 목록과 대조한다. 각 원문의 내용 해시가 일치하고, 공유 상태가 `ALLOWED`이며, 공유 금지 표시가 없어야 정제를 진행한다. 업로드 결과를 조회해 이 입력을 만드는 연결은 후속 작업이다.
 - 처음 등록하는 원문의 번호는 `upload`, `S01`, `r1` 형식으로 발급한다. 내용이 달라진 파일을 올리면 현재 저장 코드는 새 원문 번호를 발급한다.
 - **수정한 원문을 잇는 제안** · 같은 원문의 수정본임을 확인했을 때 기존 `source_id`에 새 `revision`을 발급하고 기존 행의 파일 ID와 해시를 보존한다. 이전 `revision`이 `FORBIDDEN`이면 새 판에도 금지를 이어 준다. 어느 원문의 수정본인지 확인하는 방법은 BEF-39에 남아 있다.
@@ -255,6 +256,7 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 - 업로드 화면에서는 "공유 허용"을 미리 골라 두기로 했다 (성수 결정, 2026-12-24). 화면을 연결할 때는 올리는 사람이 직접 확인한 값을 저장 코드에 전달한다. 미리 골라 둔 상태에서 확인을 받지 못했으면 `UNKNOWN`을 전달한다.
 - 원문을 외부로 보내기 전에 앱 안에서 "공유 금지" 같은 표시를 찾는다. 있으면 `sharing`이 `ALLOWED`여도 보내지 않고 사람에게 알린다.
 - `UNKNOWN`은 공유 여부를 확인하지 않았거나 확인할 수 없다는 뜻이다. 행을 찾지 못하거나 파일의 해시가 다를 때도 `UNKNOWN`으로 다루고, 사람이 확인할 때까지 외부로 보내지 않는다.
+- A가 `UNKNOWN`으로 등록한 원문과 같은 파일을 B가 올려 `ALLOWED`로 확인하면, 저장 코드가 최초 행을 `ALLOWED`로 바꿀 수 있다. 이 상태 변경만으로는 B에게 원문을 외부로 보낼 권한이 있다는 사실을 확인할 수 없다. P01에 업로드 조회를 연결하기 전에 그 권한을 확인할 지점과 근거를 정하고, 확인 전에는 이 `ALLOWED`를 전송 허용 근거로 사용하지 않는다.
 
 ### 원문 참조
 
@@ -301,6 +303,7 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 | `created_at` | 시각 | 예 | PostgreSQL | DB가 기록한 평가 저장 시각 |
 
 - [P02 평가 노드](../src/reelforge/review_node.py)는 첫 초안의 판정을 저장하고, `READY`와 `CLEAR`인 판정의 정제본 참조, 파일 해시, 평가 ID를 다음 단계에 넘긴다. 저장 함수는 `document_versions`의 `STORED` 판본과 `external_resources`의 `DONE` Drive 작업에서 평가 대상 파일 ID와 파일 해시를 대조한다. 파일 해시는 문서 판본 발급용 해시와 구분한다.
+- `til_evaluations`에는 평가자 이름, 판정·공유 결과, 비교 집계값을 저장한다. P02의 항목별 판정과 근거 위치는 서버의 비공개 판정 JSON에 남는다. DB 행만으로는 근거 위치, `request_id`별 반영 여부, 실제 작성·평가 모델의 불변 버전을 복원할 수 없다.
 - 비교를 하지 않았으면 비교 ID와 네 비교 필드를 모두 `null`로 둔다. 비교를 시도했지만 결과가 `HOLD`면 비교 ID와 확인된 관찰값을 남기고 `adopted`를 `null`로 둔다. 현재 `RevisionReview`는 미확인 값을 보류로 처리하고, `til.Comparison`은 세 관찰값이 모두 확인된 경우의 불리언만 받는다.
 - `adopted`는 판본 비교 결과다. 콘티에 넘기기 전 아래 "TIL 채택 결정"의 조건을 함께 적용한다.
 - [수정 전후 비교](evaluation-examples.md#reviewing-a-revision-after-independent-evaluation)는 이전·현재 평가 이벤트를 각각 저장해 둔 결과와 대조한다. 이전 평가 안의 `request_id`별로 `fixed`를 기록하고, 사실·조건 보존(`preserved`)과 새 오류(`new_error`)를 따로 기록한다. 중복되거나 이전 평가에 없는 요청 ID는 거부한다.
@@ -836,6 +839,7 @@ AI는 같은 입력에도 다른 글을 쓸 수 있다. 그래서 1절의 콘티
 | 업로드 | `ALLOWED`로 등록한 원문을 `FORBIDDEN`으로 다시 올림 | 원문은 하나이고 처음 행이 `FORBIDDEN`이 된다 |
 | 업로드 | `FORBIDDEN`인 원문을 `ALLOWED`로 다시 올림 | `FORBIDDEN`을 유지한다 |
 | 업로드 | `UNKNOWN`인 원문을 다시 올리면서 허용을 확인함 | 처음 행이 `ALLOWED`가 되고 확인한 사람과 시각이 남는다 |
+| 업로드와 P01 연결 (후속 통합 검증 제안) | A가 `UNKNOWN`으로 등록한 원문을 B가 다시 올려 최초 행이 `ALLOWED`가 됐으나 B의 전송 권한은 미확인 | 외부 AI 호출이 0회인지 검증한다 |
 | 업로드 | `ALLOWED`인 원문을 확인 없이 다시 올림 | `ALLOWED`를 유지한다 |
 | 업로드 | `FORBIDDEN`인 원문을 고쳐 새 `revision`으로 등록 | `FORBIDDEN`으로 시작한다 |
 | 업로드 | 처음 올린 파일의 Drive 저장이 실패한 뒤 같은 파일을 다시 올림 | 같은 원문 번호로 저장을 마치고 파일은 하나다 |
