@@ -46,6 +46,7 @@ def _make_source(
     uploaded_by: str = "user-a",
     sharing_decided_by: str | None = "user-a",
     decided_unset: bool = False,
+    topic_id: str | None = None,
 ) -> Source:
     target = ref or raw().ref
     decided_at = (
@@ -64,6 +65,7 @@ def _make_source(
         sharing_decided_at=decided_at,
         uploaded_by=uploaded_by,
         sharing_decided_by=sharing_decided_by,
+        topic_id=topic_id,
     )
 
 
@@ -759,3 +761,48 @@ def test_draft_ledger_mismatch_blocks_review(
 
 def test_preflight_module_exports_may_save() -> None:
     assert preflight.may_save is may_save
+
+
+def test_preflight_checks_question_payload_topic_match_and_latest_revision() -> None:
+    src = raw()
+    linked = _make_source(src.ref, topic_id="topic-1")
+    newer = _make_source(src.ref.model_copy(update={"revision": "r2"}), topic_id="topic-1")
+    originals = [{"source": 1, "lines": ["1: ok"]}]
+    base_payload: dict[str, object] = {
+        "topic_id": "topic-1",
+        "category": "docker",
+        "question": "등록된 질문?",
+        "originals": originals,
+    }
+    revise_payload: dict[str, object] = {**base_payload, "draft": {}, "requests": []}
+
+    guard = TilPreflight(
+        destinations=frozenset({DEST}),
+        find_source=lambda *_: linked,
+        find_latest=lambda _: linked,
+    )
+    ok = guard.refine(_prompt(base_payload), sources=(src.ref,), service=DEST[0], project=DEST[1])
+    assert ok.allowed
+    assert set(ok.checks[0].allowed_fields) == refine_node.QUESTION_FIELDS
+
+    ok_rev = guard.refine(
+        _prompt(revise_payload), sources=(src.ref,), service=DEST[0], project=DEST[1]
+    )
+    assert ok_rev.allowed
+    assert set(ok_rev.checks[0].allowed_fields) == refine_node.REVISE_FIELDS | {"question"}
+
+    # topic_id 불일치
+    wrong_topic = guard.refine(
+        _prompt({**base_payload, "topic_id": "topic-2"}),
+        sources=(src.ref,),
+        service=DEST[0],
+        project=DEST[1],
+    )
+    assert not wrong_topic.allowed and wrong_topic.checks[0].sharing_ok is False
+
+    # 최신 판본 아님
+    stale_guard = replace(guard, find_latest=lambda _: newer)
+    stale = stale_guard.refine(
+        _prompt(base_payload), sources=(src.ref,), service=DEST[0], project=DEST[1]
+    )
+    assert not stale.allowed and stale.checks[0].sharing_ok is False
