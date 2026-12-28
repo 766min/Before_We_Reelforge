@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic, sleep
 from typing import Any
+from unicodedata import normalize
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -84,7 +85,7 @@ def test_new_account_waits_until_an_admin_approves(email: str) -> None:
         assert member.post("/auth/signup", json=body | {"email": email}).status_code == 409
         assert _login(member, email) == 204
         me = member.get("/auth/me").json()
-        assert (me["email"], me["role"]) == (email, None)
+        assert (me["email"], me["role"], me.pop("name")) == (email, None, None)
         assert email not in me["user_id"]
         # 헤더로 역할을 속여도 쓰지 않는다
         assert member.get(SCHEDULE, headers={"X-Role": "ADMIN"}).status_code == 403
@@ -275,6 +276,48 @@ def test_google_account_is_found_by_sub(email: str, monkeypatch: pytest.MonkeyPa
             found.append(client.get("/auth/me").json())
     assert found[0] == found[1]
     assert found[0]["role"] is None
+
+
+@needs_db
+def test_name_is_set_once_after_approval(email: str) -> None:
+    def save(client: TestClient, name: str) -> int:
+        return client.put("/auth/me/name", json={"name": name}).status_code
+
+    member_id, other_id = _join(email, "USER"), _join("other-" + email)
+    with _client() as member, _client() as other:
+        assert save(member, "돌돌이 kim") == 401
+        _login(member, email)
+        _login(other, "other-" + email)
+        # 승인 전에는 이름을 차지할 수 없다
+        assert save(other, "돌돌이 kim") == 403
+        assert users.set_name(other_id, "돌돌이 kim") is False
+        for wrong in ("", " 가 \n", "가" * 21, "돌돌\u200b이", "돌\0이"):
+            assert save(member, wrong) == 422
+        assert save(member, "  돌돌이   kim ") == 204
+        # 답을 못 받아 같은 이름을 다시 보낸 것은 괜찮고, 다른 이름으로는 못 바꾼다
+        assert [save(member, name) for name in ("돌돌이 kim", "새 이름")] == [204, 409]
+        assert member.get("/auth/me").json()["name"] == "돌돌이 kim"
+
+        with connect() as conn:
+            conn.execute(
+                "update users set role = 'USER', verify_code = null where user_id = %s", (other_id,)
+            )
+        users.set_role(member_id, None)  # 승인을 취소해도 전에 쓴 이름은 남는다
+        # 대소문자만 다르거나 한글을 나눠 적어도 같은 이름이다
+        assert save(other, normalize("NFD", "돌돌이 KIM")) == 409
+        assert other.get("/auth/me").json()["name"] is None
+
+
+@needs_db
+def test_two_people_cannot_take_a_name_at_once(email: str) -> None:
+    first, second = _join(email, "USER"), _join("b-" + email, "USER")
+    name = os.urandom(4).hex()
+    with ThreadPoolExecutor(1) as pool:
+        with connect() as conn:
+            conn.execute("update users set name = %s where user_id = %s", (name, first))
+            late = pool.submit(users.set_name, second, name)
+            _wait_for_locks(1)
+        assert isinstance(late.exception(timeout=10), users.NameTaken)
 
 
 @needs_db

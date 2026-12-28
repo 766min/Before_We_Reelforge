@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { type Account, api, ApiError, type Me, type Notice, ROLES } from "./api";
 import { Login } from "./login";
 import { Members } from "./members";
+import { AskName } from "./name";
 
 // 구글 로그인에 실패하면 서버가 /?error=이름 으로 돌려보낸다 (auth.py)
 const GOOGLE_ERRORS: Record<string, string> = {
@@ -35,6 +36,12 @@ export default function Page() {
     if (found.role === "ADMIN") await refresh();
     else setAccounts(undefined);
     return found;
+  }
+
+  /** 저장한 뒤 다시 읽는다. 실패하면 저장하기 전 화면 대신 다시 확인하게 한다. */
+  function reopen() {
+    setMe(undefined);
+    return enter();
   }
 
   function leave() {
@@ -139,13 +146,14 @@ export default function Page() {
             }
           />
         )}
-        {me?.role === "USER" && (
+        {me?.role && !me.name && <AskName run={run} reopen={reopen} />}
+        {me?.name && me.role === "USER" && (
           <section className="panel narrow field center">
             <h1>로그인했어요</h1>
             <p>TIL 올리기와 영상 확인 화면은 준비하고 있어요.</p>
           </section>
         )}
-        {me?.role === "ADMIN" && (
+        {me?.name && me.role === "ADMIN" && (
           <Members me={me} accounts={accounts} busy={busy} run={run} refresh={refresh} />
         )}
       </main>
