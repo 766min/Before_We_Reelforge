@@ -12,6 +12,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from adapters.drive import DriveFiles
 from common.config import optional
 from common.exception_handlers import register_exception_handlers
+from common.exceptions import FatalError
 from common.logger import setup_logging
 from ports.files import FileStore
 from ports.notifier import Notifier
@@ -103,13 +104,25 @@ def create_app(
 app = create_app()
 
 
+def _app_to_run() -> FastAPI:
+    """REELFORGE_GRAPH_ENABLED=true일 때만 그래프와 스케줄러까지 켠다."""
+    enabled = optional("REELFORGE_GRAPH_ENABLED", "false").lower()
+    if enabled not in ("true", "false"):
+        raise FatalError("REELFORGE_GRAPH_ENABLED에는 true나 false를 적으세요.")
+    if enabled == "false":
+        return app
+    from .graph_server import graph_app_from_env  # 그 모듈이 이 파일의 create_app을 쓴다
+
+    return graph_app_from_env()
+
+
 def main() -> None:
     setup_logging()
     if not WEB.is_dir():
         logger.warning("화면이 없습니다. web 폴더에서 npm ci와 npm run build를 실행하세요.")
     # 주소와 포트는 구글에 등록한 콜백 주소와 같아야 한다 (docs/login.md)
     # 접속 기록에는 구글이 보낸 로그인 코드가 남고, uvicorn 기본 로그 설정은 비밀값을 가리지 않는다
-    uvicorn.run(app, host="localhost", port=8080, access_log=False, log_config=None)
+    uvicorn.run(_app_to_run(), host="localhost", port=8080, access_log=False, log_config=None)
 
 
 if __name__ == "__main__":
