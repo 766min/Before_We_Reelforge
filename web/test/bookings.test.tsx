@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { Bookings } from "../app/bookings";
+import type { Run } from "../app/api";
 import type { Work } from "../app/progress";
 
 afterEach(cleanup);
@@ -19,16 +20,22 @@ const runs = [
   work("승인 전", { status: "PENDING_APPROVAL", publish_at: null }),
 ];
 
-function open(role: "USER" | "ADMIN") {
+function open(role: "USER" | "ADMIN", answer = () => new Response(null, { status: 204 })) {
   const calls: string[] = [];
   vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
     calls.push(`${init.method} ${decodeURIComponent(path)} ${init.body ?? ""}`.trim());
-    return new Response(null, { status: 204 });
+    return answer();
   });
   const reload = vi.fn(async () => {});
   const overview = { runs, queued: [], next_run_at: null };
-  render(<Bookings overview={overview} role={role} run={(go) => void go()} reload={reload} />);
-  return { calls, reload };
+  const said: string[] = [];
+  const run: Run = (go) =>
+    void go().then(
+      (notice) => said.push(`됨 ${notice?.text}`),
+      (error) => said.push(error.message),
+    );
+  render(<Bookings overview={overview} role={role} run={run} reload={reload} />);
+  return { calls, reload, said };
 }
 
 test("팀장은 한국 시각으로 옮기고, 한 번 더 물은 뒤 취소한다", async () => {
@@ -48,6 +55,17 @@ test("팀장은 한국 시각으로 옮기고, 한 번 더 물은 뒤 취소한�
   await waitFor(() => expect(calls[1]).toBe("POST /admin/bookings/예약/cancel"));
   // 시각이 지났거나 취소한 예약은 바꿀 수 없다
   expect(screen.queryByRole("button", { name: /지남|취소됨/ })).toBeNull();
+});
+
+test("노션에 적지 못했으면 됐다고 하지 않고 다시 누를 수 있게 둔다", async () => {
+  const { reload, said } = open("ADMIN", () =>
+    Response.json({ detail: "노션 카드에는 적지 못했어요." }, { status: 502 }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "예약 시각 바꾸기" }));
+  fireEvent.click(screen.getByRole("button", { name: "이 시각으로 바꾸기" }));
+  await waitFor(() => expect(said).toEqual(["노션 카드에는 적지 못했어요."]));
+  expect(reload).toHaveBeenCalledTimes(1);
+  screen.getByRole("button", { name: "이 시각으로 바꾸기" });
 });
 
 test("팀원은 보기만 한다", () => {

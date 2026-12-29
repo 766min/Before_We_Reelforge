@@ -7,7 +7,7 @@ from pathlib import Path
 from fastapi import FastAPI
 
 from adapters import learning_topics
-from adapters.bookings import BufferBookings
+from adapters.bookings import BookingCards, BufferBookings
 from adapters.drive import DriveFiles
 from adapters.elevenlabs import _VOICES
 from adapters.notion import DATA_SOURCES
@@ -100,7 +100,7 @@ def graph_app_from_env() -> FastAPI:
             extra_routers=(
                 selection_router(build, notifier, find_body),
                 review_router(build, notifier),
-                booking_router(build, notifier, BufferBookings()),
+                booking_router(build, notifier, BufferBookings(), BookingCards()),
                 recovery_router(
                     build, notifier, publisher=services.publisher, records=services.records
                 ),

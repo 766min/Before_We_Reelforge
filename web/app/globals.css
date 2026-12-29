@@ -240,6 +240,9 @@ legend {
 }
 
 .notice:not(:empty) {
+  position: sticky; /* 아래쪽 버튼을 눌러도 결과가 보이게 한다 */
+  top: 10px;
+  z-index: 2;
   width: fit-content;
   max-width: 100%;
   margin: 0 auto 18px;
@@ -330,7 +333,7 @@ nav button[aria-pressed="true"] {
 /* 화자마다 한 장씩인 콘티 */
 .boards {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
   gap: 18px;
   align-items: start;
 }
@@ -575,7 +578,14 @@ input.wide {
   .pair,
   .note .pair,
   .review {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .review video {
+    width: 100%;
+    height: auto;
+  }
+  .email {
+    flex-basis: 150px;
   }
 }
 
@@ -633,4 +643,22 @@ input.wide {
 }
 .edit input {
   width: 290px;
+  max-width: 100%;
+}
+@media (max-width: 760px) {
+  .bookings li {
+    grid-template-columns: 86px minmax(0, 1fr);
+    overflow-wrap: anywhere;
+  }
+  .bookings li > .row {
+    grid-column: 1 / -1;
+  }
+  .edit {
+    padding: 0;
+    background: none;
+  }
+  .edit input {
+    padding-inline: 8px;
+    font-size: 14px;
+  }
 }

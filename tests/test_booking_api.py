@@ -1,5 +1,6 @@
 """예약 취소와 시각 변경. 실제 DB와 그래프를 쓰고 Buffer와 Notion만 가짜다."""
 
+import json
 import os
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -27,12 +28,12 @@ from test_publication_nodes import (  # type: ignore[import-not-found]
     selected_result,
 )
 
-from adapters import bookings, users, videos
+from adapters import bookings, notion, users, videos
 from adapters.approved_video import ApprovedVideos
-from adapters.bookings import BufferBookings, Post
+from adapters.bookings import BookingCards, BufferBookings, Post
 from adapters.checkpoint import open_run
 from adapters.db import connect
-from common.exceptions import FatalError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.publisher import PostResult
 from ports.records import RecordStore
 from reelforge import auth, runs
@@ -56,10 +57,14 @@ class Buffer(Publisher):  # type: ignore[misc]
         self.saved: Post | None = Post("scheduled", datetime.fromisoformat(DUE), ("문구", ("v",)))
         self.lost = False  # 지웠지만 확인하지 못한 채 끊긴다
         self.deletes = 0
+        self.stuck = False  # 시각을 바꿔 달라는 요청이 듣지 않는다
+        self.published = False
 
     def result(self, post_id: str) -> PostResult:
         if self.saved is None:
             raise FatalError("get_post 요청이 거절됐습니다.")
+        if self.published:
+            return PostResult("PUBLISHED", "https://www.instagram.com/reel/abc/")
         return PostResult("SCHEDULED", None, due_at=self.saved.due_at)
 
     def read(self, post_id: str) -> Post | None:
@@ -74,13 +79,53 @@ class Buffer(Publisher):  # type: ignore[misc]
 
     def move(self, post_id: str, due: datetime) -> Post | None:
         assert self.saved
-        self.saved = Post("scheduled", due, self.saved.content)
+        if not self.stuck:
+            self.saved = Post("scheduled", due, self.saved.content)
         return self.saved
+
+
+class CardStore(Cards):  # type: ignore[misc]
+    """그래프와 BookingCards가 함께 쓰는 노션 카드. broken이 있으면 취소 상태를 적지 못한다."""
+
+    broken: ReelforgeError | None = None
+
+    def set_status(self, *args: Any, **kwargs: Any) -> None:
+        if self.broken:
+            raise self.broken
+        super().set_status(*args, **kwargs)
+
+
+def _notion(cards: CardStore, refuse: list[str]) -> FastMCP[Any]:
+    """카드 하나를 든 Notion. refuse에 적은 동기화 상태는 쓰기를 거절한다."""
+    server: FastMCP[Any] = FastMCP("notion")
+
+    @server.tool(name="notion-query-data-sources")
+    def query(data: dict[str, Any]) -> dict[str, Any]:
+        return {"results": [cards.card], "has_more": False}
+
+    @server.tool(name="notion-fetch")
+    def fetch(id: str) -> dict[str, Any]:
+        assert cards.card
+        url = cards.card["url"]
+        head = f'<page url="{url}"><ancestor-path><parent-data-source url="collection://cards">'
+        body = f"</ancestor-path><properties>{json.dumps(cards.card)}</properties></page>"
+        return {"metadata": {"type": "page"}, "url": url, "text": head + body}
+
+    @server.tool(name="notion-update-page")
+    def update(page_id: str, command: str, properties: dict[str, Any]) -> dict[str, Any]:
+        assert cards.card and command == "update_properties"
+        if properties["Sync Status"] in refuse:
+            raise ToolError('{"code":"rate_limited"}')
+        cards.card.update(properties)
+        return {}
+
+    return server
 
 
 class Booked:
     def __init__(self, run_id: str, folder: Path) -> None:
-        self.run_id, self.cards, self.buffer = run_id, Cards(run_id), Buffer()
+        self.run_id, self.cards, self.buffer = run_id, CardStore(run_id), Buffer()
+        self.refuse: list[str] = []
         path = folder / "approved.mp4"
         path.write_bytes(CONTENT)
         assessed = {
@@ -125,7 +170,7 @@ class Booked:
         }
         assert run_status(runs.answer(run_id, reply, build, self)) == "SCHEDULED"
         app = FastAPI()
-        app.include_router(booking_router(build, self, self.buffer))
+        app.include_router(booking_router(build, self, self.buffer, BookingCards()))
         self.app = app
 
     def send(self, text: str) -> None:
@@ -145,6 +190,11 @@ class Booked:
         )
         return client.post(f"/admin/bookings/{self.run_id}/{what}", json=body).status_code
 
+    def card(self) -> tuple[datetime, str]:
+        """노션 카드에 보이는 예약 시각과 동기화 상태."""
+        row = self.cards.card
+        return datetime.fromisoformat(row["date:Scheduled At:start"]), row["Sync Status"]
+
     def saved(self) -> StateSnapshot:
         with open_run(self.run_id) as saver:
             graph: runs.Graph = self.build(saver)
@@ -154,7 +204,12 @@ class Booked:
 @pytest.fixture
 def booked(run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Booked]:
     install_transport(monkeypatch)
-    yield Booked(run_id, tmp_path)
+    booked = Booked(run_id, tmp_path)
+    server = _notion(booked.cards, booked.refuse)
+    monkeypatch.setattr(notion, "connect", lambda: Client(server))
+    monkeypatch.setattr(notion, "_READ_BACK_WAITS", (0,))
+    monkeypatch.setenv("NOTION_PUBLICATIONS_DATA_SOURCE_ID", "cards")
+    yield booked
     with connect() as conn:
         conn.execute("delete from booking_changes where run_id = %s", (run_id,))
         conn.execute("delete from login_sessions where user_id = %s", (run_id,))
@@ -215,7 +270,80 @@ def test_moving_keeps_the_approval_and_checks_at_the_new_time(booked: Booked) ->
     assert after.interrupts[0].value["next_check_at"] == LATER.isoformat()
     assert after.values["approval_digest"] == before["approval_digest"]
     assert _ledger(booked.run_id) == "SCHEDULED"
+    assert booked.card() == (LATER, "SYNCED")
     assert booked.post("ADMIN", "cancel") == 204  # 옮긴 뒤에도 취소할 수 있다
+
+
+MOVE = {"publish_at": LATER.isoformat()}
+APPROVED = datetime.fromisoformat(DUE)
+
+
+def test_buffer_is_not_moved_when_notion_cannot_be_marked_first(booked: Booked) -> None:
+    booked.refuse.append("PROCESSING")
+    assert booked.post("ADMIN", "time", MOVE) == 503
+    assert booked.buffer.saved and booked.buffer.saved.due_at == APPROVED
+    assert booked.card() == (APPROVED, "SYNCED")
+
+
+@pytest.mark.parametrize(
+    "refuse, left", [(["SYNCED"], "FAILED"), (["SYNCED", "FAILED"], "PROCESSING")]
+)
+def test_a_time_not_written_to_notion_is_a_failure_until_pressed_again(
+    booked: Booked, refuse: list[str], left: str
+) -> None:
+    booked.refuse.extend(refuse)
+    assert booked.post("ADMIN", "time", MOVE) == 502
+    assert booked.buffer.saved and booked.buffer.saved.due_at == LATER
+    assert booked.card() == (APPROVED, left)
+    # 게시 확인은 그래도 옮긴 시각에 한다
+    assert booked.saved().interrupts[0].value["next_check_at"] == LATER.isoformat()
+
+    booked.refuse.clear()
+    assert booked.post("ADMIN", "time", MOVE) == 204
+    assert booked.card() == (LATER, "SYNCED")
+
+
+def test_a_move_buffer_ignored_leaves_the_card_as_it_was(booked: Booked) -> None:
+    booked.buffer.stuck = True
+    assert booked.post("ADMIN", "time", MOVE) == 502
+    assert booked.card() == (APPROVED, "SYNCED")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"date:Scheduled At:start": "2099-01-01T00:00:00+00:00"},  # 사람이 고친 시각
+        {"Publish Status": "PUBLISHED"},
+        {"Buffer Post ID": "other"},
+        {"Instagram URL": "https://www.instagram.com/reel/abc/"},
+    ],
+)
+def test_a_card_that_is_not_this_booking_is_not_overwritten(
+    booked: Booked, change: dict[str, str]
+) -> None:
+    booked.cards.card.update(change)
+    before = dict(booked.cards.card)
+    assert booked.post("ADMIN", "time", MOVE) == 409
+    assert booked.cards.card == before
+    assert booked.buffer.saved and booked.buffer.saved.due_at == APPROVED
+
+
+@pytest.mark.parametrize("error", [RetryableError("끊겼다"), ManualRequiredError("모른다")])
+def test_a_cancel_not_written_to_notion_is_not_a_success(
+    booked: Booked, error: ReelforgeError
+) -> None:
+    booked.cards.broken = error
+    assert booked.post("ADMIN", "cancel") == 502
+    assert booked.buffer.saved is None and _ledger(booked.run_id) == "CANCELLED"
+    assert booked.cards.card["Publish Status"] == "SCHEDULED"
+
+
+def test_a_moved_post_is_still_recorded_when_published(booked: Booked) -> None:
+    assert booked.post("ADMIN", "time", MOVE) == 204
+    booked.buffer.published = True
+    runs.proceed(booked.run_id, booked.build, booked)
+    assert booked.cards.card["Publish Status"] == "PUBLISHED"
+    assert booked.card() == (LATER, "SYNCED")
 
 
 def test_buffer_edits_are_judged_by_reading_the_post_again(

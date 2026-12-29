@@ -61,11 +61,7 @@ export function Bookings({
       <div className="field">
         <h1>게시 예약</h1>
         <p>승인한 릴스가 언제 올라가는지 보여 줘요.</p>
-        {role === "ADMIN" && (
-          <small>
-            여기서 바꾼 시각은 Buffer 예약에만 반영돼요. 노션 카드에는 처음 승인한 시각이 남아요.
-          </small>
-        )}
+        {role === "ADMIN" && <small>시각을 바꾸면 Buffer 예약과 노션 카드를 함께 고쳐요.</small>}
       </div>
       {overview === undefined && <p>예약을 불러오고 있어요.</p>}
       {overview === null && <p>예약을 불러오지 못했어요. 잠시 뒤 저절로 다시 불러와요.</p>}
@@ -75,13 +71,21 @@ export function Bookings({
           <h2>
             {title} <small>{about}</small>
           </h2>
+          {works === cancelled && (
+            <p>
+              취소한 영상은 여기서 다시 예약할 수 없어요. 다시 올리는 방법은 팀에서 아직 정하지
+              않았어요.
+            </p>
+          )}
           <ul className="bookings">
             {works.map((work) => (
               <Row
                 key={work.run_id}
                 work={work}
                 admin={role === "ADMIN"}
-                mode={open.startsWith(`${work.run_id} `) ? open.split(" ")[1] : ""}
+                mode={
+                  !work.cancelled && open.startsWith(`${work.run_id} `) ? open.split(" ")[1] : ""
+                }
                 setMode={(mode) => setOpen(mode && `${work.run_id} ${mode}`)}
                 send={(...rest) => send(work, ...rest)}
               />
@@ -172,8 +176,8 @@ function Row({
         <div className="edit field">
           <h3>이 릴스를 올리지 않을까요?</h3>
           <p>
-            Buffer에서 예약을 지워요. 되돌릴 수 없고, 이 영상은 여기서 다시 예약할 수 없어요. 만든
-            영상은 Drive에 남아요.
+            Buffer에서 예약을 지워요. 되돌릴 수 없고, 이 영상을 다시 예약하는 방법은 아직 없어요.
+            시각만 바꾸려면 “시각 바꾸기”를 써 주세요. 만든 영상은 Drive에 남아요.
           </p>
           <div className="row">
             {keep}
