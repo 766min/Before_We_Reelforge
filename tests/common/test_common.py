@@ -1,12 +1,13 @@
 import logging
 import re
+import time
 from pathlib import Path
 
 import pytest
 
 from common.config import optional, positive_int, require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
-from common.logger import MaskingFormatter, setup_logging
+from common.logger import MaskingFormatter, mask, setup_logging
 
 # .env.example에서 로그에 나와도 되는 이름. 새 이름은 여기 적거나 로그에서 가려져야 한다
 _NOT_SECRET = {
@@ -135,6 +136,12 @@ def test_log_keeps_normal_values(monkeypatch: pytest.MonkeyPatch) -> None:
         ("postgresql://user:pw@host/db", "postgresql://user:***@host/db"),
         ("https://example.com/a:b", "https://example.com/a:b"),
         ("fake.user@example.com으로 보냄", "***으로 보냄"),
+        ("fake+tag@example.com", "***"),
+        ("fake@localhost a@ @b.c", "fake@localhost a@ @b.c"),
+        ("a@b.co+c@d.com+e@f.com", "*********"),  # 앞 주소에 붙어 시작하는 주소
+        ("010 0000 0000+a@b.com", "******"),
+        ("010 0000 0000@x.com", "***@x.com"),
+        ("010-0000-0000.a@b.com", "***"),
         ("연락처 010-0000-0000", "연락처 ***"),
         ("연락처 01000000000", "연락처 ***"),
         ("연락처 +82 10-0000-0000", "연락처 ***"),
@@ -145,6 +152,15 @@ def test_log_keeps_normal_values(monkeypatch: pytest.MonkeyPatch) -> None:
 )
 def test_log_hides_patterns(message: str, expected: str) -> None:
     assert _format(message) == expected
+
+
+@pytest.mark.parametrize("unit", ["+", "a.", "a@", "010-0000-0000."])
+def test_mask_handles_long_input_quickly(unit: str) -> None:
+    """외부 입력이 로그에 남을 때 가리기가 서버를 붙잡지 않는다. 제곱 시간이면 수십 초 걸린다."""
+    text = unit * (200_000 // len(unit))
+    started = time.perf_counter()
+    mask(text)
+    assert time.perf_counter() - started < 3
 
 
 def test_setup_logging_hides_secret_in_traceback(
