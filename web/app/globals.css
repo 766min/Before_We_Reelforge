@@ -647,13 +647,22 @@ input.wide {
 }
 @media (max-width: 760px) {
   .bookings li {
-    grid-template-columns: 86px minmax(0, 1fr);
-    overflow-wrap: anywhere;
+    grid-template-columns: 72px minmax(0, 1fr);
+    gap: 12px;
+    padding: 14px;
+    overflow-wrap: break-word;
   }
+  /* 날짜와 시각을 나란히 두고 제목은 그 아래 카드 너비로 펼친다 */
+  .leaf + div {
+    display: contents;
+  }
+  .leaf + div h3,
   .bookings li > .row {
     grid-column: 1 / -1;
+    order: 1;
   }
   .edit {
+    order: 1;
     padding: 0;
     background: none;
   }
