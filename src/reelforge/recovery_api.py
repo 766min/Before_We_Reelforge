@@ -157,26 +157,39 @@ def recovery_router(
         admin_id: Annotated[str, Depends(current_admin)],
         token: Token = None,
     ) -> dict[str, Any]:
-        found = _resumable(saved(run_id))
-        refused = HTTPException(409, "이 요청으로 이어 갈 수 있는 상태가 아닙니다.")
-        if found is None or found[:2] != (body.stage, body.target):
-            raise refused
+        # M03을 포함한 모든 재개 요청의 결과를 남긴다. 사유와 오류 문구는 비밀값이 섞일 수 있어 뺀다
+        def audit(result: str) -> None:
+            logger.info("실행 재개: %s %s 관리자 %s 결과 %s", run_id, body.stage, admin_id, result)
 
-        def check(snapshot: StateSnapshot) -> None:
-            recheck_admin(token)
-            # 잠근 뒤에 다시 본다. 그사이 이어 갔거나 다른 오류로 멈췄으면 돌리지 않는다
-            if _resumable(snapshot) != found:
+        try:
+            found = _resumable(saved(run_id))
+            refused = HTTPException(409, "이 요청으로 이어 갈 수 있는 상태가 아닙니다.")
+            if found is None or found[:2] != (body.stage, body.target):
                 raise refused
-            if body.stage == "M03":
-                return
-            # 오류에는 한 화자만 남으므로 이 단계의 화자를 모두 확인한다
-            speakers = MASTER if body.stage == "P05" else [n for n in PERSONAS if n not in MASTER]
-            if missing := _unready_personas(records, speakers):
-                raise HTTPException(409, f"등록을 확인하지 못한 페르소나: {', '.join(missing)}")
-            logger.info("실행 재개: %s %s 관리자 %s", run_id, body.stage, admin_id)
 
-        after = runs.proceed(run_id, build, notifier, check=check, fixed=found[2])
-        return {"run_id": run_id, "run_status": run_status(after)}
+            def check(snapshot: StateSnapshot) -> None:
+                recheck_admin(token)
+                # 잠근 뒤에 다시 본다. 그사이 이어 갔거나 다른 오류로 멈췄으면 돌리지 않는다
+                if _resumable(snapshot) != found:
+                    raise refused
+                if body.stage == "M03":
+                    return
+                # 오류에는 한 화자만 남으므로 이 단계의 화자를 모두 확인한다
+                general = [name for name in PERSONAS if name not in MASTER]
+                speakers = MASTER if body.stage == "P05" else general
+                if missing := _unready_personas(records, speakers):
+                    raise HTTPException(409, f"등록을 확인하지 못한 페르소나: {', '.join(missing)}")
+
+            after = runs.proceed(run_id, build, notifier, check=check, fixed=found[2])
+        except HTTPException as error:
+            audit(f"거절 {error.status_code}")
+            raise
+        except Exception as error:
+            audit(f"실패 {type(error).__name__}")
+            raise
+        status = run_status(after)
+        audit(status)
+        return {"run_id": run_id, "run_status": status}
 
     @router.post("/{run_id}/shorten")
     def shorten_storyboard(

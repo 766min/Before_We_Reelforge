@@ -81,7 +81,7 @@ nodes.update(video_nodes(voice, load_til=load_til))
 2. `POST /admin/recovery/{run_id}/resume`에 `{"stage": …, "target": …, "feedback": "확인한 내용"}`을 보냅니다. 같은 실행 ID와 체크포인트에서 그 단계만 다시 돕니다.
 3. `SHORTEN`에서 기다리면 `GET`의 `shorten.request_id`를 넣어 `POST /admin/recovery/{run_id}/shorten`에 `{"request_id": …, "decision": "edit_conti", "feedback": "줄일 내용"}`을 보냅니다. `edit_conti` 대신 `discard`로 폐기할 수 있습니다. 고친 콘티는 평가를 다시 거쳐 `M01`부터 만들고 `H02` 승인을 받습니다. 음성 비용이 다시 들며, 영상 재제작 횟수(2회)를 함께 씁니다.
 
-`P04`를 다시 돌릴 때 AI를 다시 부르지 않는 것은 `REELFORGE_DATA_DIR/storyboards`의 콘티 파일이 남아 있을 때입니다. 관리자와 사유는 서버 로그에 실행 ID, 단계, 관리자 ID만 남습니다.
+`P04`를 다시 돌릴 때 AI를 다시 부르지 않는 것은 `REELFORGE_DATA_DIR/storyboards`의 콘티 파일이 남아 있을 때입니다. 재개 요청은 단계마다 서버 로그에 실행 ID, 단계, 관리자 ID, 결과만 남고 `feedback` 원문은 남기지 않습니다.
 
 ## 함수만 쓰는 법
 

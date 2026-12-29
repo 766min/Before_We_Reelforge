@@ -122,11 +122,20 @@ def test_other_fatal_errors_and_non_admins_are_refused(monkeypatch: pytest.Monke
     assert run.calls.count("P04") == 1
 
 
-def test_stored_m03_failure_resumes_without_redoing_voice(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stored_m03_failure_resumes_without_redoing_voice(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     run, broken = _failing("M03", TOO_LONG)
     api = _client(run, monkeypatch, Records())
     broken.clear()
-    assert _resume(api).status_code == 200
+    caplog.set_level("INFO", logger=recovery_api.__name__)
+    assert _resume(api, target="a@9", feedback="비밀-사유").status_code == 409
+    assert _resume(api, feedback="비밀-사유").status_code == 200
+    logged = [r.getMessage() for r in caplog.records if r.name == recovery_api.__name__]
+    assert logged == [
+        "실행 재개: run-1 M03 관리자 u1 결과 거절 409",
+        "실행 재개: run-1 M03 관리자 u1 결과 PENDING_APPROVAL",
+    ]
     assert run.waiting["stage"] == "H02"
     assert [run.calls.count(name) for name in ("P04", "M01", "M02", "M03")] == [1, 1, 1, 2]
 
