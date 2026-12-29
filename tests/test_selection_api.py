@@ -268,7 +268,7 @@ def test_revoke_inside_run_lock(run_id: str, monkeypatch: pytest.MonkeyPatch, st
 
     site = Site(run_id, Run((80, 80, 59)))
     request = site.request()["request_id"]
-    original = runs.open_run
+    original = open_run
     entered = []
 
     @contextmanager

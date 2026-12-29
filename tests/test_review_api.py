@@ -401,7 +401,7 @@ def test_revoke_inside_run_lock(
 
     site = Site(run_id, tmp_path / "v.mp4")
     request = site.request()["request_id"]
-    original = runs.open_run
+    original = open_run
     entered = []
 
     @contextmanager
