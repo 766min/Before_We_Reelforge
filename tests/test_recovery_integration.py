@@ -684,3 +684,193 @@ def test_x01_first_cancelled_notion_unsynced_and_verify_syncs(
     assert "수동으로 확인해야 합니다." in unknown_retry.text
     assert len(cards.writes) == writes_after_sync
     assert publisher.schedule_calls == 1
+
+
+@pytest.mark.parametrize("tamper", ["external_id", "parent_id", "content_hash", "card_parent_id"])
+def test_x01_cancelled_mismatched_done_journal_is_unverified_and_not_modified(
+    recovery_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tamper: str,
+) -> None:
+    """DONE 취소 저널의 근거가 현재 카드와 다르면 미검증으로 보고하고 행을 고치지 않는다."""
+    from typing import Any
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from test_publication_flow import (
+        BOARD,
+        BOARD_FILE,
+        BOARD_SOURCE,
+        Cards,
+        Storage,
+        storyboard_row,
+    )
+    from test_publication_nodes import (
+        CONTENT,
+        DUE,
+        HASH,
+        Publisher,
+    )
+
+    from adapters import storyboards, users
+    from common.exception_handlers import register_exception_handlers
+    from ports.records import RecordStore
+    from reelforge import runs
+    from reelforge.auth import COOKIE
+    from reelforge.graph import run_status
+    from reelforge.publication_flow import build_publication_nodes
+    from reelforge.recovery_api import recovery_router
+    from reelforge.recovery_nodes import RecoverPublicationNode
+
+    storyboards.mark_stored("a", 1, BOARD_FILE)
+    sb_claim = resources.claim(
+        "notion",
+        "storyboards",
+        "a",
+        1,
+        content_hash="a" * 64,
+        run_id=recovery_id,
+        parent_id=BOARD_SOURCE,
+    )
+    resources.mark_sent(sb_claim)
+    resources.done(sb_claim, BOARD)
+
+    class CandidateCards:
+        def __init__(self, target_run_id: str) -> None:
+            self._inner = Cards(target_run_id)
+            self._inner.board = {**storyboard_row(target_run_id), "Candidate ID": "a"}
+
+        @property
+        def writes(self) -> list[Any]:
+            return cast(list[Any], self._inner.writes)
+
+        def source_id(self, database: str) -> str:
+            return cast(str, self._inner.source_id(database))
+
+        def find(self, database: str, key: object, *, source_id: str | None = None) -> Any:
+            self._inner.finds += 1
+            if database == "Storyboards":
+                assert key == {"Candidate ID": "a", "Version": 1}
+                assert source_id in (None, BOARD_SOURCE)
+                return self._inner.board
+            assert database == "Publications"
+            return self._inner.card
+
+        def create(
+            self,
+            database: str,
+            values: Any,
+            *,
+            source_id: str | None = None,
+            before_write: Any = None,
+        ) -> Any:
+            return self._inner.create(
+                database, values, source_id=source_id, before_write=before_write
+            )
+
+        def set_publish_info(
+            self,
+            key: object,
+            values: object,
+            *,
+            page_id: str,
+            expected_scheduled_at: Any = None,
+        ) -> None:
+            self._inner.set_publish_info(
+                key, values, page_id=page_id, expected_scheduled_at=expected_scheduled_at
+            )
+
+        def set_status(
+            self, database: str, key: object, column: str, value: str, *, page_id: str
+        ) -> None:
+            self._inner.set_status(database, key, column, value, page_id=page_id)
+
+    path = tmp_path / "approved.mp4"
+    path.write_bytes(CONTENT)
+    cards, storage, publisher = CandidateCards(recovery_id), Storage(), Publisher()
+    flow = build_publication_nodes(
+        storage=storage,
+        records=cast(RecordStore, cards),
+        publisher=publisher,
+        can_share=lambda _s: True,
+    )
+    run_obj = Run(
+        M03=lambda _s: {
+            "video_id": recovery_id,
+            "video_version": 1,
+            "preview_ref": str(path),
+            "preview_sha256": HASH,
+            "qc": True,
+            "caption": "문구",
+            "channel_id": "channel",
+            "publish_at": DUE,
+        },
+        **flow.as_graph_nodes(),
+        X01=RecoverPublicationNode(publisher.result, tmp_path, lambda _t: True),
+    )
+    review = Reviewing(recovery_id, run_obj)
+    assert run_status(review.answer("approve")) == "SCHEDULED"
+
+    build = on_db(run_obj)
+    config: dict[str, Any] = {"configurable": {"thread_id": recovery_id}}
+    publisher.post = PostResult("CANCELLED", None)
+    with open_run(recovery_id) as saver:
+        build(saver).update_state(config, {"publication": "UNKNOWN"}, as_node="V01")
+    stopped = runs.proceed(recovery_id, build, review.slack)
+    assert run_status(stopped) == "MANUAL_REQUIRED"
+
+    admin = users.User(recovery_id, f"{recovery_id}@example.org", "ADMIN", None, "관리자")
+    monkeypatch.setattr(users, "find", {"tok": admin}.get)
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(recovery_router(build, review.slack, publisher=publisher))
+    client = TestClient(app, cookies={COOKIE: "tok"})
+
+    synced = client.post(
+        f"/admin/recovery/{recovery_id}/verify-publication",
+        json={"feedback": "취소된 Notion 카드 동기화"},
+    )
+    assert synced.status_code == 200
+    cancel_key = resources.operation_key("notion", "publication_cancelled", recovery_id, 1)
+    card_key = resources.operation_key("notion", "publications", recovery_id, 1)
+
+    with connect() as conn:
+        if tamper == "external_id":
+            conn.execute(
+                "update external_resources set external_id = %s where operation_key = %s",
+                ("b" * 32, cancel_key),
+            )
+        elif tamper == "parent_id":
+            conn.execute(
+                "update external_resources set parent_id = 'wrong-source' where operation_key = %s",
+                (cancel_key,),
+            )
+        elif tamper == "content_hash":
+            conn.execute(
+                "update external_resources set content_hash = %s where operation_key = %s",
+                ("0" * 64, cancel_key),
+            )
+        else:
+            conn.execute(
+                "update external_resources set parent_id = 'wrong-source' where operation_key = %s",
+                (card_key,),
+            )
+
+    before_cancel = resources.read(cancel_key)
+    assert before_cancel is not None and before_cancel.status == "DONE"
+    writes_before = len(cards.writes)
+
+    inspected = client.get(f"/admin/recovery/{recovery_id}")
+    assert inspected.status_code == 200
+    assert inspected.json()["reason"] == "POST_CANCELLED_NOTION_UNVERIFIED"
+
+    rejected = client.post(
+        f"/admin/recovery/{recovery_id}/verify-publication",
+        json={"feedback": "불일치 DONE 저널 재실행 시도"},
+    )
+    assert rejected.status_code == 409
+    assert "현재 카드와 다릅니다" in rejected.text
+    assert resources.read(cancel_key) == before_cancel
+    assert len(cards.writes) == writes_before
+    assert publisher.schedule_calls == 1

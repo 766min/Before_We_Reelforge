@@ -17,7 +17,7 @@ from . import runs
 from .auth import Token, current_admin, recheck_admin
 from .graph import run_status
 from .publication_nodes import _approved_request, _approved_video, read_booking
-from .recovery import inspect_saved_run
+from .recovery import _cancelled_sync_matches, _saved_publication_card, inspect_saved_run
 from .runs import Build
 from .state import State
 
@@ -162,7 +162,16 @@ def recovery_router(
                     )
                     if sync is not None:
                         if sync.status == "DONE":
-                            raise HTTPException(409, "이미 Notion 취소 상태 동기화가 완료됐습니다.")
+                            card = _saved_publication_card(state)
+                            if _cancelled_sync_matches(state, sync, card, post_id=post_id):
+                                raise HTTPException(
+                                    409, "이미 Notion 취소 상태 동기화가 완료됐습니다."
+                                )
+                            raise HTTPException(
+                                409,
+                                "Notion 취소 상태 작업 기록이 현재 카드와 다릅니다. "
+                                "수동으로 확인해야 합니다.",
+                            )
                         if sync.status == "UNKNOWN":
                             raise HTTPException(
                                 409, "이전 Notion 취소 상태 반영 결과를 수동으로 확인해야 합니다."

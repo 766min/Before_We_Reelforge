@@ -1,7 +1,9 @@
 """Inspect a saved run before anyone resumes an uncertain operation."""
 
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from typing import Literal, cast
 
 from langchain_core.runnables import RunnableConfig
@@ -15,6 +17,7 @@ from ports.publisher import PostResult, Publisher
 from . import publication_nodes, runs
 from .cleanup import unresolved_retention_effects
 from .graph import approval_digest, run_status
+from .publication_flow import _page
 from .runs import Build
 from .state import State
 
@@ -72,25 +75,69 @@ def _saved_cancelled_sync(state: State) -> resources.Record | None:
     )
 
 
+def _saved_publication_card(state: State) -> resources.Record | None:
+    if not state.get("notion_id") or not state.get("video_id") or not state.get("video_version"):
+        return None
+    return resources.read(
+        resources.operation_key("notion", "publications", state["video_id"], state["video_version"])
+    )
+
+
+def _cancelled_sync_matches(
+    state: State,
+    sync: resources.Record,
+    card: resources.Record | None,
+    *,
+    post_id: str | None = None,
+) -> bool:
+    try:
+        page_id = _page(state.get("notion_id"))
+    except ManualRequiredError:
+        return False
+    effective_post_id = post_id or state.get("buffer_post_id")
+    if not effective_post_id:
+        return False
+    expected_digest = sha256(
+        json.dumps([page_id, effective_post_id, "CANCELLED"]).encode("utf-8")
+    ).hexdigest()
+    return (
+        card is not None
+        and card.status == "DONE"
+        and card.external_id == page_id
+        and bool(card.parent_id)
+        and (sync.parent_id, sync.external_id, sync.content_hash)
+        == (card.parent_id, page_id, expected_digest)
+    )
+
+
 def _cancelled_notion_reason(
-    state: State, read_cancelled_sync: BookingLookup | None, *, checked_post: bool
+    state: State,
+    read_cancelled_sync: BookingLookup | None,
+    read_publication_card: BookingLookup | None,
+    *,
+    checked_post: bool,
 ) -> str:
     base = "POST_CANCELLED" if checked_post else "BOOKING_CANCELLED_REQUIRES_REVIEW"
+    unverified = (
+        "POST_CANCELLED_NOTION_UNVERIFIED"
+        if checked_post
+        else "BOOKING_CANCELLED_NOTION_UNVERIFIED"
+    )
     if read_cancelled_sync is None or not state.get("notion_id"):
         return base
     try:
         sync = read_cancelled_sync(state)
+        if sync is not None and sync.status == "DONE":
+            if read_publication_card is None:
+                return unverified
+            card = read_publication_card(state)
+            return base if _cancelled_sync_matches(state, sync, card) else unverified
     except (ReelforgeError, OSError):
         return "POST_LOOKUP_FAILED" if checked_post else "BOOKING_CANCELLED_NOTION_UNSYNCED"
-    if sync is not None:
-        if sync.status == "DONE":
-            return base
-        if sync.status == "UNKNOWN":
-            return (
-                "POST_CANCELLED_NOTION_UNKNOWN"
-                if checked_post
-                else "BOOKING_CANCELLED_NOTION_UNKNOWN"
-            )
+    if sync is not None and sync.status == "UNKNOWN":
+        return (
+            "POST_CANCELLED_NOTION_UNKNOWN" if checked_post else "BOOKING_CANCELLED_NOTION_UNKNOWN"
+        )
     return "POST_CANCELLED_NOTION_UNSYNCED" if checked_post else "BOOKING_CANCELLED_NOTION_UNSYNCED"
 
 
@@ -110,6 +157,7 @@ def inspect_saved_run(
         publisher=publisher,
         review_recorded=_saved_review_recorded,
         read_cancelled_sync=_saved_cancelled_sync,
+        read_publication_card=_saved_publication_card,
     )
 
 
@@ -210,6 +258,7 @@ def inspect_recovery(
     publisher: Publisher | None = None,
     review_recorded: ReviewRecorded | None = None,
     read_cancelled_sync: BookingLookup | None = None,
+    read_publication_card: BookingLookup | None = None,
 ) -> RecoveryPlan:
     """Read the checkpoint, execution log and optionally the confirmed Buffer operation.
 
@@ -219,6 +268,8 @@ def inspect_recovery(
     answers and the review ledger for this run and its video revisions.
     read_cancelled_sync reads the notion:publication_cancelled journal entry when
     a Notion card exists so unsynced or unknown cancellations are explicit.
+    read_publication_card reads the notion:publications journal entry so a DONE
+    cancellation sync is checked against the card's page, data source, and digest.
     """
     if not run_id.strip():
         raise FatalError("실행 ID가 필요합니다.")
@@ -241,7 +292,9 @@ def inspect_recovery(
             if plan.reason == "BOOKING_CANCELLED_REQUIRES_REVIEW":
                 return replace(
                     plan,
-                    reason=_cancelled_notion_reason(state, read_cancelled_sync, checked_post=False),
+                    reason=_cancelled_notion_reason(
+                        state, read_cancelled_sync, read_publication_card, checked_post=False
+                    ),
                 )
             return plan
         try:
@@ -271,7 +324,9 @@ def inspect_recovery(
             return RecoveryPlan(
                 "MANUAL",
                 plan.stage,
-                _cancelled_notion_reason(state, read_cancelled_sync, checked_post=True),
+                _cancelled_notion_reason(
+                    state, read_cancelled_sync, read_publication_card, checked_post=True
+                ),
                 plan.last_event,
                 post,
             )
