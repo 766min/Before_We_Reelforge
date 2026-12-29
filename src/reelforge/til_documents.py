@@ -81,34 +81,16 @@ def register(
         desired_status = (
             "SUPERSEDED" if _has_active_higher_approved(reader, records, ref) else "ACTIVE"
         )
+        # 이미 있는 행은 만들기 직전의 확인을 거치지 않으므로 상태를 바꾸기 직전에 다시 본다
+        check()
         if row.get("Version Status") != desired_status:
-            records.set_status(
-                "Documents",
-                {"Document ID": ref.document_id, "Version": ref.version},
-                "Version Status",
-                desired_status,
-                page_id=page_id,
-            )
+            _set_status(records, ref, "Version Status", desired_status, page_id)
             # 지연된 ACTIVE 쓰기가 끝난 직후에도 더 높은 승인 판본이 ACTIVE면 하나로 수렴시킨다
             if desired_status == "ACTIVE" and _has_active_higher_approved(reader, records, ref):
                 desired_status = "SUPERSEDED"
-                records.set_status(
-                    "Documents",
-                    {"Document ID": ref.document_id, "Version": ref.version},
-                    "Version Status",
-                    desired_status,
-                    page_id=page_id,
-                )
-        evaluation = reader.read_evaluation(ref)
-        if evaluation and row.get("Review Status") != evaluation.decision:
-            records.set_status(
-                "Documents",
-                {"Document ID": ref.document_id, "Version": ref.version},
-                "Review Status",
-                evaluation.decision,
-                page_id=page_id,
-            )
+                _set_status(records, ref, "Version Status", desired_status, page_id)
 
+        # ACTIVE로 바꾼 뒤 공유가 철회돼도 ACTIVE가 둘로 남지 않게 앞 판본은 마저 내린다
         if desired_status == "ACTIVE" and verified_older:
             with connect() as conn:
                 approved_versions = {
@@ -120,14 +102,21 @@ def register(
                 if old_row.get("Version Status") != "SUPERSEDED" and (
                     old.version in approved_versions or old_row.get("Version Status") == "ACTIVE"
                 ):
-                    records.set_status(
-                        "Documents",
-                        {"Document ID": old.document_id, "Version": old.version},
-                        "Version Status",
-                        "SUPERSEDED",
-                        page_id=old_page_id,
-                    )
+                    _set_status(records, old, "Version Status", "SUPERSEDED", old_page_id)
+
+        check()
+        evaluation = reader.read_evaluation(ref)
+        if evaluation and row.get("Review Status") != evaluation.decision:
+            _set_status(records, ref, "Review Status", evaluation.decision, page_id)
+            check()
         return page_id
+
+
+def _set_status(
+    records: RecordStore, ref: DocumentRef, column: str, value: str, page_id: str
+) -> None:
+    key: dict[str, str | int] = {"Document ID": ref.document_id, "Version": ref.version}
+    records.set_status("Documents", key, column, value, page_id=page_id)
 
 
 @contextmanager
@@ -200,7 +189,7 @@ def _is_active(reader: AdoptionEvidenceReader, records: RecordStore, higher: _Hi
     source_id = records.source_id("Documents")
     if work is None or work.parent_id != source_id:
         return False
-    if work.status == "UNKNOWN" and work.external_id:
+    if work.status == "UNKNOWN":  # 조회에 안 보여도 뒤늦게 나타날 수 있어 ID가 없어도 멈춘다
         raise ManualRequiredError(
             f"이전 요청의 결과를 사람이 확인해야 합니다: {work.operation_key}"
         )
@@ -209,7 +198,10 @@ def _is_active(reader: AdoptionEvidenceReader, records: RecordStore, higher: _Hi
         "Version": higher.ref.version,
     }
     page_id = work.external_id if work.status == "DONE" else None
-    if work.status == "SENT" and (row := records.find("Documents", key, source_id=source_id)):
+    if work.status == "SENT":
+        row = records.find("Documents", key, source_id=source_id)
+        if row is None:  # 아직 안 보이는 것일 수 있어 없다고 보지 않는다
+            raise RetryableError(f"더 높은 판본의 저장 결과를 아직 모릅니다: {higher.ref.key}")
         page_id = _page_id(row, "Documents")
     if not page_id:
         return False
