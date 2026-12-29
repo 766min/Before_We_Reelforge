@@ -381,6 +381,17 @@ def read_evaluation(evaluation_id: str) -> StoredEvaluation | None:
     return _find_evaluation("evaluation_id = %s", evaluation_id)
 
 
+def scored_evaluation_counts(candidate_id: str) -> dict[int, int]:
+    """후보의 판본별 유효 평가 수. 보류는 세지 않는다."""
+    with connect() as conn:
+        rows = conn.execute(
+            "select version, count(*) from storyboard_evaluations"
+            " where candidate_id = %s and decision <> 'HOLD' group by version",
+            (candidate_id,),
+        ).fetchall()
+    return {version: int(count) for version, count in rows}
+
+
 def _find_evaluation(where: str, *values: object) -> StoredEvaluation | None:
     with connect() as conn:
         row = conn.execute(

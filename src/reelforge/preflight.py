@@ -24,25 +24,28 @@ from .original_comparison import Clearance, ComparisonCheck
 _PAYLOAD_MARKER = "\n\n## 입력\n\n"
 _SECRET_ENV_SUFFIXES = ("_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_WEBHOOK_URL")
 
+# 한글도 \w라서, 바로 붙은 한글 옆에서도 \b가 경계가 되도록 re.ASCII를 쓴다
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-    re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"),
-    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{8,}"),
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}", re.ASCII),
+    # \s는 줄바꿈 없는 공백(U+00A0)도 잡아야 해서 \b에만 ASCII를 적용한다
+    re.compile(r"(?i)(?a:\b)bearer\s+[A-Za-z0-9._~+/=\-]{8,}"),
     re.compile(r"access_token=[^&\s]+"),
     re.compile(r"""["'](?:\w*token|client_secret)["']\s*:\s*["'][^"']+"""),
     re.compile(r"://[^:/\s@]+:[^\s/]+@"),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b", re.ASCII),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", re.ASCII),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b", re.ASCII),
     re.compile(r"https://hooks\.slack\.com/services/\S+"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\b(?:secret_|ntn_)[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\blin_api_[A-Za-z0-9]{20,}\b"),
+    # 키가 -로 끝나면 뒤에 \b가 없다
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}(?:\b|(?<=-))", re.ASCII),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b", re.ASCII),
+    re.compile(r"\b(?:secret_|ntn_)[A-Za-z0-9]{20,}\b", re.ASCII),
+    re.compile(r"\blin_api_[A-Za-z0-9]{20,}\b", re.ASCII),
 )
 
 _PII_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b"),
+    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b", re.ASCII),
     re.compile(r"(?:\+82[- ]?0?|\b0)1\d[- ]?\d{3,4}[- ]?\d{4}\b", re.ASCII),
     re.compile(r"\b\d{6}-[1-4]\d{6}\b", re.ASCII),
 )
