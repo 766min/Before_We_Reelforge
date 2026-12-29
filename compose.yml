@@ -36,6 +36,7 @@ services:
     build: .
     command: ["python", "-m", "mcp_server.server"]
     environment:  # .env를 통째로 넘기지 않고 이 서버가 쓰는 값만 넘긴다
+      NOTION_MCP_TOKEN: ${NOTION_MCP_TOKEN:-}
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
       LOG_LEVEL: ${LOG_LEVEL:-}
       MCP_HOST: 0.0.0.0  # 컨테이너 안에서만 열린다. 인증이 없으니 ports를 추가하지 않는다

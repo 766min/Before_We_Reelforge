@@ -11,12 +11,22 @@ Notion이 운영하는 MCP 서버로 콘티와 영상의 상태를 관리합니�
 | `NOTION_PERSONAS_DATA_SOURCE_ID` | 예 | 페르소나 |
 | `NOTION_STORYBOARDS_DATA_SOURCE_ID` | 예 | 콘티 |
 | `NOTION_PUBLICATIONS_DATA_SOURCE_ID` | 예 | 영상과 게시 |
-| `NOTION_TOKEN_DIR` | 아니요 | 로그인하면 토큰이 저장되는 폴더. 비우면 `secrets/notion`. 커밋되지 않으며 서로 복사하지 않습니다. |
+| `NOTION_MCP_MODE` | 아니요 | 비우거나 `oauth`면 Notion 공식 OAuth MCP 서버, `local`이면 우리 MCP 서버(`MCP_SERVER_URL`)를 씁니다. |
+| `NOTION_LOCAL_MCP_URL` | 아니요 | `NOTION_MCP_MODE=local`일 때 쓸 별도 MCP 주소. 비우면 `MCP_SERVER_URL`(`http://127.0.0.1:8000/mcp`)을 씁니다. |
+| `NOTION_MCP_TOKEN` | 조건부 | `NOTION_MCP_MODE=local`일 때 우리 MCP 서버가 Notion REST API(`2025-09-03`)에 보내는 통합(integration) 토큰(`ntn_...`). 커밋하지 않습니다. |
+| `NOTION_TOKEN_DIR` | 아니요 | `oauth` 모드에서 로그인 토큰이 저장되는 폴더. 비우면 `secrets/notion`. 커밋되지 않으며 서로 복사하지 않습니다. |
 
+### 기본 모드(`oauth`, Notion 공식 MCP 서버)
 - 로그인 토큰이 다른 곳으로 가지 않도록 서버 주소는 `https://mcp.notion.com/mcp`로 코드에 고정했습니다.
 - 요금제와 관계없이 쓸 수 있도록 각자 Notion 계정으로 로그인(OAuth)합니다. 그 계정이 네 DB를 볼 수 있어야 하고, 게스트 계정은 연결할 수 없습니다.
-- 일반 API용 통합(integration) 토큰으로는 이 서버에 연결되지 않습니다.
+- 일반 API용 통합(integration) 토큰으로는 `https://mcp.notion.com/mcp`에 연결되지 않습니다.
 - 데이터 소스 ID는 데이터베이스 ID나 보기(view) ID와 다릅니다.
+
+### 자체 로컬 MCP 모드(`NOTION_MCP_MODE=local`)
+게스트 계정이 있거나 통합 토큰으로 연결할 때는 우리 MCP 서버(`src/mcp_server/server.py`)의 Notion 도구를 씁니다.
+- 워크스페이스 소유자(또는 멤버)가 Notion 내부 통합(Internal Integration)을 만들어 네 DB에 연결(Connections)한 뒤 발급한 `NOTION_MCP_TOKEN`을 각자 `.env`에 넣습니다.
+- 터미널에서 `uv run python -m mcp_server.server`를 먼저 띄운 뒤 앱이나 `uv run python -m adapters.notion`을 실행합니다. Docker Compose에서는 `mcp` 컨테이너가 `NOTION_MCP_TOKEN`만 받아 실행합니다.
+- 이 모드에서는 브라우저 OAuth 로그인을 하지 않으며, 수정 결과는 실제 Notion DB에 반영되어 팀원 모두에게 보입니다. (단, 작성자 표시는 개인 계정이 아닌 통합 봇으로 남습니다.)
 
 ## 연결 확인
 ```bash
