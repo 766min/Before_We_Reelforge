@@ -128,6 +128,9 @@ def test_new_account_waits_until_an_admin_approves(email: str) -> None:
         ]
         assert admin.put(f"/admin/users/{admin_id}", json={"role": None}).status_code == 409
         assert admin.put("/admin/users/none", json={"role": "USER"}).status_code == 404
+        missing = admin.put(f"{mine}%00", json={"role": "USER"})
+        assert missing.status_code == 404
+        assert me["user_id"] not in missing.text
 
 
 @needs_db

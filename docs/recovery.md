@@ -1,6 +1,6 @@
 # Run recovery and video retention
 
-[BEF-64 / #108](https://github.com/766min/Before_We_Reelforge/issues/108) adds an inspection entry point and a worker operation for one video. Read the [run records](database.md#실행-기록-보기), [graph recovery rules](architecture/graph-design.md), and [retention policy](schema.md#영상) together when investigating an incident.
+[BEF-64 / #108](https://github.com/766min/Before_We_Reelforge/issues/108) covers stopped-run inspection, recovery nodes and a retention worker for one video. Read the [run records](database.md#실행-기록-보기), [graph recovery rules](architecture/graph-design.md), and [retention policy](schema.md#영상) together when investigating an incident.
 
 ## Inspect a stopped run
 
@@ -25,6 +25,24 @@
    The additional byte/selection comparison covers the current final discard revision. It reads the stored SHA; it does not reread the video file. Earlier H02 answers are compared using the existing review-history contract, but the current checkpoint does not retain every earlier revision's full video/publication snapshot. In particular, an earlier non-approval row has no publication request carrying its prior SHA. `COMPLETE` therefore does not prove a byte-level audit of every prior revision. Investigate prior revisions using their retained authoritative evidence separately; do not reconstruct missing snapshots from the current state.
 
    The isolated PostgreSQL cases in [the recovery integration tests](../tests/test_recovery_integration.py) cover missing discard records, repeated inspection without writes, repair through `runs.proceed`, reopening and reinspecting, no duplicate records or notifications, same-version SHA and storyboard mismatches, stale discard targets, current identity/version/selection checks, the explicit prior-revision limit, transient lookup errors, and guarded booking result reads. External services use test doubles.
+
+## Supply X01 and C01 to a graph
+
+[The recovery nodes](../src/reelforge/recovery_nodes.py) accept the existing `Node(State) -> Update` interface. An operator or graph factory can supply the following nodes to `build_graph` once the deployment dependencies below are established. Run the graph through `runs.start`, `runs.answer` or `runs.proceed` so that execution holds the run lock. Use `inspect_saved_run` and `process_retention` outside that lock.
+
+```python
+recovery_nodes = {
+    "X01": RecoverPublicationNode(publisher.result, private_video_root, can_cleanup),
+    "C01": CleanupRunVideoNode(private_video_root, can_cleanup, hold_storage, remove_video),
+}
+```
+
+- **X01** checks the current approval, latest video and storyboard revision, publication row, and booking record for the same run. Only an idle `DONE` booking with a matching post ID can be looked up. If the write completed before the checkpoint was saved, the ID can come from that record. A live reservation is held for V01, and confirmed publication is held for F01 follow-up. The current graph ends after X01 in both cases. X01 preserves the publication ledger and leaves F01's verification reference to V01. An absent or unresolved booking record, an unknown lookup, or Buffer `FAILED` with a post ID leaves the run in manual handling.
+- X01 opens C01 only for a definite B01 rejection before post creation. That writer leaves a `FAILED` publication with no ID and returns the idle, rejected first send to `PENDING` with no external ID. X01 also requires the exact private server target and current cleanup authority. `can_cleanup` must verify ownership and authorization for that target. Missing rows or a saved `cleanup_verified` flag alone do not supply this evidence.
+- **C01** rereads the approval, booking, target and authority inside the injected storage guard. `hold_storage` must protect the exact file and its evidence from competing operations and outside changes through completion. The private root is absolute and the target belongs to the current run and revision. C01 checks the canonical path, link count and actual bytes before calling `remove_video`. A deployment may bind that callback to `delete_local_video` under the same guard. The callback returns only once removal is confirmed.
+- C01 records a target-bound `C01:DELETE_SERVER:` intent in `execution_events` before calling the effect and confirms that the protected path is absent before recording success. On resume, a saved success restores completion only while the same protected path is still absent. An unresolved intent, conflicting target, suppressed error, or reappearing file holds the run for investigation. An unresolved retention intent for the same file also blocks C01. `CONFIRM=not_done` re-enters C01 and repeats the checks. A `done` response currently bypasses the node, so the production route still needs a confirmation tied to the same target and durable result.
+
+The [offline tests](../tests/test_recovery_nodes.py) cover lost booking responses, stale or changing cleanup evidence, protected effects, and resume. The first slice covers the current private MP4. Retention below owns day-based policies and Drive actions. Production binding is pending with 서인 for the server and pipeline. It needs verified storage exclusivity and authority, reconciliation between C01 and retention for unresolved effects, and explicit routes for V01/F01 and C01 confirmation. The node constructors supply no production adapters by default.
 
 ## Process retention
 

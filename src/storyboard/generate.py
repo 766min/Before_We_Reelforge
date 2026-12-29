@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from common.exceptions import FatalError, RetryableError
-from ports.llm import TextGenerator
+from ports.llm import SplitPrompt, TextGenerator
 from ports.prompt import Prompt, PromptRef
 
 from .pilot import (
@@ -94,7 +94,8 @@ def generate_storyboard(
     if old and not same_guides(old.previous_storyboard, persona_version):
         raise FatalError("다른 템플릿이나 화자 지침으로 쓴 콘티는 고칠 수 없습니다.")
 
-    text = f"{prompt.text}\n\n## 입력\n\n{data.model_dump_json()}"
+    # 원문은 자료 메시지에만 넣는다
+    text = SplitPrompt(f"{prompt.text}\n\n", f"## 입력\n\n{data.model_dump_json()}")
     retries = 0
     while True:
         if may_send(text) is not True:

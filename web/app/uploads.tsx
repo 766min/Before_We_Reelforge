@@ -198,7 +198,7 @@ export function Uploads({ run }: { run: Run }) {
           <select
             id="revises"
             value={revises}
-            disabled={!!picked && picked.files.length !== 1}
+            disabled={picked?.files.length !== 1}
             onChange={(event) => setRevises(event.target.value)}
           >
             <option value="">새 원문</option>
@@ -208,7 +208,7 @@ export function Uploads({ run }: { run: Run }) {
               </option>
             ))}
           </select>
-          <small>수정판은 원문의 질문과 공유 제한을 이어받아요. 파일 하나씩 올려 주세요.</small>
+          <small>파일을 하나만 고른 뒤 원문을 선택하세요. 수정판은 원문의 질문과 공유 제한을 이어받아요.</small>
         </div>
         {!revises &&
           picked?.files.map((file, index) => (

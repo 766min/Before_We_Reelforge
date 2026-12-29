@@ -107,7 +107,7 @@ uv run python -m adapters.users 이메일 --password
 | `GET /auth/me` | 로그인한 사람 | `user_id`, `email`, `role`, `verify_code`, `name`. `role`이 `null`이면 승인 대기, 승인됐는데 `name`이 `null`이면 이름을 물어야 함 |
 | `PUT /auth/me/name` | `{"name": "..."}`으로 내 [이름](#이름별명)을 한 번 저장 | 204. 승인 전이면 403, 쓸 수 없는 이름이면 422, 다른 사람이 쓰거나 이미 다른 이름을 정했으면 409 |
 | `GET /admin/users` | 가입한 사람 목록 (관리자) | `user_id`, `email`, `role`, `verified` |
-| `PUT /admin/users/{user_id}` | `{"role": "USER", "code": "..."}`로 승인, `role`이 `null`이면 취소 (관리자) | 204. 코드가 없거나 틀리면 409. 자기 역할도 바꿀 수 없어 409 |
+| `PUT /admin/users/{user_id}` | `{"role": "USER", "code": "..."}`로 승인, `role`이 `null`이면 취소 (관리자) | 204. 코드가 없거나 틀리면 409. 자기 역할도 바꿀 수 없어 409. 없는 계정은 404 |
 
 - 로그인은 12시간 동안 유지됩니다. 쿠키는 `https` 주소와 내 컴퓨터의 `localhost`에서만 유지됩니다.
 - 이메일 하나에는 가입 방법이 하나입니다. 비밀번호로 가입한 이메일로 구글 로그인을 하면 비밀번호로 로그인하라고 안내합니다. 합치면 남의 이메일로 먼저 가입한 사람이 그 계정을 함께 쓰게 됩니다.

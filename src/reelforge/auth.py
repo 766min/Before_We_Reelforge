@@ -217,6 +217,9 @@ def accounts() -> list[dict[str, Any]]:
 def change_role(
     user_id: str, body: RoleChange, admin_id: Annotated[str, Depends(current_admin)]
 ) -> None:
+    # PostgreSQL의 text에는 NUL이 들어갈 수 없어 조회 전에 걸러낸다.
+    if "\x00" in user_id:
+        raise HTTPException(404, "없는 계정입니다.")
     if user_id == admin_id:
         # 마지막 관리자가 실수로 권한을 잃으면 화면에서 되돌릴 사람이 없다
         raise HTTPException(409, "자기 역할은 바꿀 수 없습니다.")

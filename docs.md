@@ -43,6 +43,7 @@ V1에서는 다음 흐름을 목표로 한다. 정상 흐름에서는 정제된 
 | 게시 예약 결과 확인 | [Buffer 호출](docs/buffer.md#코드에서-쓰기) | [어댑터](src/adapters/buffer.py) · [예약 테스트](tests/adapters/test_buffer.py) | 결과가 불명확하면 [실행 기록](docs/database.md#실행-기록-보기) | 예약·게시 시각 구분과 확인이 필요한 상태 |
 | 음성 생성이 멈춘 원인 확인 | [멈추는 경우](docs/voice.md#멈추는-경우) | [음성 단계](src/reelforge/voice_node.py) · [음성 테스트](tests/test_voice_node.py) | 재시도 전 [비용과 보관](docs/voice.md#비용과-보관) | 시간표 허용 조건과 재시도 기준 |
 | 콘티와 음성으로 영상을 만들거나 멈춘 원인 확인 | [영상 만들기](docs/video.md) | [영상 단계](src/reelforge/video_node.py) · [영상 어댑터](src/adapters/video.py) · [단계 테스트](tests/test_video_node.py) · [영상 테스트](tests/adapters/test_video.py) | 자막 시각이 맞지 않으면 [음성 단계](docs/voice.md) | 화면 한계, 규격과 아직 정하지 않은 항목 |
+| 콘티 AI에 지시와 원문이 어떻게 전달되는지 확인 | [지시와 자료를 나눠 보내기](docs/hidden-instructions.md#지시와-자료를-나눠-보내기) | [콘티 생성](src/storyboard/generate.py) · [AI 어댑터](src/adapters/llm.py) · [전송 검사](src/reelforge/storyboard_preflight.py) · [역할 테스트](tests/adapters/test_storyboard_roles.py) | 따르지 않는지의 확인 범위는 [원문에 숨긴 지시 시험](docs/hidden-instructions.md) | 메시지 역할, 검사하는 글과 보내는 글의 일치 |
 | 프롬프트 버전 변경 | [고치고 시험하기](docs/prompts.md#고치고-시험하기) | [프롬프트](src/adapters/prompts.py) · [버전 테스트](tests/adapters/test_prompts.py) | 추적 항목도 바뀌면 [보내는 것](docs/tracing.md#보내는-것) | 승인한 버전과 추적 항목 |
 
 시스템 경계는 [아키텍처](docs/architecture/README.md), 작업 순서와 필수 검사는 [기여 규칙](CONTRIBUTING.md)을 따르세요. 다른 담당자의 문서는 변경이 필요한 부분을 담당자에게 알리세요.
