@@ -164,6 +164,25 @@ const PLAN = {
 const DIAGNOSE = "GET /admin/recovery/run-1";
 const VERIFY = "POST /admin/recovery/run-1/verify-publication";
 
+const CONFIRM_NOTICE =
+  "‘저장 확인’ 메뉴에서 정리 결과를 확인해 주세요. 목록에 이 실행이 없으면 화면에서 이어 갈 수 없고 백엔드 작업이 먼저 필요해요.";
+const UNSUPPORTED_NOTICE = "이 상태를 화면에서 다시 실행하는 기능은 아직 없어요. 백엔드 작업이 먼저 필요해요.";
+
+test.each<[string, string, string]>([
+  ["저장 확인 메뉴", "CONFIRM", CONFIRM_NOTICE],
+  ["같은 이유의 C01 단계", "C01", UNSUPPORTED_NOTICE],
+])("정리 재확인 %s 안내", async (_, stage, text) => {
+  const { run } = server({
+    [DIAGNOSE]: [
+      [200, { ...PLAN, action: "MANUAL", stage, reason: "REVALIDATE_CLEANUP_BEFORE_RESUMING" }],
+    ],
+  });
+  render(<Recovery initial="run-1" busy={false} run={run} />);
+  await screen.findByText(/실행 ID: run-1/);
+  screen.getByText(text);
+  expect(screen.queryByText(text === CONFIRM_NOTICE ? UNSUPPORTED_NOTICE : CONFIRM_NOTICE)).toBeNull();
+});
+
 test.each<[string, object]>([
   ["정상 게시 대기", { action: "VERIFY_POST", stage: "V01" }],
   ["이미 반영한 취소", { reason: "POST_CANCELLED" }],

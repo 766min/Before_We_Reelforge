@@ -72,6 +72,12 @@ const verifiable = (plan: Plan) =>
     (plan.reason === "BOOKING_CANCELLED_REQUIRES_REVIEW" && plan.post?.status === "PUBLISHED")) &&
   !plan.reason.startsWith("VIDEO_REVIEW_");
 
+// 정리 재확인 중 저장 확인 메뉴에 있는 실행은 그 메뉴에서만 이어 갈 수 있다
+const CLEANUP_CONFIRM = (plan: Plan) =>
+  plan.action === "MANUAL" &&
+  plan.stage === "CONFIRM" &&
+  plan.reason === "REVALIDATE_CLEANUP_BEFORE_RESUMING";
+
 // 노션에 취소 반영만 남은 상태는 같은 요청이 게시 확인 대신 그 반영을 이어 간다
 const CANCEL_SYNC = "POST_CANCELLED_NOTION_UNSYNCED";
 
@@ -245,7 +251,9 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
             plan.action !== "COMPLETE" &&
             plan.action !== "ANSWER" && (
               <p>
-                이 상태를 화면에서 다시 실행하는 기능은 아직 없어요. 백엔드 작업이 먼저 필요해요.
+                {CLEANUP_CONFIRM(plan)
+                  ? "‘저장 확인’ 메뉴에서 정리 결과를 확인해 주세요. 목록에 이 실행이 없으면 화면에서 이어 갈 수 없고 백엔드 작업이 먼저 필요해요."
+                  : "이 상태를 화면에서 다시 실행하는 기능은 아직 없어요. 백엔드 작업이 먼저 필요해요."}
               </p>
             )
           )}
