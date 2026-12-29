@@ -3,7 +3,18 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import Page from "../app/page";
 
-afterEach(cleanup);
+let topicRows = [{ topic_id: "topic-1", question: "Docker 질문", category: "docker" }];
+let originalRows: {
+  source_id: string;
+  file_name: string;
+  revision: string;
+  topic_id: string | null;
+}[] = [];
+afterEach(() => {
+  cleanup();
+  topicRows = [{ topic_id: "topic-1", question: "Docker 질문", category: "docker" }];
+  originalRows = [];
+});
 
 const row = (file_number: number, file_name: string, status: string, reason: string | null = null) => ({
   file_number,
@@ -20,6 +31,13 @@ function open(role: string, ...answers: [status: number, body?: unknown][]) {
       return Response.json({ user_id: "u", email: "me@b.test", role, verify_code: null, name: "나" });
     }
     if (path === "/admin/users") return Response.json([]);
+    if (path === "/uploads/topics") return Response.json(topicRows);
+    if (path === "/uploads/originals") return Response.json(originalRows);
+    if (path === "/uploads/originals/S01/topic") {
+      expect(init.method).toBe("POST");
+      expect((init.body as FormData).get("topic_id")).toBe("topic-1");
+      return Response.json({ topic_id: "topic-1" });
+    }
     expect(`${init.method} ${path}`).toBe("POST /uploads");
     expect(init.headers).toBeUndefined(); // 직접 적으면 서버가 파일을 나누지 못한다
     sent.push(init.body as FormData);
@@ -35,6 +53,13 @@ const press = async (name: string) => fireEvent.click(await screen.findByRole("b
 async function pick(...names: string[]) {
   const files = names.map((name) => new File(["글"], name));
   fireEvent.change(await screen.findByLabelText("TIL 파일"), { target: { files } });
+  await screen.findAllByRole("option", { name: /Docker 질문/ });
+  await vi.waitFor(() => expect(screen.getByRole("main").inert).toBeFalsy());
+  for (let index = 0; index < names.length; index++) {
+    const select = screen.getAllByLabelText("기존 질문")[index] as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "topic-1" } });
+    expect(select.value).toBe("topic-1");
+  }
 }
 // jsdom은 시험에서 넣은 파일을 필수 칸 검사에서 보지 못해 버튼 대신 폼을 바로 보낸다
 const upload = async () => fireEvent.submit((await screen.findByRole("button", { name: "올리기" })).closest("form")!);
@@ -93,6 +118,7 @@ test.each([
 ])("%s 파일은 보내지 않고 알린다", async (_, files) => {
   const sent = open("USER");
   fireEvent.change(await screen.findByLabelText("TIL 파일"), { target: { files } });
+  await vi.waitFor(() => expect(screen.getByRole("main").inert).toBeFalsy());
   await upload();
   await screen.findByText("한 번에 20개, 파일마다 1MB까지 올릴 수 있어요.");
   expect(sent).toHaveLength(0);
@@ -146,4 +172,62 @@ test("팀장도 TIL을 올릴 수 있다", async () => {
   open("ADMIN");
   await press("TIL 올리기");
   await screen.findByLabelText("TIL 파일");
+});
+
+test("파일마다 기존 질문 또는 새 질문과 등록 대주제를 보낸다", async () => {
+  const sent = open("USER", [200, [row(1, "a.md", "SAVED"), row(2, "b.md", "SAVED")]]);
+  await pick("a.md", "b.md");
+  fireEvent.change(screen.getAllByLabelText("기존 질문")[1], { target: { value: "" } });
+  fireEvent.change(screen.getByLabelText("새 질문"), { target: { value: " 새 질문 " } });
+  fireEvent.change(screen.getByLabelText("등록 대주제"), { target: { value: "testing" } });
+  await upload();
+  await screen.findByText("2개 중 2개를 저장했어요");
+  expect(JSON.parse(sent[0].get("topics") as string)).toEqual([
+    { topic_id: "topic-1" },
+    { question: "새 질문", category: "testing" },
+  ]);
+});
+
+test("질문이 없는 파일은 보내지 않는다", async () => {
+  const sent = open("USER");
+  await pick("a.md");
+  fireEvent.change(screen.getByLabelText("기존 질문"), { target: { value: "" } });
+  await upload();
+  await screen.findByText(/파일마다 기존 질문을/);
+  expect(sent).toHaveLength(0);
+});
+
+test("수정판은 본인 원문 ID만 보내고 질문 입력을 생략한다", async () => {
+  originalRows = [{ source_id: "S01", file_name: "mine.md", revision: "r1", topic_id: "topic-1" }];
+  const sent = open("USER", [200, [row(1, "revised.md", "SAVED")]]);
+  await pick("revised.md");
+  await screen.findByRole("option", { name: /S01 · mine\.md/ });
+  fireEvent.change(screen.getByLabelText("수정판으로 올리기"), { target: { value: "S01" } });
+  expect(screen.queryByLabelText("기존 질문")).toBeNull();
+  await upload();
+  await screen.findByText("1개 중 1개를 저장했어요");
+  expect(sent[0].get("revises")).toBe("S01");
+  expect(sent[0].has("topics")).toBe(false);
+});
+
+test("미연결 원문은 다시 올리지 않고 본인 목록에서 질문만 연결한다", async () => {
+  originalRows = [{ source_id: "S01", file_name: "mine.md", revision: "r1", topic_id: null }];
+  const sent = open("USER");
+  const select = await screen.findByLabelText("S01 · mine.md");
+  await screen.findByRole("option", { name: /Docker 질문/ });
+  await vi.waitFor(() => expect(screen.getByRole("main").inert).toBeFalsy());
+  fireEvent.change(select, { target: { value: "topic-1" } });
+  await screen.findByText("원문에 질문을 연결했어요.");
+  expect(screen.queryByLabelText("S01 · mine.md")).toBeNull();
+  expect(sent).toHaveLength(0);
+});
+
+test("409 충돌 응답은 서버 안내를 그대로 보여 준다", async () => {
+  const detail = "이미 다른 원문으로 등록한 파일이에요.";
+  const sent = open("USER", [409, { detail }]);
+  await pick("a.md");
+  await upload();
+  await vi.waitFor(() => expect(sent).toHaveLength(1));
+  await screen.findByText(detail);
+  expect(screen.queryByText(/두 번 저장되지 않아요/)).toBeNull();
 });

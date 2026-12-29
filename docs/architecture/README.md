@@ -13,10 +13,10 @@
 | [state-design.md](state-design.md) | 노드별 입력과 출력 | state.py 설명, 각 단계가 읽고 기록하는 값, 후보별 평가와 승인 기록, 중단 후 재개에 필요한 상태 |
 | [graph-design.md](graph-design.md) | 실행 순서와 분기 | graph.py 설명, 실행 흐름도, 점수별 콘티 선정 예시, 사람의 검토 시점, 실패 시 재시작 경로 |
 
-2026년 12월 24일 기준으로 **확정**, **V1 유지**, **제안**, **미결정**을 구분했다. 코드 블록은 구현 검토용이다. 저장 구조의 상세 정의는 data-storage-schema.md에서 관리한다. 원문 이름은 출처 표시이며 열람에 별도 파일이 필요하지 않다.
+2026년 12월 24일 기준으로 **확정**, **V1 유지**, **제안**, **미결정**을 구분했고, 2026년 12월 28일 `dev`의 PR #81 공통 계약, PR #82 수정 콘티 선정 규칙, `0001`~`0013` 마이그레이션을 대조 반영했다. 코드 블록은 구현 검토용이다. 저장 구조의 상세 정의는 data-storage-schema.md에서 관리한다. 원문 이름은 출처 표시이며 열람에 별도 파일이 필요하지 않다.
 
 ## 팀 검토 항목
 
-- [BEF-28 공통 스키마 제안](https://github.com/766min/Before_We_Reelforge/pull/50)과 실행 설정, 원문 참조, 후보 판본의 식별 방식을 맞춘다. 물리 스키마는 담당자와 협의한다.
-- BEF-29에서 V1 흐름 문서를 갱신할 때 [콘티 흐름과 State 초안](../storyboard/flow-nodes-state.md)의 수정 횟수, 마스터 재시도 상한과 관리자 선택 후 제작 조건을 함께 검토한다.
+- [PR #81](https://github.com/766min/Before_We_Reelforge/pull/81)로 공통 계약(`src/reelforge/contracts/`: `SourceRef`, `DocumentRef`, `StoredTil`, `TilAdoption`, `OriginalComparison`, `SelectionRecord`, `VideoRef`, `PublicationRequest`, `Approval`, `PublicationState`, `TransmissionCheck`, `RefinementBatch`)이 `dev`에 들어갔고, 물리 스키마는 `0001`~`0013` SQL 파일로 만들었다. 예외 선택 범위 등 남은 팀 확인은 [공통 스키마 8절](../schema.md#8-확인이-필요한-내용)에서 다룬다. 원문과 최초 정제본의 자동 비교([#99](https://github.com/766min/Before_We_Reelforge/issues/99))는 아직 미구현이라 정상 TIL도 현재는 관리자 확인(`H00`)을 기다린다.
+- [콘티 흐름 문서 v17](../storyboard/flow-nodes-state.md)에 수정 횟수, 마스터 재시도 상한, [PR #82](https://github.com/766min/Before_We_Reelforge/pull/82) 수정 콘티 우선 제작, 보류·상한 대기와 마스터 차단 조건이 반영돼 있다. 마스터 점수 미달 예외 허용 여부와 일부 보류(`S06`)의 최종 정책은 팀 확인이 남았다.
 - Notion·Drive의 저장 위치와 [TIL V2.2 계약](https://github.com/766min/Before_We_Reelforge/pull/55)의 문서 ID, 판본, 근거 참조를 대조한 결과는 [저장 항목 대조표](../BEF-34-storage-mapping.md)에 있다.

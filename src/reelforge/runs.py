@@ -41,6 +41,7 @@ def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
         raise FatalError("실행 ID가 필요합니다.")
     with _open(run_id, build, notifier) as (graph, config):
         saved = graph.get_state(config).values
+        _check_config(graph, saved or first)
         if not saved:
             return _run(graph, config, first, notifier)
         if any(saved.get(name) != value for name, value in first.items()):
@@ -63,15 +64,24 @@ def answer(
         return _run(graph, config, Command(resume=dict(reply)), notifier)
 
 
-def proceed(run_id: str, build: Build, notifier: Notifier) -> StateSnapshot:
+def proceed(
+    run_id: str,
+    build: Build,
+    notifier: Notifier,
+    *,
+    check: Callable[[StateSnapshot], None] | None = None,
+) -> StateSnapshot:
     """꺼지거나 일시 오류로 멈춘 실행을 그 단계부터 이어 가고, 게시 확인을 기다리면 다시 확인한다.
 
     RetryableError가 아닌 오류로 멈췄으면 다시 돌리지 않고 예외를 낸다. 사람의 답을 기다리거나
     끝난 실행은 그대로 둔다. 게시를 다시 확인할 시각이 됐는지는 부르는 쪽이 본다.
     멈춘 단계는 처음부터 다시 돌므로, 외부에 쓰는 노드는 스스로 중복을 막아야 한다.
+    check는 실행을 잠근 채 저장된 상태를 받아, 이어 가면 안 될 때 예외를 낸다.
     """
     with _open(run_id, build, notifier) as (graph, config):
         snapshot = _saved(graph, config, run_id)
+        if check:
+            check(snapshot)
         if snapshot.interrupts:
             if snapshot.interrupts[0].value.get("stage") != "V01":
                 return snapshot
@@ -137,7 +147,18 @@ def _saved(graph: Graph, config: RunnableConfig, run_id: str) -> StateSnapshot:
         raise FatalError(f"저장된 실행이 없습니다: {run_id}")
     if snapshot.values.get("run_id") != run_id:
         raise FatalError(f"저장된 상태가 다른 실행의 것입니다: {run_id}")
+    _check_config(graph, snapshot.values)
     return snapshot
+
+
+def _check_config(graph: Graph, values: Mapping[str, Any]) -> None:
+    """그래프를 돌리기 전에 막아야 기다리던 요청이 그대로 남아 맞는 설정으로 답할 수 있다.
+
+    metadata에 config_rev를 넣지 않은 그래프는 대조하지 않는다.
+    """
+    built = (graph.config or {}).get("metadata", {}).get("config_rev")
+    if built is not None and values["config_rev"] != built:
+        raise FatalError("실행을 시작할 때와 설정 버전이 다릅니다.")
 
 
 def _run(graph: Graph, config: RunnableConfig, value: Any, notifier: Notifier) -> StateSnapshot:

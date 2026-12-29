@@ -6,7 +6,7 @@
 
 **확정** — Markdown 파일럿 입력, UI의 상태 변경을 Notion에 반영, 관리자와 이용자 구분, APScheduler 설정 저장, 콘티 선정과 최종 영상 검토, Slack 알림.
 
-**설계 제안** — 아래 저장 위치, 관계, 필드명, 제약, 처리 순서는 구현 검토안이다. PostgreSQL은 앱 설정, 문서 ID·버전 발급, `external_resources`, 콘티와 콘티 평가, TIL 채택 결정, 계정과 로그인 테이블을 [SQL 파일](../../src/adapters/migrations/)로 만들고, 체크포인트는 LangGraph 공식 체크포인터가 관리한다. 나머지 테이블의 물리 스키마는 미결정이다. 영상은 승인한 뒤 2절의 `pending`에 저장하고, 예약하면 `approved`, 승인 후 폐기하면 `rejected`로 옮긴다(12/25 서인·민지 합의). 저장, 이동, 휴지통 기능은 있지만 부르는 노드는 아직 없다. 자세한 규칙은 [영상 파일의 생명주기](../BEF-34-storage-mapping.md#영상-파일의-생명주기)에 있다.
+**설계 제안** — 아래 저장 위치, 관계, 필드명, 제약, 처리 순서는 구현 검토안이다. PostgreSQL 물리 스키마는 현재 [SQL 파일 `0001`~`0013`](../../src/adapters/migrations/)으로 앱 설정, 문서 ID·버전 발급, `external_resources`, 콘티와 콘티 평가, TIL 채택 결정, 계정·로그인·이메일 인증·시도 제한, 실행 상태와 이벤트, 업로드 파일, TIL 평가 기록, 영상·검수·게시 테이블까지 만들었고, 체크포인트는 LangGraph 공식 체크포인터가 관리한다. `run_manifests`, 원문·최초 정제본 비교 기록([#99](https://github.com/766min/Before_We_Reelforge/issues/99)), `T-X3` 항목별 누락 근거 형식은 아직 없거나 미결정이다. 영상은 승인한 뒤 2절의 `pending`에 저장하고, 예약하면 `approved`, 승인 후 폐기하면 `rejected`로 옮긴다(12/25 서인·민지 합의). 저장, 이동, 휴지통 기능은 있지만 부르는 노드는 아직 없다. 자세한 규칙은 [영상 파일의 생명주기](../BEF-34-storage-mapping.md#영상-파일의-생명주기)에 있다.
 
 ## 1. 저장소별 책임
 
@@ -213,7 +213,7 @@ Notion Relation은 SQL FK와 달리 유일성·참조 무결성을 강제하지 
 
 Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 채택되어 공유 가능하며 P04 전달이 허용된** `Documents`의 정확한 버전을 가리킨다. `Evaluation Score`, `Verdict` 등 기존 컬럼은 **콘티 E01** 요약이며 P02 TIL 사실 판정/정제본 채택을 대신하지 않는다. 콘티를 수정·재평가하면 `Candidate ID`는 유지하고 `Version`을 올린 별도 콘티 행을 만들며 `Langfuse Trace ID`와 평가 이력은 버전별로 연결한다. 이전 V1의 R01 폐기·후보당 E01 1회는 과거 계약이다. **팀 합의 전까지 `evals/v2/evaluation.yaml`과 #18에 따라 일반 후보는 수정 1회와 유효 평가 최대 2회, 마스터는 유효 평가 최대 3회를 적용하고 각 평가 이력을 모두 보존한다.** HOLD와 기술 재시도는 횟수에서 제외하되 기록은 남긴다.
 
-**선정 기록** — 80점은 통과 하한에 포함한다. 기존 평가의 최종 PASS와 필수 조건 충족을 함께 확인한다. 단독 통과와 최고점은 자동 선정으로, 최고점 동점과 고친 콘티를 다른 통과작 대신 쓴 경우는 관리자 선택으로 기록한다. 일반 후보 최종 통과가 없으면 마스터를 평가한다. 관리자가 미달작을 지정해도 원판정과 제작 인계 결과는 별도로 보존한다.
+**선정 기록** — 80점은 통과 하한에 포함한다. 기존 평가의 최종 PASS와 필수 조건 충족을 함께 확인한다. 최초 선정은 단독 통과(`SINGLE_PASS`)와 최고점(`TOP_SCORE`)을 자동 선정으로, 최고점 동점은 관리자 선택(`HUMAN_CHOICE`)으로 기록한다. 관리자가 수정을 요청한 일반 콘티는 통과하면 다른 통과작과 점수 순위를 다시 비교하지 않고 제작한다([PR #82](https://github.com/766min/Before_We_Reelforge/pull/82)). 다른 통과작이 있으면 수정을 요청한 관리자의 선택(`HUMAN_CHOICE`)으로 남긴다. 일반 후보 최종 통과가 없으면 마스터를 평가한다. 마스터 최종 미달 시 관리자가 미달작을 지정해도(`ADMIN_OVERRIDE`) 원판정과 제작 인계 결과는 별도로 보존하며 현행 `graph.py`는 제작을 차단(`BLOCK`/`HELD`)한다. 저장용 선정 계약은 [`SelectionRecord`](../../src/reelforge/contracts/selection.py)를 따른다.
 
 **추가 필드 제안** — `candidate_kind`로 일반과 마스터를 구분하고 `selection_reason`에 자동 선정·복수 후보 선택·관리자 미달작 지정 사유를 남긴다. 관리자 지정으로 점수나 Verdict를 변경하지 않는다. 실행별로 한 버전만 최종 선정한다. 미평가·오류는 0점으로 저장하지 않는다.
 
@@ -256,7 +256,29 @@ Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 
 
 ## 4. PostgreSQL 논리 스키마 (구현 제안)
 
-아래는 논리 모델이며 기존 마이그레이션 또는 실제 State 구현을 확인한 물리 스키마가 아니다. 이 중 `external_resources`는 [SQL 파일](../../src/adapters/migrations/0003_external_resources.sql)로 만들었고 컬럼은 [공통 스키마 1절](../schema.md#콘티-저장과-수정)을 따른다. `workflow_runs`와 `execution_events`는 [0007](../../src/adapters/migrations/0007_workflow_runs.sql)로 만들었다. 실제 컬럼은 이 SQL 파일을 따르며, 아래 표의 컬럼 중 일부는 만들지 않았다. 두 테이블의 형식은 성수의 확인 전이다. `external_resources.run_id`의 FK도 0007에서 추가했고, 실행에서 만든 것이 아니면 `run_id`를 비운다. 체크포인트 테이블은 `python -m adapters.migrate`가 함께 만든다. `run_manifests`와 `review_records`는 아직 없다. 문서 식별자 발급 원장은 4.2에 따로 적는다. PK/FK/UQ는 기본키/외래키/유일성 제약을 의미한다. 시각은 timestamptz(UTC), 외부 ID는 text를 권장한다.
+아래 표는 12/24 논리 모델이며 실제 물리 컬럼의 정본은 [`src/adapters/migrations/`](../../src/adapters/migrations/)의 `0001`~`0013` SQL 파일과 [`src/adapters/migrate.py`](../../src/adapters/migrate.py)다. 현재 구현된 SQL 범위와 미구현·미결정 항목은 다음과 같다.
+
+| 마이그레이션 | 테이블 / 변경 | 상태 |
+|---|---|---|
+| `0001_app_settings.sql` | `app_settings` | 구현됨 |
+| `0002_documents.sql` | `document_registry`, `document_versions`, `document_version_requests` | 구현됨 (4.2절) |
+| `0003_external_resources.sql` | `external_resources` | 구현됨 (`0007`에서 `run_id` FK 추가) |
+| `0004_storyboards.sql` | `storyboard_candidates`, `storyboard_versions`, `storyboard_evaluation_requests`, `storyboard_evaluations` | 구현됨 (`0007`에서 `run_id` FK 추가) |
+| `0005_til_adoptions.sql` | `til_adoptions` | 구현됨 (`0007`에서 `run_id` FK 추가) |
+| `0006_users.sql` | `users`, `role_changes`, `login_sessions` | 구현됨 |
+| `0007_workflow_runs.sql` | `workflow_runs`, `execution_events` 및 위 FK 추가 | 구현됨 (논리 모델 컬럼 중 일부만 생성) |
+| `0008_saved_answers.sql` | `execution_events` 응답 순번 `(run_id, answer_no)` 유일성 제약으로 변경 | 구현됨 |
+| `0009_uploads.sql` | `uploaded_files` | 구현됨 |
+| `0010_til_evaluations.sql` | `til_evaluations` | 구현됨 |
+| `0011_videos.sql` | `videos`, `review_records`(H02 영상 검수 전용), `publications` 및 `storyboard_candidates (candidate_id, run_id)` 유일성 제약 | 구현됨 |
+| `0012_user_names.sql` | `users.name` 컬럼 추가 | 구현됨 |
+| `0013_auth_limits.sql` | `auth_limits`, `signup_codes`, `users.email_verified` 추가 | 구현됨 |
+| LangGraph 체크포인트 표 | 공식 PostgreSQL checkpointer 관리 (`python -m adapters.migrate`가 함께 생성) | 구현됨 |
+| `run_manifests` | 실행 당시 입력·설정 버전 고정 테이블 | **미구현** |
+| 원문·최초 정제본 비교 저장소([#99](https://github.com/766min/Before_We_Reelforge/issues/99)) | `OriginalComparison` 영속 테이블 | **미구현** (준비 전에는 정상 TIL도 `H00` 대기) |
+| `T-X3` 항목별 누락 근거 | 빠진 사실·조건과 근거 위치의 DB 형식 | **미결정** (7.1절) |
+
+[PR #81](https://github.com/766min/Before_We_Reelforge/pull/81)의 공통 계약(`src/reelforge/contracts/`)은 `SourceRef`, `DocumentRef`, `StoredTil`, `TilAdoption`, `OriginalComparison`, `SelectionRecord`, `VideoRef`, `PublicationRequest`, `Approval`, `PublicationState`, `TransmissionCheck`, `RefinementBatch`로 저장소와 단계 간 검증 경계를 맞춘다. `RefinementBatch`는 실제 정제 입력 원문 목록과 검사 결과를 판본·위치까지 1:1로 대조해 모두 `ALLOWED`여야 통과시키며, `TilAdoption`은 `basis_sha256`과 평가 원장·채택 기록·현재 파일 해시 3자를 대조한다. `external_resources.run_id`는 실행에서 만든 것이 아니면 비운다. 아래 논리 표에서 PK/FK/UQ는 기본키/외래키/유일성 제약을 의미한다. 시각은 timestamptz(UTC), 외부 ID는 text를 권장한다.
 
 | 테이블 | 주요 컬럼 | 제약 및 책임 |
 |---|---|---|
@@ -275,19 +297,19 @@ Storyboards의 `Source TIL`은 사실 판정 READY 후보가 아니라 **최종 
 | `evidence_refs` | 채택/검수 대상 Markdown Frontmatter·본문의 근거 ID→원문 버전·위치 | 체크포인트 State **그대로 보존**, `run_manifests.source_refs` 또는 기존 JSONB 참조로 입력 스냅샷 연결; 전체 Frontmatter를 테이블 컬럼으로 복제하지 않음 | `Source Documents` Relation으로 원문 버전 연결; 개별 evidence 위치는 파일/trace 조회 |
 | `overlap` | P01 판단 및 Frontmatter 상태 | 기존 체크포인트 + `execution_events`의 P01 감사 이벤트 참조; 콘텐츠 중복/발행 중복 구분 | 필요 시 기존 `Review Reason`에 설명만 요약, 별도 컬럼 없음 |
 | `normalized_ref` | 최종 채택 Drive `adopted/vNNN.md` | 기존 `run_manifests.normalized_ref` + `external_resources` File ID/해시/버전 | `Documents`: 채택 버전 `ACTIVE`, P02 최종 `READY` |
-| `review_log` | P02의 원문 비교·수정·채택/차단 근거 | `execution_events`(P02 실행·변경·사유) + `review_records`(stage=P02, 검토/결정) 및 Langfuse trace. 전후 비교 결과의 원본은 PostgreSQL의 TIL 평가 기록이며 trace는 상세 근거로 연결 | 기존 `Review Reason`에 요약만. Notion 전체 평가 로그를 복제하지 않음 |
+| `review_log` | P02의 원문 비교·수정·채택/차단 근거 | `execution_events`(P02 실행·변경·사유) + `til_evaluations`([`0010`](../../src/adapters/migrations/0010_til_evaluations.sql)) 및 Langfuse trace. 전후 비교 결과의 원본은 PostgreSQL의 TIL 평가 기록이며 trace는 상세 근거로 연결 | 기존 `Review Reason`에 요약만. Notion 전체 평가 로그를 복제하지 않음 |
 | `status` | **현행 V1 State/checkpoint** | `workflow_runs.status`와 체크포인트; 단계 이벤트는 `execution_events.status`. `READY/REJECT/HOLD/SKIP`는 P02 판정 맥락에서만 사용 | `Documents.Review Status`는 P02 상태 요약; `Version Status`와 별개 |
-| v2 사실 단독 판정 | Langfuse 상세 평가/trace | `review_records`의 P02 평가 이벤트 + `execution_events`에서 이전 결과를 덮지 않고 기록 | `Review Status`에 자동 복사하지 않음. 요약은 `Review Reason` |
-| 수정 요청 이행 / 기존 사실 보존 / 신규 오류 | PostgreSQL의 [TIL 평가 기록](../schema.md#til-평가-기록)이 원본. 배포용 MD 표는 이 기록으로 만든 표시용 사본 | **기존** `review_records`(review round·의견·결정) 및 `execution_events`(사유/참조)로 버전쌍과 trace ID를 기록. 상세 결과는 JSONB 로그 또는 trace로 조회 | `Review Reason` 요약; 누락·미실시이면 승인 보류 |
-| 최종 정제본 채택 / 공유 제한 | P02 최종 감사 이벤트와 Drive 버전 | [TIL 채택 결정](../schema.md#til-채택-결정) 기록(`til_adoptions`) 및 `execution_events`의 공유 허용/차단 판단. 허용 시에만 `normalized_ref`를 채택본에 확정. TIL 평가 `READY` 단독으로 채택하지 않음 | `Version Status=ACTIVE` / 미채택 DRAFT; 실물은 Drive |
+| v2 사실 단독 판정 | Langfuse 상세 평가/trace | `til_evaluations`의 평가 기록 + `execution_events`에서 이전 결과를 덮지 않고 기록 | `Review Status`에 자동 복사하지 않음. 요약은 `Review Reason` |
+| 수정 요청 이행 / 기존 사실 보존 / 신규 오류 | PostgreSQL의 [TIL 평가 기록](../schema.md#til-평가-기록)이 원본. 배포용 MD 표는 이 기록으로 만든 표시용 사본 | `til_evaluations`([`0010`](../../src/adapters/migrations/0010_til_evaluations.sql))와 `execution_events`로 버전쌍과 trace ID를 기록 | `Review Reason` 요약; 누락·미실시이면 승인 보류 |
+| 최종 정제본 채택 / 공유 제한 | P02 최종 감사 이벤트와 Drive 버전 | [TIL 채택 결정](../schema.md#til-채택-결정) 기록(`til_adoptions`, [`0005`](../../src/adapters/migrations/0005_til_adoptions.sql)) 및 `execution_events`의 공유 허용/차단 판단. 허용 시에만 `normalized_ref`를 채택본에 확정. TIL 평가 `READY` 단독으로 채택하지 않음 | `Version Status=ACTIVE` / 미채택 DRAFT; 실물은 Drive |
 
-**주의:** `review_records.stage=P02`와 JSONB의 세부 이벤트 모양은 **기존 논리 테이블을 재활용하는 설계 제안**이며 실제 `review_records` 물리 구현이나 State 필드 추가를 주장하지 않는다. `Langfuse Trace ID` 등 상세 평가 참조는 이미 제안된 `execution_events.external_ref`, `run_manifests` JSONB, `external_resources` 등을 활용할 수 있는지 스키마 담당자가 검증한다. 새 `fact_verdict`, `fixed`, `preserved`, `new_error`, `accept`, `release` State/Notion 필드를 무단 추가하지 않는다.
+**주의:** `0011_videos.sql`로 구현된 `review_records`는 **H02 영상 검수 전용**이며 `stage=P02` 컬럼은 없다. P02 TIL 평가는 `til_evaluations`(`0010`), 채택 결정은 `til_adoptions`(`0005`)에 기록한다. `Langfuse Trace ID` 등 상세 평가 참조는 `execution_events`, `run_manifests` JSONB(미구현), `external_resources` 활용 여부를 스키마 담당자가 검증한다. 새 `fact_verdict`, `fixed`, `preserved`, `new_error`, `accept`, `release` State/Notion 필드를 무단 추가하지 않는다.
 
 #### 4.2 기존 구조로 보장할 수 없는 저장 계약
 
 1. **문서 ID/버전 발급 원장:** `document_registry`, `document_versions`, `document_version_requests`를 둔다. 컬럼과 발급 순서는 [공통 스키마](../schema.md#6-id-발급-테이블)를 따른다. 성수 결정 (2026-12-24). 테이블은 [SQL 파일](../../src/adapters/migrations/0002_documents.sql)로 만들었다.
 2. **RAW 원문 revision 문자열 참조:** Notion `Version`은 Number이며 원문 `revision`은 String이다. RAW마다 그 대응을 기존 `run_manifests.source_refs`/`external_resources`로 확실히 복원할 수 있는 경우 새 속성은 불필요하다. Notion에서 RAW 버전 단독 조회가 반드시 필요할 때만 `Documents.Source Revision`(Text) 1개를 제안한다. `source_namespace`는 RAW의 `Document ID`에 이름공간을 내장하므로 별도 컬럼은 추가하지 않는다.
-3. **평가 비교·공유 제한 정보:** 두 판의 비교 결과와 공유 판정은 [TIL 평가 기록](../schema.md#til-평가-기록)에 남긴다. 빠진 항목별 기록 형식은 7절의 미결정 사항을 따른다.
+3. **평가 비교·공유 제한 정보:** 두 판의 비교 결과와 공유 판정은 [TIL 평가 기록](../schema.md#til-평가-기록)(`0010_til_evaluations.sql`)에 남긴다. 원문·최초 정제본 자동 비교([#99](https://github.com/766min/Before_We_Reelforge/issues/99)) 기록 저장소는 아직 없으며, 준비되기 전에는 정상 TIL도 `H00`에서 관리자를 기다린다. 빠진 항목별 기록 형식은 7절의 미결정 사항을 따른다.
 
 
 ```mermaid
@@ -361,7 +383,7 @@ fact ref는 같은 승인 판본의 `document_id@version#번호`로 1부터 순�
 | 업로드 | .md만 받는다. 저장 여부·파일 수·실패 사유를 표시한다. | 제출 시각과 파일별 결과를 남긴다. 실패한 파일은 성공 건수에서 제외한다. |
 | 시각 변경 | UI에서 선택한 시각을 저장하고 APScheduler에 적용한다. | 설정 버전, 시간대, 선택값, 변경자, 적용 결과를 기록한다. 실행은 시작 당시 설정을 참조한다. 게시 예약 시각과 분리한다. |
 | 정제 | 한 건이거나 부족한 TIL도 원문 범위에서 한 번 개선한다. | P01 초안과 P02 개선본을 연결하고 전후 근거와 판정을 보존한다. 개선을 시도했다는 이유로 자동 채택하지 않는다. |
-| H01 | 관리자는 최고점이 같을 때, 고친 콘티가 최종 탈락하고 다른 통과작이 있을 때, 마스터 미달 후에 한 편을 고를 수 있다. | 대상 후보 버전, 결정자, 당시 역할, 사유, 결정 시각을 기록한다. |
+| H01 | 관리자는 최고점이 같을 때, 고친 콘티가 최종 탈락하고 다른 통과작이 있을 때, 수정본이 보류(`EDIT_ON_HOLD`)되거나 제작 전 재평가가 상한을 넘었을 때(`OVER_LIMIT`), 마스터 미달 후에 답할 수 있다. 고친 일반 콘티가 통과하면 점수 순위를 다시 비교하지 않고 제작하며, 다른 통과작이 있으면 수정을 요청한 관리자의 선택(`HUMAN_CHOICE`)으로 기록한다. | 대상 후보 버전, 결정자, 당시 역할, 사유, 결정 시각을 기록한다. |
 | H02 | 사람이 확인한 영상만 이용자가 예약한다. | 영상 해시·캡션·채널·예약안과 승인 기록을 연결한다. 승인 대상 변경 시 기존 승인으로 예약하지 않는다. |
 
 **확정** — [공통 스키마](../schema.md)의 app_settings에 scan_cron을 저장하고 Asia/Seoul 기준으로 해석한다. 저장한 값이 없으면 SCAN_CRON, 그것도 없으면 00시를 쓴다. 선택지는 00시, 06시, 12시, 18시다. APScheduler는 시작 시 저장된 설정을 읽고 UI에서 변경한 값이 저장되면 다음 실행부터 반영한다. 코드는 [`src/reelforge/schedule.py`](../../src/reelforge/schedule.py)에 있다. 실제 앱과 정제 작업에는 아직 연결하지 않았다.
@@ -446,7 +468,7 @@ tests/evaluation/
 
 - **실행** — 마감 후 제출 회차, 놓친 회차 처리, 수동 실행, 유효 입력 0건 알림.
 - **검토** — 일반 후보와 마스터 재평가 한도 및 HOLD 분기의 변경 여부(합의 전까지 `evals/v2` 유지).
-- **저장** — 아직 만들지 않은 PostgreSQL 테이블의 컬럼, Notion 상태 매핑과 직접 편집 충돌 처리, 영상 테이블 여부.
+- **저장** — `0001`~`0013` 외 미구현 항목(`run_manifests`, `#99` 원문 비교 기록 저장소, `T-X3` 항목별 누락 근거 형식), Notion 상태 매핑과 직접 편집 충돌 처리.
 - **연동** — Buffer·Instagram 권한과 예약 화면, Slack 채널·수신자, 재시도 한도 및 수동 복구 담당.
 
 ## 9. 구현 전 검증 사례

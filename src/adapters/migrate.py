@@ -30,6 +30,8 @@ REQUIRED = {
     "0011_videos.sql",
     "0012_user_names.sql",
     "0013_auth_limits.sql",
+    "0014_upload_revises.sql",
+    "0015_learning_topics.sql",
 }
 
 # 지금 스키마에 있는 표의 컬럼과 제약. 저장된 데이터는 읽지 않는다

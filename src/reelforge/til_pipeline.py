@@ -22,7 +22,7 @@ from ports.llm import TextGenerator
 
 from .graph import Node
 from .preflight import TilPreflight
-from .raw_topic import LoadTopic
+from .raw_topic import LoadTopic, contributor_name
 from .refine_node import RefineModel, RefineNode
 from .review_node import ReviewNode
 
@@ -89,10 +89,10 @@ def build_til_nodes(
     drafts_folder_id: str,
     runtime_folder: Path,
     category: Callable[[str], str],
-    contributor: Callable[[str], str],
     author: ModelBinding,
     evaluator: ModelBinding,
     approved_destinations: frozenset[tuple[str, str]],
+    contributor: Callable[[str], str] = contributor_name,
     allow_decider: Callable[[Source], bool] | None = None,
 ) -> TilNodes:
     """LoadTopic + TilPreflight + RefineNode + ReviewNode를 한 번에 조립한다.
@@ -157,10 +157,10 @@ def build_til_nodes_from_env(
     drafts_folder_id: str,
     runtime_folder: Path,
     category: Callable[[str], str],
-    contributor: Callable[[str], str],
     author_project: str,
     evaluator_project: str,
     approved_destinations: frozenset[tuple[str, str]],
+    contributor: Callable[[str], str] = contributor_name,
     author_tier: Tier = "TERA",
     evaluator_tier: Tier = "SOL",
     author_trace: Step | None = None,
