@@ -18,5 +18,25 @@
 [PR 형식 검사](.github/workflows/pr-convention.yml)는 작성자 로그인과 유형이 `dependabot[bot]`과 `Bot`이고,
 같은 저장소의 `dependabot/` 브랜치에서 `dev`로 온 PR만 건너뜁니다. CI, gitleaks, 리뷰 승인은 그대로입니다.
 
-검사 파일은 대상 브랜치의 커밋에서, `main` 대상이면 `dev`에서 읽습니다.
-워크플로 파일 자체는 PR에서 바꿀 수 있으므로 리뷰할 때 위 조건과 읽기 전용 권한을 확인해 주세요.
+검사 파일은 `dev` 대상이면 대상 브랜치의 커밋에서, `main` 대상이면 `dev`에서 읽습니다.
+
+### 검사 정책 파일의 승인
+
+[CODEOWNERS](.github/CODEOWNERS)는 워크플로, `scripts/check_pr.py`, `CODEOWNERS`, gitleaks 설정과 예외 파일의
+소유자로 세 팀원을 지정합니다. 새 워크플로가 같은 이름의 체크를 만들 수 있어 `.github/workflows/` 전체가 대상입니다.
+이 파일들을 바꾸는 PR은 작성자가 아닌 소유자 한 명의 승인을 받습니다.
+
+승인이 강제되려면 다음이 모두 필요합니다.
+
+- `CODEOWNERS`가 PR의 대상 브랜치에 머지돼 있어야 합니다. 이 파일을 처음 넣는 PR에는 적용되지 않고,
+  `main`에는 `dev`에서 `main`으로 머지한 뒤부터 적용됩니다.
+- `protect-dev`, `protect-main`의 `require_code_owner_review`가 켜져 있어야 합니다. 2026-12-29 확인 시에는 꺼져 있었습니다.
+
+### 승인을 강제해도 남는 한계
+
+- `pull_request` 작업은 PR이 가진 워크플로 YAML로 실행됩니다. 승인은 머지를 막을 뿐, 검사를 PR과 분리해 실행하지 않습니다.
+- `dev`에서 `main`으로 보내는 PR은 읽는 `dev`의 검사 파일이 검토 대상과 같습니다. `dev`에 들어올 때의 리뷰에 의존합니다.
+- 작성자가 아닌 소유자는 자기가 올린 커밋이 있는 PR도 승인할 수 있습니다(`require_last_push_approval` 꺼짐).
+- 워크플로가 부르는 파일 중 위 목록에 없는 것(테스트, `Dockerfile`, `pyproject.toml` 등)은 일반 리뷰에 맡깁니다.
+
+PR과 분리된 필수 워크플로를 둘지는 저장소 관리자가 정합니다. 이 저장소에서 설정할 수 있는지는 확인하지 않았습니다.
