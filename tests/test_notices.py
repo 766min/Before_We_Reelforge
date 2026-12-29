@@ -213,6 +213,8 @@ REEL = "https://www.instagram.com/reel/Ab_12-c/"
         {},
         {"production": "BLOCK"},
         {"til_adoption": "REJECTED"},
+        {"til_adoption": None},
+        {"til_adoption": "ADOPTED"},
         {"approval_digest": ""},
         {"buffer_post_id": ""},
         {"publication": "UNKNOWN"},
@@ -225,7 +227,7 @@ REEL = "https://www.instagram.com/reel/Ab_12-c/"
         {"permalink": REEL + "> <https://example.org"},
     ],
 )
-def test_public_reel_notice(changes: dict[str, str]) -> None:
+def test_unverified_reel_is_hidden(changes: dict[str, str | None]) -> None:
     from unittest.mock import Mock
 
     from common.notifications import notify
@@ -239,12 +241,7 @@ def test_public_reel_notice(changes: dict[str, str]) -> None:
     notify(fake, "run-12", found.alert, found.details)
     fake.send.assert_called_once()
     message = fake.send.call_args.args[0]
-    if not changes:
-        assert message.count(REEL) == 1
-        assert found.details == {"릴스": REEL}
-        assert found == notice_for(state)
-    else:
-        assert "://" not in message
+    assert "://" not in message
     assert SECRET not in message
 
 
@@ -262,15 +259,16 @@ def test_record_failure_hides_published_reel() -> None:
 def test_published_reel_claimed_once(monkeypatch: pytest.MonkeyPatch) -> None:
     from unittest.mock import Mock
 
+    from adapters import run_records
     from common.notifications import notify
     from reelforge import runs
 
     run = stopped(answers=1, V01=gives(publication="PUBLISHED", permalink=REEL))
-    monkeypatch.setattr(runs.run_records, "set_status", Mock())
+    monkeypatch.setattr(run_records, "set_status", Mock())
     monkeypatch.setattr(runs, "_record_answers", Mock())
     monkeypatch.setattr(runs, "_record_review", Mock())
     claim = Mock(side_effect=[True, False])
-    monkeypatch.setattr(runs.run_records, "claim_notice", claim)
+    monkeypatch.setattr(run_records, "claim_notice", claim)
     fake = Mock()
     for _ in range(2):
         found = runs._stopped(run.app, run.config, "run-1")
@@ -279,4 +277,4 @@ def test_published_reel_claimed_once(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(claim.call_args_list) == 2
     assert claim.call_args_list[0] == claim.call_args_list[1]
     fake.send.assert_called_once()
-    assert REEL in fake.send.call_args.args[0]
+    assert REEL not in fake.send.call_args.args[0]
