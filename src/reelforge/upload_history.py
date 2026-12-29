@@ -1,14 +1,13 @@
-"""지난 업로드 결과 조회 API. 다른 사람의 결과가 보이므로 팀장만 쓴다.
-
-팀 합의 전이라 서버에 붙이지 않았다 (#101).
-"""
+"""지난 업로드 결과 조회 API. 팀원은 본인 것만, 팀장은 모든 사람의 것을 본다."""
 
 from dataclasses import dataclass
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 
 from adapters.upload_history import Upload, recent
+from adapters.users import User
 
 from .auth import Token, current_admin, current_user, logged_in
 
@@ -27,9 +26,27 @@ router = APIRouter()
 @router.get("/admin/uploads", dependencies=[Depends(current_admin)])
 def history(token: Token = None, before: UUID | None = None) -> History:
     """최신순. before를 주면 그 업로드보다 오래된 것을 이어서 준다."""
-    found = recent(PAGE + 1, str(before) if before else None)
+    found = recent(PAGE + 1, str(before) if before else None, user_id=None)
     # 읽는 사이에 로그아웃했거나 권한을 잃었으면 아무것도 주지 않는다
     current_admin(current_user(logged_in(token)))
+    return _page(found, before)
+
+
+@router.get("/uploads/history")
+def my_history(
+    user: Annotated[User, Depends(current_user)],
+    response: Response,
+    token: Token = None,
+    before: UUID | None = None,
+) -> History:
+    """로그인한 사람이 올린 것만 준다. 순서와 before는 위와 같다."""
+    found = recent(PAGE + 1, str(before) if before else None, user_id=user.user_id)
+    current_user(logged_in(token))
+    response.headers["Cache-Control"] = "no-store"
+    return _page(found, before)
+
+
+def _page(found: list[Upload], before: UUID | None) -> History:
     if before and not found:
         # next는 뒤가 더 있을 때만 주므로, 비었으면 없는 업로드를 물은 것이다
         raise HTTPException(404, "이어서 볼 업로드를 찾지 못했어요. 처음부터 다시 불러와 주세요.")

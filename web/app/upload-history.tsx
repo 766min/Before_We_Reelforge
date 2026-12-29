@@ -11,23 +11,23 @@ type Upload = {
 };
 type History = { uploads: Upload[]; next: string | null };
 
-/** 팀장만 보는 지난 업로드 결과. 감추는 것은 안내일 뿐이고 권한은 서버가 확인한다. */
+/** 지난 업로드 결과. 팀장은 모든 사람의 것을, 팀원은 본인 것만 본다. 권한은 서버가 확인한다. */
 export function UploadHistory({ role, busy, run }: { role: Role | null; busy: boolean; run: Run }) {
   // undefined는 아직 불러오지 못한 상태
   const [found, setFound] = useState<History>();
-  const admin = role === "ADMIN";
+  const path = role === "ADMIN" ? "/admin/uploads" : "/uploads/history";
 
   function refresh() {
     run(async () => {
       setFound(undefined); // 실패하면 옛 목록을 지금 결과처럼 남기지 않는다
-      setFound(await api<History>("GET", "/admin/uploads"));
+      setFound(await api<History>("GET", path));
     });
   }
 
   function more({ uploads, next }: History) {
     run(async () => {
       try {
-        const older = await api<History>("GET", `/admin/uploads?before=${next}`);
+        const older = await api<History>("GET", `${path}?before=${next}`);
         setFound({ uploads: [...uploads, ...older.uploads], next: older.next });
       } catch (error) {
         // 로그아웃했거나 권한을 잃었으면 이미 받은 목록도 지운다. 역할 재확인은 실패할 수 있다
@@ -38,15 +38,18 @@ export function UploadHistory({ role, busy, run }: { role: Role | null; busy: bo
   }
 
   useEffect(() => {
-    if (admin) refresh();
-  }, [admin]);
+    if (role) refresh();
+  }, [role]);
 
-  if (!admin) return null;
+  if (!role) return null;
   return (
     <section className="panel stack">
       <div className="field">
         <h1>지난 업로드 결과</h1>
-        <p>팀원이 올린 파일이 저장됐는지와 저장하지 못한 이유를 볼 수 있어요.</p>
+        <p>
+          {role === "ADMIN" ? "모든 사람이" : "내가"} 최근 1년 동안 올린 파일이 저장됐는지와 저장하지
+          못한 이유를 볼 수 있어요.
+        </p>
       </div>
       {found === undefined && (
         <p>{busy ? "업로드 결과를 불러오고 있어요." : "업로드 결과를 불러오지 못했어요."}</p>

@@ -1,8 +1,9 @@
-// 팀장에게만 지난 업로드 결과를 보여 주고, 못 불러온 것을 빈 목록이나 옛 목록으로 보이지 않는지 확인한다
+// 역할에 맞는 지난 업로드 결과만 보여 주고, 못 불러온 것을 빈 목록이나 옛 목록으로 보이지 않는지 확인한다
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 import { ApiError, type Notice, type Role } from "../app/api";
+import Page from "../app/page";
 import { UploadHistory } from "../app/upload-history";
 
 afterEach(cleanup);
@@ -90,9 +91,53 @@ test("업로드마다 파일 수와 저장 결과, 실패 이유를 보이고 �
   ]);
 });
 
-test.each(["USER", null] as const)("팀장이 아니면(%s) 불러오지도 보여 주지도 않는다", (role) => {
-  expect(open(role)).toEqual([]);
+test("승인 전이면 불러오지도 보여 주지도 않는다", () => {
+  expect(open(null)).toEqual([]);
   expect(screen.queryByRole("heading")).toBeNull();
+});
+
+test("팀원은 처음에도 더 보기에서도 본인 기록만 부른다", async () => {
+  const sent = open("USER", [200, { uploads: [NEW], next: "a" }], [200, { uploads: [OLD], next: null }]);
+  await screen.findByText("rag.md");
+  press("더 보기");
+  await screen.findByText("옛글.md");
+  expect(sent).toEqual(["GET /uploads/history", "GET /uploads/history?before=a"]);
+});
+
+/** 로그인한 사람의 전체 화면을 연다. roles는 역할을 물을 때마다 차례로 줄 답이다. */
+function openPage(history: Record<string, [status: number, body: object]>, ...roles: Role[]) {
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (path === "/auth/me") {
+      const role = roles.shift();
+      return Response.json({ user_id: "u", email: "me@b.test", role, verify_code: null, name: "나" });
+    }
+    const [status, body] = history[path] ?? [200, []];
+    return Response.json(body, { status });
+  });
+  render(<Page />);
+}
+
+test("팀원은 메뉴에서 본인 기록을 열고, 팀원 관리는 보이지 않는다", async () => {
+  openPage({ "/uploads/history": [200, LAST] }, "USER");
+  await screen.findByRole("heading", { name: "TIL 올리기" });
+  expect(screen.queryByRole("button", { name: "팀원 관리" })).toBeNull();
+  press("업로드 기록");
+  await screen.findByText("rag.md");
+});
+
+test("팀장이 팀원으로 바뀌면 모든 사람의 기록을 지운다", async () => {
+  const history: Record<string, [number, object]> = { "/admin/uploads": [200, LAST] };
+  openPage(history, "ADMIN", "USER");
+  await screen.findByRole("heading", { name: "팀원 관리" });
+  press("업로드 기록");
+  await screen.findByText("rag.md");
+  history["/admin/uploads"] = [403, { detail: "관리자만 사용할 수 있습니다." }];
+  history["/uploads/history"] = [200, { uploads: [OLD], next: null }];
+  press("다시 불러오기");
+  await screen.findByText("관리자만 사용할 수 있습니다.");
+  expect(screen.queryByText("rag.md")).toBeNull();
+  press("다시 불러오기");
+  await screen.findByText("옛글.md");
 });
 
 test("불러오는 중과 빈 목록을 구분한다", async () => {
