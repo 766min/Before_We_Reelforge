@@ -19,7 +19,7 @@ from adapters import drive, resources, storyboards, videos
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.publisher import PostResult
-from ports.records import RecordStore, ScheduleExpectation
+from ports.records import PublicationWriteGuard, RecordStore, ScheduleExpectation
 from reelforge.contracts.publication import PublicationRequest, VideoRef
 from reelforge.graph import approval_digest
 from reelforge.publication_flow import build_publication_nodes
@@ -157,6 +157,8 @@ class Storage:
 
 
 class Cards:
+    supports_publication_write_guard = True
+
     def __init__(self, run_id: str) -> None:
         self.run_id = run_id
         self.board = storyboard_row(run_id)
@@ -195,8 +197,12 @@ class Cards:
         *,
         page_id: str,
         expected_scheduled_at: ScheduleExpectation | None = None,
+        before_write: PublicationWriteGuard | None = None,
     ) -> None:
         assert page_id == PAGE
+        if before_write is not None:
+            assert self.card is not None
+            before_write(self.card)
         self.writes.append(values)
         if self.card is not None and isinstance(values, dict):
             scheduled = values.get("Scheduled At")
@@ -204,9 +210,19 @@ class Cards:
                 self.card["date:Scheduled At:start"] = scheduled.isoformat()
 
     def set_status(
-        self, database: str, key: object, column: str, value: str, *, page_id: str
+        self,
+        database: str,
+        key: object,
+        column: str,
+        value: str,
+        *,
+        page_id: str,
+        before_write: PublicationWriteGuard | None = None,
     ) -> None:
         assert (database, page_id) == ("Publications", PAGE)
+        if before_write is not None:
+            assert self.card is not None
+            before_write(self.card)
         self.writes.append((column, value))
 
 
@@ -650,12 +666,14 @@ def test_publication_production_nodes_reopen_postgres_graph_without_repeating_ef
     set_info = cards.set_publish_info
     fail_record = scenario == "record-retry"
 
-    def publish_info(key: object, values: Any, *, page_id: str) -> None:
+    def publish_info(
+        key: object, values: Any, *, page_id: str, before_write: PublicationWriteGuard | None = None
+    ) -> None:
         nonlocal fail_record
         if fail_record and "Buffer Post ID" in values:
             fail_record = False
             raise RetryableError("synthetic Notion write failure")
-        set_info(key, values, page_id=page_id)
+        set_info(key, values, page_id=page_id, before_write=before_write)
 
     monkeypatch.setattr(cards, "set_publish_info", publish_info)
     if scenario == "record-retry":
@@ -920,6 +938,18 @@ def test_publication_finish_rechecks_latest_card_after_storyboard(
         "s02-reapproval-drive",
         "s02-reapproval-storyboard",
         "s02-reapproval-previous",
+        "r2-s02-drive",
+        "r2-s02-hash",
+        "r2-s02-combined-time",
+        "r2-s02-combined-booking",
+        "r2-reapproval-relation",
+        "r2-reapproval-combined-time",
+        "r2-f01-info-hash",
+        "r2-f01-info-storyboard",
+        "r2-f01-info-noop",
+        "r2-f01-status-relation",
+        "r2-f01-status-drive",
+        "r2-f01-equivalent-relation",
     ],
 )
 def test_publication_real_notion_adapter_inside_buffer_async_guard(
@@ -949,6 +979,23 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
     }.get(change)
     post_create_storyboard_reads = 0
     card_edited = False
+    write_edit = {
+        "r2-s02-drive": ("info", "Drive File ID", "other-video"),
+        "r2-s02-hash": ("info", "Video Hash", "e" * 64),
+        "r2-s02-combined-time": ("info", "Drive File ID", "other-video"),
+        "r2-s02-combined-booking": ("info", "Drive File ID", "other-video"),
+        "r2-reapproval-relation": ("info", "Previous Version", json.dumps(["d" * 32])),
+        "r2-reapproval-combined-time": ("info", "Drive File ID", "other-video"),
+        "r2-f01-info-hash": ("info", "Video Hash", "e" * 64),
+        "r2-f01-info-storyboard": ("info", "Storyboard", json.dumps(["d" * 32])),
+        "r2-f01-info-noop": ("info", "Drive File ID", "other-video"),
+        "r2-f01-status-relation": ("status", "Storyboard", json.dumps(["d" * 32])),
+        "r2-f01-status-drive": ("status", "Drive File ID", "other-video"),
+        "r2-f01-equivalent-relation": ("status", "Storyboard", json.dumps([BOARD])),
+    }.get(change)
+    write_active: str | None = None
+    inject_at_final_fetch = False
+    publisher = Publisher()
     source = "notion_publications_data_source_id"
     board = storyboard_row(run_id)
     board["Drive File ID"] = BOARD_FILE.replace("_", r"\_")
@@ -993,6 +1040,15 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
             is_board = arguments["id"].endswith(BOARD)
             row = board if is_board else card
             assert row
+            if not is_board and inject_at_final_fetch and write_edit is not None:
+                operation, field, value = write_edit
+                if write_active == operation and not card_edited:
+                    row[field] = value
+                    if change.endswith("combined-time"):
+                        row["date:Scheduled At:start"] = "2099-12-25T01:00:00+00:00"
+                    elif change == "r2-s02-combined-booking":
+                        row["Buffer Post ID"] = "already-booked"
+                    card_edited = True
             owner = BOARD_SOURCE if is_board else source
             return {
                 "metadata": {"type": "page"},
@@ -1075,6 +1131,7 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
     )
     records = notion.NotionRecords()
     set_publish_info = records.set_publish_info
+    set_status = records.set_status
     edited_time = {
         "s02-first-edit": "2099-12-25T01:00:00+00:00",
         "s02-reapproval-edit": "2099-12-25T01:00:00+00:00",
@@ -1084,16 +1141,30 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
     edit_before_write = change == "s02-first-edit"
 
     def edit_then_write(*args: Any, **kwargs: Any) -> None:
+        nonlocal write_active
         if edit_before_write:
             assert card is not None
             card["date:Scheduled At:start"] = edited_time[change]
-        set_publish_info(*args, **kwargs)
+        write_active = "info"
+        try:
+            set_publish_info(*args, **kwargs)
+        finally:
+            write_active = None
+
+    def status_with_final_fetch(*args: Any, **kwargs: Any) -> None:
+        nonlocal write_active
+        write_active = "status"
+        try:
+            set_status(*args, **kwargs)
+        finally:
+            write_active = None
 
     monkeypatch.setattr(records, "set_publish_info", edit_then_write)
+    monkeypatch.setattr(records, "set_status", status_with_final_fetch)
     flow = build_publication_nodes(
         storage=storage,
         records=records,
-        publisher=buffer.BufferPublisher(),
+        publisher=publisher if write_edit is not None else buffer.BufferPublisher(),
         can_share=lambda s: sharing,
     ).as_graph_nodes()
     s["drive_file_id"] = flow["S01"](s)["drive_file_id"]
@@ -1110,7 +1181,7 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
             flow["S02"](s)
         assert card is None and "create_post" not in operations
         return
-    if change.startswith("s02-reapproval-"):
+    if change.startswith(("s02-reapproval-", "r2-reapproval-")):
         s["notion_id"] = flow["S02"](s)["notion_id"]
         review = videos.reviews(run_id)[-1]
         assert review.request is not None
@@ -1134,6 +1205,72 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
         edit_before_write = change in edited_time
         post_create_storyboard_reads = 0
         operations.clear()
+    if write_edit is not None:
+        if change.startswith("r2-f01-"):
+            s.update(cast(State, flow["S02"](s)))
+            s.update(cast(State, flow["B01"](s)))
+            publisher.post = PostResult("PUBLISHED", REEL, SENT)
+            s.update(cast(State, flow["V01"](s)))
+            if change == "r2-f01-info-noop":
+                assert card is not None
+                card.update(
+                    {
+                        "Buffer Post ID": s["buffer_post_id"],
+                        "Instagram URL": REEL,
+                        "date:Published At:start": SENT.isoformat(),
+                    }
+                )
+            stage = "F01"
+        else:
+            stage = "S02"
+        first_schedule = resources.operation_key("notion", "publication_first_schedule", run_id, 1)
+        schedule_before = resources.read(first_schedule)
+        ledger_before = videos.publication(run_id)
+        operations.clear()
+        inject_at_final_fetch = True
+        if change == "r2-f01-equivalent-relation":
+            assert flow[stage](s)["permalink"] == REEL
+            assert card_edited and card is not None and card["Publish Status"] == "PUBLISHED"
+            assert operations.count("notion-update-page") == 2
+            return
+        message = "쓰기 전에"
+        if change.endswith("combined-time"):
+            message = "예약 시각이 바뀌었습니다"
+        elif change == "r2-s02-combined-booking":
+            message = "예약이 없는 것이 분명하지 않아"
+        with pytest.raises(ManualRequiredError, match=message):
+            flow[stage](s)
+        assert card is not None and card_edited
+        updates = operations.count("notion-update-page")
+        if write_edit[0] == "status":
+            assert updates == 1 and card["Publish Status"] != "PUBLISHED"
+            assert card["Instagram URL"] == REEL
+        else:
+            assert updates == 0
+        assert videos.publication(run_id) == ledger_before
+        schedule_after = resources.read(first_schedule)
+        if change.startswith("r2-s02-combined"):
+            assert schedule_after and schedule_after.status == "UNKNOWN"
+            card["Drive File ID"] = s["drive_file_id"]
+            card.pop("date:Scheduled At:start", None)
+            card.pop("Buffer Post ID", None)
+            with pytest.raises(ManualRequiredError, match="다시 승인"):
+                flow["S02"](s)
+            assert operations.count("notion-update-page") == 0 and publisher.schedule_calls == 0
+            assert resources.read(first_schedule) == schedule_after
+        elif change == "r2-reapproval-combined-time":
+            assert schedule_after == schedule_before
+            assert card["date:Scheduled At:start"] == "2099-12-25T01:00:00+00:00"
+        elif change.startswith("r2-s02-"):
+            assert card.get("date:Scheduled At:start") is None and schedule_before is None
+            assert schedule_after and (schedule_after.status, schedule_after.in_progress) == (
+                "PENDING",
+                False,
+            )
+        else:
+            assert schedule_after == schedule_before
+            assert card["date:Scheduled At:start"] == DUE
+        return
     if card_edit_during_storyboard is not None:
         first_schedule = resources.operation_key("notion", "publication_first_schedule", run_id, 1)
         prior_schedule = resources.read(first_schedule)
@@ -1398,6 +1535,39 @@ def test_publication_unconfirmed_first_schedule_is_not_written_again(
     cards.card["date:Scheduled At:start"] = DUE
     assert nodes(storage, cards, publisher)["S02"](s)["notion_id"] == PAGE
     assert attempts == 1
+
+
+def test_publication_legacy_schedule_check_keeps_combined_conflict_blocked(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = approved(run_id, tmp_path)
+    cards, publisher = Cards(run_id), Publisher()
+    monkeypatch.setattr(cards, "supports_publication_write_guard", False)
+    flow = nodes(Storage(), cards, publisher)
+    s.update(flow["S01"](s))
+    schedule_key = resources.operation_key("notion", "publication_first_schedule", run_id, 1)
+    find = cards.find
+
+    def edit_at_legacy_write(database: str, key: object, *, source_id: str | None = None) -> Any:
+        row = find(database, key, source_id=source_id)
+        if database == "Publications" and row is not None:
+            work = resources.read(schedule_key)
+            if work and work.status == "SENT":
+                row["Drive File ID"] = "different-video"
+                row["date:Scheduled At:start"] = "2099-12-25T01:00:00+00:00"
+        return row
+
+    monkeypatch.setattr(cards, "find", edit_at_legacy_write)
+    with pytest.raises(ManualRequiredError, match="쓰기 전에"):
+        flow["S02"](s)
+    work = resources.read(schedule_key)
+    assert work and work.status == "UNKNOWN"
+    assert cards.card is not None
+    cards.card["Drive File ID"] = s["drive_file_id"]
+    cards.card.pop("date:Scheduled At:start")
+    with pytest.raises(ManualRequiredError, match="다시 승인"):
+        flow["S02"](s)
+    assert cards.writes == [] and publisher.schedule_calls == 0
 
 
 def test_publication_keeps_time_set_while_sharing_is_rechecked(run_id: str, tmp_path: Path) -> None:

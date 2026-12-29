@@ -36,7 +36,30 @@ class RelatedRowGuard:
         self.before_write()
 
 
+class PublicationWritePreconditionFailed(ManualRequiredError):
+    """최종 조회에서 게시 카드가 달라 갱신 요청을 보내지 않았다."""
+
+
+@dataclass(frozen=True)
+class PublicationWriteGuard:
+    """이미 확인한 게시 카드와 쓰기 직전에 읽은 행을 대조한다."""
+
+    validate: Callable[[dict[str, Any]], None]
+
+    def __call__(self, row: dict[str, Any]) -> None:
+        try:
+            self.validate(row)
+        except ManualRequiredError as error:
+            raise PublicationWritePreconditionFailed(str(error)) from None
+
+
 class RecordStore(Protocol):
+    """기존 행을 읽고 갱신한다.
+
+    최종 조회 행에서 게시 쓰기 조건을 검사하는 구현은
+    supports_publication_write_guard를 True로 둔다.
+    """
+
     def source_id(self, database: Database) -> str:
         """지금 설정된 데이터 소스의 ID. 표기만 다른 설정이면 같은 값이 나온다."""
         ...
@@ -84,12 +107,14 @@ class RecordStore(Protocol):
         value: str,
         *,
         page_id: str | None = None,
+        before_write: PublicationWriteGuard | None = None,
     ) -> None:
         """상태를 바꾸고 다시 읽어 확인한다. 같은 값으로 여러 번 불러도 된다.
 
         key에는 그 DB의 ID와 버전을 함께 넣는다. 하나라도 빠지면 실패한다.
         바꾼 뒤 확인하지 못하면 ManualRequiredError다. 이미 바뀌었을 수 있다.
         page_id를 넘기면 찾은 행의 페이지 ID가 그것일 때만 쓰고, 아니면 ManualRequiredError를 낸다.
+        before_write로 받은 검사는 갱신에 사용할 최종 조회 행에서 실행한다.
         """
         ...
 
@@ -100,6 +125,7 @@ class RecordStore(Protocol):
         *,
         page_id: str | None = None,
         expected_scheduled_at: ScheduleExpectation | None = None,
+        before_write: PublicationWriteGuard | None = None,
     ) -> None:
         """이미 있는 Publications 행에 예약과 게시 정보를 적고 다시 읽어 확인한다.
 
@@ -111,6 +137,8 @@ class RecordStore(Protocol):
         expected_scheduled_at은 예약 시각과 함께 넘긴다. "empty"면 빈 시각을, datetime이면
         그 시각을 쓰기 직전 조회 결과와 대조한다. 다르면 쓰지 않고 ManualRequiredError를 낸다.
         새 시각의 승인 확인과 같은 행의 동시 작업 방지는 부르는 쪽에서 담당한다.
+        before_write로 받은 검사는 시각과 이미 적힌 게시 근거를 먼저 확인한 뒤
+        같은 조회 행에서 실행한다.
         마지막 조회와 갱신 요청 사이에는 Notion에서 행이 바뀔 수 있다.
         """
         ...

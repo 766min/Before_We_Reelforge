@@ -115,7 +115,14 @@ file ID and Notion registration before sending to Buffer and again after the
 asset upload, before creating the post. It uses the same lookup order as S02
 so a change to the schedule or existing booking evidence can stop a new request.
 A concurrent change between the final read and
-the remote write can still occur. F01 accepts a later change to the storyboard's
+the remote write can still occur. For the S02 schedule and the F01 result and
+status writes, the Notion adapter compares the approved video fields and
+relations against the row it already reads immediately before updating. If they
+changed, it stops without sending the update. When this blocks the first S02
+schedule write and the time and booking checks pass, the journal stays eligible
+for retry after the card is corrected. A conflict with an existing time or booking
+still requires manual confirmation before a later resume.
+F01 accepts a later change to the storyboard's
 content hash when its registered page, data source and JSON file ID still match.
 F01 checks the video card and its previous-video relation before reading the
 storyboard, then rereads the card and checks those fields again before handling

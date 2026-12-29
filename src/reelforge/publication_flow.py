@@ -3,12 +3,12 @@
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, TypedDict, cast
 
 from adapters import resources, save_once, storyboards, videos
 from adapters.mcp_call import read_approved
@@ -18,6 +18,8 @@ from ports.records import (
     CreatePreconditionFailed,
     Database,
     Key,
+    PublicationWriteGuard,
+    PublicationWritePreconditionFailed,
     RecordStore,
     RelatedRowGuard,
     ScheduleExpectation,
@@ -32,6 +34,16 @@ from .state import State
 
 # 첫 예약 시각을 쓴 작업의 resource_type. 작업 키에 들어가므로 바꾸지 않는다
 _FIRST_SCHEDULE = "publication_first_schedule"
+_VIDEO_CARD_FIELDS = (
+    "Run ID",
+    "Video ID",
+    "Video Version",
+    "Drive File ID",
+    "Video Hash",
+    "Caption",
+    "Buffer Channel ID",
+    "Review Decision",
+)
 
 
 class ApprovedVideoStore(Protocol):
@@ -100,6 +112,24 @@ def _page(value: object) -> str:
     if not re.fullmatch(r"[0-9a-f]{32}", value):
         raise ManualRequiredError("Notion 카드의 ID를 확인할 수 없습니다.")
     return value
+
+
+class _WriteGuardOptions(TypedDict, total=False):
+    before_write: PublicationWriteGuard
+
+
+def _write_guard_options(
+    records: RecordStore, key: Key, guard: PublicationWriteGuard
+) -> _WriteGuardOptions:
+    if getattr(records, "supports_publication_write_guard", False) is True:
+        return {"before_write": guard}
+    # 기존 저장소는 호출 형태를 유지하고, 갱신 직전에 읽을 수 있는 행을 대조한다.
+    latest = records.find("Publications", key)
+    if latest is None:
+        raise ManualRequiredError("쓰기 전에 Notion 게시 카드를 찾지 못했습니다.")
+    # 저장소의 시각·예약 검사 전이므로 최초 쓰기를 재시도 가능으로 판정하지 않는다.
+    guard.validate(latest)
+    return {}
 
 
 @dataclass(frozen=True)
@@ -307,13 +337,13 @@ class PublicationCardNode:
             for column in ("Scheduled At", "date:Scheduled At:start", "date:Scheduled At:end")
         )
         if not s.get("notion_id") and empty and self._never_scheduled(s):
-            self._write_first_time(s, page_id)
+            self._write_first_time(s, page_id, self.write_guard(row))
             row = self.check({**s, "notion_id": page_id})
         elif (
             not _scheduled_at_matches(row, s["publish_at"])
             and (previous_time := self._reapproved_time(s, row)) is not None
         ):
-            self._write_time(s, page_id, previous_time)
+            self._write_time(s, page_id, previous_time, self.write_guard(row))
             row = self.check({**s, "notion_id": page_id})
         if not _scheduled_at_matches(row, s["publish_at"]):
             raise ManualRequiredError(
@@ -321,12 +351,16 @@ class PublicationCardNode:
             )
         return {"notion_id": page_id}
 
-    def _write_time(self, s: State, page_id: str, expected: ScheduleExpectation) -> None:
+    def _write_time(
+        self, s: State, page_id: str, expected: ScheduleExpectation, guard: PublicationWriteGuard
+    ) -> None:
+        key: Key = {"Video ID": s["video_id"], "Video Version": s["video_version"]}
         self.records.set_publish_info(
-            {"Video ID": s["video_id"], "Video Version": s["video_version"]},
+            key,
             {"Scheduled At": datetime.fromisoformat(s["publish_at"])},
             page_id=page_id,
             expected_scheduled_at=expected,
+            **_write_guard_options(self.records, key, guard),
         )
 
     def _never_scheduled(self, s: State) -> bool:
@@ -336,7 +370,7 @@ class PublicationCardNode:
         )
         return work is None or work.status == "PENDING"
 
-    def _write_first_time(self, s: State, page_id: str) -> None:
+    def _write_first_time(self, s: State, page_id: str, guard: PublicationWriteGuard) -> None:
         """보내기 전에 작업 기록을 남겨, 체크포인트를 잃어도 첫 시각을 두 번 쓰지 않는다."""
         claim = resources.claim(
             "notion",
@@ -349,7 +383,10 @@ class PublicationCardNode:
         )
         sent = resources.mark_sent(claim)
         try:
-            self._write_time(s, page_id, "empty")
+            self._write_time(s, page_id, "empty", guard)
+        except PublicationWritePreconditionFailed:
+            resources.rejected(sent)
+            raise
         except ManualRequiredError:
             resources.unknown(claim)
             raise
@@ -425,19 +462,25 @@ class PublicationCardNode:
             or _page(row.get("url")) != work.external_id
         ):
             raise ManualRequiredError("Notion 카드가 S02의 소유 기록과 다릅니다.")
-        for name in (
-            "Run ID",
-            "Video ID",
-            "Video Version",
-            "Drive File ID",
-            "Video Hash",
-            "Caption",
-            "Buffer Channel ID",
-            "Review Decision",
-        ):
+        for name in _VIDEO_CARD_FIELDS:
             if row.get(name) != values[name]:
                 raise ManualRequiredError("Notion 카드와 승인한 영상이 다릅니다.")
         return row
+
+    @staticmethod
+    def write_guard(row: dict[str, Any]) -> PublicationWriteGuard:
+        video_fields = {name: row.get(name) for name in _VIDEO_CARD_FIELDS}
+        relations = {name: _relations(row.get(name)) for name in ("Storyboard", "Previous Version")}
+
+        def validate(latest: dict[str, Any]) -> None:
+            if any(latest.get(name) != value for name, value in video_fields.items()):
+                raise ManualRequiredError("쓰기 전에 Notion 카드의 승인 영상 정보가 바뀌었습니다.")
+            if any(_relations(latest.get(name)) != pages for name, pages in relations.items()):
+                raise ManualRequiredError(
+                    "쓰기 전에 Notion 카드의 콘티 또는 이전 판본이 바뀌었습니다."
+                )
+
+        return PublicationWriteGuard(validate)
 
     @staticmethod
     def _check_previous_version(row: dict[str, Any], previous: list[str]) -> None:
@@ -553,10 +596,11 @@ class _ResultOwnershipUnavailable(ReelforgeError):
         self.error = error
 
 
-@dataclass(frozen=True)
+@dataclass
 class _ResultCards:
     card: PublicationCardNode
     state: State
+    before_write: PublicationWriteGuard | None = field(default=None, init=False)
 
     def find(self, database: Database, key: Key) -> dict[str, Any]:
         if database != "Publications" or key != {
@@ -565,13 +609,19 @@ class _ResultCards:
         }:
             raise ManualRequiredError("결과를 기록할 카드가 현재 영상과 다릅니다.")
         try:
-            return self.card.check_result_card(self.state)
+            row = self.card.check_result_card(self.state)
         except _StoryboardMismatch as error:
             # 나중에 받은 링크와 시각을 먼저 저장하고 카드에는 쓰지 않는다.
             raise _ResultCardMismatch(str(error)) from None
+        self.before_write = self.card.write_guard(row)
+        return row
 
     def set_publish_info(self, key: Key, values: Any, *, page_id: str | None = None) -> None:
-        self.card.records.set_publish_info(key, values, page_id=page_id)
+        assert self.before_write is not None
+        records = self.card.records
+        records.set_publish_info(
+            key, values, page_id=page_id, **_write_guard_options(records, key, self.before_write)
+        )
 
     def set_status(
         self,
@@ -582,7 +632,16 @@ class _ResultCards:
         *,
         page_id: str | None = None,
     ) -> None:
-        self.card.records.set_status(database, key, column, value, page_id=page_id)
+        assert self.before_write is not None
+        records = self.card.records
+        records.set_status(
+            database,
+            key,
+            column,
+            value,
+            page_id=page_id,
+            **_write_guard_options(records, key, self.before_write),
+        )
 
 
 @dataclass(frozen=True)

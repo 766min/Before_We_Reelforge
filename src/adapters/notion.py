@@ -26,6 +26,7 @@ from ports.records import (
     CreatePreconditionFailed,
     Database,
     Key,
+    PublicationWriteGuard,
     RelatedRowGuard,
     ScheduleExpectation,
     Values,
@@ -215,6 +216,8 @@ _NOT_BOOKED = ("NOT_STARTED", "READY_TO_SCHEDULE")
 class NotionRecords:
     """ports.records.RecordStore를 Notion MCP로 채운다."""
 
+    supports_publication_write_guard = True
+
     def source_id(self, database: Database) -> str:
         return _same_id(_source_id(database))
 
@@ -285,6 +288,7 @@ class NotionRecords:
         value: str,
         *,
         page_id: str | None = None,
+        before_write: PublicationWriteGuard | None = None,
     ) -> None:
         kind, *options = COLUMNS[_env_name(database)].get(column, "없음").split()
         if kind not in ("select", "status") or value not in options:
@@ -298,6 +302,8 @@ class NotionRecords:
             if row is None:
                 raise FatalError(f"{database}에서 상태를 바꿀 행을 찾지 못했습니다.")
             _check_page(row, page_id)
+            if before_write is not None:
+                before_write(row)
             if row.get(column) == value:
                 return
             # 같은 값을 다시 넣어도 결과가 같아, 응답을 잃으면 다시 해도 된다
@@ -325,6 +331,7 @@ class NotionRecords:
         *,
         page_id: str | None = None,
         expected_scheduled_at: ScheduleExpectation | None = None,
+        before_write: PublicationWriteGuard | None = None,
     ) -> None:
         database: Database = "Publications"
         if _identity(database, key) != key:
@@ -372,8 +379,6 @@ class NotionRecords:
             new = {
                 column: value for column, value in wanted.items() if not _holds(row, column, value)
             }
-            if not new:
-                return
             recorded = {column for column in _PUBLISH_RECORD if _shown(row, column)}
             if wrong := recorded & new.keys():
                 raise ManualRequiredError(
@@ -384,6 +389,11 @@ class NotionRecords:
                 raise ManualRequiredError(
                     "예약이 없는 것이 분명하지 않아 Scheduled At을 고치지 않았습니다. 확인하세요."
                 )
+            # 일정이나 기존 예약 근거의 충돌을 미전송 영상 불일치보다 먼저 처리한다.
+            if before_write is not None:
+                before_write(row)
+            if not new:
+                return
             properties: dict[str, Any] = {}
             for column, value in new.items():
                 if isinstance(value, datetime):
