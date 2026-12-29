@@ -158,6 +158,11 @@ CASES: dict[str, tuple[Callable[[], Any], str, dict[str, str]]] = {
     ),
     "예약 결과 모름": (lambda: stopped(answers=1, B01=fails(UNKNOWN)), "CHECK_POST", {}),
     "게시 결과 모름": (lambda: stopped(answers=1, V01=fails(UNKNOWN)), "CHECK_POST", {}),
+    "게시 취소": (
+        lambda: stopped(answers=1, V01=gives(publication="CANCELLED")),
+        "PUBLISH_CANCELLED",
+        {},
+    ),
     "게시 실패": (
         lambda: stopped(answers=1, V01=gives(publication="FAILED")),
         "PUBLISH_FAILED",
@@ -218,6 +223,7 @@ REEL = "https://www.instagram.com/reel/Ab_12-c/"
         {"approval_digest": ""},
         {"buffer_post_id": ""},
         {"publication": "UNKNOWN"},
+        {"publication": "CANCELLED"},
         {"publication": "PENDING"},
         {"permalink": REEL + "?token=secret"},
         {"permalink": REEL + "#private"},

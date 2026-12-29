@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Iterator
+from pathlib import Path
 from typing import cast
 from unittest.mock import Mock
 
@@ -258,3 +259,201 @@ def test_recovery_binds_booking_to_saved_approval_without_repeating_effects(
     assert not review.run.calls
     if claim:
         assert resources.read(claim.operation_key) == booking
+
+
+def test_verify_publication_rejects_cancelled_scheduled_and_allows_published(
+    recovery_id: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import UTC, datetime
+    from hashlib import sha256
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from test_graph import VIDEO
+
+    from adapters import users
+    from common.exception_handlers import register_exception_handlers
+    from reelforge.auth import COOKIE
+    from reelforge.publication_nodes import BookingNode, PublicationResultNode
+    from reelforge.recovery_api import recovery_router
+    from reelforge.recovery_nodes import RecoverPublicationNode
+
+    class FakePublisher:
+        def __init__(self) -> None:
+            self.schedule_calls = 0
+            self.post = PostResult("CANCELLED", None)
+
+        def schedule(self, *args: object, **kwargs: object) -> str:
+            self.schedule_calls += 1
+            return f"post-{recovery_id}"
+
+        def result(self, post_id: str) -> PostResult:
+            assert post_id == f"post-{recovery_id}"
+            return self.post
+
+    publisher = FakePublisher()
+    video_bytes = b"synthetic-video"
+    v1_hash = sha256(video_bytes).hexdigest()
+
+    def store_video(s: State) -> dict[str, object]:
+        drive_id = f"drive-{recovery_id}"
+        videos.stored(s["video_id"], s["video_version"], drive_id)
+        return {"drive_file_id": drive_id}
+
+    run_obj = Run(
+        M03=lambda s: {**VIDEO, "video_version": 1, "preview_sha256": v1_hash},
+        S01=store_video,
+        B01=BookingNode(publisher, lambda _ref: video_bytes, lambda _s: True),
+        V01=PublicationResultNode(publisher),
+        X01=RecoverPublicationNode(publisher.result, tmp_path, lambda _t: True),
+    )
+    review = Reviewing(recovery_id, run_obj)
+    review.answer("approve")
+    assert videos.publication(recovery_id) is not None
+    assert videos.publication(recovery_id).status == "CANCELLED"  # type: ignore[union-attr]
+    assert publisher.schedule_calls == 1
+
+    admin = users.User(recovery_id, f"{recovery_id}@example.org", "ADMIN", None, "관리자")
+    monkeypatch.setattr(users, "find", {"tok": admin}.get)
+    build = on_db(run_obj)
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(recovery_router(build, review.slack, publisher=publisher))
+    client = TestClient(app, cookies={COOKIE: "tok"})
+
+    publisher.post = PostResult("SCHEDULED", None)
+    rejected = client.post(
+        f"/admin/recovery/{recovery_id}/verify-publication",
+        json={"feedback": "예약 상태로 되돌리기 시도"},
+    )
+    assert rejected.status_code == 409
+    assert "취소된 예약" in rejected.text
+    assert videos.publication(recovery_id).status == "CANCELLED"  # type: ignore[union-attr]
+
+    sent_at = datetime(2099, 1, 1, 0, 5, tzinfo=UTC)
+    publisher.post = PostResult("PUBLISHED", "https://www.instagram.com/reel/ok/", sent_at)
+    promoted = client.post(
+        f"/admin/recovery/{recovery_id}/verify-publication",
+        json={"feedback": "실제 게시 확인"},
+    )
+    assert promoted.status_code == 200
+    assert promoted.json() == {
+        "run_id": recovery_id,
+        "run_status": "PUBLISHED",
+        "publication": "PUBLISHED",
+        "buffer_post_id": f"post-{recovery_id}",
+    }
+    saved = videos.publication(recovery_id)
+    assert saved is not None and saved.status == "PUBLISHED"
+    assert publisher.schedule_calls == 1
+
+
+@pytest.mark.parametrize("checkpoint_only", [False, True])
+def test_x01_first_cancelled_or_checkpoint_cancelled_rejects_verify_scheduled(
+    recovery_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    checkpoint_only: bool,
+) -> None:
+    """X01 최초 취소는 원장에도 CANCELLED를 남기고, API는 원장·체크포인트 모두 막는다."""
+    from hashlib import sha256
+    from typing import Any
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from test_graph import VIDEO
+
+    from adapters import users
+    from adapters.checkpoint import open_run
+    from common.exception_handlers import register_exception_handlers
+    from reelforge import runs
+    from reelforge.auth import COOKIE
+    from reelforge.publication_nodes import BookingNode, PublicationResultNode
+    from reelforge.recovery_api import recovery_router
+    from reelforge.recovery_nodes import RecoverPublicationNode
+
+    class FakePublisher:
+        def __init__(self) -> None:
+            self.schedule_calls = 0
+            self.post = PostResult("SCHEDULED", None)
+
+        def schedule(self, *args: object, **kwargs: object) -> str:
+            self.schedule_calls += 1
+            return f"post-{recovery_id}"
+
+        def result(self, post_id: str) -> PostResult:
+            assert post_id == f"post-{recovery_id}"
+            return self.post
+
+    publisher = FakePublisher()
+    video_bytes = b"synthetic-video"
+    v1_hash = sha256(video_bytes).hexdigest()
+
+    def store_video(s: State) -> dict[str, object]:
+        drive_id = f"drive-{recovery_id}"
+        videos.stored(s["video_id"], s["video_version"], drive_id)
+        return {"drive_file_id": drive_id}
+
+    run_obj = Run(
+        M03=lambda s: {**VIDEO, "video_version": 1, "preview_sha256": v1_hash},
+        S01=store_video,
+        B01=BookingNode(publisher, lambda _ref: video_bytes, lambda _s: True),
+        V01=PublicationResultNode(publisher),
+        F01=lambda _s: {"publication": "PUBLISHED"},
+        X01=RecoverPublicationNode(publisher.result, tmp_path, lambda _t: True),
+    )
+    review = Reviewing(recovery_id, run_obj)
+    review.answer("approve")
+    saved_before = videos.publication(recovery_id)
+    assert saved_before is not None and saved_before.status == "SCHEDULED"
+
+    build = on_db(run_obj)
+    config: dict[str, Any] = {"configurable": {"thread_id": recovery_id}}
+    if checkpoint_only:
+        with open_run(recovery_id) as saver:
+            build(saver).update_state(
+                config,
+                {"publication": "CANCELLED", "cleanup_verified": False},
+                as_node="X01",
+            )
+        after = videos.publication(recovery_id)
+        assert after is not None and after.status == "SCHEDULED"
+    else:
+        publisher.post = PostResult("CANCELLED", None)
+        with open_run(recovery_id) as saver:
+            build(saver).update_state(
+                config,
+                {"publication": "UNKNOWN"},
+                as_node="V01",
+            )
+        stopped = runs.proceed(recovery_id, build, review.slack)
+        assert stopped.values["publication"] == "CANCELLED"
+        after = videos.publication(recovery_id)
+        assert after is not None and (after.status, after.buffer_post_id) == (
+            "CANCELLED",
+            f"post-{recovery_id}",
+        )
+
+    admin = users.User(recovery_id, f"{recovery_id}@example.org", "ADMIN", None, "관리자")
+    monkeypatch.setattr(users, "find", {"tok": admin}.get)
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(recovery_router(build, review.slack, publisher=publisher))
+    client = TestClient(app, cookies={COOKIE: "tok"})
+
+    publisher.post = PostResult("SCHEDULED", None)
+    rejected = client.post(
+        f"/admin/recovery/{recovery_id}/verify-publication",
+        json={"feedback": "취소 후 예약 복귀 차단"},
+    )
+    assert rejected.status_code == 409
+    assert "취소된 예약" in rejected.text
+    check = videos.publication(recovery_id)
+    if checkpoint_only:
+        assert check is not None and check.status == "SCHEDULED"
+    else:
+        assert check is not None and check.status == "CANCELLED"
+    with open_run(recovery_id) as saver:
+        snap = build(saver).get_state(config)
+    assert snap.values["publication"] == "CANCELLED"
+    assert publisher.schedule_calls == 1

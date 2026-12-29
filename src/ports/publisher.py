@@ -12,7 +12,9 @@ type BeforeCreate = Callable[[], None]
 
 @dataclass(frozen=True)
 class PostResult:
-    status: Literal["SCHEDULED", "PUBLISHED", "FAILED", "UNKNOWN"]
+    # #33: Buffer get_post 취소/삭제 응답 문자열을 실제 계정에서 확인하기 전에는
+    # "CANCELLED"를 반환하지 않는다.
+    status: Literal["SCHEDULED", "PUBLISHED", "CANCELLED", "FAILED", "UNKNOWN"]
     url: str | None  # 게시된 뒤에도 늦게 올 수 있다
     # 실제 게시 시각. 모르면 None이고, 예약 시각이나 조회한 시각으로 채우지 않는다
     published_at: datetime | None = None

@@ -137,13 +137,18 @@ def recovery_router(
                     raise HTTPException(409, str(error)) from None
                 if post.status not in ("SCHEDULED", "PUBLISHED"):
                     raise HTTPException(409, "Buffer 게시물 상태가 예약 또는 게시 완료가 아닙니다.")
+                cancelled = entry.status == "CANCELLED" or state.get("publication") == "CANCELLED"
+                if cancelled and post.status == "SCHEDULED":
+                    raise HTTPException(409, "취소된 예약은 다시 예약 상태로 되돌릴 수 없습니다.")
                 recheck_admin(token)
                 if entry.buffer_post_id is None:
-                    videos.save_publication(
-                        request,
-                        "PUBLISHED" if entry.status == "PUBLISHED" else "SCHEDULED",
-                        buffer_post_id=post_id,
-                    )
+                    if cancelled:
+                        next_status: videos.Status = "CANCELLED"
+                    elif entry.status == "PUBLISHED":
+                        next_status = "PUBLISHED"
+                    else:
+                        next_status = "SCHEDULED"
+                    videos.save_publication(request, next_status, buffer_post_id=post_id)
                 run_records.start_verification(
                     run_id, admin_id, request.digest(), booking.operation_key, post_id
                 )

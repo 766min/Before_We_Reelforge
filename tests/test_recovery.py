@@ -365,3 +365,42 @@ def test_published_recovery_reports_unresolved_file_effect(
     booking.assert_not_called()
     publisher.result.assert_not_called()
     publisher.schedule.assert_not_called()
+
+
+def test_cancelled_publication_requires_review_and_inspects_post(locked_run: Mock) -> None:
+    snapshot = SAVED._replace(
+        values={
+            "run_id": "run-1",
+            "approval_digest": "1" * 64,
+            "buffer_post_id": "post-1",
+            "publication": "CANCELLED",
+        },
+        next=(),
+    )
+    plan = plan_recovery(snapshot, [])
+    assert (plan.action, plan.reason) == ("MANUAL", "BOOKING_CANCELLED_REQUIRES_REVIEW")
+
+    locked_run.return_value.get_state.return_value = snapshot
+    publisher = Mock()
+    publisher.result.return_value = PostResult("CANCELLED", None)
+    inspected = inspect_recovery(
+        "run-1", locked_run, read_booking=lambda _: BOOKING, publisher=publisher
+    )
+    publisher.result.assert_called_once_with("post-1")
+    publisher.schedule.assert_not_called()
+    assert (inspected.action, inspected.reason, inspected.post) == (
+        "MANUAL",
+        "POST_CANCELLED",
+        PostResult("CANCELLED", None),
+    )
+
+    publisher.result.reset_mock()
+    publisher.result.return_value = PostResult("PUBLISHED", None)
+    published_plan = inspect_recovery(
+        "run-1", locked_run, read_booking=lambda _: BOOKING, publisher=publisher
+    )
+    assert (published_plan.action, published_plan.reason, published_plan.post) == (
+        "MANUAL",
+        "BOOKING_CANCELLED_REQUIRES_REVIEW",
+        PostResult("PUBLISHED", None),
+    )

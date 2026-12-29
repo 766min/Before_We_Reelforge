@@ -112,10 +112,23 @@ class RecoverPublicationNode:
                 if entry.buffer_post_id == post_id:
                     held["publication_error"] = "게시가 확인되었습니다. 게시 기록을 확인하세요."
                 return held
+            if entry.status == "CANCELLED":
+                held["publication"] = "CANCELLED"
+                held["publication_error"] = "예약이 취소됐습니다. Buffer와 인스타그램을 확인하세요."
+                try:
+                    if self.result(post_id).status == "PUBLISHED":
+                        held["publication_error"] = "게시가 확인되었습니다. 게시 기록을 확인하세요."
+                except (ReelforgeError, OSError):
+                    pass
+                return held
             status = self.result(post_id).status
             if status == "SCHEDULED":
                 held["publication"] = "PENDING"
                 held["publication_error"] = "활성 예약이 확인되었습니다. 예약 결과를 확인하세요."
+            elif status == "CANCELLED":
+                videos.save_publication(request, "CANCELLED", buffer_post_id=post_id)
+                held["publication"] = "CANCELLED"
+                held["publication_error"] = "예약이 취소됐습니다. Buffer와 인스타그램을 확인하세요."
             elif status == "PUBLISHED":
                 held["publication_error"] = "게시가 확인되었습니다. 게시 기록을 확인하세요."
         except (ReelforgeError, OSError, TypeError, ValueError):

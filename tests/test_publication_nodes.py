@@ -870,3 +870,60 @@ def test_booking_checkpoint_with_different_approval_cannot_read_existing_resourc
     with pytest.raises((FatalError, ManualRequiredError)):
         node(other)
     assert publisher.schedule_calls == 1
+
+
+@pytest.mark.parametrize("follow_up", ["SCHEDULED", "CANCELLED", "FAILED", "UNKNOWN", "manual"])
+def test_v01_saves_cancelled_and_protects_cancelled_ledger(
+    run_id: str, monkeypatch: pytest.MonkeyPatch, follow_up: str
+) -> None:
+    s = approved_state(run_id)
+    publisher = Publisher()
+    booking = BookingNode(publisher, download, lambda state: True)
+    s["buffer_post_id"] = booking(s)["buffer_post_id"]
+    check = PublicationResultNode(publisher)
+
+    publisher.post = PostResult("CANCELLED", None)
+    assert check(s) == {"publication": "CANCELLED"}
+    saved = videos.publication(run_id)
+    assert saved and (saved.status, saved.buffer_post_id) == ("CANCELLED", "post")
+
+    if follow_up == "manual":
+        monkeypatch.setattr(
+            publisher,
+            "result",
+            lambda post_id: (_ for _ in ()).throw(ManualRequiredError("uncertain")),
+        )
+    else:
+        publisher.post = PostResult(cast(Any, follow_up), None)
+    assert check(s) == {"publication": "CANCELLED"}
+    after = videos.publication(run_id)
+    assert after == saved
+
+    assert booking(s) == {"buffer_post_id": "post", "publication": "CANCELLED"}
+    assert publisher.schedule_calls == 1
+
+
+def test_v01_promotes_cancelled_entry_only_on_published(run_id: str) -> None:
+    s = approved_state(run_id)
+    publisher = Publisher()
+    s["buffer_post_id"] = BookingNode(publisher, download, lambda state: True)(s)["buffer_post_id"]
+    check = PublicationResultNode(publisher)
+
+    publisher.post = PostResult("CANCELLED", None)
+    assert check(s) == {"publication": "CANCELLED"}
+
+    publisher.post = PostResult("PUBLISHED", REEL, SENT)
+    booking = read_booking(s)
+    assert booking is not None
+    assert check(s) == {
+        "publication": "PUBLISHED",
+        "permalink": REEL,
+        "verification_ref": booking.operation_key,
+    }
+    saved = videos.publication(run_id)
+    assert saved and (saved.status, saved.buffer_post_id, saved.published_at, saved.permalink) == (
+        "PUBLISHED",
+        "post",
+        SENT,
+        REEL,
+    )

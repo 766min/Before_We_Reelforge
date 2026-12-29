@@ -122,6 +122,8 @@ def plan_recovery(snapshot: StateSnapshot, events: Sequence[run_records.Event]) 
         return plan("MANUAL", "EXTERNAL_WRITE_UNCONFIRMED")
     if stage == "B01" or "B01" in stages or state.get("publication") == "UNKNOWN":
         return plan("MANUAL", "BOOKING_OR_PUBLICATION_UNCERTAIN")
+    if state.get("publication") == "CANCELLED":
+        return plan("MANUAL", "BOOKING_CANCELLED_REQUIRES_REVIEW")
     if stage in ("V01", "LATER", "X01") or state.get("publication") == "PENDING":
         return plan("VERIFY_POST", "LOOK_UP_POST_BEFORE_RESUMING")
     if not stages:
@@ -196,6 +198,7 @@ def inspect_recovery(
             return replace(plan, action="MANUAL", reason=reason)
         needs_lookup = plan.action == "VERIFY_POST" or plan.reason in (
             "BOOKING_OR_PUBLICATION_UNCERTAIN",
+            "BOOKING_CANCELLED_REQUIRES_REVIEW",
             "APPROVED_RUN_WITHOUT_PROVEN_PUBLICATION",
         )
         if not needs_lookup or not read_booking or not publisher:
@@ -223,4 +226,6 @@ def inspect_recovery(
             return RecoveryPlan("MANUAL", plan.stage, "POST_LOOKUP_FAILED", plan.last_event)
         if post.status == "UNKNOWN":
             return RecoveryPlan("MANUAL", plan.stage, "POST_STATUS_UNKNOWN", plan.last_event, post)
+        if post.status == "CANCELLED":
+            return RecoveryPlan("MANUAL", plan.stage, "POST_CANCELLED", plan.last_event, post)
         return RecoveryPlan(plan.action, plan.stage, plan.reason, plan.last_event, post)

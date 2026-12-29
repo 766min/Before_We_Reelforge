@@ -152,6 +152,7 @@ changed.
 | `notion:publications` | Video ID | Video version | Existing `save_once` fixed-field digest | Publications data source ID |
 | `notion:publication_first_schedule` | Video ID | Video version | SHA-256 of the card page ID | Publications data source ID |
 | `notion:publication_scheduled` | Video ID | Video version | SHA-256 of `[page_id, post_id]` (UTF-8) | Publications data source ID |
+| `notion:publication_cancelled` | Video ID | Video version | SHA-256 of `[page_id, post_id, "CANCELLED"]` (UTF-8) | Publications data source ID |
 
 | Stored status | Behavior |
 | --- | --- |
@@ -198,7 +199,7 @@ checkpoint or ledger write, even while Notion or the current sharing reader is
 unavailable. This DONE path does not upload, schedule, or read Drive/Notion first;
 V01 then verifies that same post. Fresh sends still perform both live guards.
 
-`PublicationNodes.verify` (`V01`) wraps `PublicationResultNode` so it keeps checking Buffer and syncs `Publish Status = SCHEDULED` when `V01` returns `PENDING`. F01 uses `PublishRecordNode` with
+`PublicationNodes.verify` (`V01`) wraps `PublicationResultNode` so it keeps checking Buffer and syncs `Publish Status = SCHEDULED` when `V01` returns `PENDING`, or `Publish Status = CANCELLED` when `V01` returns `CANCELLED`. F01 uses `PublishRecordNode` with
 `require_ledger=True`. Its extended card checks are injected at the RecordStore
 lookup boundary, preserving this order:
 
@@ -231,6 +232,7 @@ When Buffer also validates the channel and organization after upload, that check
 | The publisher reports a failure before creating the post | B01 records a failed attempt. A new booking after this recorded attempt needs reconciliation. |
 | Buffer still reports scheduled or sending | V01 returns `PENDING`. The next check is due at the booked time, or one minute after a check that happens at or after that time. |
 | Notion `Publish Status = SCHEDULED` sync | Inside `V01` (`verify`) when returning `PENDING`, V01 claims `notion:publication_scheduled` and writes `Buffer Post ID` (when blank) then `Publish Status = SCHEDULED`. V01 follows the same post-booking storyboard identity check as F01 (`Content Hash` edits are allowed when the registered page, data source, and `Drive File ID` still match). Through `GuardedPublicationWrites` / `PublicationWriteGuard`, each write re-validates the final row read inside the adapter (immutable video fields, relations, `Buffer Post ID` [exact match before status update], empty published evidence, `Scheduled At`, and allowed status transitions). `RetryableError` stores Notion backoff separately in `scheduled_sync_after = now + max(300s, retry_after)` while Buffer polling keeps `next_check_at = min(base_due, retry_at)` and skips Notion calls until `scheduled_sync_after` elapses. `external_resources` serializes Reelforge workers only; because Notion MCP lacks conditional `If-Match` updates, remote concurrent edits *after* the adapter's final read remain a protocol limitation. |
+| Buffer confirms cancellation (`CANCELLED`) | `V01` saves `publications.status = CANCELLED` (preserving `buffer_post_id`, enabled by `0020_publication_cancelled.sql`), claims `notion:publication_cancelled`, and writes `Buffer Post ID` (when blank) then `Publish Status = CANCELLED` through the same shared `_sync_card_status` + `PublicationWriteGuard` checks (from `NOT_STARTED`, `READY_TO_SCHEDULE`, or `SCHEDULED`, without failing on operator-edited `Scheduled At`). `RetryableError` during `CANCELLED` sync is re-raised so `publication_schedule` retries `V01` until Notion reflects `CANCELLED`. On a subsequent `V01` pass when `publications.status = CANCELLED`, only `PUBLISHED` from Buffer promotes the ledger; `SCHEDULED` or `ManualRequiredError` preserves `CANCELLED` instead of overwriting it with `UNKNOWN`. `V01` then routes to `X01`, which persists `publications.status = CANCELLED` when first confirming cancellation from Buffer and preserves `publication = "CANCELLED"` and `cleanup_verified = False`, ending the run in `workflow_runs = MANUAL_REQUIRED` (`Alert.PUBLISH_CANCELLED`). In V1 there is no same-`run_id` rebook (`verify_publication` rejects `SCHEDULED` when either the ledger or checkpoint is `CANCELLED` with HTTP 409, and `save_publication` rejects `CANCELLED` -> `SCHEDULED`/`FAILED`/`UNKNOWN`); operators verify Buffer/Instagram and start a new run. |
 | Buffer confirms publication | V01 saves the confirmed status and any actual timestamp and continues to F01. A link stays empty when it is missing, fails the ledger’s HTTPS format, contains a NUL, or cannot be encoded as UTF-8. |
 
 V01 accepts an ID only when the checkpoint, publication ledger and completed journal entry agree. When it confirms publication, it hands F01 the journal operation reference. Pair `PublicationResultNode` with `PublishRecordNode(publisher, records, require_ledger=True)`. In this mode an absent, empty or mismatched reference requires manual verification before F01 queries Buffer or reads or writes the Notion card. The two-argument constructor also validates any checkpoint that contains the `verification_ref` key, including an empty value. Legacy and pilot calls can use the two-argument constructor with checkpoints that omit the key.
@@ -253,6 +255,9 @@ resume the persisted run after Drive/DB and Notion failures without another uplo
 card or booking.
 
 No live Drive, Notion, Buffer or Instagram account was exercised for this change.
+`BufferPublisher.result()` in [`buffer.py`](../src/adapters/buffer.py) does not map
+undocumented cancellation/deletion strings to `"CANCELLED"` yet; live-account
+verification of Buffer `get_post` cancellation payloads remains blocked on `#33`.
 The application must supply its current sharing reader and other graph nodes.
 Changes to sharing after a successful booking/publication, UI scheduling choices,
 file movement, recovery operations and the M03 producer are outside this module.

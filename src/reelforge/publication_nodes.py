@@ -231,8 +231,20 @@ class PublicationResultNode:
         try:
             result = self.publisher.result(s["buffer_post_id"])
         except ManualRequiredError:
+            if entry.status == "CANCELLED":
+                return _result_update(entry, request)
             videos.save_publication(request, "UNKNOWN")
             raise
+        if entry.status == "CANCELLED":
+            if result.status != "PUBLISHED":
+                return _result_update(entry, request)
+            entry = videos.save_publication(
+                request,
+                "PUBLISHED",
+                published_at=result.published_at,
+                permalink=storable_permalink(result.url),
+            )
+            return {**_result_update(entry, request), "verification_ref": resource.operation_key}
         if result.status != "SCHEDULED" or entry.status != "SCHEDULED":
             entry = videos.save_publication(
                 request,
