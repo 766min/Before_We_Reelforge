@@ -100,6 +100,10 @@ _REVIEW_PAYLOAD_FIELDS: dict[frozenset[str], tuple[tuple[str, ...], tuple[str, .
         ("originals",),
         ("draft", "requests"),
     ),
+    frozenset({"topic_id", "category", "question", "originals", "draft", "requests"}): (
+        ("originals",),
+        ("draft", "requests"),
+    ),
     frozenset({"originals", "previous", "revised", "requests"}): (
         ("originals",),
         ("previous", "requests", "revised"),

@@ -70,6 +70,7 @@ ADOPT에서 채택·공유가 확인된 정제본을 기준으로 P04와 P05에 
 
 - **참조·선정·게시 계약** — `SourceRef`, `DocumentRef`, `StoredTil`, `SelectionRecord`, `VideoRef`, `PublicationRequest`, `Approval`, `PublicationState`를 사용한다.
 - **복수 원문 전송 검사** — `TransmissionCheck`와 `RefinementBatch`는 실제 정제 입력 원문 목록과 검사 대상 원문이 판본·위치까지 빠짐없이 1:1로 일치하고, 같은 서비스·프로젝트의 `REFINE_TIL` 검사가 모두 허용(`ALLOWED`)돼야 통과한다.
+- **재정제 전송 검사** — P02가 통과하지 못한 초안을 고칠 때는 같은 글을 [`TilPreflight`](../../src/reelforge/preflight.py)의 `refine`과 `review`로 모두 검사한다. 등록된 학습 질문이 있으면 입력에 `question`이 들어가며, 두 검사 모두 이 형식을 허용한다. 정해진 형식 밖의 항목이 있으면 차단한다.
 - **시스템 자동 채택 계약** — `TilAdoption`은 `actor="SYSTEM"` 채택 기록과 `basis_sha256`을 요구하고, 평가 원장의 파일 해시·채택 기록 해시·현재 파일 해시 3자 일치와 `OriginalComparison`의 최초 정제본·원문 일치를 대조한다. 원문·최초 정제본 자동 비교([#99](https://github.com/766min/Before_We_Reelforge/issues/99))는 아직 미구현이므로 종단 자동 채택이 운영되는 상태는 아니며, 비교 기록이 없으면 정상 TIL도 `H00`에서 관리자를 기다린다.
 
 **미합의** — 12/24 회의의 관리자 지정은 선택 권한에 관한 결정이다. 점수만 미달한 마스터 콘티를 제작할 수 있는지는 별도 합의가 필요하다. 현행 `graph.py`는 관리자의 선택과 사유(`ADMIN_OVERRIDE`)를 기록해도 제작 인계에서 `BLOCK`/`HELD`로 멈추며 `evals/v2/VALIDATION.md`의 제작 인계 조건을 우회하지 않는다.
