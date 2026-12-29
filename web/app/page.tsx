@@ -1,11 +1,13 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { Adoptions } from "./adoptions";
 import { type Account, api, ApiError, type Me, type Notice, ROLES } from "./api";
 import { Login } from "./login";
 import { Members } from "./members";
 import { AskName } from "./name";
 import { Reviews } from "./reviews";
+import { Schedule } from "./schedule";
 import { Selections } from "./selections";
 import { UploadHistory } from "./upload-history";
 import { Uploads } from "./uploads";
@@ -21,11 +23,13 @@ const GOOGLE_ERRORS: Record<string, string> = {
 const TABS = {
   uploads: "TIL 올리기",
   members: "팀원 관리",
+  adoptions: "TIL 확인",
   selections: "콘티 고르기",
   reviews: "영상 확인",
+  schedule: "자동 실행",
   history: "업로드 기록",
 };
-const ADMIN_ONLY = ["members", "selections"]; // 권한은 서버가 확인한다
+const ADMIN_ONLY = ["members", "adoptions", "selections", "schedule"]; // 권한은 서버가 확인한다
 
 export default function Page() {
   // undefined는 아직 확인 중, null은 로그인하지 않은 상태
@@ -176,8 +180,14 @@ export default function Page() {
         {me?.name && me.role === "ADMIN" && tab === "members" && (
           <Members me={me} accounts={accounts} busy={busy} run={run} refresh={refresh} />
         )}
+        {me?.name && me.role === "ADMIN" && tab === "adoptions" && (
+          <Adoptions busy={busy} run={run} />
+        )}
         {me?.name && me.role === "ADMIN" && tab === "selections" && (
           <Selections busy={busy} run={run} />
+        )}
+        {me?.name && me.role === "ADMIN" && tab === "schedule" && (
+          <Schedule busy={busy} run={run} />
         )}
         {me?.name && (tab === "reviews" && (me.role === "USER" || me.role === "ADMIN")) && (
           <Reviews role={me.role} busy={busy} run={run} />
