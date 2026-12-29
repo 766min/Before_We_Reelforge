@@ -156,12 +156,15 @@ test.each([
       [200, { ...UNNAMED, name: "새 사람" }],
     ],
     "PUT /auth/me/name": [answer],
+    "GET /reviews": [[200, []]],
     "GET /uploads/topics": [[200, []]],
     "GET /uploads/originals": [[200, []]],
   });
   render(<Page />);
   await saveName();
   await screen.findByLabelText("TIL 파일");
+  await press("영상 확인");
+  await screen.findByText("확인할 영상이 없어요.");
   expect(screen.getByRole("alert").textContent).toBe("");
   expect(count("PUT /auth/me/name")).toBe(1);
 });
@@ -170,6 +173,7 @@ test("이름을 저장한 뒤 확인만 실패하면 다시 저장하지 않는�
   const count = server({
     "GET /auth/me": [[200, UNNAMED], [503], [200, { ...UNNAMED, name: "새 사람" }]],
     "PUT /auth/me/name": [[204]],
+    "GET /reviews": [[200, []]],
     "GET /uploads/topics": [[200, []]],
     "GET /uploads/originals": [[200, []]],
   });
@@ -177,6 +181,8 @@ test("이름을 저장한 뒤 확인만 실패하면 다시 저장하지 않는�
   await saveName();
   await press("다시 확인하기");
   await screen.findByLabelText("TIL 파일");
+  await press("영상 확인");
+  await screen.findByText("확인할 영상이 없어요.");
   expect(count("PUT /auth/me/name")).toBe(1);
 });
 
