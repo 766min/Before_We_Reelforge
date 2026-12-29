@@ -27,15 +27,16 @@ from storyboard.generate import PERSONAS
 from . import til_documents
 from .adoption_evidence import AdoptionEvidenceReader
 from .adoption_node import AdoptionNode
-from .evaluation.persona import IndependentInput
+from .evaluation.versions import STORYBOARD_RUBRIC_VERSION, STORYBOARD_SELECTION_POLICY_VERSION
 from .graph import NODES, Node, Update, build_graph
 from .intake_node import IntakeNode
 from .prompts import PinnedPilotPrompt
 from .publication_flow import ApprovedVideoStore, build_publication_nodes
 from .runs import Build, Graph
 from .state import State
-from .storyboard_node import MASTER, FoundBody, MaySend, StoryboardNode
-from .storyboard_preflight import EvaluationPreflight, StoryboardPreflight
+from .storyboard_evaluator import StoryboardEvaluator, confirm_current_til_sharing
+from .storyboard_node import MASTER, AdoptedTil, FoundBody, MaySend, StoryboardNode
+from .storyboard_preflight import StoryboardPreflight
 from .storyboard_release import wrap_evaluator
 from .storyboard_selection import StoryboardSelection
 from .til_pipeline import ModelBinding, TilNodes, _require_token
@@ -44,10 +45,6 @@ from .til_runner import TilBatchRunner, TopicBatch, lookup_recorded_run, resume_
 from .video_node import video_nodes
 from .voice_node import VoiceNode
 from .voice_preflight import VoicePreflight, _board_sharing_ok
-
-# E01. 두 번째 인자는 콘티를 평가 AI에 보내기 직전마다 (평가 자료, 보낼 요청 전체)로 부르는 검사다.
-# 보낼 수 없으면 예외를 내므로 잡지 말고 그대로 멈춘다
-type StoryboardEvaluator = Callable[[State, Callable[[IndependentInput, str], None]], Update]
 
 
 @dataclass(frozen=True)
@@ -101,33 +98,27 @@ def production_build(
     config_rev: str,
     services: Services,
     writer: ModelBinding,
+    evaluator: ModelBinding,
     may_send: MaySend | None = None,
     load_prompt: Callable[[State], Prompt] | None = None,
-    evaluate: StoryboardEvaluator,
-    evaluator_destination: tuple[str, str],
-    expected_rubric: str,
-    expected_policy: str,
     storyboards_folder_id: str,
     storyboard_folder: Path,
     video_folder: Path,
 ) -> Build:
     """til_build에 콘티, 제작, 게시(P04부터 F01까지)를 더 잇는다.
 
-    E01(실제 AI 콘티 평가), X01, C01, server.py 연결(H01·H02·CONFIRM API, V01 스케줄),
+    X01, C01, server.py 연결(H01·H02·CONFIRM API, V01 스케줄),
     Personas 행 사전 등록은 아직 밖에서 채워야 한다.
 
     빠지거나 허용되지 않은 설정은 여기서 막아 외부를 한 번도 부르지 않는다.
 
     config_rev: til_build와 같다. 아래 설정이나 프롬프트 라벨을 바꿀 때도 함께 바꾼다.
     writer: P04와 P05의 AI. 보낼 곳이 P01·P02와 같은 허용 목록에 있어야 한다.
+    evaluator: E01의 AI. writer와 다른 모델이어야 하고 보낼 곳도 같은 허용 목록에 있어야 한다.
     may_send: 생략하면 허용 목록·TIL 공유·입력 필드·민감 정보를 매번 검사하는
         StoryboardPreflight를 쓴다.
     load_prompt: 생략하면 실행 ID별로 프롬프트 참조를 storyboard_folder에 고정하는
         PinnedPilotPrompt를 쓴다.
-    evaluator_destination: evaluate가 실제로 보내는 (서비스, 프로젝트).
-    evaluate: 콘티를 평가하는 E01. 받은 검사를 AI를 부르기 직전마다 불러야 한다. 반환한 채점
-        결과는 wrap_evaluator가 확인해 안전한 통과·예외 대상 콘티만 CLEAR로 바꾼다.
-    expected_rubric, expected_policy: evaluate가 쓰는 평가 기준과 선정 정책의 버전.
     storyboards_folder_id: 콘티 JSON과 Markdown을 모으는 Drive 폴더.
     storyboard_folder: AI가 쓴 콘티와 고정한 프롬프트 참조를 남기는 서버 폴더.
         본인만 열 수 있어야 한다.
@@ -135,8 +126,6 @@ def production_build(
     """
     for label, value in (
         ("설정 버전", config_rev),
-        ("평가 기준 버전", expected_rubric),
-        ("선정 정책 버전", expected_policy),
         ("콘티 Drive 폴더 ID", storyboards_folder_id),
     ):
         _require_token(value, label)
@@ -144,17 +133,31 @@ def production_build(
     if (
         not {
             (writer.service, writer.project),
-            evaluator_destination,
+            (evaluator.service, evaluator.project),
             services.voice_destination,
         }
         <= destinations
     ):
         raise FatalError("승인되지 않은 외부 AI나 음성 전송 대상입니다.")
+    if writer.model_name.casefold() == evaluator.model_name.casefold():
+        raise FatalError("콘티를 쓰는 AI와 평가하는 AI는 달라야 합니다.")
     if silent := sorted(name for name in PERSONAS if not services.voices.get(name)):
         raise FatalError(f"음성을 정하지 않은 화자입니다: {', '.join(silent)}")
 
     evidence = _evidence(til)
-    load_til = TilReader(evidence, til.load.files)
+    read_til = TilReader(evidence, til.load.files)
+    confirm_sharing = partial(
+        confirm_current_til_sharing, allow_decider=til.preflight.allow_decider
+    )
+
+    def load_til(s: State) -> AdoptedTil:
+        found = read_til(s)
+        # 파일을 읽는 사이에 공유나 채택이 철회됐을 수 있어 DB만 한 번 더 본다
+        if confirm_sharing(s, found) is not True:
+            raise ManualRequiredError(
+                f"정제본을 읽는 동안 공유나 채택이 바뀌었습니다: {found.ref.key}"
+            )
+        return found
 
     def til_ok(s: State, til_version: str) -> bool:
         try:
@@ -164,7 +167,9 @@ def production_build(
         return (found.ref.key, found.sha256) == (til_version, s["til_sha256"])
 
     selection = StoryboardSelection(
-        check_til=til_ok, expected_rubric=expected_rubric, expected_policy=expected_policy
+        check_til=til_ok,
+        expected_rubric=STORYBOARD_RUBRIC_VERSION,
+        expected_policy=STORYBOARD_SELECTION_POLICY_VERSION,
     )
     bodies = StoryboardBodies(til.load.files, storyboards_folder_id)
     records = StoryboardRecords(bodies, services.records)
@@ -220,18 +225,14 @@ def production_build(
             node = replace(node, may_send=may_send)
         return node(s)
 
-    def score(s: State) -> Update:
-        check = EvaluationPreflight(
-            destinations,
-            *evaluator_destination,
-            check_til=partial(til_ok, s),
-            read_til=lambda _: load_til(s),
-            find_body=bodies.settle_body,
-            expected_run_id=s["run_id"],
-            expected_rubric=expected_rubric,
-            expected_policy=expected_policy,
-        )
-        return evaluate(s, check)
+    evaluate = StoryboardEvaluator(
+        model=evaluator,
+        approved_destinations=destinations,
+        load_til=load_til,
+        find_body=bodies.settle_body,
+        author_for=lambda s, board: writer.model_name,  # 설정이 다른 실행은 runs가 막는다
+        confirm_til_sharing=confirm_sharing,
+    )
 
     service, project = services.voice_destination
     preflight = VoicePreflight(destinations, service=service, project=project)
@@ -269,7 +270,7 @@ def production_build(
         {
             "P04": partial(run_board, p04),
             "P05": partial(run_board, p05),
-            "E01": wrap_evaluator(score, find_body=bodies.settle_body, check_til=til_ok),
+            "E01": wrap_evaluator(evaluate, find_body=bodies.settle_body, check_til=til_ok),
             **video_nodes(voice, load_til=load_til),
             "M01": speak,
             **publication.as_graph_nodes(),

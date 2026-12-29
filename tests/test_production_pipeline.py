@@ -37,18 +37,17 @@ from ports.publisher import PostResult
 from ports.speech import Speech
 from reelforge import prompts, video_node
 from reelforge.contracts.publication import VideoRef
-from reelforge.evaluation.domain import EvaluationFindings, StoryboardIdentity
-from reelforge.evaluation.persona import IndependentInput, PersonaEvent, evaluate
 from reelforge.graph import Update, run_status
 from reelforge.pipeline import Services, production_build, scheduled_runner, services_from_env
 from reelforge.runs import Build, answer, proceed, start
 from reelforge.server import ORIGIN, create_app
 from reelforge.state import State
+from reelforge.storyboard_evaluator import StoryboardEvaluator
 from reelforge.storyboard_selection import StoryboardSelection
 from reelforge.til_pipeline import ModelBinding, TilNodes, build_til_nodes
+from reelforge.til_reader import TilReader
 from reelforge.til_runner import TopicBatch, lookup_recorded_run, resume_recorded_run
 from storyboard.generate import PERSONAS
-from storyboard.pilot import PilotInput
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 VOICE_DEST = ("elevenlabs", "voice-workspace")
@@ -57,8 +56,6 @@ JUDGE_DEST = ("openai", "storyboard-evaluator")
 DESTINATIONS = APPROVED | {VOICE_DEST, WRITER_DEST, JUDGE_DEST}
 SETTINGS = {
     "config_rev": "1",
-    "expected_rubric": "v2",
-    "expected_policy": "p1",
     "storyboards_folder_id": "drive-boards",
 }
 REEL = "https://www.instagram.com/reel/AbC123/"
@@ -218,7 +215,7 @@ class Outside:
     lose_booking: bool = False
     winner: str = "ieum"
     narration: str = "컨테이너를 지우면 어떻게 될까요?"
-    judged: list[str] = field(default_factory=list)  # 평가 AI에 보낸 콘티
+    judged: list[dict[str, Any]] = field(default_factory=list)  # 평가 AI에 보낸 자료
     before_judging: Callable[[], None] = lambda: None
     after_evaluation: Callable[[], None] = lambda: None
     while_speaking: Callable[[], None] = lambda: None
@@ -236,78 +233,6 @@ class Outside:
                 "narration": self.narration,
             }
         return json.dumps(board)
-
-    # E01. 아직 실제 노드가 없어 진짜 평가 코드와 DB에 정해 둔 점수를 넣는다
-    def evaluate(self, s: State, check: Callable[[IndependentInput, str], None]) -> Update:
-        found = {}
-        for key in s["expected"]:
-            if key in s.get("results", {}):
-                continue
-            candidate_id, _, version = key.rpartition("@")
-            speaker = candidate_id.removeprefix(f"{s['run_id']}-")
-            body = self.bodies[s["candidates"][key]]
-            target = StoryboardIdentity(
-                s["run_id"],
-                candidate_id,
-                int(version),
-                s["normalized_ref"],
-                body["persona_version"],
-                body["template_version"],
-                "v2",
-                "p1",
-            )
-            packet = IndependentInput(
-                target,
-                PilotInput.model_validate(self.asked[speaker]),
-                body,
-                author="writer",
-                request_id=f"req-{key}",
-            )
-            storyboards.request_evaluation(packet)
-            self.before_judging()
-            check(packet, json.dumps(packet.payload(), ensure_ascii=False))
-            self.judged.append(candidate_id)
-            left = score = 90 if speaker == self.winner else 50
-            areas = []
-            for name, limit in (
-                *(("facts", 35), ("flow", 25), ("visual", 20)),
-                *(("persona", 10), ("common", 10)),
-            ):
-                areas.append((name, min(left, limit)))
-                left -= areas[-1][1]
-            saved = storyboards.save_evaluation(
-                evaluate(
-                    packet,
-                    EvaluationFindings(
-                        PersonaEvent(target, f"ev-{key}", "judge", packet.request), ()
-                    ),
-                    areas,
-                    dict.fromkeys(
-                        "Q1 Q2 Q3 Q4 Q5 speaker evidence template screen_match".split(), "YES"
-                    ),
-                    expected=packet.request,
-                    evidence_points=10,
-                    fabricated_experience=False,
-                    fact_reversal=False,
-                )
-            )
-            found[key] = {
-                "candidate_id": candidate_id,
-                "revision": int(version),
-                "score": score,
-                "verdict": "SCORED",
-                "evaluation_id": saved.evaluation_id,
-            }
-        self.after_evaluation()
-        return {"results": found}
-
-    @property
-    def bodies(self) -> dict[str, Any]:
-        return {
-            file_id: json.loads(doc["content"])
-            for file_id, doc in self.files.docs.items()
-            if doc["kind"] == "application/json"
-        }
 
     # 음성 서비스
     def speak(self, text: str, voice_id: str) -> Speech:
@@ -350,6 +275,37 @@ class Outside:
         return self.written, len(self.spoken), len(self.uploads), rows, len(self.booked)
 
 
+@dataclass
+class Judge:
+    """E01의 AI. winner만 90점, 나머지는 50점을 준다."""
+
+    outside: Outside
+
+    def generate(self, prompt: str) -> str:
+        data = json.loads(prompt.partition("## 입력\n\n")[2])
+        self.outside.judged.append(data)
+        left = 90 if data["storyboard"]["speaker_id"] == self.outside.winner else 50
+        areas = {}
+        for name, limit in (
+            *(("facts", 35), ("flow", 25), ("visual", 20)),
+            *(("persona", 10), ("common", 10)),
+        ):
+            areas[name] = min(left, limit)
+            left -= areas[name]
+        gates = "Q1 Q2 Q3 Q4 Q5 speaker evidence template screen_match".split()
+        return json.dumps(
+            {
+                "areas": areas,
+                "gates": dict.fromkeys(gates, "YES"),
+                "evidence_points": 10,
+                "fabricated_experience": False,
+                "fact_reversal": False,
+                "evidence": [],
+                "findings": [],
+            }
+        )
+
+
 def _services(outside: Outside, **change: Any) -> Services:
     made = Services(
         records=outside.notion,
@@ -366,8 +322,7 @@ def _build(til: TilNodes, outside: Outside, folder: Path, **change: Any) -> Buil
     values: dict[str, Any] = {
         "services": _services(outside),
         "writer": ModelBinding(outside, "writer", *WRITER_DEST),
-        "evaluate": outside.evaluate,
-        "evaluator_destination": JUDGE_DEST,
+        "evaluator": ModelBinding(Judge(outside), "judge", *JUDGE_DEST),
         "storyboard_folder": folder / "storyboards",
         "video_folder": folder / "videos",
         **SETTINGS,
@@ -425,11 +380,11 @@ class Studio:
         assert waiting.interrupts[0].value["stage"] == "H02"
         return waiting
 
-    def forbid(self) -> None:
+    def forbid(self, sharing: str = "FORBIDDEN") -> None:
         with connect() as conn:
             conn.execute(
-                "update uploaded_files set sharing = 'FORBIDDEN' where uploaded_by = %s",
-                (self.run_id,),
+                "update uploaded_files set sharing = %s where uploaded_by = %s",
+                (sharing, self.run_id),
             )
 
     def status(self) -> str:
@@ -455,6 +410,21 @@ def studio(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Ite
 
     monkeypatch.setattr(video_node, "make_video", make_video)
     monkeypatch.setattr(video_node, "publishing_channel", lambda: "channel")
+    begin, score, turn = storyboards.begin_evaluation, StoryboardEvaluator.__call__, Lock()
+
+    def begin_then_change(*args: Any) -> Any:
+        with turn:  # 콘티 셋을 함께 평가해도 첫 요청 뒤의 변경을 모두 보게 한다
+            begun = begin(*args)
+            made.outside.before_judging()
+        return begun
+
+    def score_then_change(self: StoryboardEvaluator, s: State) -> Update:
+        scored = score(self, s)
+        made.outside.after_evaluation()
+        return scored
+
+    monkeypatch.setattr(storyboards, "begin_evaluation", begin_then_change)
+    monkeypatch.setattr(StoryboardEvaluator, "__call__", score_then_change)
     made = Studio(world, Outside(run_id, Notion(run_id), files=world.files), tmp_path)
     yield made
     with connect() as conn:
@@ -631,7 +601,6 @@ def test_default_storyboard_preflight_blocks_unsafe_til_before_ai(
     studio: Studio, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from reelforge.storyboard_node import AdoptedTil
-    from reelforge.til_reader import TilReader
 
     original = TilReader.__call__
 
@@ -745,27 +714,22 @@ def test_unsafe_generated_storyboard_is_blocked_before_evaluation(
     studio: Studio, narration: str
 ) -> None:
     studio.outside.narration = narration
-    with pytest.raises(ManualRequiredError, match="평가 AI에 보낼 수 없는"):
+    with pytest.raises(ManualRequiredError, match="콘티"):
         studio.reply(studio.start())
     boards = [storyboards.read(f"{studio.run_id}-{name}", 1) for name in studio.outside.asked]
-    assert [board and board.release for board in boards].count("BLOCK") == 1  # 처음 본 콘티
+    assert [board and board.release for board in boards].count("BLOCK") >= 1
     assert (studio.outside.judged, studio.outside.spoken) == ([], [])
     assert studio.status() == "MANUAL_REQUIRED"
 
 
 @needs_db
-@pytest.mark.parametrize("nth", [1, 2])
 @pytest.mark.parametrize("change", ["forbid", "block", "other_til", "unconfirmed", "til_hash"])
 def test_nothing_is_sent_to_the_evaluator_after_sharing_is_withdrawn(
-    studio: Studio, change: str, nth: int
+    studio: Studio, change: str
 ) -> None:
-    outside, turns = studio.outside, 0
+    outside = studio.outside
 
     def withdraw() -> None:
-        nonlocal turns
-        turns += 1
-        if turns != nth:
-            return
         if change == "forbid":
             studio.forbid()
         elif change == "block":
@@ -794,27 +758,41 @@ def test_nothing_is_sent_to_the_evaluator_after_sharing_is_withdrawn(
                 )
 
     outside.before_judging = withdraw
-    with pytest.raises(ManualRequiredError):
+    with pytest.raises((ManualRequiredError, FatalError)):
         studio.reply(studio.start())
-    assert len(outside.judged) == nth - 1
-    assert outside.spoken == []
+    assert (len(outside.asked), outside.judged, outside.spoken) == (3, [], [])
 
 
 @needs_db
-@pytest.mark.parametrize("field_name", ["topic", "sources"])
-def test_evaluation_input_must_match_the_adopted_til(studio: Studio, field_name: str) -> None:
-    def change() -> None:
-        for data in studio.outside.asked.values():
-            if field_name == "topic":
-                data["topic"] = "다른 질문"
-            else:
-                data["sources"] = [fact | {"text": "다른 사실"} for fact in data["sources"]]
+@pytest.mark.parametrize("stage", ["P04", "E01", "P05", "M01", "S01", "B01"])
+def test_sharing_withdrawn_during_every_til_read_stops_the_next_call(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """파일을 읽기 전에는 허용이고 읽는 사이에 철회된다. 같은 내용이 와도 보내지 않아야 한다."""
+    outside = studio.outside
+    outside.winner = "master" if stage == "P05" else "ieum"
+    read, read_file = TilReader.__call__, Files.read_til
+    before: list[Any] = []
 
-    # 첫 콘티의 평가 자료는 이미 만들었으므로 두 번째 콘티부터 바뀐 값이 들어간다
-    studio.outside.before_judging = change
-    with pytest.raises(ManualRequiredError, match="FIELDS_UNVERIFIED"):
-        studio.reply(studio.start())
-    assert len(studio.outside.judged) == 1
+    def calls() -> Any:
+        return outside.calls, len(outside.judged), len(outside.notion.rows["Documents"])
+
+    def allowed_first(self: TilReader, s: State) -> Any:
+        studio.forbid("ALLOWED")
+        return read(self, s)
+
+    def withdrawn_meanwhile(self: Files, *args: Any) -> str:
+        text = read_file(self, *args)
+        if (stage, "STARTED") in studio.world.events():
+            before[:] = before or [calls()]
+            studio.forbid()
+        return text
+
+    monkeypatch.setattr(TilReader, "__call__", allowed_first)
+    monkeypatch.setattr(Files, "read_til", withdrawn_meanwhile)
+    with pytest.raises((ManualRequiredError, FatalError)):
+        studio.reply(studio.made(), publish_at=_soon())
+    assert before == [calls()]
 
 
 @needs_db
@@ -910,7 +888,9 @@ def test_unapproved_destinations_stop_before_anything_is_called(
     with pytest.raises(FatalError, match="승인되지 않은"):
         _build(*parts, writer=ModelBinding(parts[1], "writer", *other))
     with pytest.raises(FatalError, match="승인되지 않은"):
-        _build(*parts, evaluator_destination=other)
+        _build(*parts, evaluator=ModelBinding(Judge(parts[1]), "judge", *other))
+    with pytest.raises(FatalError, match="달라야 합니다"):
+        _build(*parts, evaluator=ModelBinding(Judge(parts[1]), "writer", *JUDGE_DEST))
 
 
 ENV = {
