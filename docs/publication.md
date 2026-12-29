@@ -63,9 +63,16 @@ when available. Its initial review is `APPROVED`, physical storage is `PENDING`,
 sync is `SYNCED`, and publication is `READY_TO_SCHEDULE`. The approved schedule is
 written with `set_publish_info`; actual publication time remains unset.
 
-S02 writes the initial approved schedule only when no card ID is checkpointed and
-the card has no schedule yet, including a retry interrupted before that first
-write. A saved card whose schedule was cleared requires manual confirmation.
+S02 writes the initial approved schedule only when no card ID is checkpointed, the
+card has no schedule yet and the `notion:publication_first_schedule` journal does
+not show an earlier send. The journal is marked sent before the write, so a retry
+after a definite refusal can still write it. If the process stops after that mark,
+or the write result is unknown, an empty schedule is not filled in again. A
+schedule that was written and then cleared also requires manual confirmation, even
+when the S02 checkpoint was lost. An operator who sets the approved time on the
+card lets S02 continue. S02 rereads the card after the sharing check and just
+before writing, so a time set during that check is kept. A change made between
+that read and the Notion update cannot be prevented.
 After a lost S02 checkpoint, an
 existing scheduled time is read and compared instead of written again. An
 equivalent instant (including another time zone or the existing minute precision)
@@ -102,6 +109,7 @@ changed.
 | `drive:approved_video_folder` | Run ID | 1 | SHA-256 of UTF-8 run ID | Pending folder ID |
 | `drive:approved_video` | Video ID | Video version | Approved MP4 SHA-256 | Run folder ID |
 | `notion:publications` | Video ID | Video version | Existing `save_once` fixed-field digest | Publications data source ID |
+| `notion:publication_first_schedule` | Video ID | Video version | SHA-256 of the card page ID | Publications data source ID |
 
 | Stored status | Behavior |
 | --- | --- |

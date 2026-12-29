@@ -12,7 +12,7 @@ from typing import Any, Protocol, cast
 
 from adapters import resources, save_once, videos
 from adapters.mcp_call import read_approved
-from common.exceptions import FatalError, ManualRequiredError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.publisher import Publisher
 from ports.records import Database, Key, RecordStore, Values
 
@@ -21,6 +21,9 @@ from .graph import Node, Update
 from .publication_nodes import BookingNode, PublicationResultNode, _approved_request
 from .publish_record_node import PublishRecordNode, _page_id
 from .state import State
+
+# 첫 예약 시각을 쓴 작업의 resource_type. 작업 키에 들어가므로 바꾸지 않는다
+_FIRST_SCHEDULE = "publication_first_schedule"
 
 
 class ApprovedVideoStore(Protocol):
@@ -202,27 +205,61 @@ class PublicationCardNode:
         guarded = cast(RecordStore, _CardWriter(self.records, lambda: self.stored.guard(s)))
         row = save_once.create_row(guarded, "Publications", values, run_id=s["run_id"])
         page_id = _page(row.get("url"))
+        # 공유를 확인하는 사이에 바뀐 시각도 보도록 카드는 쓰기 직전에 읽는다.
+        self.stored.guard(s)
         row = self.check({**s, "notion_id": page_id})
         # 재개 중 이미 있는 시각을 승인값으로 덮으면 운영자의 변경을 숨기게 된다.
-        initial_time = not s.get("notion_id") and not any(
+        empty = not any(
             row.get(column) not in (None, "")
             for column in ("Scheduled At", "date:Scheduled At:start", "date:Scheduled At:end")
         )
-        if initial_time or (
-            not _scheduled_at_matches(row, s["publish_at"]) and self._reapproved_time(s, row)
-        ):
-            self.stored.guard(s)
-            self.records.set_publish_info(
-                {"Video ID": s["video_id"], "Video Version": s["video_version"]},
-                {"Scheduled At": datetime.fromisoformat(s["publish_at"])},
-                page_id=page_id,
-            )
+        if not s.get("notion_id") and empty and self._never_scheduled(s):
+            self._write_first_time(s, page_id)
+            row = self.check({**s, "notion_id": page_id})
+        elif not _scheduled_at_matches(row, s["publish_at"]) and self._reapproved_time(s, row):
+            self._write_time(s, page_id)
             row = self.check({**s, "notion_id": page_id})
         if not _scheduled_at_matches(row, s["publish_at"]):
             raise ManualRequiredError(
                 "Notion 예약 시각이 승인받은 시각과 다릅니다. 값을 유지하고 다시 승인받으세요."
             )
         return {"notion_id": page_id}
+
+    def _write_time(self, s: State, page_id: str) -> None:
+        self.records.set_publish_info(
+            {"Video ID": s["video_id"], "Video Version": s["video_version"]},
+            {"Scheduled At": datetime.fromisoformat(s["publish_at"])},
+            page_id=page_id,
+        )
+
+    def _never_scheduled(self, s: State) -> bool:
+        """첫 시각을 보낸 적이 없는가. 빈 카드만으로는 쓰기 전인지 쓴 뒤 지웠는지 알 수 없다."""
+        work = resources.read(
+            resources.operation_key("notion", _FIRST_SCHEDULE, s["video_id"], s["video_version"])
+        )
+        return work is None or work.status == "PENDING"
+
+    def _write_first_time(self, s: State, page_id: str) -> None:
+        """보내기 전에 작업 기록을 남겨, 체크포인트를 잃어도 첫 시각을 두 번 쓰지 않는다."""
+        claim = resources.claim(
+            "notion",
+            _FIRST_SCHEDULE,
+            s["video_id"],
+            s["video_version"],
+            content_hash=sha256(page_id.encode()).hexdigest(),
+            run_id=s["run_id"],
+            parent_id=self.records.source_id("Publications"),
+        )
+        sent = resources.mark_sent(claim)
+        try:
+            self._write_time(s, page_id)
+        except ManualRequiredError:
+            resources.unknown(claim)
+            raise
+        except (RetryableError, FatalError):  # set_publish_info에서는 둘 다 쓰지 않았다는 뜻이다
+            resources.rejected(sent)
+            raise
+        resources.done(claim, page_id)
 
     def _reapproved_time(self, s: State, row: dict[str, Any]) -> bool:
         if not s.get("notion_id") or _page(s["notion_id"]) != _page(row.get("url")):
