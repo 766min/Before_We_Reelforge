@@ -177,13 +177,13 @@ const penguin = (eye: "open" | "half"): Lump[] => {
   ];
 };
 
-/** 이음. 볼이 빵빵한 아기 오리가 머리에 새싹을 달고 목도리를 둘렀다. */
+/** 이음. 볼이 빵빵한 아기 병아리가 머리에 새싹을 달고 목도리를 둘렀다. */
 const YELLOW = "#ffdd45";
 const PINK = "#f592ab";
 const ORANGE = "#ee7f36";
 const LEAF = "#76bd62";
 const SCARF = "#55b3a4";
-const duck = (eye: "open" | "smile"): Lump[] => [
+const duck = (eye: "calm" | "asking"): Lump[] => [
   { at: [0, 0.3, -0.28], r: [0.11, 0.09, 0.12], color: YELLOW, fur: 0.026 },
   { at: [0, 0.37, 0], r: [0.35, 0.33, 0.3], color: YELLOW, fur: 0.028 },
   ...both((s) => [
@@ -202,21 +202,23 @@ const duck = (eye: "open" | "smile"): Lump[] => [
   { at: [0, 1.0, 0], r: [0.47, 0.45, 0.42], color: YELLOW, fur: 0.03 },
   // 빵빵한 볼
   ...both((s) => [{ at: [s * 0.325, 0.85, 0.24], r: [0.185, 0.175, 0.16], color: PINK, fur: 0.036 }]),
+  // 작은 점눈
+  ...both((s) => [
+    { at: [s * 0.155, 1.0, 0.408], r: [0.034, 0.037, 0.03], color: "#17100e" },
+    { at: [s * 0.155 + 0.01, 1.013, 0.435], r: [0.008, 0.008, 0.006], color: "#ffffff" },
+  ]),
+  // 아주 굵은 눈썹. 안쪽 끝은 올라가고 바깥 끝은 휘어 내려와 걱정스럽다. 물을 때는 더 치켜든다
   ...both((s) =>
-    eye === "open"
-      ? [
-          { at: [s * 0.155, 1.0, 0.392], r: [0.04, 0.044, 0.034], color: "#17100e" },
-          { at: [s * 0.155 + 0.012, 1.016, 0.42], r: [0.012, 0.012, 0.008], color: "#ffffff" },
-        ]
-      : Array.from({ length: 22 }, (_, n): Lump => {
-          const u = n / 10.5 - 1;
-          return { at: [s * 0.155 + u * 0.052, 0.985 + 0.034 * (1 - u * u), 0.42 - 0.03 * s * u], r: [0.0125, 0.0125, 0.0125], color: "#17100e", fur: 0.004 };
-        }),
+    Array.from({ length: 24 }, (_, n): Lump => {
+      const t = n / 23; // 0은 안쪽, 1은 바깥쪽 끝
+      const y = (eye === "asking" ? 1.155 : 1.13) - 0.02 * t - 0.055 * t * t;
+      return { at: [s * (0.065 + 0.19 * t), y, 0.445 - 0.07 * t * t], r: [0.027, 0.027, 0.022], color: "#0d0a0a", fur: 0.006 };
+    }),
   ),
-  // 부리
-  { part: "mouth", at: [0, 0.866, 0.43], r: [0.074, eye === "open" ? 0.026 : 0.042, 0.06], color: "#5b211c" },
-  { part: "jaw", at: [0, eye === "open" ? 0.868 : 0.835, 0.43], r: [0.085, 0.03, 0.08], color: "#d9632a", fur: 0.007 },
-  ...both((s) => [{ at: [s * 0.036, 0.908, 0.45], r: [0.082, 0.036, 0.09], turn: s * -0.22, color: ORANGE, fur: 0.007 }]),
+  // 두툼하고 넓은 부리. 위아래 사이에 좁고 어두운 선이 보인다
+  { part: "mouth", at: [0, 0.868, 0.45], r: [0.125, 0.014, 0.075], color: "#2a0d0a" },
+  { part: "jaw", at: [0, 0.832, 0.45], r: [0.125, 0.043, 0.09], color: "#e8722c", fur: 0.007 },
+  { at: [0, 0.912, 0.465], r: [0.15, 0.052, 0.105], color: ORANGE, fur: 0.007 },
   // 새싹
   ...limb([[0, 1.42, 0.02], [0.006, 1.545, 0.03]], 0.0135, LEAF),
   ...both((s) => [{ at: [s * 0.075, 1.575, 0.03], r: [0.085, 0.036, 0.026], turn: s * 0.42, color: LEAF, fur: 0.007 }]),
@@ -290,14 +292,14 @@ export const ACTORS: Record<string, Actor | undefined> = {
     },
   },
   ieum: {
-    calm: duck("open"),
-    asking: duck("smile"),
+    calm: duck("calm"),
+    asking: duck("asking"),
     joints: {
       ...HEAD,
       "arm-1": { at: [-0.285, 0.52, 0.07] },
       arm1: { at: [0.285, 0.52, 0.07] },
       jaw: { at: [0, 0.875, 0.36], on: "head" },
-      mouth: { at: [0, 0.885, 0.43], on: "head" },
+      mouth: { at: [0, 0.868, 0.45], on: "head" },
     },
     // 신이 나서 두 날개를 파닥거린다
     pose: (acting) => {
@@ -309,7 +311,7 @@ export const ACTORS: Record<string, Actor | undefined> = {
         arm1: { turn: [0, 0, flap] },
         "arm-1": { turn: [0, 0, -flap] },
         jaw: { turn: [0.45 * open, 0, 0], move: [0, -0.015 * open, 0] },
-        mouth: { size: [1, 1 + 1.1 * open, 1] },
+        mouth: { size: [1, 1 + 3 * open, 1] },
       };
     },
   },
