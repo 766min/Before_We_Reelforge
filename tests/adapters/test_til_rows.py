@@ -874,23 +874,131 @@ def test_v1_stays_active_on_reregister_when_approved_v2_creation_fails(
         with pytest.raises(type(error)):
             world.register(second)
 
-    world.register(first)
-    assert world.row(first.document_id, 1)["Version Status"] == "ACTIVE"
+    # 만들었는지 모르는 상위 행은 뒤늦게 나타날 수 있어 없다고 보고 진행하지 않는다
+    unsure = isinstance(error, (ManualRequiredError, Killed))
+    if unsure:
+        stop = ManualRequiredError if isinstance(error, ManualRequiredError) else RetryableError
+        with pytest.raises(stop):
+            world.register(first)
+    else:
+        world.register(first)
     assert len(world.rows("NORMALIZED")) == 1
     assert _active_versions(world, first.document_id) == [1]
 
-    if isinstance(error, (ManualRequiredError, Killed)):
+    if unsure:
         if isinstance(error, Killed):
             world.expire()
         with pytest.raises(ManualRequiredError):
             world.register(second)
-        assert world.row(first.document_id, 1)["Version Status"] == "ACTIVE"
         assert _active_versions(world, first.document_id) == [1]
     else:
         world.register(second)
         assert world.row(first.document_id, 1)["Version Status"] == "SUPERSEDED"
         assert world.row(second.document_id, 2)["Version Status"] == "ACTIVE"
         assert _active_versions(world, first.document_id) == [2]
+
+
+@pytest.mark.parametrize("error", [ManualRequiredError("모름"), Killed()], ids=["unknown", "sent"])
+def test_draft_is_not_activated_while_higher_row_may_appear_late(
+    world: World, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    source = world.source()
+    first = world.document(source)
+    second = world.document(source)
+    world.decide(second, APPROVE)
+    # v2의 행은 만들어졌지만 응답을 잃었고 조회에도 아직 안 보인다
+    world.notion.fail_at, world.notion.after_making = 3, True
+    world.notion.error = error
+    real_find, hidden = world.notion.find, True
+
+    def find(database: str, key: Any, *, source_id: str | None = None) -> Any:
+        row = real_find(database, key, source_id=source_id)
+        return None if hidden and key["Document ID"] == second.document_id else row
+
+    monkeypatch.setattr(world.notion, "find", find)
+    with pytest.raises(type(error)):
+        world.register(second)
+    work = resources.read(f"notion:documents:{second.document_id}:v2")
+    assert work and work.external_id is None
+    assert work.status == ("SENT" if isinstance(error, Killed) else "UNKNOWN")
+
+    world.decide(first, APPROVE)
+    stop = RetryableError if isinstance(error, Killed) else ManualRequiredError
+    with pytest.raises(stop):
+        world.register(first)
+    hidden = False  # 뒤늦게 나타난다
+    if isinstance(error, Killed):
+        world.register(first)
+        assert world.row(first.document_id, 1)["Version Status"] == "SUPERSEDED"
+    else:
+        with pytest.raises(ManualRequiredError):
+            world.register(first)
+        assert world.notion.statuses == []
+    assert _active_versions(world, first.document_id) == [2]
+
+
+@pytest.mark.parametrize("withdraw", [_forbid, _delete, _block])
+def test_sharing_withdrawn_while_reading_existing_rows_changes_no_status(
+    world: World, monkeypatch: pytest.MonkeyPatch, withdraw: Withdraw
+) -> None:
+    source = world.source()
+    first = world.document(source)
+    world.decide(first, APPROVE)
+    world.register(first)
+    second = world.document(source)
+    world.decide(second, APPROVE)
+    world.notion.status_errors.append((RetryableError("한도"), False))
+    with pytest.raises(RetryableError):
+        world.register(second)
+    row = world.row(second.document_id, 2)
+    row["Version Status"] = "DRAFT"
+    before = [dict(each) for each in world.notion.made]
+    real_read = world.notion.read
+    armed = True
+
+    def read(database: str, key: Any, page_id: str) -> dict[str, Any]:
+        nonlocal armed
+        found = real_read(database, key, page_id)
+        if armed and key["Document ID"] == second.document_id and key["Version"] == 2:
+            armed = False
+            withdraw(world, source, second)
+        return found
+
+    monkeypatch.setattr(world.notion, "read", read)
+    with pytest.raises(ManualRequiredError, match="공유 허용을 확인하지 못한"):
+        world.register(second)
+    assert not armed
+    assert (world.notion.made, world.notion.statuses) == (before, [])
+
+
+@pytest.mark.parametrize("withdraw", [_forbid, _delete, _block])
+def test_sharing_withdrawn_after_activation_keeps_one_active_and_stops(
+    world: World, monkeypatch: pytest.MonkeyPatch, withdraw: Withdraw
+) -> None:
+    source = world.source()
+    first = world.document(source)
+    world.decide(first, APPROVE)
+    world.register(first)
+    second = world.document(source)
+    world.evaluate(second, "READY", evaluation_id=f"{second.key}-ev2")
+    world.decide(second, APPROVE)
+    world.notion.status_errors.append((RetryableError("한도"), False))
+    with pytest.raises(RetryableError):
+        world.register(second)
+    row = world.row(second.document_id, 2)
+    row |= {"Version Status": "DRAFT", "Review Status": "HOLD"}
+    real_set = world.notion.set_status
+
+    def set_status(database: str, key: Any, column: str, value: str, **options: Any) -> None:
+        real_set(database, key, column, value, **options)
+        if value == "ACTIVE":
+            withdraw(world, source, second)
+
+    monkeypatch.setattr(world.notion, "set_status", set_status)
+    with pytest.raises(ManualRequiredError, match="공유 허용을 확인하지 못한"):
+        world.register(second)
+    assert _active_versions(world, first.document_id) == [2]
+    assert row["Review Status"] == "HOLD"
 
 
 def test_v1_stays_active_on_reregister_when_approved_v2_is_still_draft(world: World) -> None:
