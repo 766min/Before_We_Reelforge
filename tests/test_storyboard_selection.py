@@ -1169,6 +1169,66 @@ def test_master_override_rejects_mid_check_block_or_new_evaluation(
 
 
 @needs_db
+@pytest.mark.parametrize("save_eval", [True, False], ids=["hold", "unfinished"])
+@pytest.mark.parametrize("stage", ["revise", "new_master", "revise_master"])
+def test_newer_request_after_saved_result_stops_more_generation(
+    run_id: str, stage: str, save_eval: bool
+) -> None:
+    scores = {"revise": (84, 72, 59), "new_master": (55, 54, 53), "revise_master": (55, 54, 53)}
+    ordinary = {}
+    for speaker, score in zip(("doldori", "susung", "cheong"), scores[stage], strict=True):
+        candidate, evaluation = _store_and_eval(
+            run_id, speaker, f"{run_id}-{speaker}-r1", f"{run_id}-{speaker}-e1", score
+        )
+        ordinary[speaker] = _row(evaluation, candidate_id=candidate, score=score)
+    score = 72 if stage == "revise_master" else 59
+    master, first = _store_and_eval(run_id, "master", f"{run_id}-mr1", f"{run_id}-me1", score)
+    # 새 요청이 들어오는 E01의 차례와 그 콘티
+    turn, target = (2, "master") if stage == "revise_master" else (1, "susung")
+    calls: list[tuple[str, str]] = []
+
+    def newer() -> None:
+        if [name for name, _ in calls].count("E01") == turn:
+            _store_and_eval(
+                run_id,
+                target,
+                f"{run_id}-{target}-r2",
+                f"{run_id}-{target}-e2",
+                72,
+                store_board=False,
+                save_eval=save_eval,
+                gates={**ALL_YES, "Q1": "UNKNOWN"},
+            )
+
+    selection = StoryboardSelection(
+        check_til=lambda s, til: til == TIL.key, expected_rubric="v2", expected_policy="p1"
+    )
+    build = _build_with_selection(
+        selection,
+        ordinary,
+        calls,
+        before_check=newer,
+        master_rows={"master@1": _row(first, candidate_id=master, score=score)},
+    )
+    if save_eval:
+        snap = runs.start(_first_input(run_id), build, _SilentNotifier())
+        held = [row for row in snap.values["results"].values() if row["verdict"] == "HOLD"]
+        assert [row["evaluation_id"] for row in held] == [f"{run_id}-{target}-e2"]
+        if stage == "revise":
+            assert snap.values["selected_id"] == "doldori"
+        if stage == "revise_master":
+            assert snap.values["next_action"] == "CHECK_INPUT"
+    else:
+        with pytest.raises(ManualRequiredError, match="최신 평가 결과를 기다리고"):
+            runs.start(_first_input(run_id), build, _SilentNotifier())
+    names = [name for name, _ in calls]
+    # 보류를 반영해도 나머지가 모두 미달이면 graph-design.md 5번대로 마스터를 한 번 만든다
+    masters = {"revise": 0, "new_master": int(save_eval), "revise_master": 1}[stage]
+    assert (names.count("P04"), names.count("P05")) == (1, masters)
+    assert names.count("E01") == 1 + masters
+
+
+@needs_db
 @pytest.mark.parametrize("mode", ["pending_reeval", "blocked_release"])
 def test_pending_reevaluation_or_blocked_release_stops_production(run_id: str, mode: str) -> None:
     cand_a, ev_a = _store_and_eval(run_id, "doldori", f"{run_id}-ra1", f"{run_id}-ea1", 92)

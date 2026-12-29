@@ -8,7 +8,7 @@ from common.exceptions import ManualRequiredError
 from ports.storyboards import StoredEvaluation, StoredStoryboard
 
 from .evaluation.scoring import Decision, StoryboardScore, score_storyboard
-from .graph import PASS_SCORE
+from .graph import PASS_SCORE, WRITES_STORYBOARD
 from .state import Result, State
 
 _REQUIRED_GATES = frozenset(
@@ -222,7 +222,10 @@ class StoryboardSelection:
         )
 
     def reevaluated(self, s: State) -> dict[str, Result]:
-        """expected 후보마다 그 뒤에 저장된 최신 평가를 찾아 새 키의 Result로 돌려준다."""
+        """expected 후보마다 그 뒤에 저장된 최신 평가를 찾아 새 키의 Result로 돌려준다.
+
+        콘티를 새로 쓰기 직전이면 끝나지 않은 평가 요청이 하나만 있어도 멈춘다.
+        """
         results = s.get("results", {})
         used_ids = {row["evaluation_id"] for row in results.values()}
         used_keys = set(results)
@@ -268,6 +271,6 @@ class StoryboardSelection:
                 "evaluation_id": latest.evaluation_id,
                 "scored_evaluation_counts": counts,
             }
-        if pending and found:
+        if pending and (found or s.get("next_action") in WRITES_STORYBOARD):
             raise ManualRequiredError(f"최신 평가 결과를 기다리고 있습니다: {pending[0]}")
         return found

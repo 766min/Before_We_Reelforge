@@ -65,6 +65,8 @@ MAX_RESELECTS = 2
 MAX_VIDEO_RETRIES = 2
 # 한 번 실행하거나 재개할 때 도는 노드 수. 보류는 평가 상한에 세지 않아 재평가가 끝없이 올 수 있다
 MAX_STEPS = 100
+# E02가 콘티를 새로 쓰게 하는 next_action
+WRITES_STORYBOARD = frozenset({"FINISH_ORDINARY", "REVISE_MASTER", "NEW_MASTER"})
 
 
 def aggregate(s: State, judge: Judge, can_override: Callable[[State, str], bool]) -> Update:
@@ -751,6 +753,7 @@ def build_graph(
     can_override: 필수 조건, 사실, 공유에 문제가 없고 점수만 미달했는가.
     can_produce: 제작 직전에 버전, 평가자, 필수 조건, 공유 판정이 모두 맞는가.
     reevaluated: expected의 콘티마다 그 뒤에 다시 평가한 가장 최근 기록. 키는 새로 만든다.
+        next_action이 WRITES_STORYBOARD면 끝나지 않은 평가 요청이 있을 때 예외를 낸다.
     check_adoption: 가장 최근 평가, 공유, 파일 해시, 원문 비교를 읽어 판단만 한다. 아무것도 저장하지
         않는다. 비교가 없거나 불확실하면 ASK, 관리자도 승인할 수 없으면 BLOCK이다. answers의
         마지막 답이 지금 평가와 근거에 대한 H00 승인이면 ASK 대신 ADOPTED를 낸다. basis_sha256에는
@@ -780,7 +783,13 @@ def build_graph(
                     "next_action": "REAGGREGATE",
                 }
             )
-        return aggregate(s, judge, can_override)
+        update = aggregate(s, judge, can_override)
+        # 새 요청이 보류로 끝났거나 아직 끝나지 않았으면 옛 판정으로 콘티를 새로 쓰지 않는다
+        if update["next_action"] in WRITES_STORYBOARD and (
+            found := reevaluated(cast(State, {**s, **update}))
+        ):
+            return {"next_action": "REAGGREGATE", **_select_again(s, found, close_selection=False)}
+        return update
 
     def check(s: State) -> Update:
         # 영상만 다시 만들 때는 이미 제작을 시작한 선정을 그대로 쓴다

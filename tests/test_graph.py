@@ -385,7 +385,7 @@ def test_new_evaluation_while_admin_waits_is_reaggregated_without_accepting_answ
 
     def new_evaluation(s: State) -> dict[str, Result]:
         nonlocal pending
-        if not pending:
+        if not pending or s.get("next_action") != "HUMAN_REVIEW_REQUIRED":
             return {}
         pending = False
         return {"m@1:new": result("m@1:new", 85)}
@@ -401,6 +401,8 @@ def test_new_evaluation_while_admin_waits_is_reaggregated_without_accepting_answ
 
 def test_admin_discard_does_not_reaggregate_while_waiting() -> None:
     def unexpected_reevaluation(s: State) -> dict[str, Result]:
+        if s.get("next_action") != "HUMAN_REVIEW_REQUIRED":
+            return {}
         raise AssertionError("discard must not read new evaluations")
 
     run = Run((59, 55, 40), master=55, reevaluated=unexpected_reevaluation).start()
@@ -551,7 +553,7 @@ def one_by_one(*found: tuple[str, int | str]) -> Callable[[State], dict[str, Res
 
     def later(s: State) -> dict[str, Result]:
         for turn, (key, score) in enumerate(found):
-            if f"{key}#{turn}" not in s["results"] and s["selected_id"].startswith(key):
+            if f"{key}#{turn}" not in s["results"] and s.get("selected_id", "").startswith(key):
                 row = {**result(key, score), "evaluation_id": f"ev-{turn}"}
                 return {f"{key}#{turn}": row}  # type: ignore[dict-item]
         return {}
@@ -1315,7 +1317,7 @@ def test_held_edit_never_reuses_an_earlier_evaluation() -> None:
     found = iter((("m@2:late:H01", 90), ("m@2:late", "HOLD")))
 
     def later(s: State) -> dict[str, Result]:
-        if "m@1" in s["expected"]:
+        if not any(key.startswith("m@2") for key in s["expected"]):
             return {}
         return {key: result(key, value) for key, value in [next(found, ("", 0))] if key}
 
