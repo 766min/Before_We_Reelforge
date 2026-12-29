@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from reelforge.contracts.documents import DocumentRef
-from reelforge.evaluation.persona import IndependentInput, Result
+from reelforge.evaluation.persona import IndependentInput, Request, Result
 
 
 @dataclass(frozen=True)
@@ -43,6 +43,33 @@ class StoredEvaluation:
     fact_reversal: bool
     findings: list[dict[str, Any]]  # evidence_refs는 TIL의 사실, board_refs는 콘티 안의 위치
     requests: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class EvaluationDispatch:
+    """The logical graph attempt and exact evaluator settings used for a request."""
+
+    key: str
+    model: str
+    service: str
+    project: str
+    instructions_sha256: str
+
+
+class StoryboardEvaluationStore(Protocol):
+    def read(self, candidate_id: str, version: int) -> StoredStoryboard | None: ...
+
+    def block(self, candidate_id: str, version: int) -> None: ...
+
+    def begin_evaluation(
+        self, packet: IndependentInput, dispatch: EvaluationDispatch
+    ) -> tuple[Request, StoredEvaluation | None]:
+        """Issue the current attempt or return its existing request and completed result."""
+        ...
+
+    def save_evaluation(self, result: Result) -> StoredEvaluation: ...
+
+    def latest_evaluation(self, candidate_id: str, version: int) -> StoredEvaluation | None: ...
 
 
 class StoryboardStore(Protocol):

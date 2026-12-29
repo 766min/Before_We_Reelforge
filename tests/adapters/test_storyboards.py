@@ -14,8 +14,8 @@ import pytest
 
 from adapters import migrate, run_records, storyboards
 from adapters.db import connect
-from common.exceptions import FatalError
-from ports.storyboards import StoredStoryboard, StoryboardStore
+from common.exceptions import FatalError, ManualRequiredError
+from ports.storyboards import EvaluationDispatch, StoredStoryboard, StoryboardStore
 from reelforge.contracts.documents import DocumentRef
 from reelforge.evaluation import (
     EvaluationFindings,
@@ -497,6 +497,53 @@ def test_waiting_for_a_new_result_hides_the_old_one(run: str) -> None:
     first = STORE.save_evaluation(judge(old, f"{run}-a"))
     assert STORE.latest_evaluation(candidate_id, 1) is None
     assert STORE.read_evaluation(f"{run}-a") == first
+
+
+@needs_db
+def test_e01_resumes_pending_and_completed_requests_for_the_same_dispatch(run: str) -> None:
+    saved = board(run)
+    candidate = store(saved, run)
+    dispatch = EvaluationDispatch(f"{candidate}@1", "judge", "openai", "evaluation", "a" * 64)
+    first, restarted = (
+        packet_for(saved, run, f"{run}-{suffix}") for suffix in ("first", "restart")
+    )
+
+    assert storyboards.begin_evaluation(first, dispatch) == (first.request, None)
+    assert storyboards.begin_evaluation(restarted, dispatch) == (first.request, None)
+    assert STORE.latest_evaluation(candidate, 1) is None
+    result = STORE.save_evaluation(judge(first, f"{run}-evaluation"))
+    assert storyboards.begin_evaluation(restarted, dispatch) == (first.request, result)
+    assert STORE.latest_evaluation(candidate, 1) == result
+
+
+@needs_db
+@pytest.mark.parametrize("changed", ["key", "instructions_sha256", "model", "project"])
+def test_e01_dispatch_changes_create_a_new_latest_request(run: str, changed: str) -> None:
+    saved = board(run)
+    candidate = store(saved, run)
+    dispatch = EvaluationDispatch(f"{candidate}@1", "judge", "openai", "evaluation", "a" * 64)
+    changes = {
+        "key": f"{candidate}@1:H01",
+        "instructions_sha256": "b" * 64,
+        "model": "different-judge",
+        "project": "other-project",
+    }
+    first = packet_for(saved, run, f"{run}-first")
+    storyboards.begin_evaluation(first, dispatch)
+    result = STORE.save_evaluation(judge(first, f"{run}-evaluation"))
+    second = packet_for(saved, run, f"{run}-second")
+    assert storyboards.begin_evaluation(
+        second, replace(dispatch, **{changed: changes[changed]})
+    ) == (second.request, None)
+    assert STORE.latest_evaluation(candidate, 1) is None
+    assert STORE.read_evaluation(result.evaluation_id) == result
+
+    older = packet_for(saved, run, f"{run}-later")
+    if changed == "key":
+        with pytest.raises(ManualRequiredError, match="새로 맡긴"):
+            storyboards.begin_evaluation(older, dispatch)
+    else:
+        assert storyboards.begin_evaluation(older, dispatch) == (older.request, None)
 
 
 @needs_db
