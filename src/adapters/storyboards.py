@@ -21,6 +21,9 @@ from .settings import LOCK_TIMEOUT
 
 VERSION = ", ".join(field.name for field in fields(StoredStoryboard))
 EVALUATION = ", ".join(field.name for field in fields(StoredEvaluation))
+_REQUIRED_GATES = frozenset(
+    {"Q1", "Q2", "Q3", "Q4", "Q5", "speaker", "evidence", "template", "screen_match"}
+)
 
 
 def reserve(
@@ -124,6 +127,76 @@ def block(candidate_id: str, version: int) -> None:
         )
         if not changed.rowcount:
             raise FatalError(f"등록하지 않은 콘티입니다: {candidate_id}@{version}")
+
+
+def mark_clear(
+    candidate_id: str,
+    version: int,
+    *,
+    evaluation_id: str,
+    content_sha256: str,
+    til_version: str,
+) -> None:
+    if (
+        not isinstance(candidate_id, str)
+        or not re.fullmatch(r"\S+", candidate_id)
+        or type(version) is not int
+        or version < 1
+        or not isinstance(evaluation_id, str)
+        or not re.fullmatch(r"\S+", evaluation_id)
+        or not isinstance(content_sha256, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", content_sha256)
+        or not isinstance(til_version, str)
+        or not re.fullmatch(r"\S+", til_version)
+    ):
+        raise FatalError("CLEAR로 바꿀 콘티와 평가 정보를 확인하세요.")
+    key = f"{candidate_id}@{version}"
+    with connect() as conn:
+        conn.execute(LOCK_TIMEOUT)
+        row = conn.execute(
+            f"select {VERSION} from storyboard_versions"
+            " where candidate_id = %s and version = %s for update",
+            (candidate_id, version),
+        ).fetchone()
+        if row is None:
+            raise FatalError(f"등록하지 않은 콘티입니다: {key}")
+        board = StoredStoryboard(*row)
+        if board.release == "BLOCK":
+            raise FatalError(f"공유가 금지된 콘티는 CLEAR로 바꿀 수 없습니다: {key}")
+        if (
+            board.status != "STORED"
+            or not board.drive_file_id
+            or not board.drive_file_id.strip()
+            or (board.content_sha256, board.til_version) != (content_sha256, til_version)
+        ):
+            raise FatalError(f"CLEAR로 바꿀 수 있는 저장된 콘티가 아닙니다: {key}")
+        ev_row = conn.execute(
+            f"select {EVALUATION} from storyboard_evaluations"
+            " where request_id = ("
+            "select request_id from storyboard_evaluation_requests"
+            " where candidate_id = %s and version = %s order by issued_order desc limit 1"
+            ")",
+            (candidate_id, version),
+        ).fetchone()
+        if ev_row is None:
+            raise FatalError(f"최신 평가가 없어 CLEAR로 바꿀 수 없습니다: {key}")
+        ev = StoredEvaluation(*ev_row)
+        if (
+            ev.evaluation_id != evaluation_id
+            or ev.til_version != til_version
+            or ev.decision not in ("PASS", "REVISE", "EXCLUDE")
+            or ev.fabricated_experience
+            or ev.fact_reversal
+            or ev.gates.keys() != _REQUIRED_GATES
+            or any(value != "YES" for value in ev.gates.values())
+        ):
+            raise FatalError(f"CLEAR 전환 조건을 충족하지 않은 평가입니다: {key}")
+        if board.release != "CLEAR":
+            conn.execute(
+                "update storyboard_versions set release = 'CLEAR'"
+                " where candidate_id = %s and version = %s and release <> 'BLOCK'",
+                (candidate_id, version),
+            )
 
 
 def read(candidate_id: str, version: int) -> StoredStoryboard | None:

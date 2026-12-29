@@ -1,14 +1,24 @@
 """쓰는 프롬프트 목록. 실행하면 저장소의 글을 Langfuse에 등록한다."""
 
+import json
+import os
 import re
+import sys
+import threading
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from hashlib import sha256
+from pathlib import Path
+from typing import Protocol
 
 from langfuse.api import LangfuseAPI
 
 from adapters.prompts import BundledPrompts, LangfusePrompts
 from common.config import langfuse_base_url, optional, require
-from common.exceptions import FatalError, ReelforgeError
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError
+from common.private_folder import make_private_folder, others_allowed
 from ports.prompt import Prompt, PromptRef, PromptSource
+from reelforge.state import State
 from storyboard.pilot import PROMPT, TEMPLATE_VERSION
 
 # PR로 확인한 글. production 라벨의 새 실행은 이 글과 똑같아야 한다
@@ -55,6 +65,98 @@ def resume_pilot_prompt(
     if started_in_production is not (label == PRODUCTION):
         raise FatalError("실행 시작 당시의 운영 여부가 없거나 현재 설정과 다릅니다.")
     return _source_for_label(label).get(PILOT, ref)
+
+
+_PIN_LOCK = threading.Lock()
+
+
+class _ResumePrompt(Protocol):
+    def __call__(
+        self,
+        saved: object,
+        template_version: str | None,
+        *,
+        started_in_production: bool | None,
+    ) -> Prompt: ...
+
+
+@dataclass(frozen=True)
+class PinnedPilotPrompt:
+    """실행 ID별로 파일럿 프롬프트 참조와 템플릿·운영 여부를 파일에 고정한다."""
+
+    folder: Path
+    start_prompt: Callable[[], tuple[Prompt, str, bool]] = start_pilot_prompt
+    resume_prompt: _ResumePrompt = resume_pilot_prompt
+
+    def __call__(self, s: State) -> Prompt:
+        run_id = s["run_id"]
+        if not isinstance(run_id, str) or not re.fullmatch(r"[a-z0-9_-]+", run_id):
+            raise FatalError("실행 ID를 프롬프트 파일 이름으로 쓸 수 없습니다.")
+        make_private_folder(self.folder)
+        if sys.platform != "win32" and self.folder.stat().st_mode & 0o077:
+            raise FatalError(f"{self.folder} 폴더를 본인만 열 수 있게 하세요 (chmod 700).")
+        path = self.folder / f"{run_id}.prompt.json"
+        with _PIN_LOCK:
+            existing = self._read_if_present(path)
+        if existing is not None:
+            return self._resume(existing)
+
+        prompt, template_version, started_in_production = self.start_prompt()
+        payload = json.dumps(
+            {
+                "ref": asdict(prompt.ref),
+                "template_version": template_version,
+                "started_in_production": started_in_production,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        with _PIN_LOCK:
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                existing = self._read_if_present(path)
+            else:
+                file_obj = None
+                try:
+                    file_obj = os.fdopen(fd, "wb")
+                    file_obj.write(payload)
+                    file_obj.close()
+                except BaseException:
+                    if file_obj is not None:
+                        file_obj.close()
+                    else:
+                        os.close(fd)
+                    path.unlink(missing_ok=True)
+                    raise
+                return prompt
+        if existing is None:
+            raise ManualRequiredError("저장한 프롬프트 파일을 읽을 수 없습니다.")
+        return self._resume(existing)
+
+    def _read_if_present(self, path: Path) -> bytes | None:
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        if others_allowed(path):
+            raise ManualRequiredError("다른 사용자도 열 수 있던 프롬프트 파일입니다.")
+        return raw
+
+    def _resume(self, raw: bytes) -> Prompt:
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("프롬프트 파일 형식이 잘못됐습니다.")
+            ref = data["ref"]
+            template_version = data["template_version"]
+            started_in_production = data["started_in_production"]
+        except (ValueError, KeyError, TypeError):
+            raise ManualRequiredError("저장한 프롬프트 파일을 읽을 수 없습니다.") from None
+        return self.resume_prompt(
+            ref,
+            template_version,
+            started_in_production=started_in_production,
+        )
 
 
 def _langfuse(label: str) -> LangfusePrompts:
