@@ -90,6 +90,29 @@ test.each([
   expect(sent).toEqual([{ request_id: "q:0", decision: "approve", publish_at }]);
 });
 
+test("빠른 선택을 골랐다가 돌아와도 직접 정한 시각을 보낸다", async () => {
+  const first = { publish_at: "2099-01-01T00:00:00+00:00", publish_at_passed: false };
+  const sent = server({
+    "GET /auth/me": [[200, MEMBER]],
+    "GET /reviews": [[200, [review(asked("q:0", first))]]],
+    "POST /reviews/r": [[200, review(null, { status: "SCHEDULED" })]],
+  });
+  render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
+  fireEvent.loadedData(await screen.findByLabelText("완성된 영상"));
+  const at = () => screen.getByLabelText<HTMLInputElement>(/게시 시각/);
+  expect(at().value).toBe("2099-01-01T09:00");
+  fireEvent.change(at(), { target: { value: "2099-12-25T09:00" } });
+  fireEvent.change(screen.getByLabelText("게시 시점"), { target: { value: "5" } });
+  fireEvent.change(screen.getByLabelText("게시 시점"), { target: { value: "" } });
+  expect(at().value).toBe("2099-12-25T09:00");
+  fireEvent.click(screen.getByRole("button", { name: "승인하기" }));
+  await screen.findByRole("status");
+  expect(sent).toEqual([
+    { request_id: "q:0", decision: "approve", publish_at: "2099-12-25T09:00:00+09:00" },
+  ]);
+});
+
 test("서버가 답을 받지 않으면 이유를 보여 주고 쓰던 값을 남긴다", async () => {
   server({
     "GET /auth/me": [[200, MEMBER]],

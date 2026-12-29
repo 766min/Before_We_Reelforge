@@ -62,6 +62,10 @@ function Card({
 }) {
   const [decision, setDecision] = useState<Decision>("approve");
   const [minutes, setMinutes] = useState(""); // 빈 값이면 시각을 직접 정한다
+  // 빠른 선택을 골랐다가 돌아와도 직접 정한 시각이 남게 한다
+  const [publishAt, setPublishAt] = useState(
+    asked.publish_at_passed ? "" : toKorean(asked.publish_at),
+  );
   const [load, setLoad] = useState<"loading" | "ready" | "error">("loading");
   const approves = decision === "approve";
   const choices: Decision[] =
@@ -80,7 +84,7 @@ function Card({
         ? {
             publish_at: minutes
               ? new Date(Date.now() + Number(minutes) * 60_000).toISOString()
-              : `${form.get("publish_at")}:00+09:00`,
+              : `${publishAt}:00+09:00`,
           }
         : { feedback: String(form.get("feedback")) }),
     });
@@ -144,11 +148,10 @@ function Card({
           <label className="field">
             게시 시각 (한국 시각)
             <input
-              key="publish_at"
               type="datetime-local"
-              name="publish_at"
               required
-              defaultValue={asked.publish_at_passed ? "" : toKorean(asked.publish_at)}
+              value={publishAt}
+              onChange={(event) => setPublishAt(event.target.value)}
             />
           </label>
         )}
