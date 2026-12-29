@@ -5,6 +5,7 @@ RetryableError면 같은 인자로 다시 부른다. 결과를 모르는 채 끝
 
 import hashlib
 import json
+from collections.abc import Callable
 from typing import Any, get_args
 
 from adapters import resources
@@ -73,9 +74,17 @@ def save_document(
 
 
 def create_row(
-    records: RecordStore, database: Database, values: Values, *, run_id: str | None = None
+    records: RecordStore,
+    database: Database,
+    values: Values,
+    *,
+    run_id: str | None = None,
+    before_write: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """행을 한 번만 만들어 돌려준다. 보낸 적이 있으면 만들지 않고 찾아서 내용을 확인한다."""
+    """행을 한 번만 만들어 돌려준다. 보낸 적이 있으면 만들지 않고 찾아서 내용을 확인한다.
+
+    before_write는 행을 만들기 직전에 부른다. 예외를 내면 만들지 않고 RetryableError로 바꿔 낸다.
+    """
     key = _create_key(database, values)
     target_id, version = key.values()
     # create처럼 만든 뒤에 바뀌는 상태나 메모는 비교하지 않는다
@@ -90,6 +99,16 @@ def create_row(
         run_id=run_id,
         parent_id=source_id,  # 설정이 바뀐 뒤 다른 데이터 소스에 만들지 않게 처음 대상을 고정한다
     )
+
+    def ready() -> None:
+        try:
+            if before_write:
+                before_write()
+        except ReelforgeError as error:
+            # 아래에서 ManualRequiredError는 만들어졌을 수 있다는 뜻이라 그대로 넘기지 않는다
+            raise RetryableError(str(error)) from None
+        resources.extend(claim)
+
     row = None
     if claim.status == "PENDING":
         sent = resources.mark_sent(claim)
@@ -98,7 +117,7 @@ def create_row(
                 database,
                 values,
                 source_id=source_id,
-                before_write=lambda: resources.extend(claim),
+                before_write=ready,
             )
         except (RetryableError, FatalError):  # create에서는 둘 다 만들지 않았다는 뜻이다
             resources.rejected(sent)

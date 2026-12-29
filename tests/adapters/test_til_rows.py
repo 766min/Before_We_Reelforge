@@ -3,8 +3,9 @@
 import json
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any, cast
 
@@ -181,9 +182,15 @@ class World:
         )
         documents.mark_stored(ref.document_id, ref.version, file_id)
         self.hashes[ref] = sha256(text.encode()).hexdigest()
+        self.evaluate(ref, "READY", evaluation_id=f"{ref.key}-first")
 
     def evaluate(
-        self, ref: DocumentRef, decision: Any, *, evaluation_id: str | None = None
+        self,
+        ref: DocumentRef,
+        decision: Any,
+        *,
+        evaluation_id: str | None = None,
+        release: Any = "CLEAR",
     ) -> None:
         record = TilEvaluation(
             **ref.model_dump(),
@@ -193,7 +200,7 @@ class World:
             evaluator="judge",
             sha256=self.hashes[ref],
             decision=decision,
-            release="CLEAR",
+            release=release,
         )
         with connect() as conn:
             til_evaluations.save(conn, record)
@@ -360,7 +367,7 @@ def test_second_version_follows_the_stored_one(world: World) -> None:
     assert old["Source Documents"] == [page(world.raw(old_source))]
     assert "Previous Version" not in old
     assert (new["Version"], new["Version Status"]) == (3, "ACTIVE")
-    assert "Review Status" not in new
+    assert new["Review Status"] == "READY"
     assert new["Previous Version"] == [page(old)]
     assert old["Title"] == new["Title"] == "무엇이 남을까?"
     assert world.notion.statuses == []
@@ -372,6 +379,100 @@ def test_revised_source_follows_the_saved_one(world: World) -> None:
     world.register(world.document(second))
     assert world.raw(second)["Previous Version"] == [page(world.raw(first))]
     assert "Previous Version" not in world.raw(first)
+
+
+Withdraw = Callable[[World, uploads.Source, DocumentRef], None]
+
+
+def _forbid(world: World, source: uploads.Source, til: DocumentRef) -> None:
+    _set_upload(source, "sharing", "FORBIDDEN")
+
+
+def _delete(world: World, source: uploads.Source, til: DocumentRef) -> None:
+    _set_upload(source, "deleted_at", datetime.now(UTC))
+
+
+def _block(world: World, source: uploads.Source, til: DocumentRef) -> None:
+    world.evaluate(til, "READY", evaluation_id=f"{til.key}-block", release="BLOCK")
+
+
+def _set_upload(source: uploads.Source, column: str, value: Any) -> None:
+    with connect() as conn:
+        changed = conn.execute(
+            f"update uploaded_files set {column} = %s"  # noqa: S608
+            " where upload_id = %s and file_number = %s",
+            (value, source.upload_id, source.file_number),
+        )
+    assert changed.rowcount == 1
+
+
+@pytest.mark.parametrize("withdraw", [_forbid, _delete, _block])
+def test_nothing_is_written_when_an_earlier_version_is_not_shared(
+    world: World, withdraw: Withdraw
+) -> None:
+    old_source = world.source()
+    first = world.document(old_source)
+    second = world.document(world.source())
+    withdraw(world, old_source, first)
+    for _ in range(2):
+        with pytest.raises(ManualRequiredError, match="공유 허용을 확인하지 못한"):
+            world.register(second)
+    assert (world.notion.made, world.notion.queries, world.notion.statuses) == ([], 0, [])
+
+
+def test_sharing_decided_by_an_unknown_person_is_not_enough(world: World) -> None:
+    til = world.document(world.source())
+    with pytest.raises(ManualRequiredError, match="공유 허용을 확인하지 못한 원문"):
+        register(
+            cast(Any, world.drive),
+            world.notion,
+            til,
+            world.hashes[til],
+            run_id=world.run_id,
+            allow_decider=lambda source: False,
+        )
+    assert (world.notion.made, world.notion.queries) == ([], 0)
+
+
+def test_nothing_is_written_when_an_earlier_revision_is_not_shared(world: World) -> None:
+    old = world.source()
+    til = world.document(world.source(old))
+    _forbid(world, old, til)
+    with pytest.raises(ManualRequiredError, match="공유 허용을 확인하지 못한 원문"):
+        world.register(til)
+    assert (world.notion.made, world.notion.queries) == ([], 0)
+
+
+@pytest.mark.parametrize("withdraw", [_forbid, _delete, _block])
+@pytest.mark.parametrize("nth", [1, 2, 3, 4], ids=["raw1", "til1", "raw2", "til2"])
+def test_sharing_withdrawn_while_searching_writes_no_more_links(
+    world: World, monkeypatch: pytest.MonkeyPatch, nth: int, withdraw: Withdraw
+) -> None:
+    old_source = world.source()
+    first = world.document(old_source)
+    second = world.document(world.source())
+    real_create, calls = world.notion.create, 0
+
+    def create(database: str, values: dict[str, Any], **options: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == nth:  # 진짜 create는 먼저 조회하고, 만들기 직전에 before_write를 부른다
+            withdraw(world, old_source, first)
+        return real_create(database, values, **options)
+
+    monkeypatch.setattr(world.notion, "create", create)
+    with pytest.raises(RetryableError, match="공유 허용을 확인하지 못한"):
+        world.register(second)
+    assert len(world.notion.made) == nth - 1
+    with pytest.raises(ManualRequiredError, match="공유 허용을 확인하지 못한"):
+        world.register(second)
+    assert len(world.notion.made) == nth - 1
+    with connect() as conn:
+        unknown = conn.execute(
+            "select count(*) from external_resources where run_id = %s and status = 'UNKNOWN'",
+            (world.run_id,),
+        ).fetchone()
+    assert unknown == (0,)  # 만들지 않은 행을 사람이 확인하게 남기지 않는다
 
 
 def test_unsaved_earlier_revision_is_not_linked(world: World) -> None:

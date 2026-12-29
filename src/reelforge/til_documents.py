@@ -3,14 +3,14 @@
 import hashlib
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from typing import Any, NamedTuple
 
 import psycopg
 
-from adapters import adoptions, documents, resources
+from adapters import adoptions, documents, resources, uploads
 from adapters.checkpoint import open_locked
 from adapters.db import connect
 from adapters.notion import _DRIVE_LINK, _fixed, _page_id, _same_content
@@ -22,19 +22,28 @@ from ports.records import RecordStore, Values
 from .adoption_evidence import AdoptionEvidenceReader, _parse_markdown, _ParsedMarkdown
 from .contracts.adoption import TilAdoption
 from .contracts.documents import DocumentRef, StoredTil
+from .preflight import _same_uploader
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def register(
-    files: FileStore, records: RecordStore, ref: DocumentRef, sha256: str, *, run_id: str
+    files: FileStore,
+    records: RecordStore,
+    ref: DocumentRef,
+    sha256: str,
+    *,
+    run_id: str,
+    allow_decider: Callable[[uploads.Source], bool] = _same_uploader,
 ) -> str:
     """채택한 정제본의 NORMALIZED 행을 확인하거나 만들고 페이지 ID를 돌려준다.
 
     sha256은 채택 기록의 파일 해시다. 채택이 아직 유효한지는 부르는 쪽이 먼저 확인한다.
+    앞 판본과 원문 중 공유 허용을 확인하지 못한 자료가 있으면 어느 행도 만들지 않는다.
     오류의 뜻은 create_row와 같다. RetryableError면 같은 인자로 다시 부른다.
+    allow_decider는 채택할 때 쓴 것과 같아야 한다.
     """
-    reader = AdoptionEvidenceReader(files)
+    reader = AdoptionEvidenceReader(files, allow_decider=allow_decider)
     adopted = _read(reader, ref)
     if adopted[0].sha256 != sha256:
         raise ManualRequiredError(f"채택한 정제본의 파일이 다릅니다: {ref.key}")
@@ -45,11 +54,18 @@ def register(
         while found := documents.previous_stored(ref.document_id, (older or [ref])[-1].version):
             older.append(DocumentRef(document_id=ref.document_id, version=found.version))
 
+        read = {old: _read(reader, old) for old in older} | {ref: adopted}
+
+        def check() -> None:
+            for til, (_, parsed) in read.items():
+                _check_shared(reader, til, parsed)
+
+        check()
         previous = None
         verified_older: list[tuple[DocumentRef, str, dict[str, Any]]] = []
         for old in reversed(older):
             old_page_id, old_row = _save_til(
-                reader, records, old, _read(reader, old), question, previous, "DRAFT", run_id
+                reader, records, old, read[old], question, previous, "DRAFT", run_id, check
             )
             verified_older.append((old, old_page_id, old_row))
             previous = old_page_id
@@ -59,7 +75,7 @@ def register(
         )
 
         page_id, row = _save_til(
-            reader, records, ref, adopted, question, previous, desired_status, run_id
+            reader, records, ref, adopted, question, previous, desired_status, run_id, check
         )
         # _save_til 중 상위 승인과 행 상태가 바뀔 수 있으므로 상태 반영 직전에 다시 확인한다
         desired_status = (
@@ -288,10 +304,11 @@ def _save_til(
     previous: str | None,
     version_status: str,
     run_id: str,
+    check: Callable[[], None],
 ) -> tuple[str, dict[str, Any]]:
     stored, parsed = read
     sources = [
-        _save_source(reader, records, parsed.source_namespace, source_id, revision, run_id)
+        _save_source(reader, records, parsed.source_namespace, source_id, revision, run_id, check)
         for source_id, revision in parsed.sources
     ]
     evaluation = reader.read_evaluation(ref)
@@ -314,7 +331,33 @@ def _save_til(
         stored.sha256,
         previous,
         run_id,
+        check,
     )
+
+
+def _check_shared(
+    reader: AdoptionEvidenceReader, til: DocumentRef, parsed: _ParsedMarkdown
+) -> None:
+    """정제본과 그 원문, 원문의 앞 판본까지 지금도 모두 공유가 허용됐는지 본다."""
+    evaluation = reader.read_evaluation(til)
+    if evaluation is None or evaluation.release != "CLEAR":
+        raise ManualRequiredError(f"공유 허용을 확인하지 못한 정제본입니다: {til.key}")
+    for source_id, cited in parsed.sources:
+        revision: str | None = cited
+        while revision:
+            # 저장 상태와 revision 모양은 여기서 먼저 확인한다
+            *_, previous = _source_details(reader, parsed.source_namespace, source_id, revision)
+            source = reader.find_source(parsed.source_namespace, source_id, revision)
+            if (
+                source is None
+                or source.deleted_at is not None
+                or source.sharing != "ALLOWED"
+                or not reader.allow_decider(source)
+            ):
+                raise ManualRequiredError(
+                    f"공유 허용을 확인하지 못한 원문입니다: {source_id}@{revision}"
+                )
+            revision = previous
 
 
 def _source_details(
@@ -350,13 +393,16 @@ def _save_source(
     source_id: str,
     revision: str,
     run_id: str,
+    check: Callable[[], None],
 ) -> str:
     """원문 행의 페이지 ID. 파일 이름과 올린 사람은 개인정보일 수 있어 보내지 않는다."""
     version, document_id, file_id, sha256, prev_rev = _source_details(
         reader, namespace, source_id, revision
     )
     previous = (
-        _save_source(reader, records, namespace, source_id, prev_rev, run_id) if prev_rev else None
+        _save_source(reader, records, namespace, source_id, prev_rev, run_id, check)
+        if prev_rev
+        else None
     )
     return _save(
         records,
@@ -367,6 +413,7 @@ def _save_source(
         sha256,
         previous,
         run_id,
+        check,
     )[0]
 
 
@@ -422,13 +469,14 @@ def _save(
     sha256: str,
     previous: str | None,
     run_id: str,
+    check: Callable[[], None],
 ) -> tuple[str, dict[str, Any]]:
     full_values, expected_hash = _prepare_save(values, file_id, sha256, previous)
     if verified := _verify_saved_page(
         records, document_id, version, full_values, file_id, expected_hash
     ):
         return verified
-    row = create_row(records, "Documents", full_values, run_id=run_id)
+    row = create_row(records, "Documents", full_values, run_id=run_id, before_write=check)
     try:
         _check_drive_url(row, file_id)
     except ManualRequiredError:
