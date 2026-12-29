@@ -124,5 +124,41 @@ def main() -> None:
             raise SystemExit("화면보다 긴 콘티로 영상을 만들었습니다.")
 
 
+def check_ieum() -> None:
+    """이음 화면으로 짧은 영상을 한 번 만든다. 두 번째 장면은 물음표로 끝나 묻는 얼굴이 된다."""
+    narrations = ["이음이 먼저 말합니다.", "이건 정말 괜찮을까?"]
+    text = {
+        "subtitle": "시험",
+        "screen": "시험",
+        "evidence_refs": [],
+        "visual_type": "title_card",
+        "visual": {},
+    }
+    scenes = [{**text, "narration": narration} for narration in narrations]
+    head = {"status": "OK", "hook_type": "question", "title": "시험", "caption": "시험"}
+    saved = to_saved(
+        Storyboard.model_validate({**head, "scenes": scenes}),
+        candidate_id="check-ieum",
+        version=1,
+        speaker_id="ieum",
+        persona_version="ieum@1",
+    )
+    with TemporaryDirectory() as name:
+        folder = Path(name)
+        sound = folder / "ieum.wav"
+        tone = "sine=duration=1.2:sample_rate=24000"
+        args = ["-f", "lavfi", "-i", tone, "-ac", "1", str(sound)]
+        subprocess.run(["ffmpeg", "-y", "-v", "error", *args], check=True)
+        tl = timeline(saved, sound, BACKGROUNDS[0], 1.2)
+        # 말하는 장면은 묻는 얼굴이 아니고, 물음표 장면은 자막 끝이 물음표여야 한다
+        assert not any(c["text"].endswith("?") for c in tl["scenes"][0]["captions"])
+        assert tl["scenes"][1]["captions"][-1]["text"].endswith("?")
+        made = make_video(tl, [sound, sound], "check-ieum", 1, folder)
+        size = made.path.stat().st_size
+        assert size > 0, "이음 영상이 비어 있습니다."
+        print(f"이음 영상을 만들고 규격을 확인했습니다: {size}바이트")
+
+
 if __name__ == "__main__":
     main()
+    check_ieum()
