@@ -1,6 +1,7 @@
 """Notion REST API 기반 MCP 도구."""
 
 import json
+import os
 import re
 from typing import Any
 
@@ -12,11 +13,23 @@ from common.config import require
 
 _NOTION_API_BASE = "https://api.notion.com/v1"
 _NOTION_VERSION = "2025-09-03"
+_DATA_SOURCE_ENVS = (
+    "NOTION_DOCUMENTS_DATA_SOURCE_ID",
+    "NOTION_PERSONAS_DATA_SOURCE_ID",
+    "NOTION_STORYBOARDS_DATA_SOURCE_ID",
+    "NOTION_PUBLICATIONS_DATA_SOURCE_ID",
+)
 _SCHEMA_TYPES = {
     "rich_text": "text",
     "people": "person",
 }
 _DATE_KEY = re.compile(r"^date:(.+):(start|end|is_datetime)$")
+# 공식 Notion MCP가 text/title/url 등에 붙이는 역슬래시 규칙과 맞춰 어댑터의 _unescaped를 상쇄한다
+_MCP_ESCAPE = re.compile(r"([\\*~`$\[\]<>{}|^_])")
+
+
+def _escape_mcp(text: str) -> str:
+    return _MCP_ESCAPE.sub(r"\\\1", text)
 
 
 def _tool_error(
@@ -46,6 +59,34 @@ def _extract_uuid(value: str) -> str:
         raise _tool_error("validation_error")
     hex_id = found[1].lower()
     return f"{hex_id[:8]}-{hex_id[8:12]}-{hex_id[12:16]}-{hex_id[16:20]}-{hex_id[20:]}"
+
+
+def _allowed_data_sources() -> set[str]:
+    """서버 환경변수에 등록된 4개 데이터 소스 UUID만 허용한다."""
+    allowed: set[str] = set()
+    for name in _DATA_SOURCE_ENVS:
+        raw = os.getenv(name, "").strip()
+        if not raw:
+            raise _tool_error("validation_error")
+        allowed.add(_extract_uuid(raw))
+    return allowed
+
+
+def _require_allowed_data_source(raw_id: str, allowed: set[str]) -> str:
+    ds_id = _extract_uuid(raw_id)
+    if ds_id not in allowed:
+        raise _tool_error("restricted_resource")
+    return ds_id
+
+
+def _page_data_source_id(page: dict[str, Any]) -> str:
+    parent = page.get("parent")
+    if not isinstance(parent, dict):
+        return ""
+    raw = parent.get("data_source_id") or parent.get("database_id") or ""
+    if not isinstance(raw, str) or not raw:
+        return ""
+    return _extract_uuid(raw)
 
 
 async def _notion_request(
@@ -111,16 +152,16 @@ def _flatten_properties(properties: dict[str, Any]) -> dict[str, Any]:
         ptype = prop.get("type")
         if ptype in ("title", "rich_text"):
             parts = prop.get(ptype) or []
-            flat[name] = "".join(str(part.get("plain_text", "")) for part in parts)
+            flat[name] = _escape_mcp("".join(str(part.get("plain_text", "")) for part in parts))
         elif ptype == "url":
-            flat[name] = prop.get("url") or ""
+            flat[name] = _escape_mcp(str(prop.get("url") or ""))
         elif ptype == "number":
             if prop.get("number") is not None:
                 flat[name] = prop["number"]
         elif ptype in ("select", "status"):
             item = prop.get(ptype)
             if isinstance(item, dict) and item.get("name"):
-                flat[name] = item["name"]
+                flat[name] = _escape_mcp(str(item["name"]))
         elif ptype == "multi_select":
             items = [o["name"] for o in prop.get("multi_select") or [] if o.get("name")]
             if items:
@@ -220,8 +261,9 @@ def register_notion_tools(mcp: FastMCP) -> None:
     @mcp.tool(name="notion-fetch")
     async def notion_fetch(id: str) -> dict[str, Any]:
         """Notion 데이터 소스 스키마 또는 페이지 속성을 조회한다."""
+        allowed = _allowed_data_sources()
         if id.startswith("collection://"):
-            ds_id = _extract_uuid(id)
+            ds_id = _require_allowed_data_source(id, allowed)
             ds = await _notion_request("GET", f"/data_sources/{ds_id}")
             schema = _schema_from_data_source(ds.get("properties", {}))
             state = json.dumps(
@@ -232,9 +274,10 @@ def register_notion_tools(mcp: FastMCP) -> None:
 
         page_id = _extract_uuid(id)
         page = await _notion_request("GET", f"/pages/{page_id}")
+        parent_ds = _page_data_source_id(page)
+        if parent_ds not in allowed:
+            raise _tool_error("restricted_resource")
         page_url = str(page["url"])
-        parent = page.get("parent", {})
-        parent_ds = parent.get("data_source_id") or parent.get("database_id") or ""
         deleted = " deleted" if (page.get("in_trash") or page.get("archived")) else ""
         flat = _flatten_properties(page.get("properties", {}))
         text = (
@@ -253,8 +296,9 @@ def register_notion_tools(mcp: FastMCP) -> None:
     @mcp.tool(name="notion-query-data-sources")
     async def notion_query_data_sources(data: dict[str, Any]) -> dict[str, Any]:
         """Notion 데이터 소스를 조건으로 조회한다."""
+        allowed = _allowed_data_sources()
         source_url = str(data.get("data_source_url", ""))
-        ds_id = _extract_uuid(source_url)
+        ds_id = _require_allowed_data_source(source_url, allowed)
         body: dict[str, Any] = {"page_size": int(data.get("limit", 2))}
         if filter_group := data.get("filter"):
             if api_filter := _api_filter(filter_group):
@@ -275,12 +319,13 @@ def register_notion_tools(mcp: FastMCP) -> None:
     ) -> dict[str, Any]:
         """Notion 데이터 소스에 새 페이지를 만든다."""
         del allow_async
+        allowed = _allowed_data_sources()
         if len(pages) != 1 or not isinstance(pages[0].get("properties"), dict):
             raise _tool_error("validation_error")
         ds_raw = parent.get("data_source_id")
         if not isinstance(ds_raw, str) or not ds_raw:
             raise _tool_error("validation_error")
-        ds_id = _extract_uuid(ds_raw)
+        ds_id = _require_allowed_data_source(ds_raw, allowed)
         ds = await _notion_request("GET", f"/data_sources/{ds_id}")
         api_props = _to_api_properties(pages[0]["properties"], ds.get("properties", {}))
         created = await _notion_request(
@@ -300,10 +345,13 @@ def register_notion_tools(mcp: FastMCP) -> None:
         properties: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Notion 페이지의 속성을 고친다."""
+        allowed = _allowed_data_sources()
         if command != "update_properties" or not isinstance(properties, dict):
             raise _tool_error("validation_error")
         pid = _extract_uuid(page_id)
         current = await _notion_request("GET", f"/pages/{pid}")
+        if _page_data_source_id(current) not in allowed:
+            raise _tool_error("restricted_resource")
         api_props = _to_api_properties(properties, current.get("properties", {}))
         updated = await _notion_request(
             "PATCH",

@@ -36,10 +36,15 @@ services:
     build: .
     command: ["python", "-m", "mcp_server.server"]
     environment:  # .env를 통째로 넘기지 않고 이 서버가 쓰는 값만 넘긴다
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?Set MCP_AUTH_TOKEN}
       NOTION_MCP_TOKEN: ${NOTION_MCP_TOKEN:-}
+      NOTION_DOCUMENTS_DATA_SOURCE_ID: ${NOTION_DOCUMENTS_DATA_SOURCE_ID:-}
+      NOTION_PERSONAS_DATA_SOURCE_ID: ${NOTION_PERSONAS_DATA_SOURCE_ID:-}
+      NOTION_STORYBOARDS_DATA_SOURCE_ID: ${NOTION_STORYBOARDS_DATA_SOURCE_ID:-}
+      NOTION_PUBLICATIONS_DATA_SOURCE_ID: ${NOTION_PUBLICATIONS_DATA_SOURCE_ID:-}
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
       LOG_LEVEL: ${LOG_LEVEL:-}
-      MCP_HOST: 0.0.0.0  # 컨테이너 안에서만 열린다. 인증이 없으니 ports를 추가하지 않는다
+      MCP_HOST: 0.0.0.0  # 컨테이너 안에서만 열린다. 인증이 있어도 ports를 추가하지 않는다
       MCP_PORT: 8000
 
 volumes:

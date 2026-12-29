@@ -23,6 +23,7 @@ Reply = Callable[[httpx.Request], httpx.Response]
 
 def _fake_slack(monkeypatch: pytest.MonkeyPatch, reply: Reply) -> Notifier:
     """슬랙은 가짜로, MCP는 네트워크 없이 진짜 서버 코드로 바꾼다."""
+    monkeypatch.delenv("MCP_AUTH_TOKEN", raising=False)
     monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/services/fake")
     client = partial(httpx.AsyncClient, transport=httpx.MockTransport(reply))
     monkeypatch.setattr("mcp_server.tools.slack.httpx.AsyncClient", client)
@@ -205,7 +206,12 @@ def test_mcp_container_gets_only_what_it_needs() -> None:
     service = yaml.safe_load(compose.read_text(encoding="utf-8"))["services"]["mcp"]
     assert "env_file" not in service
     assert set(service["environment"]) == {
+        "MCP_AUTH_TOKEN",
         "NOTION_MCP_TOKEN",
+        "NOTION_DOCUMENTS_DATA_SOURCE_ID",
+        "NOTION_PERSONAS_DATA_SOURCE_ID",
+        "NOTION_STORYBOARDS_DATA_SOURCE_ID",
+        "NOTION_PUBLICATIONS_DATA_SOURCE_ID",
         "SLACK_WEBHOOK_URL",
         "LOG_LEVEL",
         "MCP_HOST",

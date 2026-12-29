@@ -142,7 +142,8 @@ def connect(login: bool = False) -> Client[Any]:
         local_url = optional(
             "NOTION_LOCAL_MCP_URL", optional("MCP_SERVER_URL", "http://127.0.0.1:8000/mcp")
         )
-        return Client(local_url)
+        auth_token = optional("MCP_AUTH_TOKEN", "")
+        return Client(local_url, auth=auth_token) if auth_token else Client(local_url)
     if mode not in ("", "oauth"):
         raise FatalError("NOTION_MCP_MODE는 비우거나 oauth, local 중 하나여야 합니다.")
     folder = Path(optional("NOTION_TOKEN_DIR", "secrets/notion"))

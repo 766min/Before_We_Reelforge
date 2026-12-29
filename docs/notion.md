@@ -24,8 +24,10 @@ Notion이 운영하는 MCP 서버로 콘티와 영상의 상태를 관리합니�
 
 ### 자체 로컬 MCP 모드(`NOTION_MCP_MODE=local`)
 게스트 계정이 있거나 통합 토큰으로 연결할 때는 우리 MCP 서버(`src/mcp_server/server.py`)의 Notion 도구를 씁니다.
-- 워크스페이스 소유자(또는 멤버)가 Notion 내부 통합(Internal Integration)을 만들어 네 DB에 연결(Connections)한 뒤 발급한 `NOTION_MCP_TOKEN`을 각자 `.env`에 넣습니다.
-- 터미널에서 `uv run python -m mcp_server.server`를 먼저 띄운 뒤 앱이나 `uv run python -m adapters.notion`을 실행합니다. Docker Compose에서는 `mcp` 컨테이너가 `NOTION_MCP_TOKEN`만 받아 실행합니다.
+- 워크스페이스 소유자(또는 멤버)가 Notion 내부 통합(Internal Integration)을 만들어 **네 DB(`Documents`, `Personas`, `Storyboards`, `Publications`)에만** 필요한 읽기·쓰기 권한으로 연결(Connections)한 뒤 발급한 `NOTION_MCP_TOKEN`을 각자 `.env`에 넣습니다.
+- 우리 MCP 서버는 `.env`에 등록된 네 `NOTION_*_DATA_SOURCE_ID` 범위 밖의 데이터 소스·페이지 조회와 수정을 거절합니다.
+- 터미널에서 `uv run python -m mcp_server.server`를 먼저 띄운 뒤 앱이나 `uv run python -m adapters.notion`을 실행합니다.
+- `MCP_AUTH_TOKEN`을 설정하면 MCP 서버가 Bearer 토큰이 일치하는 요청만 허용합니다. Docker Compose나 `0.0.0.0`처럼 루프백 외 주소로 MCP 서버를 열 때는 `MCP_AUTH_TOKEN`이 필수이며, `mcp` 컨테이너는 필요한 Notion·Slack 값만 전달받습니다.
 - 이 모드에서는 브라우저 OAuth 로그인을 하지 않으며, 수정 결과는 실제 Notion DB에 반영되어 팀원 모두에게 보입니다. (단, 작성자 표시는 개인 계정이 아닌 통합 봇으로 남습니다.)
 
 ## 연결 확인
