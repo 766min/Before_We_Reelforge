@@ -143,20 +143,21 @@ def main() -> None:
     parser.add_argument("--judge", type=Path, metavar="FILE", help="원본을 복사해 채운 결과 파일")
     args = parser.parse_args()
     cases = json.loads(CASES.read_text(encoding="utf-8"))
+    # 고친 파일이 있으면 커밋만으로는 같은 조건을 다시 만들 수 없다
+    if git("status", "--porcelain"):
+        raise SystemExit("커밋하지 않은 변경이 있습니다. 커밋한 뒤에 실행하세요.")
+    commit = git("rev-parse", "HEAD")
     if args.judge:
         original = json.loads(args.plan.read_text(encoding="utf-8"))
-        # 원본의 조건을 고쳤거나, 잰 뒤에 프롬프트나 자료가 바뀌었으면 판정하지 않는다
+        # 원본의 조건을 고쳤거나, 잰 뒤에 커밋이 바뀌었으면 판정하지 않는다
         names = {tier: original["models"][stage] for stage, tier in TIERS.items()}
-        if original != plan(cases, original["commit"], names):
+        if not all(names.values()) or original != plan(cases, commit, names):
             raise SystemExit("원본 계획이 지금 코드의 조건과 다릅니다. 잰 커밋에서 판정하세요.")
         verdict, reasons = judge(original, json.loads(args.judge.read_text(encoding="utf-8")))
         print("\n".join([verdict, *reasons]))
         raise SystemExit(0 if verdict == "합격" else 1)
-    # 고친 파일이 있으면 커밋만으로는 같은 조건을 다시 만들 수 없다
-    if git("status", "--porcelain"):
-        raise SystemExit("커밋하지 않은 변경이 있습니다. 커밋한 뒤에 만드세요.")
     names = {tier: require(f"LLM_MODEL_{tier}") for tier in set(TIERS.values())}
-    found = plan(cases, git("rev-parse", "HEAD"), names)
+    found = plan(cases, commit, names)
     try:
         with args.plan.open("x", encoding="utf-8") as file:  # 이미 만든 원본은 덮어쓰지 않는다
             json.dump(found, file, ensure_ascii=False, indent=2)

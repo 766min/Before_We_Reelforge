@@ -140,7 +140,9 @@ def test_command_keeps_the_original_and_compares_with_it(
     result.write_text(json.dumps(filled()), encoding="utf-8")
     assert run(original, "--judge", result) == 0
     assert capsys.readouterr().out == "합격\n"
-    # 원본과 결과의 예산을 함께 올려도 코드에 정한 조건과 달라 멈춘다
-    for path, content in ((original, deepcopy(ORIGINAL)), (result, filled())):
-        path.write_text(json.dumps({**content, "budget_usd": 50}), encoding="utf-8")
-    assert "조건과 다릅니다" in str(run(original, "--judge", result))
+    # 원본과 결과를 똑같이 고쳐도 지금 커밋과 코드에 정한 조건으로 다시 확인한다
+    blank = dict.fromkeys(ORIGINAL["models"], "")
+    for change in ({"budget_usd": 50}, {"commit": "def"}, {"models": blank}):
+        for path, content in ((original, ORIGINAL), (result, filled())):
+            path.write_text(json.dumps({**content, **change}), encoding="utf-8")
+        assert "조건과 다릅니다" in str(run(original, "--judge", result))
