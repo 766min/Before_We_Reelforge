@@ -14,12 +14,19 @@ type Stopped = {
 };
 
 const PATH = "/admin/publications";
-const GROUPS: [title: string, about: string, pick: (row: Stopped) => boolean][] = [
-  [
-    "자동 재확인 대기",
-    "조회에 실패했거나 확인 중에 멈췄어요. 다음 회차에 서버가 다시 조회해요.",
-    (row) => row.action === "RETRY",
-  ],
+// 자동 재확인이 도는 때만 다시 조회된다는 말을 한다
+const retryAbout = (schedule: Schedule | null | undefined) =>
+  schedule?.running
+    ? "조회에 실패했거나 확인 중에 멈췄어요. 다음 회차에 서버가 다시 조회해요."
+    : schedule
+      ? "조회에 실패했거나 확인 중에 멈췄어요. 자동 확인이 꺼져 있어 다시 조회되지 않아요."
+      : "조회에 실패했거나 확인 중에 멈췄어요. 자동 재확인이 도는지 확인되지 않아요.";
+const GROUPS: [
+  title: string,
+  about: string | ((schedule: Schedule | null | undefined) => string),
+  pick: (row: Stopped) => boolean,
+][] = [
+  ["자동 재확인 대기", retryAbout, (row) => row.action === "RETRY"],
   [
     "게시 실패",
     "게시 실패로 기록된 실행이에요.",
@@ -107,7 +114,7 @@ export function Publications({
               <h2>
                 {title} {found.length}건
               </h2>
-              <p>{about}</p>
+              <p>{typeof about === "string" ? about : about(schedule)}</p>
               <ul>
                 {found.map((row) => (
                   <li key={row.run_id} className="row">

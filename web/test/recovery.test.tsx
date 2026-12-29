@@ -123,6 +123,35 @@ test.each<[string, Reply, RegExp]>([
   expect(sent).toHaveLength(1);
 });
 
+test("결정이나 외부 ID가 바뀌면 직접 확인 체크를 풀어 다시 체크해야 보낼 수 있다", async () => {
+  const { run } = server({ [LIST]: [listed("drive_file_id")] });
+  render(<Confirmations busy={false} run={run} />);
+  await screen.findByText("결과를 알 수 없습니다.");
+  const box = () => screen.getByLabelText<HTMLInputElement>("외부 서비스에서 직접 확인했어요");
+  check("완료된 것을 확인했어요");
+  type(/Drive 파일 ID/, "file_1");
+  type("무엇을 보고 확인했나요?", "Drive에서 봤어요");
+  check("외부 서비스에서 직접 확인했어요");
+  expect(button("확인 결과 보내기").disabled).toBe(false);
+
+  // 결정을 바꾸면 체크가 풀리고 보낼 수 없다
+  check(/처리되지 않았어요/);
+  expect(box().checked).toBe(false);
+  expect(button("확인 결과 보내기").disabled).toBe(true);
+  check("외부 서비스에서 직접 확인했어요");
+  expect(button("확인 결과 보내기").disabled).toBe(false);
+
+  // 외부 ID를 바꿔도 같은 일이 일어난다
+  check(/완료된 것을 확인했어요/);
+  expect(box().checked).toBe(false);
+  check("외부 서비스에서 직접 확인했어요");
+  type(/Drive 파일 ID/, "file_2");
+  expect(box().checked).toBe(false);
+  expect(button("확인 결과 보내기").disabled).toBe(true);
+  check("외부 서비스에서 직접 확인했어요");
+  expect(button("확인 결과 보내기").disabled).toBe(false);
+});
+
 const PLAN = {
   run_id: "run-1",
   action: "MANUAL",
@@ -219,6 +248,37 @@ test("재확인 대기·실패·수동 확인을 나누고 진단으로 넘긴�
   fireEvent.click(button("c 진단"));
   expect(diagnose).toHaveBeenCalledWith("c");
 });
+
+test("자동 확인이 꺼져 있으면 재확인 대기 안내가 다시 조회를 약속하지 않는다", async () => {
+  const { run } = server({
+    "GET /admin/publications/schedule": [
+      [200, { running: false, interval_seconds: 60, next_run_at: null }],
+    ],
+    "GET /admin/publications/unresolved": [[200, [row("a", "RETRY", "PENDING")]]],
+  });
+  render(<Publications busy={false} run={run} diagnose={vi.fn()} />);
+  await screen.findByText("자동 재확인 대기 1건");
+  screen.getByText(
+    "조회에 실패했거나 확인 중에 멈췄어요. 자동 확인이 꺼져 있어 다시 조회되지 않아요.",
+  );
+  expect(screen.queryByText(/다음 회차에 서버가/)).toBeNull();
+});
+
+test.each([[404], [503]])(
+  "자동 확인 상태를 못 읽으면(%i) 재확인 대기 안내가 다시 조회를 약속하지 않는다",
+  async (status) => {
+    const { run } = server({
+      "GET /admin/publications/schedule": [[status]],
+      "GET /admin/publications/unresolved": [[200, [row("a", "RETRY", "PENDING")]]],
+    });
+    render(<Publications busy={false} run={run} diagnose={vi.fn()} />);
+    await screen.findByText("자동 재확인 대기 1건");
+    screen.getByText(
+      "조회에 실패했거나 확인 중에 멈췄어요. 자동 재확인이 도는지 확인되지 않아요.",
+    );
+    expect(screen.queryByText(/다음 회차에 서버가/)).toBeNull();
+  },
+);
 
 test.each(["USER", "ADMIN"])("새 메뉴는 팀장에게만 보인다: %s", async (role) => {
   server({

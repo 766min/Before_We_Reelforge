@@ -82,7 +82,10 @@ function Card({
             name={`decision-${request_id}`}
             disabled={unknown}
             checked={decision === "done"}
-            onChange={() => setDecision("done")}
+            onChange={() => {
+              setDecision("done");
+              setChecked(false);
+            }}
           />
           완료된 것을 확인했어요
         </label>
@@ -91,7 +94,10 @@ function Card({
             type="radio"
             name={`decision-${request_id}`}
             checked={decision === "not_done"}
-            onChange={() => setDecision("not_done")}
+            onChange={() => {
+              setDecision("not_done");
+              setChecked(false);
+            }}
           />
           처리되지 않았어요 (이 단계를 다시 실행해요)
         </label>
@@ -106,7 +112,12 @@ function Card({
             maxLength={256}
             pattern={id.pattern}
             value={externalId}
-            onChange={(event) => setExternalId(event.target.value.trim())}
+            onChange={(event) => {
+              const next = event.target.value.trim();
+              if (next === externalId) return;
+              setExternalId(next);
+              setChecked(false);
+            }}
           />
         </label>
       )}
