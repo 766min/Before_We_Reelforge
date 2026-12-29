@@ -68,6 +68,21 @@ nodes.update(video_nodes(voice, load_til=load_til))
 - **`channel_id`:** M03에서 확인한 `BUFFER_CHANNEL_ID`를 전달합니다.
 - **`M03`이 도는 동안:** 47초 영상이면 10분이 넘게 걸리고, 그동안 이 실행의 DB 잠금을 계속 잡습니다.
 
+### 멈춘 실행 다시 잇기
+
+아래 두 오류만 관리자(`ADMIN`)가 원인을 없앤 뒤 이어 갈 수 있습니다. 다른 `FatalError`는 다시 돌리지 않습니다. 화면은 아직 없어 로그인한 관리자 세션으로 API를 부릅니다.
+
+| 멈춘 이유 | 먼저 할 일 |
+|---|---|
+| `P04`·`P05`: Personas에 페르소나 판본이 없음 | `uv run python scripts/register_personas.py`, `--check`로 확인 |
+| `M03`: 콘티 글이 화면에 다 들어가지 않음 | 없음. 다시 그려도 넘치면 `SHORTEN`에서 기다립니다 |
+
+1. `GET /admin/recovery/{run_id}/resume`로 `stage`와 `target`을 확인합니다. `stage`가 비어 있으면 이 방법으로 이을 수 없습니다.
+2. `POST /admin/recovery/{run_id}/resume`에 `{"stage": …, "target": …, "feedback": "확인한 내용"}`을 보냅니다. 같은 실행 ID와 체크포인트에서 그 단계만 다시 돕니다.
+3. `SHORTEN`에서 기다리면 `GET`의 `shorten.request_id`를 넣어 `POST /admin/recovery/{run_id}/shorten`에 `{"request_id": …, "decision": "edit_conti", "feedback": "줄일 내용"}`을 보냅니다. `edit_conti` 대신 `discard`로 폐기할 수 있습니다. 고친 콘티는 평가를 다시 거쳐 `M01`부터 만들고 `H02` 승인을 받습니다. 음성 비용이 다시 들며, 영상 재제작 횟수(2회)를 함께 씁니다.
+
+`P04`를 다시 돌릴 때 AI를 다시 부르지 않는 것은 `REELFORGE_DATA_DIR/storyboards`의 콘티 파일이 남아 있을 때입니다. 관리자와 사유는 서버 로그에 실행 ID, 단계, 관리자 ID만 남습니다.
+
 ## 함수만 쓰는 법
 
 ```python

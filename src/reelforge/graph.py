@@ -14,7 +14,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, StateSnapshot, interrupt
 from pydantic import TypeAdapter, ValidationError
 
-from common.exceptions import ManualRequiredError, RetryableError
+from common.exceptions import DoesNotFitError, ManualRequiredError, RetryableError
 
 from . import adoption_ids
 from .contracts.base import Sha256
@@ -506,9 +506,7 @@ def review(s: State) -> Update:
         # 옛 영상의 저장 ID가 남으면 새 영상을 저장하지 않고 옛 파일로 이어 갈 수 있다
         update |= {"video_retry": retries + 1, "drive_file_id": "", "notion_id": ""}
     if answer["decision"] == "edit_conti":
-        # 앞서 상한을 넘어 물었던 표시가 남으면 고친 콘티를 평가한 뒤 또 묻게 된다
-        action = "FINISH_ORDINARY" if s["phase"] == "GENERAL" else "REVISE_MASTER"
-        update |= {"to_revise": [s["selected_id"]], "next_action": action, **_close_selection(s)}
+        update |= _edit_selected(s)
     return update
 
 
@@ -644,13 +642,70 @@ def _after_write_or_confirm(name: str, s: State) -> str:
     return "CONFIRM" if s["unconfirmed"] else _after_write(name, s)
 
 
+def _ask_if_too_long(node: Node) -> Node:
+    """같은 콘티로 다시 그려도 넘치므로, 실패로 두지 않고 SHORTEN에서 관리자를 기다린다."""
+
+    def run(s: State) -> Update:
+        try:
+            return {**node(s), "fit_error": ""}
+        except DoesNotFitError as error:
+            return {"fit_error": str(error)}
+
+    return run
+
+
+def shorten(s: State) -> Update:
+    """SHORTEN. 고치면 H02의 edit_conti처럼 다시 쓰고 평가한 뒤 M01부터 만든다."""
+    retries = s.get("video_retry", 0)
+    round_ = s.get("review_round", 0)
+    request_id = f"{s['run_id']}:SHORTEN:{round_}"
+    answer = interrupt(
+        {
+            "stage": "SHORTEN",
+            "node": "M03",
+            "request_id": request_id,
+            "reason": s["fit_error"],
+            "selected_id": s["selected_id"],
+            "can_retry": retries < MAX_VIDEO_RETRIES,
+            "error": s.get("answer_error", ""),
+        }
+    )
+    decisions = ("discard", *(("edit_conti",) if retries < MAX_VIDEO_RETRIES else ()))
+    error = _answer_error(answer, request_id, decisions)
+    if not error:
+        if answer.get("role") != "ADMIN":
+            error = "콘티를 정할 권한이 없습니다."
+        elif not _filled(answer.get("feedback")):
+            error = "무엇을 줄일지 필요합니다."
+    if error:
+        return {"answer_error": error}
+    update: Update = {
+        "answer_error": "",
+        "fit_error": "",
+        "decision": answer["decision"],
+        "feedback": answer["feedback"],
+        "answers": [_record("SHORTEN", s["selected_id"], answer)],
+        "review_round": round_ + 1,
+    }
+    if answer["decision"] == "edit_conti":
+        update |= {"video_retry": retries + 1, **_edit_selected(s)}
+    return update
+
+
+def _edit_selected(s: State) -> Update:
+    """고른 콘티를 고치게 한다. 선정은 닫아 두고 다시 평가한 뒤 정한다."""
+    # 앞서 상한을 넘어 물었던 표시가 남으면 고친 콘티를 평가한 뒤 또 묻게 된다
+    action = "FINISH_ORDINARY" if s["phase"] == "GENERAL" else "REVISE_MASTER"
+    return {"to_revise": [s["selected_id"]], "next_action": action, **_close_selection(s)}
+
+
 def _can_clean(s: State) -> bool:
     # X01이 게시되지 않은 것을 확인해 FAILED로 바꾸기 전에는 지우지 않는다
     return s.get("cleanup_verified") is True and s.get("publication") == "FAILED"
 
 
 def _record(
-    stage: Literal["H00", "H01", "H02", "CONFIRM"], target: str, answer: Update
+    stage: Literal["H00", "H01", "H02", "CONFIRM", "SHORTEN"], target: str, answer: Update
 ) -> HumanAnswer:
     return {
         "stage": stage,
@@ -731,6 +786,12 @@ def _after_review(s: State) -> str:
     return after.get(s["decision"], END)
 
 
+def _after_shorten(s: State) -> str:
+    if s["answer_error"]:
+        return "SHORTEN"
+    return _writer(s) if s["decision"] == "edit_conti" else END
+
+
 def _after_booking(s: State) -> str:
     booked = s.get("buffer_post_id") and s.get("publication") != "UNKNOWN"
     return "V01" if booked else "X01"
@@ -804,6 +865,8 @@ def build_graph(
         "H01": lambda s: select(s, can_override, reevaluated),
         "CHECK": check,
         "H02": review,
+        "M03": _ask_if_too_long(nodes["M03"]),
+        "SHORTEN": shorten,
         "LATER": wait_for_check,
         "B01": _unknown_if_manual(nodes["B01"]),
         "V01": _unknown_if_manual(nodes["V01"]),
@@ -819,7 +882,7 @@ def build_graph(
         ("P01", "P02"),
         ("P04", "E01", "E02"),
         ("P05", "E01"),
-        ("M01", "M02", "M03", "H02"),
+        ("M01", "M02", "M03"),
         ("LATER", "V01"),
     ):
         for a, b in pairwise(chain):
@@ -859,6 +922,8 @@ def build_graph(
     )
     branch("H01", _after_select, "H01", "CHECK", "P04", "E01", "E02", END)
     branch("CHECK", _after_check, "E02", "M01", END)
+    branch("M03", lambda s: "SHORTEN" if s.get("fit_error") else "H02", "SHORTEN", "H02")
+    branch("SHORTEN", _after_shorten, "SHORTEN", "P04", "P05", END)
     branch("H02", _after_review, "H02", "S01", "CHECK", "P04", "P05", END)
     for name, after in (("S01", ["S02"]), ("S02", ["B01", "H02"]), ("F01", [END]), ("C01", [END])):
         branch(name, partial(_after_write_or_confirm, name), "CONFIRM", *after)
@@ -879,6 +944,7 @@ def run_status(snapshot: StateSnapshot) -> RunStatus:
             "H01": "PENDING_SELECT",
             "H02": "PENDING_APPROVAL",
             "CONFIRM": "MANUAL_REQUIRED",
+            "SHORTEN": "MANUAL_REQUIRED",
             "V01": "SCHEDULED",
         }
         return waiting[snapshot.interrupts[0].value["stage"]]

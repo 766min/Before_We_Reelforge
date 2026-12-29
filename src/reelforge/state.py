@@ -61,7 +61,7 @@ class HumanAnswer(TypedDict):
     target은 H00 요청 번호, 콘티 키, 승인 해시, 확인한 노드 이름 중 하나다.
     """
 
-    stage: Literal["H00", "H01", "H02", "CONFIRM"]
+    stage: Literal["H00", "H01", "H02", "CONFIRM", "SHORTEN"]
     target: str
     decision: str
     answered_by: str
@@ -149,6 +149,7 @@ class State(Input, total=False):
     ]
     feedback: str
     # 받아들인 답을 차례로 쌓는다. 지우거나 고치지 않는다
+    fit_error: str  # M03에서 글이 화면에 넘쳐 콘티 수정을 기다리는 이유
     answers: Annotated[list[HumanAnswer], add]
     # 사람의 응답을 받아들이지 않은 이유. 다시 물을 때 함께 보여 준다
     answer_error: str

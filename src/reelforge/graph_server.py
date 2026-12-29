@@ -98,7 +98,9 @@ def graph_app_from_env() -> FastAPI:
             extra_routers=(
                 selection_router(build, notifier, find_body),
                 review_router(build, notifier),
-                recovery_router(build, notifier, publisher=services.publisher),
+                recovery_router(
+                    build, notifier, publisher=services.publisher, records=services.records
+                ),
             ),
         )
     )

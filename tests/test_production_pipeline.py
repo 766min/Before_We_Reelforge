@@ -488,6 +488,14 @@ def test_one_run_goes_from_the_uploaded_til_to_the_publication_record(studio: St
 
 
 @needs_db
+def test_missing_persona_stops_before_the_writer_is_called(studio: Studio) -> None:
+    studio.outside.notion.rows["Personas"] = []
+    with pytest.raises(FatalError, match="페르소나 판본"):
+        studio.reply(studio.start())
+    assert studio.outside.written == 0
+
+
+@needs_db
 def test_opted_in_comparison_reaches_video_review_without_h00(studio: Studio) -> None:
     w = studio.world
     til = _til(w.files, w.author, ScriptedLLM(_comparing_evaluator()), studio.folder)
