@@ -12,7 +12,7 @@ from adapters.elevenlabs import _VOICES
 from adapters.notion import DATA_SOURCES
 from adapters.slack import SlackNotifier
 from adapters.storyboard_bodies import StoryboardBodies
-from common.config import optional, require
+from common.config import langfuse_base_url, optional, require
 from common.exceptions import FatalError
 
 from .pipeline import _evidence, production_build, services_from_env
@@ -46,6 +46,10 @@ def graph_app_from_env() -> FastAPI:
         raise FatalError(f".env에 값이 없습니다: {', '.join(missing)}")
 
     settings = {name: optional(name, "") for name in (*SETTINGS, PROMPT_LABEL)}
+    if settings[PROMPT_LABEL]:
+        # 라벨이 같아도 저장소가 다르면 다른 프롬프트다. prompts.py가 출처를 가리는 두 값과 같다
+        settings["LANGFUSE_BASE_URL"] = langfuse_base_url().rstrip("/")
+        settings["LANGFUSE_PUBLIC_KEY"] = require("LANGFUSE_PUBLIC_KEY")
     config_rev = sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:16]
     project = require("LLM_PROJECT_ID")
     folder = Path(require("REELFORGE_DATA_DIR")).resolve()

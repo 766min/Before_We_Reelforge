@@ -269,6 +269,29 @@ def test_config_rev_follows_settings_but_not_secrets(
     assert len(seen) == 6
 
 
+def test_config_rev_follows_the_prompt_source(
+    ready: Path, monkeypatch: pytest.MonkeyPatch, wired: list[GraphAppConfig]
+) -> None:
+    """라벨이 같아도 다른 저장소의 프롬프트로 기다리던 실행을 잇지 않는다."""
+
+    def rev(url: str, public_key: str, secret_key: str) -> str:
+        monkeypatch.setenv("LANGFUSE_BASE_URL", url)
+        monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", public_key)
+        monkeypatch.setenv("LANGFUSE_SECRET_KEY", secret_key)
+        graph_server.graph_app_from_env()
+        runner = wired[-1].scheduled_run
+        assert isinstance(runner, TopicDiscoveryRunner)
+        return runner.config_rev
+
+    url = "https://langfuse.example.org"
+    # 라벨이 없으면 Langfuse를 쓰지 않는다
+    assert rev(url, "pk-1", "sk") == rev("https://other.example.org", "pk-2", "sk")
+    monkeypatch.setenv("REELFORGE_PROMPT_LABEL", "production")
+    first = rev(url, "pk-1", "sk")
+    assert rev(f"{url}/", "pk-1", "rotated") == first  # 같은 저장소의 비밀 키만 바꿨다
+    assert len({first, rev("https://other.example.org", "pk-1", "sk"), rev(url, "pk-2", "sk")}) == 3
+
+
 @pytest.fixture
 def owner(studio: Studio, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     """올린 원문을 학습 질문에 연결하고, 올린 사람이 관리자로 로그인하게 한다."""
