@@ -64,6 +64,7 @@ Langfuse SDK가 공개키, SDK 버전, 무작위 실행 번호도 함께 보냅�
 - **TLS 인증서의 호스트 이름 불일치:** 담당자가 승인된 주소와 서버 인증서의 이름을 대조합니다. 인증서 검증을 유지합니다.
 - **키가 틀림:** `Failed to export spans batch code: 401` 오류가 남습니다. `.env`의 키를 확인하고 다시 실행합니다.
 - **공용 OTLP 헤더가 설정됨:** `OTEL_EXPORTER_OTLP_HEADERS` 또는 `OTEL_EXPORTER_OTLP_TRACES_HEADERS`에 값이 있으면 Langfuse 기록을 건너뜁니다. 다른 수집기의 헤더가 Langfuse로 전달되는 것을 막기 위해서입니다.
+- **공용 샘플러가 꺼져 있음:** `OTEL_TRACES_SAMPLER=always_off`이면 `LANGFUSE_SAMPLE_RATE`의 비율과 관계없이 Langfuse 기록을 건너뜁니다.
 - **SDK에만 실행 환경이 설정됨:** `APP_ENV`가 비어 있을 때 `LANGFUSE_TRACING_ENVIRONMENT`가 설정되어 있으면 빈 문자열이어도 Langfuse 기록을 건너뜁니다. 실행 환경을 보낼 때는 승인된 `APP_ENV` 값을 사용합니다.
 - **목록에 없는 단계 이름:** `Step`에 있는 이름을 쓰거나 새 이름을 추가합니다.
 - **실행 중에 설정이 바뀜:** 같은 공개키의 주소, 비밀키, `APP_ENV`가 프로그램 안에서 바뀌면 그 뒤에 새로 만든 `LangChainGenerator`는 기록하지 않습니다. 프로그램을 다시 시작합니다.

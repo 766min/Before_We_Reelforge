@@ -110,7 +110,11 @@ class _Recorder(BaseCallbackHandler):
 
 def attach_tracing(model: BaseChatModel, step: Step | None, tier: str) -> None:
     """이 모델의 호출만 기록한다. 허용되지 않았거나 설정이 잘못되면 AI 호출만 계속된다."""
-    if step is None or optional("LANGFUSE_TRACING_ENABLED", "").lower() != "true":
+    if (
+        step is None
+        or optional("LANGFUSE_TRACING_ENABLED", "").lower() != "true"
+        or optional("OTEL_TRACES_SAMPLER", "").lower() == "always_off"
+    ):
         return
     try:
         if step not in get_args(Step):

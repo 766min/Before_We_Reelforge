@@ -275,6 +275,23 @@ def test_recording_respects_blank_sample_rate_and_otel_off_switch(
     assert langfuse.received() == []
 
 
+@pytest.mark.parametrize("otel_sampler", [None, "always_off"], ids=["enabled", "disabled"])
+def test_otel_off_switch_takes_priority_over_fractional_sampling(
+    langfuse: Server, monkeypatch: pytest.MonkeyPatch, otel_sampler: str | None
+) -> None:
+    monkeypatch.setenv("LANGFUSE_SAMPLE_RATE", "0.5")
+    # 이 번호는 비율 0.5의 표본에 항상 포함된다.
+    monkeypatch.setattr(
+        "opentelemetry.sdk.trace.id_generator.RandomIdGenerator.generate_trace_id", lambda _: 1
+    )
+    if otel_sampler is not None:
+        monkeypatch.setenv("OTEL_TRACES_SAMPLER", otel_sampler)
+
+    assert LangChainGenerator(trace="generate-storyboard").generate("질문") == ANSWER
+
+    assert len(langfuse.received()) == (1 if otel_sampler is None else 0)
+
+
 def test_failed_client_initialization_releases_each_provider(
     langfuse: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
