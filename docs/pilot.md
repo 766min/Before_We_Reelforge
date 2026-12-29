@@ -116,3 +116,31 @@ covers diagnostic and cleanup behavior beyond the baseline pilot.
    discovered gaps using the [issue procedure](issue-workflow.md).
    Keep #48 open until the real upload-to-Instagram record and the required
    scenario evidence exist.
+
+### Run record template
+
+Copy one record per scenario run. Use the same run ID for all evidence in that
+record. Leave unverified entries `Pending`. Share only redacted evidence as
+described in step 6.
+
+| Field | Value or redacted evidence reference |
+| --- | --- |
+| Run ID, deployed commit, environment, date and time zone | Pending |
+| Scenario, expected result, observed result and last confirmed stage | Pending |
+| Upload and input | Pending — upload/source IDs, hashes, sharing status, and automatic run start |
+| [First TIL comparison (#99)](https://github.com/766min/Before_We_Reelforge/issues/99) | Pending — source revisions and hashes, first stored TIL version and hash, comparison status, and result reference if available |
+| TIL adoption | Pending — evaluated TIL version and evaluation ID, decision, and administrator response evidence if requested |
+| Storyboard selection | Pending — initial passing count (0, 1, or 2+), candidate versions, evaluation IDs and scores, selected candidate and basis, master result or tied set and administrator choice if applicable |
+| [Prompt versions](prompts.md) | Pending — version or bundled revision by node |
+| [Trace observation](tracing.md) | Pending — observed or not observed by node, with a redacted trace reference if observed |
+| [Video review (#47)](https://github.com/766min/Before_We_Reelforge/issues/47) | Pending — H02 request and resume times, video ID/version and hash, reviewer role, decision and response time, approval digest or discard reason |
+| Storage, booking and publication | Pending — Drive file hash, Notion card and statuses, Buffer post ID and scheduled time, Instagram permalink and actual `sentAt` if returned |
+| Notice and failure or recovery evidence | Pending — execution event, observed Slack delivery, and checkpoint or external result for the scenario |
+| Unresolved gap and follow-up owner | Pending |
+
+P01 and P02 [trace hooks](../src/reelforge/til_pipeline.py) default to `None`.
+A recorded prompt version alone leaves trace observation unverified. The
+[adoption evidence reader](../src/reelforge/adoption_evidence.py) defaults to
+`_no_comparison`. If the run reaches administrator confirmation with no #99
+result, record the comparison as unavailable and log the administrator's
+decision in the adoption row.
