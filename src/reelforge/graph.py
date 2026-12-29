@@ -14,7 +14,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, StateSnapshot, interrupt
 from pydantic import TypeAdapter, ValidationError
 
-from common.exceptions import ManualRequiredError
+from common.exceptions import ManualRequiredError, RetryableError
 
 from . import adoption_ids
 from .contracts.base import Sha256
@@ -753,7 +753,7 @@ def build_graph(
     can_override: 필수 조건, 사실, 공유에 문제가 없고 점수만 미달했는가.
     can_produce: 제작 직전에 버전, 평가자, 필수 조건, 공유 판정이 모두 맞는가.
     reevaluated: expected의 콘티마다 그 뒤에 다시 평가한 가장 최근 기록. 키는 새로 만든다.
-        next_action이 WRITES_STORYBOARD면 끝나지 않은 평가 요청이 있을 때 예외를 낸다.
+        next_action이 WRITES_STORYBOARD면 끝나지 않은 평가 요청이 있을 때 RetryableError를 낸다.
     check_adoption: 가장 최근 평가, 공유, 파일 해시, 원문 비교를 읽어 판단만 한다. 아무것도 저장하지
         않는다. 비교가 없거나 불확실하면 ASK, 관리자도 승인할 수 없으면 BLOCK이다. answers의
         마지막 답이 지금 평가와 근거에 대한 H00 승인이면 ASK 대신 ADOPTED를 낸다. basis_sha256에는
@@ -770,25 +770,22 @@ def build_graph(
         raise ValueError(f"노드 구성이 다릅니다: {sorted(nodes.keys() ^ set(NODES))}")
 
     def evaluate(s: State) -> Update:
-        if any(
-            key in s.get("results", {}) and s["results"][key]["verdict"] == "HOLD"
-            for key in s["expected"]
-        ) and (found := reevaluated(s)):
-            update = _select_again(s, found, close_selection=False)
-            return (
-                update
-                if update.get("next_action") == "OVER_LIMIT"
-                else {
-                    **update,
-                    "next_action": "REAGGREGATE",
-                }
-            )
-        update = aggregate(s, judge, can_override)
-        # 새 요청이 보류로 끝났거나 아직 끝나지 않았으면 옛 판정으로 콘티를 새로 쓰지 않는다
-        if update["next_action"] in WRITES_STORYBOARD and (
-            found := reevaluated(cast(State, {**s, **update}))
+        update: Update = {}
+        rows = [s["results"][key] for key in s["expected"] if key in s.get("results", {})]
+        if len(rows) == len(s["expected"]) and all(
+            row["verdict"] in ("SCORED", "HOLD") for row in rows
         ):
-            return {"next_action": "REAGGREGATE", **_select_again(s, found, close_selection=False)}
+            # 평가를 기다리다 이어 왔거나 E01 뒤에 새 평가가 저장됐으면 그 결과로 집계한다.
+            # next_action은 지난 회차의 값이라 넘기지 않는다
+            before = {name: value for name, value in s.items() if name != "next_action"}
+            if found := reevaluated(cast(State, before)):
+                update = _select_again(s, found, close_selection=False)
+                s = cast(State, {**s, **update, "results": {**s["results"], **found}})
+        update |= aggregate(s, judge, can_override)
+        if update["next_action"] in WRITES_STORYBOARD and reevaluated(
+            cast(State, {**s, "next_action": update["next_action"]})
+        ):
+            raise RetryableError("집계하는 동안 새 평가가 저장됐습니다. 다시 집계합니다.")
         return update
 
     def check(s: State) -> Update:
@@ -840,7 +837,6 @@ def build_graph(
     after_adoption = {"ADOPTED": "P04", "ASK": "H00"}
     branch("ADOPT", lambda s: after_adoption.get(s["til_adoption"], END), "P04", "H00", END)
     after_evaluation = {
-        "REAGGREGATE": "E02",
         "FINISH_ORDINARY": "P04",
         "REVISE_MASTER": "P05",
         "PRODUCTION_CHECK": "CHECK",
@@ -859,7 +855,6 @@ def build_graph(
         "P05",
         "CHECK",
         "H01",
-        "E02",
         END,
     )
     branch("H01", _after_select, "H01", "CHECK", "P04", "E01", "E02", END)

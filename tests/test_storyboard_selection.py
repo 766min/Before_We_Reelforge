@@ -13,7 +13,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from adapters import migrate, run_records, storyboards
 from adapters.db import connect
-from common.exceptions import FatalError, ManualRequiredError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.notifier import Notifier
 from ports.storyboards import StoredEvaluation, StoredStoryboard
 from reelforge import runs
@@ -586,8 +586,23 @@ def test_pending_latest_request_stops_reaggregation() -> None:
         {("cand-a", 1): None},
         scored_evaluation_counts=lambda cid: {1: 2},
     )
+    assert hidden_before_pending.reevaluated(state_a) == {}
+    about_to_write = cast(State, {**state_a, "next_action": "NEW_MASTER"})
+    for waiting in (only_pending, hidden_before_pending):
+        with pytest.raises(RetryableError, match="기다리고"):
+            waiting.reevaluated(about_to_write)
+    with pytest.raises(RetryableError, match="다시 집계"):
+        hidden_before_pending.judge(state_a, "k1", _row(score=85))
+    # 최신 평가가 그대로인데 원장에만 평가가 더 있으면 기다려도 풀리지 않는다
+    mismatched = _selection(
+        {("cand-a", 1): board_a},
+        {"ev-1": ev_a},
+        scored_evaluation_counts=lambda cid: {1: 2},
+    )
     with pytest.raises(ManualRequiredError, match="체크포인트에 없는 이전 평가"):
-        hidden_before_pending.reevaluated(state_a)
+        mismatched.reevaluated(state_a)
+    with pytest.raises(ManualRequiredError, match="체크포인트에 없는 평가"):
+        mismatched.judge(state_a, "k1", _row(score=85))
 
     board_b = _stored_board(candidate_id="cand-b")
     ev_b = _stored_eval("ev-b1", candidate_id="cand-b", total=82)
@@ -605,7 +620,7 @@ def test_pending_latest_request_stops_reaggregation() -> None:
             "k2": _row("ev-b1", candidate_id="cand-b", score=82),
         },
     )
-    with pytest.raises(ManualRequiredError, match="기다리고"):
+    with pytest.raises(RetryableError, match="기다리고"):
         partial_pending.reevaluated(state_ab)
 
 
@@ -968,7 +983,8 @@ def _build_with_selection(
         return {}
 
     def reevaluated(s: State) -> dict[str, Result]:
-        if before_check is not None:
+        # E02도 부르므로 콘티를 고른 뒤(CHECK)인지 본다
+        if before_check is not None and s.get("selected_id"):
             before_check()
         return selection.reevaluated(s)
 
@@ -1140,7 +1156,7 @@ def test_reevaluation_before_production_uses_db_ledger(run_id: str) -> None:
 
 
 @needs_db
-def test_reevaluation_before_e02_requires_reconciliation(run_id: str) -> None:
+def test_reevaluation_before_e02_is_aggregated(run_id: str) -> None:
     cand_a, ev_a = _store_and_eval(run_id, "doldori", f"{run_id}-ra1", f"{run_id}-ea1", 95)
     cand_b, ev_b = _store_and_eval(run_id, "susung", f"{run_id}-rb1", f"{run_id}-eb1", 84)
     cand_c, ev_c = _store_and_eval(run_id, "cheong", f"{run_id}-rc1", f"{run_id}-ec1", 59)
@@ -1172,9 +1188,10 @@ def test_reevaluation_before_e02_requires_reconciliation(run_id: str) -> None:
         expected_policy="p1",
     )
     build = _build_with_selection(sel, rows, calls, before_e02=insert_reeval)
-    with pytest.raises(ManualRequiredError, match="체크포인트에 없는 평가"):
-        runs.start(_first_input(run_id), build, _SilentNotifier())
-    assert [c for c in calls if c[0] in ("P05", "M01")] == []
+    snap = runs.start(_first_input(run_id), build, _SilentNotifier())
+    assert (snap.values["selected_id"], snap.values["basis"]) == ("b@1", "TOP_SCORE")
+    assert snap.values["results"]["a@1"]["score"] == 95  # 원래 평가도 남는다
+    assert calls == [("P04", ""), ("E01", ""), ("M01", "b@1")]
 
 
 @needs_db
@@ -1211,8 +1228,13 @@ def test_hidden_same_version_scores_exceed_cap_before_more_work(run_id: str) -> 
         expected_policy="p1",
     )
     build = _build_with_selection(selection, rows, calls, before_e02=insert_scores)
-    with pytest.raises(ManualRequiredError, match="체크포인트에 없는 평가"):
-        runs.start(_first_input(run_id), build, _SilentNotifier())
+    snap = runs.start(_first_input(run_id), build, _SilentNotifier())
+    waiting = snap.interrupts[0].value
+    assert (waiting["stage"], waiting["reason"], waiting["choices"]) == (
+        "H01",
+        "OVER_LIMIT",
+        [f"{cand_a}@1#{run_id}-ea3", "b@1"],
+    )
     assert [name for name, _ in calls].count("E01") == 1
     assert all(name not in ("P05", "M01") for name, _ in calls)
 
@@ -1341,10 +1363,11 @@ def test_master_override_rejects_mid_check_block_or_new_evaluation(
 
 
 @needs_db
-@pytest.mark.parametrize("save_eval", [True, False], ids=["hold", "unfinished"])
+@pytest.mark.parametrize("finished_late", [False, True])
+@pytest.mark.parametrize("hold", [True, False], ids=["hold", "scored"])
 @pytest.mark.parametrize("stage", ["revise", "new_master", "revise_master"])
-def test_newer_request_after_saved_result_stops_more_generation(
-    run_id: str, stage: str, save_eval: bool
+def test_newer_evaluation_is_aggregated_before_any_new_storyboard(
+    run_id: str, stage: str, hold: bool, finished_late: bool
 ) -> None:
     scores = {"revise": (84, 72, 59), "new_master": (55, 54, 53), "revise_master": (55, 54, 53)}
     ordinary = {}
@@ -1359,18 +1382,21 @@ def test_newer_request_after_saved_result_stops_more_generation(
     turn, target = (2, "master") if stage == "revise_master" else (1, "susung")
     calls: list[tuple[str, str]] = []
 
+    def evaluate_again(save_eval: bool) -> None:
+        _store_and_eval(
+            run_id,
+            target,
+            f"{run_id}-{target}-r2",
+            f"{run_id}-{target}-e2",
+            85 if stage == "revise_master" else 72,
+            store_board=False,
+            save_eval=save_eval,
+            gates={**ALL_YES, "Q1": "UNKNOWN"} if hold else None,
+        )
+
     def newer() -> None:
         if [name for name, _ in calls].count("E01") == turn:
-            _store_and_eval(
-                run_id,
-                target,
-                f"{run_id}-{target}-r2",
-                f"{run_id}-{target}-e2",
-                72,
-                store_board=False,
-                save_eval=save_eval,
-                gates={**ALL_YES, "Q1": "UNKNOWN"},
-            )
+            evaluate_again(save_eval=not finished_late)
 
     selection = StoryboardSelection(
         check_til=lambda s, til: til == TIL.key, expected_rubric="v2", expected_policy="p1"
@@ -1382,20 +1408,30 @@ def test_newer_request_after_saved_result_stops_more_generation(
         before_e02=newer,
         master_rows={"master@1": _row(first, candidate_id=master, score=score)},
     )
-    if save_eval:
-        snap = runs.start(_first_input(run_id), build, _SilentNotifier())
-        held = [row for row in snap.values["results"].values() if row["verdict"] == "HOLD"]
-        assert [row["evaluation_id"] for row in held] == [f"{run_id}-{target}-e2"]
-        if stage == "revise":
-            assert snap.values["selected_id"] == "doldori"
-        if stage == "revise_master":
-            assert snap.values["next_action"] == "CHECK_INPUT"
-    else:
-        with pytest.raises(ManualRequiredError, match="최신 평가 결과를 기다리고"):
+    if finished_late:
+        with pytest.raises(RetryableError, match="최신 평가 결과를 기다리고"):
             runs.start(_first_input(run_id), build, _SilentNotifier())
+        stopped = list(calls)
+        with pytest.raises(RetryableError, match="최신 평가 결과를 기다리고"):
+            runs.proceed(run_id, build, _SilentNotifier())
+        assert calls == stopped  # 끝나기 전에 이어 가도 아무것도 새로 만들지 않는다
+        evaluate_again(save_eval=True)
+        snap = runs.proceed(run_id, build, _SilentNotifier())
+    else:
+        snap = runs.start(_first_input(run_id), build, _SilentNotifier())
+
+    values = snap.values
+    (used,) = [r for r in values["results"].values() if r["evaluation_id"].endswith("-e2")]
+    assert used["verdict"] == ("HOLD" if hold else "SCORED")
+    if stage == "revise":  # 평가 2회를 다 썼거나 보류라 고치지 않고 통과한 콘티를 쓴다
+        assert values["selected_id"] == "doldori"
+    elif stage == "revise_master" and hold:
+        assert values["next_action"] == "CHECK_INPUT"
+    elif stage == "revise_master":
+        assert values["selected_id"] == f"{master}@1#{run_id}-master-e2"
+    # 일반 콘티가 모두 끝났는데 통과작이 없으면 graph-design.md의 규칙대로 마스터를 한 번 만든다
+    masters = 0 if stage == "revise" else 1
     names = [name for name, _ in calls]
-    # 보류를 반영해도 나머지가 모두 미달이면 graph-design.md 5번대로 마스터를 한 번 만든다
-    masters = {"revise": 0, "new_master": int(save_eval), "revise_master": 1}[stage]
     assert (names.count("P04"), names.count("P05")) == (1, masters)
     assert names.count("E01") == 1 + masters
 

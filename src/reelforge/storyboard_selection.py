@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from adapters import storyboards
-from common.exceptions import ManualRequiredError
+from common.exceptions import ManualRequiredError, RetryableError
 from ports.storyboards import StoredEvaluation, StoredStoryboard
 
 from .evaluation.scoring import Decision, StoryboardScore, score_storyboard
@@ -119,6 +119,8 @@ class StoryboardSelection:
                 raise ManualRequiredError(
                     f"재평가 기준·선정 정책 버전이 실행 설정과 다릅니다: {key}"
                 )
+            if latest is None or latest.evaluation_id != ev.evaluation_id:
+                raise RetryableError(f"새 평가를 반영해 다시 집계해야 합니다: {key}")
             raise ManualRequiredError(f"체크포인트에 없는 평가가 있습니다: {key}")
         if not self._matches_versions(ev):
             raise ManualRequiredError(f"평가 기준·선정 정책 버전이 실행 설정과 다릅니다: {key}")
@@ -232,7 +234,8 @@ class StoryboardSelection:
     def reevaluated(self, s: State) -> dict[str, Result]:
         """expected 후보마다 그 뒤에 저장된 최신 평가를 찾아 새 키의 Result로 돌려준다.
 
-        콘티를 새로 쓰기 직전이면 끝나지 않은 평가 요청이 하나만 있어도 멈춘다.
+        콘티를 새로 쓰기 직전이면 끝나지 않은 평가 요청이 하나만 있어도 RetryableError를 낸다.
+        기다리면 풀리는 경우만 RetryableError고, 기록이 서로 어긋나면 ManualRequiredError다.
         """
         results = s.get("results", {})
         used_ids = {row["evaluation_id"] for row in results.values()}
@@ -245,8 +248,6 @@ class StoryboardSelection:
             counts = self.scored_evaluation_counts(current["candidate_id"])
             latest = self.latest_evaluation(current["candidate_id"], current["revision"])
             if latest is None:
-                if _missing_scores(s, current["candidate_id"], counts):
-                    raise ManualRequiredError(f"체크포인트에 없는 이전 평가가 있습니다: {key}")
                 pending.append(key)
                 continue
             if latest.evaluation_id == current["evaluation_id"]:
@@ -280,5 +281,5 @@ class StoryboardSelection:
                 "scored_evaluation_counts": counts,
             }
         if pending and (found or s.get("next_action") in WRITES_STORYBOARD):
-            raise ManualRequiredError(f"최신 평가 결과를 기다리고 있습니다: {pending[0]}")
+            raise RetryableError(f"최신 평가 결과를 기다리고 있습니다: {pending[0]}")
         return found

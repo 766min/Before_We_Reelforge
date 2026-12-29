@@ -498,7 +498,12 @@ def again(**scores: int | str) -> Callable[[State], dict[str, Result]]:
     for name, score in scores.items():
         row = result(f"{name}@1", score)
         found[f"{name}@1#2"] = {**row, "evaluation_id": f"ev-{name}@1#2"}
-    return lambda s: {} if found.keys() <= s["results"].keys() else found  # type: ignore[return-value]
+
+    def later(s: State) -> dict[str, Result]:
+        # E02도 부르지만 여기서는 고른 뒤 CHECK에서 처음 보이는 경우만 다룬다
+        return found if s.get("selected_id") and not found.keys() <= s["results"].keys() else {}  # type: ignore[return-value]
+
+    return later
 
 
 def test_reevaluation_before_production_selects_again() -> None:
@@ -733,7 +738,7 @@ def test_remaking_only_the_video_keeps_the_selection() -> None:
     ],
 )
 def test_wrong_reevaluation_record_stops(wrong: dict[str, Result]) -> None:
-    run = Run((95, 84, 59), reevaluated=lambda s: wrong)
+    run = Run((95, 84, 59), reevaluated=lambda s: wrong if s.get("selected_id") else {})
     with pytest.raises(ManualRequiredError, match="재평가"):
         run.start()
     assert "M01" not in run.calls and run.status == "MANUAL_REQUIRED"
@@ -1292,7 +1297,7 @@ def test_user_cannot_trigger_reevaluation_lookup_at_h01() -> None:
     assert lookups == before
 
 
-def test_hold_reaggregation_marker_survives_checkpoint_restore() -> None:
+def test_hold_reevaluation_survives_checkpoint_restore() -> None:
     saver = InMemorySaver()
 
     def later(s: State) -> dict[str, Result]:
@@ -1305,10 +1310,7 @@ def test_hold_reaggregation_marker_survives_checkpoint_restore() -> None:
     run = Run((95, "HOLD", 59), reevaluated=later, saver=saver).start()
     assert run.waiting["stage"] == "H02"
     restored = Run((95, "HOLD", 59), reevaluated=later, saver=saver)
-    assert any(
-        snapshot.values.get("next_action") == "REAGGREGATE"
-        for snapshot in restored.app.get_state_history(restored.config)
-    )
+    assert restored.state["expected"] == ["a@1", "b@1#1", "c@1"]
     assert restored.state["selected_id"] == run.state["selected_id"]
 
 

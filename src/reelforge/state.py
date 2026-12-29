@@ -125,8 +125,6 @@ class State(Input, total=False):
     next_action: Literal[
         "FINISH_ORDINARY",
         "REVISE_MASTER",
-        # HOLD 뒤 새 평가를 반영하고 E02를 다시 실행하는 내부 경로
-        "REAGGREGATE",
         "PRODUCTION_CHECK",
         "HUMAN_SELECT",
         "NEW_MASTER",
