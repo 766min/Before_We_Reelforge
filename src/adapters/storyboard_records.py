@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError
 from ports.records import RecordStore, Values
 from ports.storyboards import StoredStoryboard
 from storyboard.pilot import (
@@ -274,23 +274,20 @@ class StoryboardRecords:
         document_id: str,
         document_version: int,
         persona_version: int,
-        expected: tuple[str, str],
+        links: tuple[str, str],
     ) -> None:
-        """두 관계의 판본과 페이지가 처음 찾은 그대로가 아니면 행을 확인 필요로 남긴다."""
+        """처음 찾은 두 페이지가 여전히 그 판본이 아니면 행을 확인 필요로 남긴다."""
         try:
-            til = self.records.find(
-                "Documents", {"Document ID": document_id, "Version": document_version}
+            til = self.records.read(
+                "Documents",
+                {"Document ID": document_id, "Version": document_version},
+                links[0],
             )
-            persona = self.records.find(
-                "Personas", {"Persona ID": board.speaker_id, "Version": persona_version}
+            self.records.read(
+                "Personas", {"Persona ID": board.speaker_id, "Version": persona_version}, links[1]
             )
-            same = (
-                til is not None
-                and til.get("Type") == "NORMALIZED"
-                and persona is not None
-                and (_page_id(til, "Documents"), _page_id(persona, "Personas")) == expected
-            )
-        except ManualRequiredError:  # 같은 판본의 행이 둘이 됐을 때도 여기로 온다
+            same = til.get("Type") == "NORMALIZED"
+        except ManualRequiredError:  # 판본이 바뀌었거나 휴지통에 있다
             same = False
         if not same:
             _mark_row_unknown(board.candidate_id, board.version)
@@ -301,21 +298,16 @@ class StoryboardRecords:
 
     def _read_row(self, board: SavedStoryboard, values: Values, page_id: str) -> dict[str, Any]:
         """연결을 확인하는 사이에 사람이 행을 고쳤을 수 있어 마지막에 다시 읽어 대조한다."""
-        key = f"{board.candidate_id}@{board.version}"
         try:
-            row = self.records.find(
-                "Storyboards", {"Candidate ID": board.candidate_id, "Version": board.version}
+            row = self.records.read(
+                "Storyboards",
+                {"Candidate ID": board.candidate_id, "Version": board.version},
+                page_id,
             )
-            # 방금 만든 행은 조회에 늦게 보일 수 있다. 지워졌으면 다음 저장이 멈춘다
-            if row is None:
-                raise RetryableError(f"Storyboards 행이 아직 조회되지 않습니다: {key}")
-            _same_content("Storyboards", row, values)
-            if _page_id(row, "Storyboards") != page_id:
-                raise ManualRequiredError(f"Storyboards 행이 만든 행과 다릅니다: {key}")
+            return _same_content("Storyboards", row, values)
         except ManualRequiredError:
             _mark_row_unknown(board.candidate_id, board.version)
             raise
-        return row
 
     def _verify_registered(
         self,

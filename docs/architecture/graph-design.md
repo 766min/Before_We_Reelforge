@@ -152,6 +152,7 @@ P02의 READY는 자료 판정이고 채택이 아니다. P04로 가기 직전에
 | REJECTED | 관리자가 반려했고, 반려 기록을 저장함 | END. DISCARDED. V1은 다시 정제하지 않는다 |
 
 - H00은 관리자의 approve와 reject만 받는다. reject에는 이유가 필요하다. H00은 외부에 아무것도 쓰지 않는다.
+- `create_app(adoption=(build, notifier))`로 그래프를 주입한 앱은 `POST /admin/til-adoptions/{run_id}`로 `request_id`, `decision`, 선택적 `feedback`을 받는다. 로그인한 관리자 ID를 서버에서 사용하며 현재 H00 요청이 아니거나 이미 처리한 답은 409, 없는 실행은 404로 응답한다. 기본 앱은 그래프를 주입하지 않아 이 API가 켜지지 않는다.
 - 승인해도 바로 P04로 가지 않고 ADOPT에서 처음부터 다시 확인한다. 그사이 공유가 금지됐거나 파일이 바뀌었으면 막는다. 다시 평가됐거나 근거가 바뀌었으면 결과가 통과여도 새 요청으로 다시 묻는다.
 - 반려해도 바로 끝내지 않고 ADOPT가 `save_adoption`으로 반려를 저장한 뒤 끝낸다. 사유, 답한 사람, 시각은 answers의 값이고 근거 해시는 채택 ID에 들어 있다. 저장하지 못하면 FAILED로 멈추고, 이어서 실행하면 같은 기록 한 건만 남는다. 그사이 근거가 바뀌었거나 읽을 수 없어도 다시 묻지 않는다. 물을 때 til_basis에 남긴 원문과 비교 기록의 참조로 저장한다.
 - request_id는 실행 ID, 문서 ID와 버전, 평가 ID, 파일 해시, 근거 해시, review_round를 합친 값이다. 늦게 온 답, 두 번 보낸 답, 이전 평가나 근거를 보고 한 답은 받지 않는다.
@@ -242,12 +243,13 @@ P02의 READY는 자료 판정이고 채택이 아니다. P04로 가기 직전에
 
 ### 연결 조건과 재개
 
-- judge, can_override, can_produce, reevaluated, check_adoption, save_adoption은 밖에서 받는 함수다. 콘티 평가를 저장하고 찾는 코드는 [`src/adapters/storyboards.py`](../../src/adapters/storyboards.py)에 있지만 그래프와 연결하는 방식은 미합의다. judge는 평가 ID와 대상 버전을 대조한 뒤 PASS, REVISE, EXCLUDE를 돌려주고 어긋나면 예외를 낸다. can_produce는 자동 선정과 H01 모두에서 위 제작 인계 검증과 콘티의 공유 판정을 확인한다. 단계 간 공통 계약(`SourceRef`, `DocumentRef`, `StoredTil`, `SelectionRecord`, `VideoRef`, `PublicationRequest`, `Approval`, `PublicationState`, `TransmissionCheck`, `RefinementBatch`, `TilAdoption`)은 `src/reelforge/contracts/`에 있다.
+- judge, can_override, can_produce, reevaluated, check_adoption, save_adoption은 밖에서 받는 함수다. 콘티 평가를 저장하고 찾는 코드는 [`src/adapters/storyboards.py`](../../src/adapters/storyboards.py)에 있지만 그래프와 연결하는 방식은 미합의다. judge는 평가 ID와 대상 버전을 대조한 뒤 PASS, REVISE, EXCLUDE를 돌려주고 어긋나면 예외를 낸다. 공유 불가(BLOCK) 콘티는 점수·판정 원본을 유지한 채 선정 대상에서 제외하고, PASS인데 공유 상태가 미확인(UNKNOWN)이거나 잘못된 값이면 자동 선정을 중단하고 확인을 요청한다. can_produce는 자동 선정과 H01 모두에서 위 제작 인계 검증과 콘티의 공유 판정을 확인한다. 단계 간 공통 계약(`SourceRef`, `DocumentRef`, `StoredTil`, `SelectionRecord`, `VideoRef`, `PublicationRequest`, `Approval`, `PublicationState`, `TransmissionCheck`, `RefinementBatch`, `TilAdoption`)은 `src/reelforge/contracts/`에 있다.
 - TIL은 문제가 있을 때만 관리자가 확인하기로 합의했다(12/25 팀 합의). 설계상 원문과 첫 정제본의 비교를 포함한 자동 검사를 모두 통과하면 사람을 기다리지 않고 P04로 간다. 다만 원문·최초 정제본 자동 비교([#99](https://github.com/766min/Before_We_Reelforge/issues/99))는 아직 구현되지 않아, 비교 기록이 없는 현재는 정상 TIL도 `H00`에서 관리자를 기다린다. 공유 금지와 파일 변경은 관리자도 승인할 수 없다.
 - 자동 검사 결과와 채택 결정은 따로 남긴다. 자동으로 통과해도 시스템이 채택했다는 기록이 있어야 P04로 간다. 기록 형식은 `schema.md`의 "TIL 채택 결정"을 따른다. 시스템 채택과 관리자 결정이 같은 형식을 쓴다.
 - 실제 `check_adoption`과 `save_adoption`을 연결할 때 세 경우를 다시 시험한다. 정상인 최초 정제본은 사람을 기다리지 않고 채택 기록을 남긴 뒤 P04로 간다. 원문의 사실이 빠진 최초 정제본은 관리자를 기다린다. 공유 금지이거나 해시가 다른 판본은 관리자가 승인해도 P04로 가지 않는다.
 - P02가 READY가 아니면 지금처럼 END로 마친다. 자료 부족(HOLD)은 관리자 확인 대상이 아니다.
 - P02의 READY, normalized_ref, til_sha256은 ADOPT의 진입 전제다. P04·P05 호출 전 state-design.md의 승인 판본과 입력 대조를 완료한다.
+- 자동 탐지 연결은 [`topic_discovery.py`](../../src/reelforge/topic_discovery.py)가 맡는다. `learning_topic_changes`에서 `completed_change_id` 이후 변경된 질문만 골라 원문별 최신 판본 중 삭제·공유 금지·저장 실패/대기·Drive ID 누락과 올린 사람이 직접 허용하지 않은 원문을 뺀 유효 원문으로 `TopicBatch`를 만들고, 빈 주제는 배치를 생략하며 조회 오류는 그대로 전파한다. `TopicDiscoveryRunner`는 이 배치를 `TilBatchRunner`로 실행한다. `topic_run_id`로 같은 원문 구성의 중복 실행을 막되 마지막으로 끝난 실행과 구성이 다르면 새로 실행하고, 일시 오류로 멈춘 실행은 다음 회차에 잇는다. 종료 상태(`PUBLISHED`, `DISCARDED`, `COMPENSATED`)에서만 `completed_change_id`를 단조 증가시킨다.
 
 - nodes는 노드 ID를 키로 받고 State에서 변경 필드만 반환하는 함수 사전이다. 노드별 입력과 출력은 state-design.md를 따른다. checkpointer는 [`src/adapters/checkpoint.py`](../../src/adapters/checkpoint.py)의 `open_run(run_id)`으로 연다. 표는 공식 PostgreSQL 체크포인터가 관리하며 배포할 때 `python -m adapters.migrate`를 한 번 실행해 만든다.
 - 응답에는 요청에 담긴 request_id를 그대로 돌려보낸다. reviewer_id와 role은 화면이 보낸 값을 믿지 말고 서버가 로그인 정보로 채운다. 채우는 방법은 [로그인 문서](../login.md#다른-api에-붙이기)에 있다.
