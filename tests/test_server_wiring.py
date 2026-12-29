@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from fastapi import APIRouter
 from fastapi.testclient import TestClient
-from test_graph import Run  # type: ignore[import-not-found]
+from test_graph import Run, checked  # type: ignore[import-not-found]
 from test_login import PASSWORD, _join, email  # type: ignore[import-not-found]  # noqa: F401
 from test_runs import QUIET, first, on_db, reviewable  # type: ignore[import-not-found]
 
@@ -266,3 +266,45 @@ def test_create_graph_app_serves_confirmations_and_adoptions_on_real_db(
             res = client.get(path)
             assert res.status_code == 200
             assert res.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+def test_create_graph_app_reads_and_answers_h00_then_resumes(pg_wired: tuple[str, str]) -> None:
+    """조립한 앱 하나에서 H00 요청을 읽고, 그 요청 번호로 답하면 실행이 이어진다."""
+    run_id, email_addr = pg_wired
+    run = Run(
+        check_adoption=lambda s: checked("ADOPTED" if s.get("answers") else "ASK", "확인 필요")
+    )
+    build = on_db(run)
+    start(first(run_id), build, QUIET)
+    run.calls.clear()
+    app = create_graph_app(
+        GraphAppConfig(
+            files=_FakeFiles(),
+            build=build,
+            notifier=QUIET,
+            adoption_view=(_fake_read, _fake_load),
+        )
+    )
+    path = f"/admin/til-adoptions/{run_id}"
+    with TestClient(app, base_url=ORIGIN) as visitor:
+        assert (
+            visitor.post(path, json={"request_id": "x", "decision": "approve"}).status_code == 401
+        )
+
+    token = users.login(email_addr, PASSWORD, "")
+    with TestClient(app, base_url=ORIGIN, cookies={COOKIE: token or ""}) as client:
+        listed = client.get("/admin/til-adoptions")
+        assert listed.status_code == 200
+        waiting = next(row for row in listed.json() if row["run_id"] == run_id)
+        body = {"request_id": waiting["request_id"], "decision": "approve"}
+
+        assert client.post(path, json=body | {"request_id": "other"}).status_code == 409
+        assert run.calls == []
+
+        answered = client.post(path, json=body)
+        assert answered.status_code == 200
+        assert answered.json() == {"run_status": "PENDING_APPROVAL"}
+        assert "P04" in run.calls
+        assert run_id not in {row["run_id"] for row in client.get("/admin/til-adoptions").json()}
+        assert client.post(path, json=body).status_code == 409

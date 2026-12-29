@@ -8,6 +8,7 @@ from fastapi import APIRouter, FastAPI
 from ports.files import FileStore
 from ports.notifier import Notifier
 
+from .adoption_api import adoption_router
 from .adoption_node import Evidence
 from .adoption_view import adoption_view_router
 from .confirm_api import confirm_router, drive_video_sha256
@@ -40,7 +41,7 @@ class GraphAppConfig:
 
 
 def build_graph_routers(config: GraphAppConfig) -> tuple[APIRouter, ...]:
-    """CONFIRM, 게시 확인 스케줄러, (선택) TIL 채택 보기와 추가 라우터를 묶어 돌려준다."""
+    """CONFIRM, 게시 확인 스케줄러, (선택) TIL 채택 보기·답변과 추가 라우터를 묶어 돌려준다."""
     routers: list[APIRouter] = [
         confirm_router(
             config.build,
@@ -56,6 +57,7 @@ def build_graph_routers(config: GraphAppConfig) -> tuple[APIRouter, ...]:
     if config.adoption_view is not None:
         read, load = config.adoption_view
         routers.append(adoption_view_router(config.build, read, load))
+        routers.append(adoption_router(config.build, config.notifier))
     routers.extend(config.extra_routers)
     return tuple(routers)
 
