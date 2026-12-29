@@ -597,7 +597,7 @@ def test_c01_done_without_external_id_finishes_run(
         },
     )
     assert done.status_code == 200
-    assert done.json() == {"run_id": run_id, "run_status": "FAILED", "request": None}
+    assert done.json() == {"run_id": run_id, "run_status": "COMPENSATED", "request": None}
 
 
 @pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")

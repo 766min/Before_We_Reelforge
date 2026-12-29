@@ -201,14 +201,17 @@ def confirm_router(
             reply["sha256"] = digest
 
         try:
-            after = runs.answer(run_id, reply, build, notifier)
-        except FatalError as error:
-            message = str(error)
-            if "지금 기다리는 요청의 답이 아닙니다" in message:
-                raise HTTPException(409, "지금 기다리는 확인 요청이 아닙니다.") from None
-            if "저장된 실행이 없습니다" in message:
-                raise HTTPException(404, "실행을 찾을 수 없습니다.") from None
-            raise
+            after = runs.answer(
+                run_id,
+                reply,
+                build,
+                notifier,
+                expected_stage="CONFIRM",
+            )
+        except runs.StaleAnswerError:
+            raise HTTPException(409, "지금 기다리는 확인 요청이 아닙니다.") from None
+        except runs.RunNotFoundError:
+            raise HTTPException(404, "실행을 찾을 수 없습니다.") from None
 
         return {
             "run_id": run_id,
