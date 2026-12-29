@@ -191,10 +191,11 @@ export const Place = ({ name, time, x, actor, mood, near }: { name: string; time
           <meshBasicMaterial map={once(`sky-${name}`, () => gradient(open.sky as [string, string]))} color={mood === "worried" ? "#ccd4e6" : "#ffffff"} toneMapped={false} />
         </mesh>
       )}
+      {/* 카메라가 높이 올라가도 벽 위가 보이지 않는 높이 */}
       {open.wall && (
-        <mesh position={[0, 3, -3.1]} receiveShadow>
-          <planeGeometry args={[160, 8]} />
-          <meshLambertMaterial map={once(`wall-${name}`, () => cloth(open.wall as string, 64, 4, 0.12))} />
+        <mesh position={[0, 5, -3.1]} receiveShadow>
+          <planeGeometry args={[160, 12]} />
+          <meshLambertMaterial map={once(`wall-${name}`, () => cloth(open.wall as string, 64, 6, 0.12))} />
         </mesh>
       )}
       <mesh position={[0, 0, name === "harbor" ? 5.6 : 3]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
