@@ -1,12 +1,12 @@
 """웹 서버. 화면과 로그인, 가입 승인, TIL 올리기 API를 켠다."""
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import uvicorn
-from fastapi import FastAPI, Request, Response
+from fastapi import APIRouter, FastAPI, Request, Response
 from starlette.middleware.base import RequestResponseEndpoint
 
 from adapters.drive import DriveFiles
@@ -77,6 +77,7 @@ def create_app(
     files: FileStore | None = None,
     scheduled_run: Callable[[], object] | None = None,
     adoption: tuple[Build, Notifier] | None = None,
+    extra_routers: Sequence[APIRouter] = (),
 ) -> FastAPI:
     """웹 앱을 조립한다. 스케줄 라우터와 TIL 채택 API는 넘겨받은 것만 켠다."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -91,6 +92,8 @@ def create_app(
     # schedule_router는 정제 작업이 생기면 붙인다. 먼저 붙이면 하지 않은 회차도 실행한 것으로 남는다
     if scheduled_run is not None:
         app.include_router(schedule_router(scheduled_run))
+    for router in extra_routers:
+        app.include_router(router)
     # API 주소를 먼저 찾고, 없을 때만 화면 파일을 찾는다
     if WEB.is_dir():
         app.frontend("/", directory=WEB, fallback=None)

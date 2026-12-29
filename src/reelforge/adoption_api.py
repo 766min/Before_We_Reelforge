@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from ports.notifier import Notifier
 
-from .auth import current_admin
+from .auth import Token, current_admin, recheck_admin
 from .graph import RunStatus, run_status
 from .runs import Build, RunNotFoundError, StaleAnswerError, answer
 
@@ -34,6 +34,7 @@ def adoption_router(build: Build, notifier: Notifier) -> APIRouter:
         run_id: Annotated[str, Field(pattern=r"^[a-z0-9_-]+$")],
         body: AdoptionReply,
         admin_id: Annotated[str, Depends(current_admin)],
+        token: Token = None,
     ) -> dict[str, RunStatus]:
         if body.decision == "reject" and not body.feedback.strip():
             raise HTTPException(422, "반려 이유가 필요합니다.")
@@ -50,6 +51,7 @@ def adoption_router(build: Build, notifier: Notifier) -> APIRouter:
                 build,
                 notifier,
                 expected_stage="H00",
+                check=lambda: recheck_admin(token),
             )
         except StaleAnswerError:
             raise HTTPException(409, "지금 기다리는 요청이 아닙니다.") from None
