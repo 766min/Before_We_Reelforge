@@ -47,6 +47,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
     url = os.environ["DATABASE_URL"]
     name = "bef57_" + os.urandom(4).hex()
     monkeypatch.setenv("DRIVE_TIL_RAW_FOLDER_ID", "folder-raw")
+    monkeypatch.delenv("UPLOAD_HISTORY_ADMIN_ALL", raising=False)  # 기본값은 꺼짐
     with psycopg.connect(url, autocommit=True) as conn:
         conn.execute(f"create database {name}".encode())
         monkeypatch.setenv("DATABASE_URL", make_conninfo(url, dbname=name))
@@ -55,10 +56,13 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
         conn.execute(f"drop database {name} with (force)".encode())
 
 
-def test_admin_sees_each_result_once_even_after_a_retry(world: World) -> None:
+def test_admin_sees_each_result_once_even_after_a_retry(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("UPLOAD_HISTORY_ADMIN_ALL", "true")
     _, admin = world.join("lead", "ADMIN")
     _, member = world.join("member", "USER")
-    assert admin.get(URL).json() == {"uploads": [], "next": None}
+    assert admin.get(URL).json() == {"uploads": [], "next": None, "all_available": True}
 
     upload_id = str(uuid4())
 
@@ -83,7 +87,7 @@ def test_admin_sees_each_result_once_even_after_a_retry(world: World) -> None:
     send()
     answer = admin.get(URL)
     mine = member.get(MINE)
-    assert mine.json() == answer.json()
+    assert mine.json()["uploads"] == answer.json()["uploads"]
     (upload,) = answer.json()["uploads"]
     assert upload.pop("uploaded_at")
     # 이메일, 원문 번호, 해시, Drive 파일 ID, 오류 문구가 없다
@@ -102,6 +106,7 @@ def test_admin_sees_each_result_once_even_after_a_retry(world: World) -> None:
 
 
 def test_pages_are_newest_first_without_gaps(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UPLOAD_HISTORY_ADMIN_ALL", "true")
     monkeypatch.setattr(upload_history, "PAGE", 2)
     user_id, admin = world.join("lead", "ADMIN")
     ids = sorted((str(uuid4()) for _ in range(4)), reverse=True)
@@ -127,7 +132,8 @@ def test_pages_are_newest_first_without_gaps(world: World, monkeypatch: pytest.M
     assert admin.get(URL, params={"before": "x"}).status_code == 422
 
 
-def test_only_a_current_admin_can_read(world: World) -> None:
+def test_only_a_current_admin_can_read(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UPLOAD_HISTORY_ADMIN_ALL", "true")
     boss_id, boss = world.join("boss", "ADMIN")
     lead_id, lead = world.join("lead", "ADMIN")
     member_id, member = world.join("member", "USER")
@@ -163,7 +169,10 @@ def test_member_sees_only_own_uploads(world: World) -> None:
     assert TestClient(world.app, base_url=server.ORIGIN).get(MINE).status_code == 401
 
 
-def test_uploads_older_than_a_year_are_hidden_but_kept(world: World) -> None:
+def test_uploads_older_than_a_year_are_hidden_but_kept(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("UPLOAD_HISTORY_ADMIN_ALL", "true")
     _, admin = world.join("lead", "ADMIN")
     member_id, member = world.join("member", "USER")
     ids = [str(uuid4()), str(uuid4())]
@@ -209,6 +218,7 @@ def test_member_losing_access_while_reading_gets_nothing(
 def test_rights_lost_while_reading_return_nothing(
     world: World, monkeypatch: pytest.MonkeyPatch, change: str, status: int, empty: bool
 ) -> None:
+    monkeypatch.setenv("UPLOAD_HISTORY_ADMIN_ALL", "true")
     boss_id, _ = world.join("boss", "ADMIN")
     lead_id, lead = world.join("lead", "ADMIN")
     member_id, _ = world.join("member", "USER")
@@ -230,3 +240,39 @@ def test_rights_lost_while_reading_return_nothing(
     if status != 200:
         assert set(answer.json()) == {"detail"}
         assert "a.png" not in answer.text and "member" not in answer.text
+
+
+@pytest.mark.parametrize("value", [None, "", "false", "1", "yes", "tru"])
+def test_everyones_history_is_off_unless_the_setting_is_exactly_true(
+    world: World, monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    if value is not None:
+        monkeypatch.setenv("UPLOAD_HISTORY_ADMIN_ALL", value)
+    lead_id, admin = world.join("lead", "ADMIN")
+    member_id, _ = world.join("member", "USER")
+    uploads.add(str(uuid4()), lead_id, [NewFile("mine.png", b"", "UNKNOWN")])
+    uploads.add(str(uuid4()), member_id, [NewFile("theirs.png", b"", "UNKNOWN")])
+
+    denied = admin.get(URL)
+    assert denied.status_code == 403
+    assert "theirs.png" not in denied.text and "member" not in denied.text
+    own = admin.get(MINE).json()
+    assert [one["uploader"] for one in own["uploads"]] == ["lead"]
+    assert own["all_available"] is False
+
+
+def test_setting_on_lets_an_admin_read_everyones_history(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("UPLOAD_HISTORY_ADMIN_ALL", "true")
+    lead_id, admin = world.join("lead", "ADMIN")
+    member_id, member = world.join("member", "USER")
+    uploads.add(str(uuid4()), lead_id, [NewFile("mine.png", b"", "UNKNOWN")])
+    uploads.add(str(uuid4()), member_id, [NewFile("theirs.png", b"", "UNKNOWN")])
+
+    everyone = admin.get(URL).json()
+    assert everyone["all_available"] is True
+    assert sorted(one["uploader"] for one in everyone["uploads"]) == ["lead", "member"]
+    assert admin.get(MINE).json()["all_available"] is True
+    assert member.get(URL).status_code == 403
+    assert member.get(MINE).json()["all_available"] is False

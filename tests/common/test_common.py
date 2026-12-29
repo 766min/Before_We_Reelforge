@@ -10,7 +10,7 @@ from common.logger import MaskingFormatter, setup_logging
 
 # .env.example에서 로그에 나와도 되는 이름. 새 이름은 여기 적거나 로그에서 가려져야 한다
 _NOT_SECRET = {
-    *("APP_ORIGIN", "SMTP_HOST", "SMTP_PORT"),
+    *("APP_ORIGIN", "SMTP_HOST", "SMTP_PORT", "UPLOAD_HISTORY_ADMIN_ALL"),
     *("APP_ENV", "TIMEZONE", "SCAN_CRON", "REELFORGE_PROMPT_LABEL"),
     *("LLM_PROVIDER", "LLM_MODEL_LUNA", "LLM_MODEL_SOL", "LLM_MODEL_TERA"),
     *("DRIVE_MCP_URL", "DRIVE_CREDENTIALS_PATH", "DRIVE_TOKEN_PATH", "DRIVE_ROOT_FOLDER_ID"),
