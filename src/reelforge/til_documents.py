@@ -5,7 +5,8 @@ import json
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
-from typing import Any
+from dataclasses import replace
+from typing import Any, NamedTuple
 
 import psycopg
 
@@ -14,11 +15,12 @@ from adapters.checkpoint import open_locked
 from adapters.db import connect
 from adapters.notion import _DRIVE_LINK, _fixed, _page_id, _same_content
 from adapters.save_once import create_row
-from common.exceptions import ManualRequiredError
+from common.exceptions import ManualRequiredError, RetryableError
 from ports.files import FileStore
 from ports.records import RecordStore, Values
 
 from .adoption_evidence import AdoptionEvidenceReader, _parse_markdown, _ParsedMarkdown
+from .contracts.adoption import TilAdoption
 from .contracts.documents import DocumentRef, StoredTil
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -129,8 +131,16 @@ def _document_lock(document_id: str) -> Iterator[None]:
                 ).fetchone()
 
 
-def _approved_higher_versions(ref: DocumentRef) -> list[tuple[DocumentRef, str, str]]:
-    """더 높은 저장 판본 중 최신 채택 결정이 APPROVED인 항목의 (참조, 파일 ID, 해시)."""
+class _Higher(NamedTuple):
+    """더 높은 저장 판본 하나의 채택 결정과 Notion 작업 기록."""
+
+    ref: DocumentRef
+    drive_file_id: str
+    adoption: TilAdoption | None
+    work: resources.Record | None
+
+
+def _higher_versions(ref: DocumentRef) -> list[_Higher]:
     with connect() as conn:
         rows = conn.execute(
             "select version, drive_file_id from document_versions"
@@ -138,96 +148,107 @@ def _approved_higher_versions(ref: DocumentRef) -> list[tuple[DocumentRef, str, 
             " order by version desc",
             (ref.document_id, ref.version),
         ).fetchall()
-        approved: list[tuple[DocumentRef, str, str]] = []
-        for version, drive_file_id in rows:
-            higher_ref = DocumentRef(document_id=ref.document_id, version=int(version))
-            latest = adoptions.latest(conn, higher_ref)
-            if latest is not None and latest.decision == "APPROVED" and drive_file_id:
-                approved.append((higher_ref, str(drive_file_id), latest.sha256))
-        return approved
+        refs = [
+            (DocumentRef(document_id=ref.document_id, version=int(version)), str(file_id))
+            for version, file_id in rows
+        ]
+        decided = [adoptions.latest(conn, higher) for higher, _ in refs]
+    found = []
+    for (higher, file_id), adoption in zip(refs, decided, strict=True):
+        work = resources.read(
+            resources.operation_key("notion", "documents", higher.document_id, higher.version)
+        )
+        # in_progress는 시간이 지나면 저절로 바뀌어 비교에서 뺀다
+        found.append(_Higher(higher, file_id, adoption, work and replace(work, in_progress=False)))
+    return found
 
 
 def _has_active_higher_approved(
     reader: AdoptionEvidenceReader, records: RecordStore, ref: DocumentRef
 ) -> bool:
-    """더 높은 승인 판본의 실제 Notion 행이 원장·관계 계약과 맞고 ACTIVE인지 확인한다."""
-    approved = _approved_higher_versions(ref)
-    if not approved:
-        return False
+    """더 높은 승인 판본의 실제 Notion 행이 원장·관계 계약과 맞고 ACTIVE인지 확인한다.
+
+    승인되지 않은 판본이 ACTIVE로 남아 있으면 ACTIVE가 둘이 되지 않게 멈춘다. 확인하는 동안
+    채택 결정이나 작업 기록이 바뀌었으면 그 결과를 쓰지 않고 RetryableError를 낸다.
+    """
+    higher = _higher_versions(ref)
+    found = any(_is_active(reader, records, each) for each in higher)
+    if _higher_versions(ref) != higher:
+        raise RetryableError(f"확인하는 동안 더 높은 판본의 기록이 바뀌었습니다: {ref.key}")
+    return found
+
+
+def _is_active(reader: AdoptionEvidenceReader, records: RecordStore, higher: _Higher) -> bool:
+    """승인된 판본의 행이 ACTIVE인가. 상태는 원본과 관계를 모두 확인한 뒤 마지막에 읽는다."""
+    work = higher.work
     source_id = records.source_id("Documents")
-    for higher_ref, drive_file_id, approved_sha256 in approved:
-        work = resources.read(
-            resources.operation_key(
-                "notion", "documents", higher_ref.document_id, higher_ref.version
-            )
+    if work is None or work.parent_id != source_id:
+        return False
+    if work.status == "UNKNOWN" and work.external_id:
+        raise ManualRequiredError(
+            f"이전 요청의 결과를 사람이 확인해야 합니다: {work.operation_key}"
         )
-        if work is None or work.parent_id != source_id:
-            continue
-        if work.status == "UNKNOWN" and work.external_id:
-            raise ManualRequiredError(
-                f"이전 요청의 결과를 사람이 확인해야 합니다: {work.operation_key}"
-            )
-        key: dict[str, str | int] = {
-            "Document ID": higher_ref.document_id,
-            "Version": higher_ref.version,
-        }
-        row: dict[str, Any] | None = None
-        if work.status == "SENT":
-            row = records.find("Documents", key, source_id=source_id)
-            if row is None:
-                continue
-        elif not (work.status == "DONE" and work.external_id):
-            continue
-        verified_row = _verify_higher_row(
-            reader, records, higher_ref, drive_file_id, approved_sha256, work, row
+    key: dict[str, str | int] = {
+        "Document ID": higher.ref.document_id,
+        "Version": higher.ref.version,
+    }
+    page_id = work.external_id if work.status == "DONE" else None
+    if work.status == "SENT" and (row := records.find("Documents", key, source_id=source_id)):
+        page_id = _page_id(row, "Documents")
+    if not page_id:
+        return False
+    approved = higher.adoption is not None and higher.adoption.decision == "APPROVED"
+    if approved:
+        row = _verify_higher_row(reader, records, higher, work, page_id)
+    else:
+        row = records.read("Documents", key, page_id)
+    active = row.get("Version Status") == "ACTIVE"
+    if active and not approved:
+        raise ManualRequiredError(
+            f"채택되지 않은 판본이 Notion에서 ACTIVE입니다. 상태를 확인하세요: {higher.ref.key}"
         )
-        if verified_row.get("Version Status") == "ACTIVE":
-            return True
-    return False
+    return active
 
 
 def _verify_higher_row(
     reader: AdoptionEvidenceReader,
     records: RecordStore,
-    higher_ref: DocumentRef,
-    drive_file_id: str,
-    approved_sha256: str,
+    higher: _Higher,
     work: resources.Record,
-    row: dict[str, Any] | None,
+    page_id: str,
 ) -> dict[str, Any]:
     """상위 판본의 작업 기록과 Notion 행이 원장·관계 계약과 일치하는지 검증한다."""
-    stored, parsed = _read(reader, higher_ref)
-    if stored.drive_file_id != drive_file_id or stored.sha256 != approved_sha256:
-        raise ManualRequiredError(f"상위 판본의 저장 파일이 채택 기록과 다릅니다: {higher_ref.key}")
+    ref, adoption = higher.ref, higher.adoption
+    assert adoption is not None
+    stored, parsed = _read(reader, ref)
+    if stored.drive_file_id != higher.drive_file_id or stored.sha256 != adoption.sha256:
+        raise ManualRequiredError(f"상위 판본의 저장 파일이 채택 기록과 다릅니다: {ref.key}")
     sources = [
         _verify_source_page(reader, records, parsed.source_namespace, source_id, revision)
         for source_id, revision in parsed.sources
     ]
-    previous = _verified_previous_page(records, higher_ref)
+    previous = _verified_previous_page(records, ref)
     values: dict[str, str | int | float | list[str]] = {
         "Type": "NORMALIZED",
         "Source Documents": sources,
     }
-    full_values, expected_hash = _prepare_save(values, drive_file_id, approved_sha256, previous)
+    full_values, expected_hash = _prepare_save(
+        values, higher.drive_file_id, adoption.sha256, previous
+    )
     if work.content_hash != expected_hash:
-        raise ManualRequiredError(f"상위 판본의 작업 기록이 원장과 다릅니다: {higher_ref.key}")
-    if work.status == "DONE" and work.external_id:
+        raise ManualRequiredError(f"상위 판본의 작업 기록이 원장과 다릅니다: {ref.key}")
+    if work.status == "DONE":
         verified = _verify_saved_page(
-            records,
-            higher_ref.document_id,
-            higher_ref.version,
-            full_values,
-            drive_file_id,
-            expected_hash,
+            records, ref.document_id, ref.version, full_values, higher.drive_file_id, expected_hash
         )
         if verified is None:
-            raise ManualRequiredError(
-                f"상위 판본의 작업 기록을 확인할 수 없습니다: {higher_ref.key}"
-            )
+            raise RetryableError(f"확인하는 동안 작업 기록이 바뀌었습니다: {ref.key}")
         return verified[1]
-    assert row is not None
+    row = records.read(
+        "Documents", {"Document ID": ref.document_id, "Version": ref.version}, page_id
+    )
     _same_content("Documents", row, full_values)
-    _check_drive_url(row, drive_file_id)
+    _check_drive_url(row, higher.drive_file_id)
     return row
 
 
