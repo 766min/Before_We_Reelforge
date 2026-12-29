@@ -19,7 +19,7 @@ from typing import Any
 
 from pydantic import BaseModel, FiniteFloat
 
-from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from common.exceptions import DoesNotFitError, FatalError, ManualRequiredError, RetryableError
 from common.private_folder import make_private_folder
 from ports.speech import Word, words_match
 from storyboard.pilot import validate_saved
@@ -301,7 +301,7 @@ def _render(timeline: dict[str, Any], frames: int, file: Path, output: Path) -> 
     # 시간이 지나면 render.mjs가 브라우저까지 닫고 스스로 끝난다. 여기서는 그것도 안 될 때 멈춘다
     done = _run([*args, str(seconds)], seconds + 30, cwd=_REMOTION)
     if done.returncode == _DOES_NOT_FIT:
-        raise FatalError("콘티의 글이 길어 화면에 다 들어가지 않습니다. 콘티를 줄여야 합니다.")
+        raise DoesNotFitError("콘티의 글이 길어 화면에 다 들어가지 않습니다. 콘티를 줄여야 합니다.")
     if done.returncode:
         raise RetryableError(f"화면을 그리지 못했습니다 (종료 코드 {done.returncode}).")
 

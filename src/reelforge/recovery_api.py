@@ -1,17 +1,23 @@
 """멈춘 실행의 읽기 전용 진단과 X01 이후 게시 확인 재개를 제공하는 관리자 API."""
 
+import logging
+from collections.abc import Sequence
 from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Path
 from langchain_core.runnables import RunnableConfig
+from langgraph.types import StateSnapshot
 from pydantic import BaseModel, Field, field_validator
 
 from adapters import resources, run_records, videos
 from adapters.checkpoint import open_run
+from adapters.persona_records import check_personas
 from common.exceptions import FatalError, ManualRequiredError
 from common.notifications import notify
 from ports.notifier import Notifier
 from ports.publisher import Publisher
+from ports.records import RecordStore
+from storyboard.generate import PERSONAS
 
 from . import runs
 from .auth import Token, current_admin, recheck_admin
@@ -20,9 +26,15 @@ from .publication_nodes import _approved_request, _approved_video, read_booking
 from .recovery import _cancelled_sync_matches, _saved_publication_card, inspect_saved_run
 from .runs import Build
 from .state import State
+from .storyboard_node import MASTER
+
+logger = logging.getLogger(__name__)
 
 RunId = Annotated[str, Path(pattern=r"^[a-z0-9_-]+$")]
 _VERIFY_NODE = "RECOVERY:VERIFY_POST"
+# 체크포인트에 남은 오류 문자열 전체와 대조한다. 여기 없는 FatalError는 다시 돌리지 않는다
+_NO_PERSONA = "FatalError('Personas에서 정확한 페르소나 판본을 찾지 못했습니다: "
+_TOO_LONG = "FatalError('콘티의 글이 길어 화면에 다 들어가지 않습니다. 콘티를 줄여야 합니다.')"
 
 
 class VerifyPublicationReply(BaseModel, extra="forbid"):
@@ -38,13 +50,54 @@ class VerifyPublicationReply(BaseModel, extra="forbid"):
         return value
 
 
+class ResumeReply(BaseModel, extra="forbid"):
+    """원인을 없앤 실행을 이어 갈 때 보내는 요청. stage와 target은 GET으로 확인한 값이다."""
+
+    stage: Literal["P04", "P05", "M03"]
+    target: Annotated[str, Field(min_length=1, max_length=200)]
+    feedback: Annotated[str, Field(min_length=1, max_length=2000)]
+
+
+class ShortenReply(BaseModel, extra="forbid"):
+    """SHORTEN에서 기다리는 실행의 콘티를 고치거나 폐기한다."""
+
+    request_id: Annotated[str, Field(min_length=1, max_length=200)]
+    decision: Literal["edit_conti", "discard"]
+    feedback: Annotated[str, Field(min_length=1, max_length=2000)]
+
+
+def _resumable(snapshot: StateSnapshot) -> tuple[str, str, str] | None:
+    """좁게 허용한 두 오류로 멈춘 실행의 (단계, 대상, 저장된 오류). 아니면 None."""
+    errors = [str(task.error) for task in snapshot.tasks if task.error]
+    if snapshot.interrupts or len(snapshot.next) != 1 or len(errors) != 1:
+        return None
+    stage, error = snapshot.next[0], errors[0]
+    if stage in ("P04", "P05") and error.startswith(_NO_PERSONA) and error.endswith("')"):
+        return stage, error.removeprefix(_NO_PERSONA).removesuffix("')"), error
+    if stage == "M03" and error == _TOO_LONG:
+        row = snapshot.values["results"][snapshot.values["selected_id"]]
+        return stage, f"{row['candidate_id']}@{row['revision']}", error
+    return None
+
+
+def _unready_personas(records: RecordStore | None, speakers: Sequence[str]) -> list[str]:
+    if records is None:
+        raise HTTPException(503, "페르소나 등록을 확인할 수 없습니다.")
+    return [
+        f"{found.speaker_id}@{found.version}"
+        for found in check_personas(records, speakers)
+        if not found.hash_matches
+    ]
+
+
 def recovery_router(
     build: Build,
     notifier: Notifier,
     *,
     publisher: Publisher | None = None,
+    records: RecordStore | None = None,
 ) -> APIRouter:
-    """실행 복구 진단 조회와 X01 이후 V01 재개 라우터를 만든다."""
+    """실행 복구 진단 조회, X01 이후 V01 재개, 원인을 없앤 P04·P05·M03 재개 라우터를 만든다."""
     router = APIRouter(prefix="/admin/recovery", dependencies=[Depends(current_admin)])
 
     @router.get("/{run_id}")
@@ -76,6 +129,90 @@ def recovery_router(
             "retention_event": plan.retention_event,
             "post": post,
         }
+
+    def saved(run_id: str) -> StateSnapshot:
+        with open_run(run_id) as saver:
+            try:
+                return runs._saved(build(saver), {"configurable": {"thread_id": run_id}}, run_id)
+            except runs.RunNotFoundError:
+                raise HTTPException(404, "실행을 찾을 수 없습니다.") from None
+
+    @router.get("/{run_id}/resume")
+    def get_resume(run_id: RunId, token: Token = None) -> dict[str, Any]:
+        snapshot = saved(run_id)
+        recheck_admin(token)
+        found = _resumable(snapshot)
+        waiting = snapshot.interrupts[0].value if snapshot.interrupts else {}
+        return {
+            "run_id": run_id,
+            "stage": found[0] if found else None,
+            "target": found[1] if found else None,
+            "shorten": waiting if waiting.get("stage") == "SHORTEN" else None,
+        }
+
+    @router.post("/{run_id}/resume")
+    def resume(
+        run_id: RunId,
+        body: ResumeReply,
+        admin_id: Annotated[str, Depends(current_admin)],
+        token: Token = None,
+    ) -> dict[str, Any]:
+        # M03을 포함한 모든 재개 요청의 결과를 남긴다. 사유와 오류 문구는 비밀값이 섞일 수 있어 뺀다
+        def audit(result: str) -> None:
+            logger.info("실행 재개: %s %s 관리자 %s 결과 %s", run_id, body.stage, admin_id, result)
+
+        try:
+            found = _resumable(saved(run_id))
+            refused = HTTPException(409, "이 요청으로 이어 갈 수 있는 상태가 아닙니다.")
+            if found is None or found[:2] != (body.stage, body.target):
+                raise refused
+
+            def check(snapshot: StateSnapshot) -> None:
+                recheck_admin(token)
+                # 잠근 뒤에 다시 본다. 그사이 이어 갔거나 다른 오류로 멈췄으면 돌리지 않는다
+                if _resumable(snapshot) != found:
+                    raise refused
+                if body.stage == "M03":
+                    return
+                # 오류에는 한 화자만 남으므로 이 단계의 화자를 모두 확인한다
+                general = [name for name in PERSONAS if name not in MASTER]
+                speakers = MASTER if body.stage == "P05" else general
+                if missing := _unready_personas(records, speakers):
+                    raise HTTPException(409, f"등록을 확인하지 못한 페르소나: {', '.join(missing)}")
+
+            after = runs.proceed(run_id, build, notifier, check=check, fixed=found[2])
+        except HTTPException as error:
+            audit(f"거절 {error.status_code}")
+            raise
+        except Exception as error:
+            audit(f"실패 {type(error).__name__}")
+            raise
+        status = run_status(after)
+        audit(status)
+        return {"run_id": run_id, "run_status": status}
+
+    @router.post("/{run_id}/shorten")
+    def shorten_storyboard(
+        run_id: RunId,
+        body: ShortenReply,
+        admin_id: Annotated[str, Depends(current_admin)],
+        token: Token = None,
+    ) -> dict[str, Any]:
+        reply = {**body.model_dump(), "reviewer_id": admin_id, "role": "ADMIN"}
+        try:
+            after = runs.answer(
+                run_id,
+                reply,
+                build,
+                notifier,
+                expected_stage="SHORTEN",
+                check=lambda: recheck_admin(token),
+            )
+        except runs.StaleAnswerError:
+            raise HTTPException(409, "지금 기다리는 요청이 아닙니다.") from None
+        except runs.RunNotFoundError:
+            raise HTTPException(404, "실행을 찾을 수 없습니다.") from None
+        return {"run_id": run_id, "run_status": run_status(after)}
 
     @router.post("/{run_id}/verify-publication")
     def verify_publication(

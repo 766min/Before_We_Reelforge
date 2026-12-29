@@ -112,7 +112,12 @@ class RenderNode(_Producing):
         frames = sum(scene["frames"] for scene in timeline["scenes"])
         if not 45 * FPS <= frames <= 90 * FPS:
             raise FatalError(f"영상 길이가 45~90초 범위를 벗어났습니다({frames}프레임).")
-        version = s.get("video_retry", 0) + 1  # M01의 음성 폴더와 같은 번호
+        # 검수 원장의 버전은 완성해 보여 준 영상만 센다. 넘쳐서 못 만든 시도(video_retry)는 빼야
+        # add_video의 다음 순번과 맞는다. 같은 State로 다시 돌면 같은 번호다
+        version = 1 + sum(
+            said["stage"] == "H02" and said["decision"] in ("redo_video", "edit_conti")
+            for said in s.get("answers", [])
+        )
         audio = [Path(name) for name in voice.audio_refs]
         channel_id = self.check_channel()
         made = make_video(timeline, audio, s["run_id"], version, self.folder)

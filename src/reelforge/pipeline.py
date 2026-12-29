@@ -13,6 +13,7 @@ from adapters.approved_video import ApprovedVideos
 from adapters.buffer import BufferPublisher
 from adapters.db import connect
 from adapters.elevenlabs import ElevenLabs, speaker_voices
+from adapters.persona_records import check_personas
 from adapters.storyboard_bodies import StoryboardBodies
 from adapters.storyboard_records import StoryboardRecords
 from common.config import require
@@ -245,6 +246,13 @@ def production_build(
     def run_board(node: StoryboardNode, s: State) -> Update:
         # 채택·공유 검증이 실패하면 Documents를 등록하거나 AI를 부르기 전에 멈춘다
         found = load_til(s)
+        # 저장할 때에야 알면 콘티를 쓰는 AI 비용이 먼저 든다. 문구는 저장할 때와 같아 복구도 같다
+        for persona in check_personas(services.records, node.speakers):
+            if not persona.hash_matches:  # 행이 없어도 거짓이다
+                raise FatalError(
+                    "Personas에서 정확한 페르소나 판본을 찾지 못했습니다: "
+                    f"{persona.speaker_id}@{persona.version}"
+                )
         til_documents.register(
             til.load.files,
             services.records,

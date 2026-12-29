@@ -107,6 +107,7 @@ def proceed(
     notifier: Notifier,
     *,
     check: Callable[[StateSnapshot], None] | None = None,
+    fixed: str | None = None,
 ) -> StateSnapshot:
     """꺼지거나 일시 오류로 멈춘 실행을 그 단계부터 이어 가고, 게시 확인을 기다리면 다시 확인한다.
 
@@ -114,6 +115,7 @@ def proceed(
     끝난 실행은 그대로 둔다. 게시를 다시 확인할 시각이 됐는지는 부르는 쪽이 본다.
     멈춘 단계는 처음부터 다시 돌므로, 외부에 쓰는 노드는 스스로 중복을 막아야 한다.
     check는 실행을 잠근 채 저장된 상태를 받아, 이어 가면 안 될 때 예외를 낸다.
+    fixed: 관리자가 원인을 없앤 것을 확인한 저장된 오류 문자열. 오류가 이것 하나일 때만 다시 돌린다.
     """
     with _open(run_id, build, notifier) as (graph, config):
         snapshot = _saved(graph, config, run_id)
@@ -130,7 +132,7 @@ def proceed(
             raise ManualRequiredError(f"사람이 확인해야 이어 갈 수 있는 실행입니다: {run_id}")
         # DB에서 읽은 오류는 repr 문자열이다. 모르는 종류는 다시 돌리지 않는다
         errors = [str(task.error) for task in snapshot.tasks if task.error]
-        if not all(error.startswith("RetryableError(") for error in errors):
+        if errors != [fixed] and not all(e.startswith("RetryableError(") for e in errors):
             raise FatalError(f"다시 시도할 수 없는 오류로 멈춘 실행입니다: {run_id}")
         return _run(graph, config, None, notifier)
 

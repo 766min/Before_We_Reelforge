@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pytest
 from fastapi.testclient import TestClient
@@ -31,8 +31,9 @@ from test_voice_node import sound  # type: ignore[import-not-found]
 from adapters import resources, run_records, storyboards, til_evaluations, videos
 from adapters.db import connect
 from adapters.notion import _PAGE, _check_page, _page_id, _same_id
+from adapters.persona_records import persona_guide_bytes
 from adapters.video import Video
-from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from common.exceptions import DoesNotFitError, FatalError, ManualRequiredError, RetryableError
 from ports.prompt import Prompt
 from ports.publisher import PostResult
 from ports.speech import Speech
@@ -98,6 +99,7 @@ class Notion:
                 {
                     "Persona ID": name,
                     "Version": version,
+                    "Content Hash": persona_guide_bytes(name)[2],
                     "url": _url(f"persona {name} {version}"),
                 }
                 for name, version in PERSONAS.items()
@@ -485,6 +487,66 @@ def test_one_run_goes_from_the_uploaded_til_to_the_publication_record(studio: St
         *("A01", "P01", "P02", "P04", "E01", "M01", "M02", "M03"),
         *("S01", "S02", "B01", "F01"),
     }
+
+
+@needs_db
+@pytest.mark.parametrize("broken", ["missing", "mismatched"])
+def test_unready_persona_stops_before_the_writer_is_called(studio: Studio, broken: str) -> None:
+    rows = studio.outside.notion.rows
+    if broken == "missing":
+        rows["Personas"] = []
+    else:
+        rows["Personas"][0]["Content Hash"] = "0" * 64
+    with pytest.raises(FatalError, match="페르소나 판본"):
+        studio.reply(studio.start())
+    assert studio.outside.written == 0 and rows["Storyboards"] == []
+    with connect() as conn:
+        found = conn.execute(
+            "select count(*) from storyboard_candidates where candidate_id like %s",
+            (f"{studio.run_id}-%",),
+        ).fetchone()
+    assert found == (0,)
+
+
+@needs_db
+@pytest.mark.parametrize("shown_before", [0, 1])
+def test_board_that_did_not_fit_takes_the_next_ledger_version(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch, shown_before: int
+) -> None:
+    render = vars(video_node)["make_video"]  # studio가 바꿔 둔 가짜
+    fits = [True] * shown_before + [False]  # 이 뒤로는 모두 들어간다
+
+    def too_long_once(*args: Any) -> Video:
+        if fits and not fits.pop(0):
+            raise DoesNotFitError("콘티의 글이 길어 화면에 다 들어가지 않습니다.")
+        return cast(Video, render(*args))
+
+    monkeypatch.setattr(video_node, "make_video", too_long_once)
+    waiting = studio.reply(studio.start())
+    if shown_before:
+        waiting = studio.reply(waiting, decision="redo_video", feedback="다시")
+    assert waiting.interrupts[0].value["stage"] == "SHORTEN"
+    waiting = studio.reply(waiting, decision="edit_conti", feedback="줄여요")
+
+    assert waiting.interrupts[0].value["stage"] == "H02"
+    version = shown_before + 1
+    assert (waiting.values["video_retry"], waiting.values["video_version"]) == (version, version)
+    assert Path(waiting.values["preview_ref"]).name == f"video-v{version:03}.mp4"
+    assert [v.version for v in videos.videos(studio.run_id)] == list(range(1, version + 1))
+    # 저장한 뒤 체크포인트 전에 꺼져 M03이 다시 돌아도 원장에는 한 번만 남는다
+    node = video_node.RenderNode(
+        can_produce=lambda s: True,
+        reevaluated=lambda s: {},
+        check_channel=lambda: "channel",
+        folder=studio.folder / "videos",
+    )
+    assert node(cast(State, waiting.values))["video_version"] == version
+    assert len(videos.videos(studio.run_id)) == version
+
+    studio.reply(waiting, publish_at=_soon())
+    reviews = videos.reviews(studio.run_id)
+    assert [r.video_version for r in reviews] == list(range(1, version + 1))
+    assert reviews[-1].decision == "approve"
 
 
 @needs_db

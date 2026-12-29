@@ -15,5 +15,9 @@ class FatalError(ReelforgeError):
     """키가 틀림, 권한 없음처럼 다시 해도 안 되는 경우."""
 
 
+class DoesNotFitError(FatalError):
+    """콘티의 글이 화면에 다 들어가지 않는 경우. 콘티를 줄여야 한다."""
+
+
 class ManualRequiredError(ReelforgeError):
     """게시됐는지 모름, 삭제 실패처럼 사람이 확인해야 하는 경우."""

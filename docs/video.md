@@ -62,11 +62,26 @@ nodes.update(video_nodes(voice, load_til=load_til))
 
 - **영상 시간표:** 대사가 들어 있어 State에 넣지 않고, 음성과 같은 폴더에 `timeline-<내용의 해시>.json`으로 둡니다. `M03`은 내용이 이름의 해시와 다르면 멈춥니다. `timings.json`도 `timings_sha256`과 다시 비교합니다. 시간표에 적힌 콘티 ID, 버전, `timings_sha256`이 지금 고른 콘티와 다르면 그리지 않습니다.
 - **제작 조건:** 두 노드 모두 시작할 때 다시 확인합니다. 멈췄다 이어 가면 `CHECK`를 거치지 않기 때문입니다. `M03`은 영상을 그린 뒤에도 한 번 더 확인합니다. 조건이 맞지 않으면 `ManualRequiredError`로 멈춥니다.
-- **버전:** `video_retry` + 1입니다. `M01`의 음성 폴더 번호와 같습니다. `video_id`는 한 실행에서 `{run_id}-video` 하나이고, 다시 만들면 버전만 올라갑니다.
+- **버전:** 완성해 `H02`에 올린 영상의 순번(1 + `H02`에서 반려·수정한 횟수)입니다. 글이 넘쳐 못 만든 시도는 세지 않아 `M01`의 음성 폴더 번호(`video_retry` + 1)보다 작을 수 있습니다. `video_id`는 한 실행에서 `{run_id}-video` 하나이고, 다시 만들면 버전만 올라갑니다.
 - **`qc`:** `make_video`가 규격이 맞는 영상만 돌려주므로 언제나 참입니다. 규격이 틀리면 노드가 오류로 멈춥니다.
 - **`publish_at`:** 빈 값입니다. 게시 시각은 [승인하는 사람이 정하기로](schema.md#게시-요청과-승인) 했고, `H02`는 시각을 받아야 승인합니다.
 - **`channel_id`:** M03에서 확인한 `BUFFER_CHANNEL_ID`를 전달합니다.
 - **`M03`이 도는 동안:** 47초 영상이면 10분이 넘게 걸리고, 그동안 이 실행의 DB 잠금을 계속 잡습니다.
+
+### 멈춘 실행 다시 잇기
+
+아래 두 오류만 관리자(`ADMIN`)가 원인을 없앤 뒤 이어 갈 수 있습니다. 다른 `FatalError`는 다시 돌리지 않습니다. 화면은 아직 없어 로그인한 관리자 세션으로 API를 부릅니다.
+
+| 멈춘 이유 | 먼저 할 일 |
+|---|---|
+| `P04`·`P05`: Personas에 페르소나 판본이 없음 | `uv run python scripts/register_personas.py`, `--check`로 확인 |
+| `M03`: 콘티 글이 화면에 다 들어가지 않음 | 없음. 다시 그려도 넘치면 `SHORTEN`에서 기다립니다 |
+
+1. `GET /admin/recovery/{run_id}/resume`로 `stage`와 `target`을 확인합니다. `stage`가 비어 있으면 이 방법으로 이을 수 없습니다.
+2. `POST /admin/recovery/{run_id}/resume`에 `{"stage": …, "target": …, "feedback": "확인한 내용"}`을 보냅니다. 같은 실행 ID와 체크포인트에서 그 단계만 다시 돕니다.
+3. `SHORTEN`에서 기다리면 `GET`의 `shorten.request_id`를 넣어 `POST /admin/recovery/{run_id}/shorten`에 `{"request_id": …, "decision": "edit_conti", "feedback": "줄일 내용"}`을 보냅니다. `edit_conti` 대신 `discard`로 폐기할 수 있습니다. 고친 콘티는 평가를 다시 거쳐 `M01`부터 만들고 `H02` 승인을 받습니다. 음성 비용이 다시 들며, 영상 재제작 횟수(2회)를 함께 씁니다.
+
+`P04`를 다시 돌릴 때 AI를 다시 부르지 않는 것은 `REELFORGE_DATA_DIR/storyboards`의 콘티 파일이 남아 있을 때입니다. 재개 요청은 단계마다 서버 로그에 실행 ID, 단계, 관리자 ID, 결과만 남고 `feedback` 원문은 남기지 않습니다.
 
 ## 함수만 쓰는 법
 
