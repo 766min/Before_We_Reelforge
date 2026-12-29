@@ -8,7 +8,7 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, TypedDict, cast
 
 from adapters import resources, save_once, storyboards, videos
 from adapters.mcp_call import read_approved
@@ -129,6 +129,10 @@ def _guarded_writer(
     return None
 
 
+class _ScheduleWriteOptions(TypedDict, total=False):
+    expected_scheduled_at: ScheduleExpectation
+
+
 def _write_publication_info(
     records: RecordStore,
     key: Key,
@@ -138,18 +142,19 @@ def _write_publication_info(
     guard: PublicationWriteGuard,
     expected_scheduled_at: ScheduleExpectation | None = None,
 ) -> None:
+    schedule: _ScheduleWriteOptions = {}
+    if expected_scheduled_at is not None:
+        schedule["expected_scheduled_at"] = expected_scheduled_at
     if (writer := _guarded_writer(records, key, guard)) is not None:
         writer.set_publish_info(
             key,
             values,
             page_id=page_id,
-            expected_scheduled_at=expected_scheduled_at,
             before_write=guard,
+            **schedule,
         )
         return
-    records.set_publish_info(
-        key, values, page_id=page_id, expected_scheduled_at=expected_scheduled_at
-    )
+    records.set_publish_info(key, values, page_id=page_id, **schedule)
 
 
 @dataclass(frozen=True)

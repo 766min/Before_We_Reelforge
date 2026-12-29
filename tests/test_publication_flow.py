@@ -1545,6 +1545,28 @@ def test_publication_unconfirmed_first_schedule_is_not_written_again(
     assert attempts == 1
 
 
+def test_publication_legacy_finish_keeps_existing_result_setter_signature(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = approved(run_id, tmp_path)
+    cards, publisher = Cards(run_id), Publisher()
+    monkeypatch.setattr(cards, "supports_publication_write_guard", False)
+    flow = nodes(Storage(), cards, publisher)
+    for step in ("S01", "S02", "B01"):
+        s.update(flow[step](s))
+    publisher.post = PostResult("PUBLISHED", REEL, SENT)
+    s.update(flow["V01"](s))
+    publish_info = cards.set_publish_info
+
+    def legacy_result(key: object, values: object, *, page_id: str) -> None:
+        publish_info(key, values, page_id=page_id)
+
+    monkeypatch.setattr(cards, "set_publish_info", legacy_result)
+    assert flow["F01"](s)["permalink"] == REEL
+    assert cards.writes[-2]["Instagram URL"] == REEL
+    assert cards.writes[-1] == ("Publish Status", "PUBLISHED")
+
+
 def test_publication_legacy_schedule_check_keeps_combined_conflict_blocked(
     run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
