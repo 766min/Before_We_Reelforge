@@ -5,6 +5,8 @@ import { type Account, api, ApiError, type Me, type Notice, ROLES } from "./api"
 import { Login } from "./login";
 import { Members } from "./members";
 import { AskName } from "./name";
+import { Reviews } from "./reviews";
+import { Selections } from "./selections";
 import { UploadHistory } from "./upload-history";
 import { Uploads } from "./uploads";
 
@@ -16,7 +18,14 @@ const GOOGLE_ERRORS: Record<string, string> = {
   password: "비밀번호로 가입한 이메일이에요. 비밀번호로 로그인해 주세요.",
 };
 
-const TABS = { uploads: "TIL 올리기", members: "팀원 관리", history: "업로드 기록" };
+const TABS = {
+  uploads: "TIL 올리기",
+  members: "팀원 관리",
+  selections: "콘티 고르기",
+  reviews: "영상 확인",
+  history: "업로드 기록",
+};
+const ADMIN_ONLY = ["members", "selections"]; // 권한은 서버가 확인한다
 
 export default function Page() {
   // undefined는 아직 확인 중, null은 로그인하지 않은 상태
@@ -94,7 +103,7 @@ export default function Page() {
     // 처음 열 때 한 번만 한다
   }, []);
 
-  const activeTab = me?.role === "USER" && tab === "members" ? "uploads" : tab;
+  const activeTab = me?.role === "USER" && ADMIN_ONLY.includes(tab) ? "uploads" : tab;
   return (
     <>
       <header>
@@ -156,7 +165,7 @@ export default function Page() {
         {me?.name && me.role && (
           <nav className="row">
             {(Object.keys(TABS) as (keyof typeof TABS)[])
-              .filter((name) => me.role === "ADMIN" || name !== "members")
+              .filter((name) => me.role === "ADMIN" || !ADMIN_ONLY.includes(name))
               .map((name) => (
                 <button key={name} aria-pressed={activeTab === name} onClick={() => setTab(name)}>
                   {TABS[name]}
@@ -164,10 +173,18 @@ export default function Page() {
               ))}
           </nav>
         )}
-        {me?.name && me.role === "ADMIN" && activeTab === "members" && (
+        {me?.name && me.role === "ADMIN" && tab === "members" && (
           <Members me={me} accounts={accounts} busy={busy} run={run} refresh={refresh} />
         )}
-        {me?.name && me.role && activeTab === "uploads" && <Uploads run={run} />}
+        {me?.name && me.role === "ADMIN" && tab === "selections" && (
+          <Selections busy={busy} run={run} />
+        )}
+        {me?.name && (tab === "reviews" && (me.role === "USER" || me.role === "ADMIN")) && (
+          <Reviews role={me.role} busy={busy} run={run} />
+        )}
+        {me?.name && me.role && activeTab === "uploads" && (
+          <Uploads run={run} />
+        )}
         {/* 역할이 바뀌면 새로 열어 다른 사람의 기록을 남기지 않는다 */}
         {me?.name && me.role && activeTab === "history" && (
           <UploadHistory key={me.role} role={me.role} busy={busy} run={run} />
