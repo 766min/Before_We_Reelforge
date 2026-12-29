@@ -19,17 +19,23 @@ from test_til_pipeline import (  # type: ignore[import-not-found]  # tests는 �
     _default_author,
     _default_evaluator,
     _draft_payload,
+    _judge_payload,
 )
 
-from adapters import adoptions, migrate, uploads
+from adapters import adoptions, migrate, original_comparisons, til_evaluations, uploads
 from adapters.checkpoint import open_run
 from adapters.db import connect
+from adapters.til_evaluations import TilEvaluation
 from adapters.uploads import NewFile
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from reelforge import original_judge, pipeline, refine_node, review_node
 from reelforge.adoption_evidence import AdoptionEvidenceReader
 from reelforge.adoption_node import AdoptionNode
+from reelforge.contracts.adoption import OriginalComparison
+from reelforge.contracts.documents import DocumentRef
 from reelforge.graph import run_status
 from reelforge.intake_node import make_dedup_key
+from reelforge.original_comparison import RULE
 from reelforge.pipeline import til_build
 from reelforge.refine_node import CATEGORIES
 from reelforge.runs import Build, answer, proceed, start
@@ -38,6 +44,47 @@ from reelforge.til_pipeline import ModelBinding, build_til_nodes
 from reelforge.til_reader import TilReader
 
 pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+INPUT_MARKER = "## 입력\n\n"
+
+
+def _comparison_reply(prompt: str, finding: str) -> str:
+    data = json.loads(prompt.split(INPUT_MARKER, 1)[1])
+
+    def first_nonblank(lines: list[str]) -> int:
+        for entry in lines:
+            number, _, content = entry.partition(": ")
+            if content.strip():
+                return int(number)
+        raise AssertionError("빈 본문")
+
+    return json.dumps(
+        {
+            "comparison_id": data["comparison_id"],
+            "rule_version": data["rule_version"],
+            "finding": finding,
+            "source_lines": [first_nonblank(item["lines"]) for item in data["originals"]],
+            "first_line": first_nonblank(data["first"]),
+        },
+        ensure_ascii=False,
+    )
+
+
+def _comparing_evaluator(
+    finding: str | None = "preserved",
+    base: Callable[[str], str] = _default_evaluator,
+) -> Callable[[str], str]:
+    def handler(prompt: str) -> str:
+        if prompt.startswith(original_judge.INSTRUCTIONS):
+            if finding is None:
+                raise TimeoutError("비교 응답 시간 초과")
+            return _comparison_reply(prompt, finding)
+        return base(prompt)
+
+    return handler
+
+
+def _comparison_calls(llm: ScriptedLLM) -> int:
+    return sum(prompt.startswith(original_judge.INSTRUCTIONS) for prompt in llm.prompts)
 
 
 class Silent:
@@ -55,7 +102,7 @@ class World:
     evaluator: Any
     folder: Path
 
-    def build(self, config_rev: str = "1") -> Build:
+    def build(self, config_rev: str = "1", *, compare_originals: bool = False) -> Build:
         return til_build(
             build_til_nodes(
                 files=self.files,
@@ -68,6 +115,7 @@ class World:
                 approved_destinations=APPROVED,
             ),
             config_rev=config_rev,
+            compare_originals=compare_originals,
         )
 
     @property
@@ -94,6 +142,22 @@ class World:
         with connect() as conn:
             return conn.execute(
                 "select actor, decision, decided_by from til_adoptions where run_id = %s",
+                (self.first["run_id"],),
+            ).fetchall()
+
+    def adoption_details(self) -> list[tuple[Any, ...]]:
+        with connect() as conn:
+            return conn.execute(
+                "select actor, decision, comparison_id, rule_version, comparison_passed"
+                " from til_adoptions where run_id = %s order by decided_at, adoption_id",
+                (self.first["run_id"],),
+            ).fetchall()
+
+    def comparisons(self) -> list[tuple[Any, ...]]:
+        with connect() as conn:
+            return conn.execute(
+                "select comparison_id, document_id, version, finding, comparison_passed, evaluator"
+                " from original_comparisons where run_id = %s order by created_at, comparison_id",
                 (self.first["run_id"],),
             ).fetchall()
 
@@ -134,7 +198,12 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
             saver.delete_thread(name)
         with connect() as conn:
             for table in (
-                *("til_adoptions", "til_evaluations", "external_resources"),
+                *(
+                    "til_adoptions",
+                    "original_comparisons",
+                    "til_evaluations",
+                    "external_resources",
+                ),
                 *("execution_events", "workflow_runs"),
             ):
                 conn.execute(f"delete from {table} where run_id = %s", (name,))
@@ -372,3 +441,230 @@ def test_other_settings_cannot_finish_an_interrupted_adoption(
     with suppress(RetryableError):
         proceed(run_id, world.build(), Silent())
     assert world.adoptions() == [("ADMIN", kept, "admin")]
+
+
+def test_preserved_comparison_auto_adopts_and_reaches_p04_without_h00(world: World) -> None:
+    world.evaluator = ScriptedLLM(_comparing_evaluator("preserved"))
+    build = til_build(
+        build_til_nodes(
+            files=world.files,
+            drafts_folder_id=DRAFTS_FOLDER,
+            runtime_folder=world.folder,
+            category=lambda topic_id: "docker",
+            contributor=lambda user_id: "작성자",
+            author=ModelBinding(world.author, "tera", *AUTHOR_DEST),
+            evaluator=ModelBinding(world.evaluator, "sol", *EVAL_DEST),
+            approved_destinations=APPROVED,
+        ),
+        config_rev="1",
+    )
+    with pytest.raises(RetryableError, match="연결하지 않은"):
+        start(world.first, build, Silent())
+
+    assert ("P04", "STARTED") in world.events()
+    assert ("H00", "WAITING") not in world.events()
+    assert _comparison_calls(world.evaluator) == 1
+    ((cid, doc_id, version, finding, passed, evaluator),) = world.comparisons()
+    assert (version, finding, passed, evaluator) == (1, "preserved", True, "sol")
+    assert doc_id.startswith("TIL-")
+    assert world.adoption_details() == [("SYSTEM", "APPROVED", cid, RULE, True)]
+
+
+@pytest.mark.parametrize(
+    ("finding", "expected_passed"),
+    [
+        ("omission", False),
+        ("error", False),
+        ("unknown", None),
+        (None, None),
+    ],
+)
+def test_non_preserved_or_timeout_comparison_waits_at_h00_and_persists_on_approval(
+    world: World, finding: str | None, expected_passed: bool | None
+) -> None:
+    world.evaluator = ScriptedLLM(_comparing_evaluator(finding))
+    waiting = start(world.first, world.build(compare_originals=True), Silent())
+
+    assert run_status(waiting) == "HELD"
+    assert waiting.interrupts[0].value["stage"] == "H00"
+    assert _comparison_calls(world.evaluator) == 1
+    comparisons = world.comparisons()
+    if finding is None:
+        assert comparisons == []
+        expected_id, expected_rule = None, None
+    else:
+        assert len(comparisons) == 1
+        expected_id, _, _, saved_finding, saved_passed, _ = comparisons[0]
+        assert (saved_finding, saved_passed) == (finding, expected_passed)
+        expected_rule = RULE
+
+    reply = world.reply(waiting.interrupts[0].value, "approve")
+    with pytest.raises(RetryableError, match="연결하지 않은"):
+        answer(world.first["run_id"], reply, world.build(compare_originals=True), Silent())
+    assert ("P04", "STARTED") in world.events()
+    assert world.adoption_details() == [
+        ("ADMIN", "APPROVED", expected_id, expected_rule, expected_passed)
+    ]
+
+
+def test_crash_after_saving_comparison_reuses_saved_row_on_proceed(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.evaluator = ScriptedLLM(_comparing_evaluator("preserved"))
+    real_save = pipeline._save_comparison
+    crashed = False
+
+    def save_then_crash(run_id: str, result: Any, evaluator: str) -> None:
+        nonlocal crashed
+        real_save(run_id, result, evaluator)
+        if not crashed:
+            crashed = True
+            raise RetryableError("체크포인트 저장 직전 중단")
+
+    monkeypatch.setattr(pipeline, "_save_comparison", save_then_crash)
+    with pytest.raises(RetryableError, match="중단"):
+        start(world.first, world.build(compare_originals=True), Silent())
+    assert len(world.comparisons()) == 1
+    assert _comparison_calls(world.evaluator) == 1
+
+    # 재실행하면 저장된 비교 행을 먼저 읽어 비교 AI를 다시 부르지 않는다
+    with pytest.raises(RetryableError, match="연결하지 않은"):
+        proceed(world.first["run_id"], world.build(compare_originals=True), Silent())
+    assert _comparison_calls(world.evaluator) == 1
+    ((cid, _, _, _, _, _),) = world.comparisons()
+    assert world.adoption_details() == [("SYSTEM", "APPROVED", cid, RULE, True)]
+
+
+def test_revised_v2_compares_v1_first_and_auto_adopts_v2(world: World) -> None:
+    first_fact, second_fact = _draft_payload()["facts"]
+
+    def author(prompt: str) -> str:
+        facts = [second_fact] if refine_node.REVISE in prompt else [first_fact, second_fact]
+        return json.dumps(_draft_payload(facts=facts), ensure_ascii=False)
+
+    def review_base(prompt: str) -> str:
+        if prompt.startswith(review_node.COMPARE) or first_fact["text"] not in prompt:
+            return str(_default_evaluator(prompt))
+        return json.dumps(_judge_payload(prompt, f1={"support": "MISSING"}), ensure_ascii=False)
+
+    world.author = ScriptedLLM(author)
+    world.evaluator = ScriptedLLM(_comparing_evaluator("preserved", base=review_base))
+    with pytest.raises(RetryableError, match="연결하지 않은"):
+        start(world.first, world.build(compare_originals=True), Silent())
+
+    assert _comparison_calls(world.evaluator) == 1
+    ((cid, _, version, finding, passed, _),) = world.comparisons()
+    assert (version, finding, passed) == (1, "preserved", True)
+    assert world.adoption_details() == [("SYSTEM", "APPROVED", cid, RULE, True)]
+    with open_run(world.first["run_id"]) as saver:
+        saved = world.build(compare_originals=True)(saver).get_state(
+            {"configurable": {"thread_id": world.first["run_id"]}}
+        )
+    assert saved.values["normalized_ref"].endswith("@2")
+
+
+def test_newer_comparison_after_auto_adoption_asks_admin_h00(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.evaluator = ScriptedLLM(_comparing_evaluator("preserved"))
+    real_save = AdoptionNode.save
+    crashed = False
+
+    def save_then_crash(self: AdoptionNode, target: Any) -> None:
+        nonlocal crashed
+        real_save(self, target)
+        if not crashed:
+            crashed = True
+            raise RetryableError("자동 채택 직후 중단")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AdoptionNode, "save", save_then_crash)
+        with pytest.raises(RetryableError, match="중단"):
+            start(world.first, world.build(compare_originals=True), Silent())
+    ((first_cid, _, _, _, _, _),) = world.comparisons()
+    assert world.adoption_details() == [("SYSTEM", "APPROVED", first_cid, RULE, True)]
+
+    with open_run(world.first["run_id"]) as saver:
+        snap = world.build(compare_originals=True)(saver).get_state(
+            {"configurable": {"thread_id": world.first["run_id"]}}
+        )
+    state = cast(State, snap.values)
+    raw_doc, _, raw_ver = state["normalized_ref"].partition("@")
+    ref = DocumentRef(document_id=raw_doc, version=int(raw_ver))
+    evidence = AdoptionEvidenceReader(
+        files=world.files,
+        read_comparison=lambda first, sources: _latest_comparison(first, sources),
+    )
+    current, content = evidence._read_stored_til(ref)
+    first, _ = evidence._read_first(ref, current, content)
+    newer = original_judge.OriginalJudge(
+        reader=evidence,
+        destinations=APPROVED,
+        model=refine_node.RefineModel(world.evaluator, *EVAL_DEST),
+        author="tera",
+        evaluator="sol",
+    )(ref)
+    assert newer is not None and newer.comparison.comparison_id != first_cid
+    with connect() as conn:
+        original_comparisons.save(conn, run_id=world.first["run_id"], result=newer, evaluator="sol")
+
+    waiting = proceed(world.first["run_id"], world.build(compare_originals=True), Silent())
+    assert run_status(waiting) == "HELD"
+    assert waiting.interrupts[0].value["stage"] == "H00"
+    assert waiting.values["til_basis"]["comparison_id"] == newer.comparison.comparison_id
+    assert waiting.interrupts[0].value["basis_sha256"] == waiting.values["til_basis_sha256"]
+    assert first.version == 1
+
+
+@pytest.mark.parametrize("revoke", ["sharing", "first_block"])
+def test_sharing_revoked_or_first_block_skips_comparison_ai_and_blocks(
+    world: World, monkeypatch: pytest.MonkeyPatch, revoke: str
+) -> None:
+    run_id = world.first["run_id"]
+    real_review = review_node.ReviewNode.__call__
+
+    def review_then_mutate(self: review_node.ReviewNode, s: State) -> Any:
+        update = real_review(self, s)
+        with connect() as conn:
+            if revoke == "sharing":
+                conn.execute(
+                    "update uploaded_files set sharing = 'FORBIDDEN' where uploaded_by = %s",
+                    (run_id,),
+                )
+            else:
+                row = conn.execute(
+                    "select document_id, version, rubric_version, evaluator, sha256, decision"
+                    " from til_evaluations where run_id = %s order by created_at desc limit 1",
+                    (run_id,),
+                ).fetchone()
+                assert row is not None
+                doc_id, version, rubric, evaluator, digest, decision = row
+                til_evaluations.save(
+                    conn,
+                    TilEvaluation(
+                        evaluation_id=f"block-{os.urandom(4).hex()}",
+                        run_id=run_id,
+                        rubric_version=rubric,
+                        evaluator=evaluator,
+                        document_id=doc_id,
+                        version=version,
+                        sha256=digest,
+                        decision=decision,
+                        release="BLOCK",
+                    ),
+                )
+        return update
+
+    monkeypatch.setattr(review_node.ReviewNode, "__call__", review_then_mutate)
+    world.evaluator = ScriptedLLM(_comparing_evaluator("preserved"))
+    ended = start(world.first, world.build(compare_originals=True), Silent())
+    assert ended.values["til_adoption"] == "BLOCK"
+    assert run_status(ended) == "HELD"
+    assert _comparison_calls(world.evaluator) == 0
+    assert world.comparisons() == []
+    assert world.adoptions() == []
+
+
+def _latest_comparison(first: Any, sources: Any) -> OriginalComparison | None:
+    with connect() as conn:
+        return original_comparisons.latest(conn, first, sources)

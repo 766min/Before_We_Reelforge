@@ -955,7 +955,7 @@ def test_re_refinement_via_scan_schedule_stops_before_b01_on_pg16(
 
     scan = schedule.ScanSchedule(
         TopicDiscoveryRunner(
-            build=til_build(til, config_rev="cfg-pg-pipeline"),
+            build=til_build(til, config_rev="cfg-pg-pipeline", compare_originals=False),
             notifier=QUIET,
             config_rev="cfg-pg-pipeline",
         )

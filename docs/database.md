@@ -92,7 +92,14 @@ TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에
 
 답을 적지 못했으면 `runs.py`가 멈출 때나 그 실행을 다시 열 때 체크포인트에 있는 답으로 채웁니다. 같은 번호에 이미 적힌 내용이 체크포인트의 답과 다르면 고치지 않습니다. 그 실행의 답은 더 채우지 않고 로그에 이유를 남기며, 제작과 게시는 계속합니다. 이미 한 예약은 다시 하지 않습니다. 나중에 채운 줄은 뒤에 쌓이므로, 답한 때는 `created_at`이 아니라 `answered_at`을 봅니다.
 
-`external_resources`, `storyboard_candidates`, `til_adoptions`, `til_evaluations`에 새로 넣는 행은 `run_id`가 `workflow_runs`에 있어야 합니다. `runs.py`로 돌리면 먼저 만들어집니다. 테스트에서 직접 넣을 때는 `run_records.set_status(run_id, "DRAFT")`를 먼저 부릅니다. 테스트가 만든 평가 등 실행을 참조하는 행을 먼저 지우면 `made_runs` 픽스처가 등록된 실행 기록을 정리합니다.
+`external_resources`, `storyboard_candidates`, `til_adoptions`, `til_evaluations`, `original_comparisons`에 새로 넣는 행은 `run_id`가 `workflow_runs`에 있어야 합니다. `runs.py`로 돌리면 먼저 만들어집니다. 테스트에서 직접 넣을 때는 `run_records.set_status(run_id, "DRAFT")`를 먼저 부릅니다. 테스트가 만든 평가·원문 비교 등 실행을 참조하는 행을 먼저 지우면 `made_runs` 픽스처가 등록된 실행 기록을 정리합니다.
+
+### 원문 비교 결과 (`0018_original_comparisons.sql`)
+
+- `0018_original_comparisons.sql`은 원문 전체와 최초 정제본의 비교 결과를 저장하는 `original_comparisons` 표와 조회 인덱스 `original_comparisons_lookup (document_id, version, sha256, rule_version, created_at)`를 추가합니다.
+- 읽고 쓰는 코드는 [`original_comparisons.py`](../src/adapters/original_comparisons.py)에 있습니다. 저장한 기록은 고치거나 지우지 않으며, 본문 대신 원문 목록(`sources`), 참조(`source_refs`), 판정(`finding`), 통과 여부(`comparison_passed`), 근거 줄 번호(`source_lines`, `first_line`), 평가자(`evaluator`)만 남깁니다.
+- `finding`과 `comparison_passed`의 짝(`preserved`→`true`, `omission`/`error`→`false`, `unknown`→`null`)과 비어 있지 않은 같은 길이의 JSON 배열(`sources`, `source_refs`, `source_lines`)을 DB 제약과 Python 코드에서 함께 검사합니다.
+- 되돌려야 할 때는 앱 코드를 내린 뒤 `original_comparisons` 표를 제거합니다. 이미 쌓인 원문 비교 기록이 사라지므로 필요하면 먼저 [백업](#백업)합니다.
 
 ## 업로드 기록 보기
 [`uploads.py`](../src/adapters/uploads.py)가 올린 파일마다 `uploaded_files`에 한 줄씩 남깁니다. 컬럼과 규칙은 [공통 스키마](schema.md#업로드한-파일)에 있습니다. 본문은 저장하지 않고 해시(`sha256`)만 남깁니다.
