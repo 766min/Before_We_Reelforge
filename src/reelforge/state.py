@@ -196,6 +196,8 @@ class State(Input, total=False):
     publication: Literal["PENDING", "PUBLISHED", "UNKNOWN", "FAILED"]
     publication_error: str
     next_check_at: str
+    # Notion 예약 상태 동기화 재시도 가능 시각(UTC ISO). Buffer 확인 시각과 분리
+    scheduled_sync_after: str
     verification_ref: str
     permalink: str
     cleanup_verified: bool

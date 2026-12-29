@@ -151,6 +151,7 @@ changed.
 | `drive:approved_video` | Video ID | Video version | Approved MP4 SHA-256 | Run folder ID |
 | `notion:publications` | Video ID | Video version | Existing `save_once` fixed-field digest | Publications data source ID |
 | `notion:publication_first_schedule` | Video ID | Video version | SHA-256 of the card page ID | Publications data source ID |
+| `notion:publication_scheduled` | Video ID | Video version | SHA-256 of `[page_id, post_id]` (UTF-8) | Publications data source ID |
 
 | Stored status | Behavior |
 | --- | --- |
@@ -197,7 +198,7 @@ checkpoint or ledger write, even while Notion or the current sharing reader is
 unavailable. This DONE path does not upload, schedule, or read Drive/Notion first;
 V01 then verifies that same post. Fresh sends still perform both live guards.
 
-V01 remains `PublicationResultNode`. F01 uses `PublishRecordNode` with
+`PublicationNodes.verify` (`V01`) wraps `PublicationResultNode` so it keeps checking Buffer and syncs `Publish Status = SCHEDULED` when `V01` returns `PENDING`. F01 uses `PublishRecordNode` with
 `require_ledger=True`. Its extended card checks are injected at the RecordStore
 lookup boundary, preserving this order:
 
@@ -229,6 +230,7 @@ When Buffer also validates the channel and organization after upload, that check
 | Buffer reports an uncertain result | B01 keeps the ledger intent and marks the journal unknown. The graph routes to its existing manual path. |
 | The publisher reports a failure before creating the post | B01 records a failed attempt. A new booking after this recorded attempt needs reconciliation. |
 | Buffer still reports scheduled or sending | V01 returns `PENDING`. The next check is due at the booked time, or one minute after a check that happens at or after that time. |
+| Notion `Publish Status = SCHEDULED` sync | Inside `V01` (`verify`) when returning `PENDING`, V01 claims `notion:publication_scheduled` and writes `Buffer Post ID` (when blank) then `Publish Status = SCHEDULED`. V01 follows the same post-booking storyboard identity check as F01 (`Content Hash` edits are allowed when the registered page, data source, and `Drive File ID` still match). Through `GuardedPublicationWrites` / `PublicationWriteGuard`, each write re-validates the final row read inside the adapter (immutable video fields, relations, `Buffer Post ID` [exact match before status update], empty published evidence, `Scheduled At`, and allowed status transitions). `RetryableError` stores Notion backoff separately in `scheduled_sync_after = now + max(300s, retry_after)` while Buffer polling keeps `next_check_at = min(base_due, retry_at)` and skips Notion calls until `scheduled_sync_after` elapses. `external_resources` serializes Reelforge workers only; because Notion MCP lacks conditional `If-Match` updates, remote concurrent edits *after* the adapter's final read remain a protocol limitation. |
 | Buffer confirms publication | V01 saves the confirmed status and any actual timestamp and continues to F01. A link stays empty when it is missing, fails the ledger’s HTTPS format, contains a NUL, or cannot be encoded as UTF-8. |
 
 V01 accepts an ID only when the checkpoint, publication ledger and completed journal entry agree. When it confirms publication, it hands F01 the journal operation reference. Pair `PublicationResultNode` with `PublishRecordNode(publisher, records, require_ledger=True)`. In this mode an absent, empty or mismatched reference requires manual verification before F01 queries Buffer or reads or writes the Notion card. The two-argument constructor also validates any checkpoint that contains the `verification_ref` key, including an empty value. Legacy and pilot calls can use the two-argument constructor with checkpoints that omit the key.
