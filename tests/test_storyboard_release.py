@@ -472,6 +472,45 @@ def test_settle_release_recheck_detects_concurrent_block_or_revocation() -> None
     assert outcome_changed == "UNKNOWN"
 
 
+def test_settle_release_handles_concurrent_block_during_mark_clear() -> None:
+    saved = _board("run-1")
+    initial = _stored_board(saved)
+    ev = _stored_eval(saved)
+
+    def blocked_in_db(*_args: Any, **_kwargs: Any) -> None:
+        raise FatalError("공유가 금지된 콘티는 CLEAR로 바꿀 수 없습니다")
+
+    reads_block = iter([initial, initial, replace(initial, release="BLOCK")])
+    outcome = settle_release(
+        _state(),
+        saved["candidate_id"],
+        1,
+        "ev-1",
+        find_body=lambda _: FoundBody("drv-1", saved),
+        check_til=lambda *_: True,
+        read_board=lambda *_: next(reads_block),
+        latest_evaluation=lambda *_: ev,
+        mark_clear=blocked_in_db,
+        block=lambda *_: None,
+    )
+    assert outcome == "BLOCK"
+
+    reads_unknown = iter([initial, initial, initial])
+    with pytest.raises(FatalError, match="공유가 금지된"):
+        settle_release(
+            _state(),
+            saved["candidate_id"],
+            1,
+            "ev-1",
+            find_body=lambda _: FoundBody("drv-1", saved),
+            check_til=lambda *_: True,
+            read_board=lambda *_: next(reads_unknown),
+            latest_evaluation=lambda *_: ev,
+            mark_clear=blocked_in_db,
+            block=lambda *_: None,
+        )
+
+
 def test_wrap_evaluator_settles_only_scored_rows() -> None:
     s1 = _board("run-1", speaker="doldori")
     s2 = _board("run-1", speaker="ieum")
@@ -659,6 +698,36 @@ def test_pg_mark_clear_rejects_non_latest_and_mismatches(run: str) -> None:
             content_sha256=saved["content_sha256"],
             til_version=TIL.key,
         )
+
+
+@needs_db
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("total", 40),
+        ("run_id", "other-run"),
+    ],
+)
+def test_pg_mark_clear_rejects_inconsistent_score_or_run_id(
+    run: str, column: str, value: object
+) -> None:
+    saved = _board(run)
+    _pg_store_and_eval(run, saved, req_id=f"{run}-r1", eval_id=f"{run}-e1", total=90)
+    with connect() as conn:
+        conn.execute(
+            f"update storyboard_evaluations set {column} = %s where evaluation_id = %s",
+            (value, f"{run}-e1"),
+        )
+    with pytest.raises(FatalError, match="CLEAR 전환 조건"):
+        storyboards.mark_clear(
+            saved["candidate_id"],
+            1,
+            evaluation_id=f"{run}-e1",
+            content_sha256=saved["content_sha256"],
+            til_version=TIL.key,
+        )
+    row = storyboards.read(saved["candidate_id"], 1)
+    assert row and row.release == "UNKNOWN"
 
 
 @needs_db

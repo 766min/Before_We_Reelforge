@@ -5,7 +5,7 @@ from collections.abc import Callable
 from typing import Literal, Protocol
 
 from adapters import storyboards
-from common.exceptions import ManualRequiredError
+from common.exceptions import FatalError, ManualRequiredError
 from ports.storyboards import StoredEvaluation, StoredStoryboard
 from storyboard.pilot import validate_saved
 
@@ -126,13 +126,19 @@ def settle_release(
         != (board.content_sha256, board.drive_file_id, board.til_version)
     ):
         return "UNKNOWN"
-    mark_clear(
-        candidate_id,
-        version,
-        evaluation_id=evaluation_id,
-        content_sha256=board.content_sha256,
-        til_version=board.til_version,
-    )
+    try:
+        mark_clear(
+            candidate_id,
+            version,
+            evaluation_id=evaluation_id,
+            content_sha256=board.content_sha256,
+            til_version=board.til_version,
+        )
+    except FatalError:
+        after = read_board(candidate_id, version)
+        if after is not None and after.release == "BLOCK":
+            return "BLOCK"
+        raise
     return "CLEAR"
 
 

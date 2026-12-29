@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -110,25 +111,27 @@ class PinnedPilotPrompt:
             },
             ensure_ascii=False,
         ).encode("utf-8")
-        with _PIN_LOCK:
+        fd, tmp_name = tempfile.mkstemp(dir=self.folder)
+        tmp_path = Path(tmp_name)
+        try:
             try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                existing = self._read_if_present(path)
-            else:
-                file_obj = None
+                file_obj = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            try:
+                file_obj.write(payload)
+            finally:
+                file_obj.close()
+            with _PIN_LOCK:
                 try:
-                    file_obj = os.fdopen(fd, "wb")
-                    file_obj.write(payload)
-                    file_obj.close()
-                except BaseException:
-                    if file_obj is not None:
-                        file_obj.close()
-                    else:
-                        os.close(fd)
-                    path.unlink(missing_ok=True)
-                    raise
-                return prompt
+                    os.link(tmp_path, path)
+                except FileExistsError:
+                    existing = self._read_if_present(path)
+                else:
+                    return prompt
+        finally:
+            tmp_path.unlink(missing_ok=True)
         if existing is None:
             raise ManualRequiredError("저장한 프롬프트 파일을 읽을 수 없습니다.")
         return self._resume(existing)

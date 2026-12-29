@@ -47,9 +47,42 @@ def _extract_payload(text: object) -> dict[str, object] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _sources_match_til(sources: object, til_version: str) -> bool:
+    prefix = f"{til_version}#"
+    return (
+        isinstance(sources, list)
+        and bool(sources)
+        and all(
+            isinstance(item, dict)
+            and isinstance(item.get("ref"), str)
+            and item["ref"].startswith(prefix)
+            for item in sources
+        )
+    )
+
+
+def _revision_matches_target(revision: object, target_id: str, version: int) -> bool:
+    if not isinstance(revision, dict):
+        return False
+    prev = revision.get("previous_storyboard")
+    return (
+        revision.get("candidate_id") == target_id
+        and type(revision.get("previous_version")) is int
+        and revision.get("previous_version") == version
+        and isinstance(prev, dict)
+        and prev.get("candidate_id") == target_id
+        and type(prev.get("version")) is int
+        and prev.get("version") == version
+    )
+
+
 def _allowed_fields(
     payload: dict[str, object] | None,
     purpose: Literal["GENERATE_STORYBOARD", "REVISE_STORYBOARD"],
+    *,
+    target_id: str,
+    version: int,
+    til_version: str | None,
 ) -> tuple[str, ...]:
     if payload is None:
         return ()
@@ -58,7 +91,14 @@ def _allowed_fields(
         return ()
     if any(payload[key] is None for key in _REQUIRED_KEYS):
         return ()
-    if (payload.get("revision") is not None) != (purpose == "REVISE_STORYBOARD"):
+    revision = payload.get("revision")
+    if (revision is not None) != (purpose == "REVISE_STORYBOARD"):
+        return ()
+    if purpose == "REVISE_STORYBOARD" and not _revision_matches_target(
+        revision, target_id, version
+    ):
+        return ()
+    if til_version is not None and not _sources_match_til(payload.get("sources"), til_version):
         return ()
     return tuple(
         field
@@ -103,32 +143,35 @@ def _read_revisable_board(
     return board
 
 
-def _sharing_ok(
+def _checked_til_version(
     purpose: Literal["GENERATE_STORYBOARD", "REVISE_STORYBOARD"],
     target_id: str,
     version: int,
     read_board: Callable[[str, int], StoredStoryboard | None],
     check_til: Callable[[str], bool | None] | None,
-) -> bool:
+) -> str | None:
     if check_til is None:
-        return False
+        return None
     if purpose == "GENERATE_STORYBOARD":
-        return check_til(f"{target_id}@{version}") is True
+        til_version = f"{target_id}@{version}"
+        return til_version if check_til(til_version) is True else None
     board = _read_revisable_board(target_id, version, read_board)
     if board is None:
-        return False
+        return None
     if check_til(board.til_version) is not True:
-        return False
+        return None
     refreshed = _read_revisable_board(target_id, version, read_board)
-    return refreshed is not None and (
+    if refreshed is None or (
         refreshed.content_sha256,
         refreshed.drive_file_id,
         refreshed.til_version,
-    ) == (
+    ) != (
         board.content_sha256,
         board.drive_file_id,
         board.til_version,
-    )
+    ):
+        return None
+    return board.til_version
 
 
 @dataclass(frozen=True)
@@ -161,13 +204,20 @@ class StoryboardPreflight:
         destination_ok = (
             valid_destination and (resolved_service, resolved_project) in self.destinations
         )
-        sharing_ok = (
-            destination_ok
-            and valid_target
-            and _sharing_ok(purpose, target_id, version, self.read_board, self.check_til)
+        checked_til = (
+            _checked_til_version(purpose, target_id, version, self.read_board, self.check_til)
+            if destination_ok and valid_target
+            else None
         )
+        sharing_ok = checked_til is not None
         payload = _extract_payload(text)
-        allowed_fields = _allowed_fields(payload, purpose)
+        allowed_fields = _allowed_fields(
+            payload,
+            purpose,
+            target_id=target_id,
+            version=version,
+            til_version=checked_til,
+        )
         fields_ok = bool(allowed_fields)
         redaction_ok = is_safe_text(text) and not _leaks(payload)
         return TransmissionCheck(

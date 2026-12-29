@@ -380,6 +380,65 @@ def test_revise_blocks_when_board_changes_during_check_til(
             "REVISE_STORYBOARD",
             _prompt({k: v for k, v in _gen_payload().items() if k != "revision"}),
         ),
+        (
+            "REVISE_STORYBOARD",
+            _prompt(_gen_payload(revision="not-a-dict")),
+        ),
+        (
+            "REVISE_STORYBOARD",
+            _prompt(
+                _revise_payload(
+                    saved=to_saved(
+                        Storyboard.model_validate_json(_OUTPUT),
+                        candidate_id="other-board",
+                        version=1,
+                        speaker_id="doldori",
+                        persona_version="doldori@1",
+                    )
+                )
+            ),
+        ),
+        (
+            "REVISE_STORYBOARD",
+            _prompt(
+                _revise_payload(
+                    saved=to_saved(
+                        Storyboard.model_validate_json(_OUTPUT),
+                        candidate_id=BOARD_ID,
+                        version=2,
+                        speaker_id="doldori",
+                        persona_version="doldori@1",
+                    )
+                )
+            ),
+        ),
+        ("GENERATE_STORYBOARD", _prompt(_gen_payload(sources=[]))),
+        (
+            "GENERATE_STORYBOARD",
+            _prompt(_gen_payload(sources=[{"ref": "OTHER-TIL@1#1", "text": "다른 TIL"}])),
+        ),
+        (
+            "REVISE_STORYBOARD",
+            _prompt(_revise_payload(sources=[{"ref": "OTHER-TIL@1#1", "text": "다른 TIL"}])),
+        ),
+        (
+            "REVISE_STORYBOARD",
+            _prompt(
+                _revise_payload()
+                | {
+                    "revision": cast(dict[str, Any], _revise_payload()["revision"])
+                    | {
+                        "previous_storyboard": cast(
+                            dict[str, Any],
+                            cast(dict[str, Any], _revise_payload()["revision"])[
+                                "previous_storyboard"
+                            ],
+                        )
+                        | {"candidate_id": "other-board"}
+                    }
+                }
+            ),
+        ),
     ],
 )
 def test_bad_payload_or_purpose_mismatch_fails_fields_without_leaking(

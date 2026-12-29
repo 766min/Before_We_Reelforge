@@ -260,6 +260,7 @@ def test_file_exists_error_race_resumes_existing_pin_without_overwriting(tmp_pat
     assert resumed_calls == [(asdict(existing_prompt.ref), TEMPLATE_VERSION, False)]
     written = json.loads((folder / "run-race.prompt.json").read_text(encoding="utf-8"))
     assert written["ref"] == asdict(existing_prompt.ref)
+    assert [p.name for p in folder.iterdir()] == ["run-race.prompt.json"]
 
 
 def test_write_failure_unlinks_partial_file(
@@ -286,7 +287,7 @@ def test_write_failure_unlinks_partial_file(
     monkeypatch.setattr(os, "fdopen", bad_fdopen)
     with pytest.raises(OSError, match="disk full"):
         pinned(_state("run-fail"))
-    assert not (folder / "run-fail.prompt.json").exists()
+    assert list(folder.iterdir()) == []
 
 
 def test_pinned_pilot_prompt_works_as_storyboard_node_load_prompt(
