@@ -3,6 +3,7 @@
 import json
 import os
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -14,7 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import StateSnapshot
-from test_pipeline import Silent, World  # type: ignore[import-not-found]  # tests는 패키지가 아니다
+from test_pipeline import Silent, World, _comparing_evaluator, _revise_once  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 from test_pipeline import world as world
 from test_storyboard_node import OUTPUT  # type: ignore[import-not-found]
 from test_til_pipeline import (  # type: ignore[import-not-found]
@@ -27,7 +28,7 @@ from test_til_pipeline import (  # type: ignore[import-not-found]
 )
 from test_voice_node import sound  # type: ignore[import-not-found]
 
-from adapters import resources, run_records, storyboards, videos
+from adapters import resources, run_records, storyboards, til_evaluations, videos
 from adapters.db import connect
 from adapters.notion import _PAGE, _check_page, _page_id, _same_id
 from adapters.video import Video
@@ -484,6 +485,64 @@ def test_one_run_goes_from_the_uploaded_til_to_the_publication_record(studio: St
         *("A01", "P01", "P02", "P04", "E01", "M01", "M02", "M03"),
         *("S01", "S02", "B01", "F01"),
     }
+
+
+@needs_db
+def test_opted_in_comparison_reaches_video_review_without_h00(studio: Studio) -> None:
+    w = studio.world
+    til = _til(w.files, w.author, ScriptedLLM(_comparing_evaluator()), studio.folder)
+    build = _build(til, studio.outside, studio.folder, compare_originals=True)
+    waiting = start(w.first, build, Silent())
+    assert waiting.interrupts[0].value["stage"] == "H02"
+    assert ("H00", "WAITING") not in w.events()
+    ((cid, _, _, _, passed, _),) = w.comparisons()
+    assert passed is True
+    assert w.adoption_details() == [("SYSTEM", "APPROVED", cid, "original-v1", True)]
+
+
+@needs_db
+@pytest.mark.parametrize("after", ["read", "load"])
+def test_first_version_blocked_during_final_til_read_stops_e01(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch, after: str
+) -> None:
+    w = studio.world
+    _revise_once(w)
+    til = _til(w.files, w.author, w.evaluator, studio.folder)
+    build = _build(til, studio.outside, studio.folder, compare_originals=True)
+    read = TilReader.__call__ if after == "read" else StoryboardEvaluator._adopted
+    reads = 0
+    # 다른 후보의 읽기가 먼저 실패하지 않도록 E01을 순서대로 실행한다.
+    monkeypatch.setattr(
+        "reelforge.storyboard_evaluator.ThreadPoolExecutor",
+        lambda max_workers: ThreadPoolExecutor(1),
+    )
+
+    def block_after_read(self: Any, state: State) -> Any:
+        nonlocal reads
+        found = read(self, state)
+        if ("E01", "STARTED") in w.events():
+            reads += 1
+        if reads == 2:
+            with connect() as conn:
+                first = til_evaluations.latest(conn, found.ref.model_copy(update={"version": 1}))
+                assert first and first.release == "CLEAR"
+                til_evaluations.save(
+                    conn,
+                    first.model_copy(
+                        update={"evaluation_id": f"{studio.run_id}-block", "release": "BLOCK"}
+                    ),
+                )
+        return found
+
+    if after == "read":
+        monkeypatch.setattr(TilReader, "__call__", block_after_read)
+    else:
+        monkeypatch.setattr(StoryboardEvaluator, "_adopted", block_after_read)
+    with pytest.raises(
+        ManualRequiredError, match="읽는 동안" if after == "read" else "전송을 차단"
+    ):
+        start(w.first, build, Silent())
+    assert reads == 2 and not studio.outside.judged
 
 
 @needs_db

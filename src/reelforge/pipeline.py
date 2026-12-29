@@ -8,9 +8,10 @@ from typing import Any, NoReturn
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
-from adapters import notion, storyboards
+from adapters import notion, original_comparisons, storyboards
 from adapters.approved_video import ApprovedVideos
 from adapters.buffer import BufferPublisher
+from adapters.db import connect
 from adapters.elevenlabs import ElevenLabs, speaker_voices
 from adapters.storyboard_bodies import StoryboardBodies
 from adapters.storyboard_records import StoryboardRecords
@@ -26,10 +27,14 @@ from storyboard.generate import PERSONAS
 
 from . import til_documents
 from .adoption_evidence import AdoptionEvidenceReader
-from .adoption_node import AdoptionNode
+from .adoption_node import AdoptionNode, _blocked, _ref
+from .contracts.adoption import AdoptionSource, OriginalComparison
+from .contracts.documents import StoredTil
 from .evaluation.versions import STORYBOARD_RUBRIC_VERSION, STORYBOARD_SELECTION_POLICY_VERSION
 from .graph import NODES, Node, Update, build_graph
 from .intake_node import IntakeNode
+from .original_comparison import Result
+from .original_judge import OriginalJudge
 from .prompts import PinnedPilotPrompt
 from .publication_flow import ApprovedVideoStore, build_publication_nodes
 from .recovery_nodes import CleanupRunVideoNode, RecoverPublicationNode
@@ -85,13 +90,41 @@ def services_from_env(*, voice_project: str) -> Services:
     )
 
 
-def til_build(til: TilNodes, *, config_rev: str) -> Build:
+def _read_comparison(
+    first: StoredTil, sources: tuple[AdoptionSource, ...]
+) -> OriginalComparison | None:
+    with connect() as conn:
+        return original_comparisons.latest(conn, first, sources)
+
+
+def _save_comparison(run_id: str, result: Result, evaluator: str) -> None:
+    saving = False
+    try:
+        with connect() as conn:
+            original_comparisons.save(conn, run_id=run_id, result=result, evaluator=evaluator)
+            saving = True
+    except ManualRequiredError:
+        # 저장 직전 커밋 결과가 불분명한 경우만 재시도해 이미 저장된 행을 재사용한다
+        if saving:
+            raise RetryableError("원문 비교 기록이 저장됐는지 알 수 없습니다.") from None
+        raise
+
+
+def til_build(til: TilNodes, *, config_rev: str, compare_originals: bool = True) -> Build:
     """runs의 start, answer, proceed에 넣는 build. 채택한 뒤 P04에서 멈춘다.
 
     config_rev: til을 만든 설정의 버전. runs가 다른 설정으로 시작한 실행을 막는다.
+    compare_originals: P02가 READY를 돌려준 뒤 원문 비교를 실행하고 저장한다.
     """
     # P04에서 멈춰 쓰이지 않는다. 설정이 없는 StoryboardSelection은 모두 막는다
-    return _build(til, _evidence(til), StoryboardSelection(), {}, config_rev=config_rev)
+    return _build(
+        til,
+        _evidence(til, compare_originals=compare_originals),
+        StoryboardSelection(),
+        {},
+        config_rev=config_rev,
+        compare_originals=compare_originals,
+    )
 
 
 def production_build(
@@ -106,6 +139,7 @@ def production_build(
     storyboards_folder_id: str,
     storyboard_folder: Path,
     video_folder: Path,
+    compare_originals: bool = False,
     cleanup_enabled: bool = False,
 ) -> Build:
     """til_build에 콘티, 제작, 게시·복구(P04부터 F01·X01·C01까지)를 더 잇는다.
@@ -116,6 +150,7 @@ def production_build(
     빠지거나 허용되지 않은 설정은 여기서 막아 외부를 한 번도 부르지 않는다.
 
     config_rev: til_build와 같다. 아래 설정이나 프롬프트 라벨을 바꿀 때도 함께 바꾼다.
+    compare_originals: #99의 기준을 확인한 환경에서만 원문 비교와 자동 채택을 켠다.
     writer: P04와 P05의 AI. 보낼 곳이 P01·P02와 같은 허용 목록에 있어야 한다.
     evaluator: E01의 AI. writer와 다른 모델이어야 하고 보낼 곳도 같은 허용 목록에 있어야 한다.
     may_send: 생략하면 허용 목록·TIL 공유·입력 필드·민감 정보를 매번 검사하는
@@ -148,7 +183,7 @@ def production_build(
     if silent := sorted(name for name in PERSONAS if not services.voices.get(name)):
         raise FatalError(f"음성을 정하지 않은 화자입니다: {', '.join(silent)}")
 
-    evidence = _evidence(til)
+    evidence = _evidence(til, compare_originals=compare_originals)
     read_til = TilReader(evidence, til.load.files)
     confirm_sharing = partial(
         confirm_current_til_sharing, allow_decider=til.preflight.allow_decider
@@ -287,6 +322,7 @@ def production_build(
             ),
         },
         config_rev=config_rev,
+        compare_originals=compare_originals,
     )
 
 
@@ -309,9 +345,10 @@ def scheduled_runner(
     )
 
 
-def _evidence(til: TilNodes) -> AdoptionEvidenceReader:
+def _evidence(til: TilNodes, *, compare_originals: bool = False) -> AdoptionEvidenceReader:
     # 정제할 때와 다른 파일이나 공유 기준으로 채택하지 않게 P01·P02의 것을 그대로 쓴다
-    return AdoptionEvidenceReader(files=til.load.files, allow_decider=til.preflight.allow_decider)
+    reader = AdoptionEvidenceReader(files=til.load.files, allow_decider=til.preflight.allow_decider)
+    return replace(reader, read_comparison=_read_comparison) if compare_originals else reader
 
 
 def _build(
@@ -321,12 +358,35 @@ def _build(
     connected: Mapping[str, Node],
     *,
     config_rev: str,
+    compare_originals: bool,
 ) -> Build:
     adoption = AdoptionNode(evidence)
+    judge = OriginalJudge(
+        reader=evidence,
+        destinations=til.preflight.destinations,
+        model=til.review.model,
+        author=til.review.author,
+        evaluator=til.review.evaluator,
+    )
+
+    def review(s: State) -> Update:
+        update = til.review(s)
+        raw_ref = update.get("normalized_ref")
+        if update.get("til_status") == "READY" and raw_ref:
+            ref = _ref(raw_ref)
+            run_id = s["run_id"]
+            checked = evidence(run_id, ref)
+            if checked and not checked.comparison and not _blocked(run_id, ref, checked):
+                result = judge(ref)
+                if result is not None:
+                    _save_comparison(run_id, result, til.review.evaluator)
+        return update
+
     nodes: dict[str, Node] = {
         **dict.fromkeys(NODES, _not_connected),
         "A01": IntakeNode(),
         **til.as_graph_nodes(),
+        "P02": review if compare_originals else til.review,
         **connected,
     }
 

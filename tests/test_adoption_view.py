@@ -63,7 +63,7 @@ class Opened:
             evaluator=ModelBinding(world.evaluator, "sol", *EVAL_DEST),
             approved_destinations=APPROVED,
         )
-        self.build = til_build(til, config_rev="1")
+        self.build = til_build(til, config_rev="1", compare_originals=False)
         self.til = til
         read = AdoptionEvidenceReader(
             files=til.load.files, allow_decider=til.preflight.allow_decider

@@ -1102,6 +1102,33 @@ def _third_version_run(ledger: InMemoryLedger, after_p02: Callable[[], None]) ->
     )
 
 
+@pytest.mark.parametrize("admin", [False, True])
+def test_first_version_block_prevents_third_version_adoption(
+    ledger: InMemoryLedger, admin: bool
+) -> None:
+    def block_first() -> None:
+        first = next(rec for rec in ledger.evaluations.values() if rec.version == 1)
+        ledger.eval_save(
+            object(), first.model_copy(update={"evaluation_id": "v1-block", "release": "BLOCK"})
+        )
+
+    def after_p02() -> None:
+        if admin:
+            ledger.comparison_mode = "none"
+        else:
+            block_first()
+
+    run = _third_version_run(ledger, after_p02).start()
+    if admin:
+        assert run.waiting["stage"] == "H00"
+        block_first()
+        run.resume(run.answer(decision="approve"))
+    assert run.state["til_adoption"] == "BLOCK"
+    assert "ADOPT_SAVE" not in run.calls
+    assert "P04" not in run.calls
+    assert len(ledger.adoptions_log) == 1
+
+
 def test_third_version_is_adopted_when_every_record_matches(ledger: InMemoryLedger) -> None:
     run = _third_version_run(ledger, lambda: None).start()
     assert run.state["normalized_ref"] == "TIL-DOC-001@3"

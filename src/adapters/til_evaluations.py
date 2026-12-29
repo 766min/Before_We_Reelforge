@@ -95,6 +95,22 @@ def save(conn: Connection[tuple[Any, ...]], record: TilEvaluation) -> None:
         raise FatalError(f"같은 평가 ID가 다른 내용으로 저장돼 있습니다: {record.key}")
 
 
+def earlier_sharing_clear(conn: Connection[tuple[Any, ...]], til: DocumentRef) -> bool:
+    """이전 저장 판본의 최신 평가 중 공유 금지나 평가 누락이 있으면 전송을 막는다."""
+    if til.version == 1:
+        return True
+    blocked = conn.execute(
+        "select 1 from document_versions v"
+        " where v.document_id = %s and v.version < %s and v.status = 'STORED'"
+        " and (select e.release from til_evaluations e"
+        " where e.document_id = v.document_id and e.version = v.version"
+        " order by e.created_at desc, e.evaluation_id desc limit 1) is distinct from 'CLEAR'"
+        " limit 1",
+        (til.document_id, til.version),
+    ).fetchone()
+    return blocked is None
+
+
 def stored_between(
     conn: Connection[tuple[Any, ...]], before: DocumentRef, after: DocumentRef
 ) -> bool:

@@ -107,7 +107,7 @@ class AdoptionEvidenceReader:
         assessment = _build_assessment(record, markdown_text, parsed)
         first, _ = self._read_first(ref, current, content)
         sources = self._read_sources(parsed)
-        previous, revision = self._read_revision(ref, first, record)
+        previous, revision, earlier_clear = self._read_revision(ref, first, record)
         comparison = self.read_comparison(first, tuple(row.source for row in sources))
         return Evidence(
             assessment=assessment,
@@ -119,6 +119,7 @@ class AdoptionEvidenceReader:
             comparison=comparison,
             previous=previous,
             revision=revision,
+            earlier_clear=earlier_clear,
         )
 
     def _read_stored_til(
@@ -211,9 +212,9 @@ class AdoptionEvidenceReader:
 
     def _read_revision(
         self, ref: DocumentRef, first: StoredTil, record: TilEvaluation
-    ) -> tuple[PreviousTil | None, RevisionComparison | None]:
+    ) -> tuple[PreviousTil | None, RevisionComparison | None, bool]:
         if ref.version == first.version:
-            return None, None
+            return None, None, True
         prev_issued = self.read_previous_stored(ref.document_id, ref.version)
         previous = None
         if prev_issued:
@@ -238,7 +239,22 @@ class AdoptionEvidenceReader:
             if (record.compared_evaluation_id is not None and record.adopted is not None)
             else None
         )
-        return previous, revision
+        return previous, revision, self._earlier_clear(first, prev_issued)
+
+    def _earlier_clear(self, first: StoredTil, previous: Issued | None) -> bool:
+        """직전 판보다 앞선 저장 판본에 새 공유 제한이 생겼는지 확인한다."""
+        while previous and previous.version > first.version:
+            older = self.read_previous_stored(first.document_id, previous.version)
+            if not older or not first.version <= older.version < previous.version:
+                return False
+            ref = DocumentRef(document_id=first.document_id, version=older.version)
+            latest = self.read_evaluation(ref)
+            if not latest or latest.release != "CLEAR":
+                return False
+            if older.version == first.version and latest.sha256 != first.sha256:
+                return False
+            previous = older
+        return True
 
 
 def _build_assessment(
