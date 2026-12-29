@@ -8,13 +8,14 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from adapters import migrate, run_records, storyboards
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError
+from ports.prompt import Prompt
 from ports.storyboards import EvaluationDispatch, StoredStoryboard, StoryboardStore
 from reelforge.contracts.documents import DocumentRef
 from reelforge.evaluation import (
@@ -32,6 +33,12 @@ from reelforge.evaluation.persona import (
     Result,
     evaluate,
 )
+from reelforge.graph import aggregate
+from reelforge.state import State
+from reelforge.storyboard_evaluator import StoryboardEvaluator
+from reelforge.storyboard_node import MASTER, AdoptedTil, FoundBody, StoryboardNode
+from reelforge.storyboard_selection import StoryboardSelection
+from reelforge.til_pipeline import ModelBinding
 from storyboard.pilot import PilotInput, Storyboard, to_saved
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
@@ -514,6 +521,115 @@ def test_e01_resumes_pending_and_completed_requests_for_the_same_dispatch(run: s
     result = STORE.save_evaluation(judge(first, f"{run}-evaluation"))
     assert storyboards.begin_evaluation(restarted, dispatch) == (first.request, result)
     assert STORE.latest_evaluation(candidate, 1) == result
+
+
+@needs_db
+def test_e01_board_observation_reaches_p05_revision_and_the_next_evaluation(
+    run: str, tmp_path: Path
+) -> None:
+    saved = board(run, speaker="master")
+    candidate = store(saved, run)
+    draft_id = f"{run}-1"
+    bodies = {draft_id: saved}
+    til = AdoptedTil(
+        TIL, "a" * 64, SOURCE.topic, SOURCE.answer, SOURCE.visual_requirement, tuple(SOURCE.sources)
+    )
+    state = cast(
+        State,
+        {
+            "run_id": run,
+            "phase": "MASTER",
+            "til_adoption": "ADOPTED",
+            "normalized_ref": TIL.key,
+            "til_sha256": til.sha256,
+            "master_revision_count": 1,
+            "expected": [f"{candidate}@1"],
+            "candidates": {f"{candidate}@1": draft_id},
+        },
+    )
+
+    class JudgeModel:
+        def generate(self, prompt: str) -> str:
+            body = json.loads(prompt.split("\n\n## 입력\n\n", 1)[1])["storyboard"]
+            revised = body["version"] == 2
+            return json.dumps(
+                {
+                    "areas": AREAS if revised else AREAS | {"flow": 10, "visual": 10},
+                    "gates": GATES,
+                    "evidence_points": 10,
+                    "fabricated_experience": False,
+                    "fact_reversal": False,
+                    "evidence": [] if revised else [{"ref": "board:title", "text": body["title"]}],
+                    "findings": []
+                    if revised
+                    else [
+                        {
+                            "scene_id": None,
+                            "field": "title",
+                            "error_type": "CLARITY",
+                            "severity": "high",
+                            "description": "제목의 대상을 구체적으로 적으세요.",
+                            "suggestion": "볼륨을 제목에 넣으세요.",
+                            "evidence_refs": ["board:title"],
+                        }
+                    ],
+                }
+            )
+
+    class WriterModel:
+        def generate(self, prompt: str) -> str:
+            revision = json.loads(prompt.split("\n\n## 입력\n\n", 1)[1])["revision"]
+            assert revision["feedback"] == [
+                {
+                    "location": "title",
+                    "detail": "제목의 대상을 구체적으로 적으세요.\n볼륨을 제목에 넣으세요.",
+                    "evidence_refs": [],
+                }
+            ]
+            return json.dumps(json.loads(_OUTPUT) | {"title": "남아 있는 볼륨 확인하기"})
+
+    def find_body(row: StoredStoryboard) -> FoundBody | None:
+        file = row.drive_file_id
+        return FoundBody(file, bodies[file]) if file is not None and file in bodies else None
+
+    def save_body(body: dict[str, Any]) -> str:
+        new_file = f"{run}-{body['version']}"
+        bodies[new_file] = body
+        return new_file
+
+    evaluator = StoryboardEvaluator(
+        model=ModelBinding(JudgeModel(), "judge", "openai", "review"),
+        approved_destinations=frozenset({("openai", "review")}),
+        load_til=lambda _: til,
+        find_body=find_body,
+        author_for=lambda *_: "writer",
+        confirm_til_sharing=lambda *_: True,
+    )
+    selection = StoryboardSelection(expected_rubric="v2", expected_policy="p1")
+    assessed = cast(State, state | evaluator(state))
+    result = STORE.latest_evaluation(candidate, 1)
+    assert result is not None and result.decision == "REVISE"
+    assert result.findings[0]["board_refs"] == ["board:title"]
+    assert result.findings[0]["evidence_refs"] == []
+    e02 = aggregate(assessed, selection.judge, selection.can_override)
+    assert e02["next_action"] == "REVISE_MASTER"
+    writer = StoryboardNode(
+        MASTER,
+        lambda _: til,
+        STORE,
+        tmp_path / "storyboard",
+        save_body,
+        find_body,
+        lambda _: Prompt("fake", "1", "Write a revision.", "fixture"),
+        WriterModel(),
+        lambda *_, **__: True,
+    )
+    before_revision = cast(State, assessed | e02)
+    revised = cast(State, before_revision | writer(before_revision))
+    next_rows = evaluator(revised)["results"]
+    newer = STORE.latest_evaluation(candidate, 2)
+    assert newer is not None and newer.decision == "PASS"
+    assert next_rows[f"{candidate}@2"]["evaluation_id"] == newer.evaluation_id
 
 
 @needs_db

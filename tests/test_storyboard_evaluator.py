@@ -1,12 +1,18 @@
 import json
+from contextlib import nullcontext
 from dataclasses import asdict, replace
+from datetime import UTC, datetime
 from threading import Event
+from types import SimpleNamespace
 from typing import Any, NamedTuple, cast
 
 import pytest
 
+from adapters import adoptions, til_evaluations, uploads
+from adapters.uploads import Source
 from common.exceptions import ManualRequiredError, RetryableError
 from ports.storyboards import EvaluationDispatch, StoredEvaluation, StoredStoryboard
+from reelforge import storyboard_evaluator
 from reelforge.contracts.documents import DocumentRef
 from reelforge.evaluation.domain import StoryboardIdentity
 from reelforge.evaluation.persona import IndependentInput, PersonaEvent, Request, Result
@@ -153,6 +159,7 @@ def case() -> Case:
         find_body=lambda _: FoundBody("drive-1", saved),
         author_for=lambda state, board: "writer",
         store=ledger,
+        confirm_til_sharing=lambda _state, _til: True,
     )
     return Case(node, state, judge, ledger)
 
@@ -459,3 +466,85 @@ def test_unstorable_finding_can_be_retried_without_saving(case: Case, invalid: s
     node(state)
     assert len(ledger.requests) == 1 and list(ledger.saved) == [pending]
     assert ledger.saved[pending].findings[0]["suggestion"] == finding["suggestion"]
+
+
+def test_last_til_read_cannot_hide_a_sharing_revocation(case: Case) -> None:
+    node, state, judge, ledger = case
+    reads = 0
+    sharing_allowed = True
+    check_calls: list[int] = []
+
+    def load_til(current: State) -> AdoptedTil:
+        nonlocal reads, sharing_allowed
+        til = node.load_til(current)
+        reads += 1
+        if reads == 2:
+            sharing_allowed = False
+        return til
+
+    def confirm_sharing(_state: State, _til: AdoptedTil) -> bool:
+        check_calls.append(reads)
+        return sharing_allowed
+
+    with pytest.raises(ManualRequiredError):
+        replace(node, load_til=load_til, confirm_til_sharing=confirm_sharing)(state)
+    assert check_calls == [2]
+    assert not judge.calls and not ledger.saved
+
+
+def test_current_sharing_rechecks_the_original_revision_and_adoption(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    node, state, _, _ = case
+    til = node.load_til(state)
+    state = state | {
+        "topic_id": "topic",
+        "til_evaluation_id": "eval-1",
+        "source_refs": ["upload/S01@r1"],
+    }
+    original = Source(
+        "upload",
+        "S01",
+        "r1",
+        "upload-1",
+        1,
+        "b" * 64,
+        "SAVED",
+        "drive-source",
+        "ALLOWED",
+        datetime.now(UTC),
+        "writer",
+        "writer",
+        "topic",
+    )
+    adoption = SimpleNamespace(
+        run_id=state["run_id"],
+        sha256=til.sha256,
+        evaluation_id="eval-1",
+        decision="APPROVED",
+        sources=[original],
+    )
+    evaluation = SimpleNamespace(
+        run_id=state["run_id"],
+        sha256=til.sha256,
+        evaluation_id="eval-1",
+        decision="READY",
+        release="CLEAR",
+    )
+    monkeypatch.setattr(storyboard_evaluator, "connect", nullcontext)
+    monkeypatch.setattr(adoptions, "latest", lambda *_: adoption)
+    monkeypatch.setattr(til_evaluations, "latest", lambda *_: evaluation)
+    monkeypatch.setattr(uploads, "find", lambda *_: original)
+    monkeypatch.setattr(uploads, "latest_for_source", lambda _: original)
+
+    assert storyboard_evaluator.confirm_current_til_sharing(state, til)
+    monkeypatch.setattr(
+        uploads,
+        "latest_for_source",
+        lambda _: replace(original, revision="r2"),
+    )
+    with pytest.raises(ManualRequiredError):
+        storyboard_evaluator.confirm_current_til_sharing(state, til)
+    monkeypatch.setattr(uploads, "latest_for_source", lambda _: original)
+    adoption.decision = "REJECTED"
+    assert not storyboard_evaluator.confirm_current_til_sharing(state, til)

@@ -62,6 +62,12 @@ approved instructions explicitly. The payload comprises the authorized context,
 the saved storyboard and its registered evidence aliases. The existing input
 snapshot omits the writer's answer, feedback and revision history.
 
+After the last file read, E01 checks the latest TIL adoption, evaluation and
+original-source sharing records directly in the database before calling the
+model. If the integration uses a custom sharing decision policy, bind
+`confirm_til_sharing` to `confirm_current_til_sharing` with the same
+`allow_decider` as the adoption reader.
+
 ## Requests and results
 
 - PostgreSQL records the graph key, real model/service/project and exact

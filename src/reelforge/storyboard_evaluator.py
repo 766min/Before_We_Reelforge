@@ -12,7 +12,8 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict
 
-from adapters import storyboards
+from adapters import adoptions, storyboards, til_evaluations, uploads
+from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.storyboards import (
     EvaluationDispatch,
@@ -41,7 +42,8 @@ from .evaluation.persona import (
 )
 from .evaluation.versions import STORYBOARD_RUBRIC_VERSION, STORYBOARD_SELECTION_POLICY_VERSION
 from .graph import Update
-from .preflight import _leaks, is_safe_text
+from .preflight import _leaks, _same_uploader, is_safe_text
+from .raw_topic import _shareable
 from .state import Result as GraphResult
 from .state import State
 from .storyboard_node import AdoptedTil, FoundBody, _can_retry
@@ -51,6 +53,50 @@ INSTRUCTIONS = (
     Path(__file__).with_name("storyboard_evaluator_prompt.md").read_text(encoding="utf-8")
 )
 _FIELDS = ("context", "storyboard", "aliases")
+
+
+def confirm_current_til_sharing(
+    state: State,
+    til: AdoptedTil,
+    *,
+    allow_decider: Callable[[uploads.Source], bool] = _same_uploader,
+) -> bool:
+    """Recheck database records after the final Drive reads, without reading bodies again."""
+    with connect() as conn:
+        adoption = adoptions.latest(conn, til.ref)
+        evaluation = til_evaluations.latest(conn, til.ref)
+    if (
+        adoption is None
+        or evaluation is None
+        or (
+            adoption.run_id,
+            adoption.sha256,
+            adoption.evaluation_id,
+            adoption.decision,
+        )
+        != (state["run_id"], til.sha256, state.get("til_evaluation_id"), "APPROVED")
+    ):
+        return False
+    if (
+        evaluation.run_id,
+        evaluation.sha256,
+        evaluation.evaluation_id,
+        evaluation.decision,
+        evaluation.release,
+    ) != (state["run_id"], til.sha256, adoption.evaluation_id, "READY", "CLEAR"):
+        return False
+    sources = [
+        _shareable(ref, state["topic_id"], uploads.find, uploads.latest_for_source)
+        for ref in state["source_refs"]
+    ]
+    return (
+        len(sources) == len(adoption.sources)
+        and all(
+            source.sharing_decided_at is not None and allow_decider(source) for source in sources
+        )
+        and {(src.upload_id, src.file_number, src.sha256) for src in sources}
+        == {(src.upload_id, src.file_number, src.sha256) for src in adoption.sources}
+    )
 
 
 def _storable_text(value: str) -> str:
@@ -174,6 +220,7 @@ class StoryboardEvaluator:
     author_for: Callable[[State, StoredStoryboard], str]
     store: StoryboardEvaluationStore = storyboards
     instructions: str = INSTRUCTIONS
+    confirm_til_sharing: Callable[[State, AdoptedTil], bool] = confirm_current_til_sharing
 
     def __call__(self, state: State) -> Update:
         existing = state.get("results", {})
@@ -319,7 +366,12 @@ class StoryboardEvaluator:
             # Re-read the permissions and exact files after acquiring the request, on every send.
             current_row, current_body = self._board(state, key, til)
             current_til = self._adopted(state)
-            # Reading Drive and adoption evidence can take time. Check the ledger after both.
+            permissions_ok = (current_til, current_row, current_body) == (
+                til,
+                row,
+                found,
+            ) and self.confirm_til_sharing(state, current_til) is True
+            # Both final permission checks follow the potentially slow Drive reads.
             latest_row = self.store.read(row.candidate_id, row.version)
             check = TransmissionCheck(
                 purpose="EVALUATE_STORYBOARD",
@@ -330,8 +382,7 @@ class StoryboardEvaluator:
                 checked_at=datetime.now(UTC).isoformat(),
                 allowed_fields=_FIELDS,
                 fields_ok=check_fields(_FIELDS, set(payload)),
-                sharing_ok=(current_til, current_row, current_body, latest_row)
-                == (til, row, found, row),
+                sharing_ok=permissions_ok and latest_row == row,
                 redaction_ok=is_safe_text(prompt) and not _leaks(payload),
             )
             if not check.allowed:
