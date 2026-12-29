@@ -527,8 +527,9 @@ def test_review_payload_extra_field_blocks() -> None:
 # ---- 실제 RefineNode / ReviewNode 통합 시험 (Postgres 없음) ----
 
 
+@pytest.mark.parametrize("question", [None, written()["question"]])
 def test_real_refine_and_review_rewrite_and_compare_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, question: str | None
 ) -> None:
     revised = written(
         answer="이름을 붙인 볼륨의 파일은 남는다.",
@@ -546,6 +547,7 @@ def test_real_refine_and_review_rewrite_and_compare_pass(
         revised_answer=revised,
         judge_answer=judge_answer,
     )
+    world.question = question
     p01_out = world.node(state(world, "run-1"))
     assert p01_out["draft_ref"] == "TIL-DOC-001@1"
     assert len(world.asked) == 1 and len(world.drive) == 1 and len(world.inspected) == 1
@@ -891,3 +893,60 @@ def test_preflight_checks_question_payload_topic_match_and_latest_revision() -> 
         project=DEST[1],
     )
     assert not del_review.checks[0].allowed and del_review.checks[0].sharing_ok is False
+
+
+@pytest.mark.parametrize(
+    ("payload", "source", "service", "blocked_by"),
+    [
+        ({}, {}, "ai", None),
+        ({"unexpected": True}, {}, "ai", "fields_ok"),
+        ({"question": "문의 alice@example.com"}, {}, "ai", "redaction_ok"),
+        ({"draft": {"answer": "이 문서는 공유 금지 대상입니다."}}, {}, "ai", "redaction_ok"),
+        ({"topic_id": "topic-2"}, {}, "ai", "sharing_ok"),
+        ({}, {"sharing": "DENIED"}, "ai", "sharing_ok"),
+        ({}, {"sha256": "f" * 64}, "ai", "sharing_ok"),
+        ({}, {}, "other", "sharing_ok"),
+    ],
+)
+def test_review_checks_rewrite_payload_with_question(
+    payload: dict[str, object], source: dict[str, Any], service: str, blocked_by: str | None
+) -> None:
+    src = raw()
+    record = replace(_make_source(src.ref, topic_id="topic-1"), **source)
+    draft = _stored_til()
+    guard = TilPreflight(
+        destinations=frozenset({DEST}),
+        find_source=lambda *_: record,
+        find_latest=lambda _: record,
+        read_document=lambda *_: Issued("TIL-DOC-001", 1, "STORED", "drive-draft-1", "b" * 64),
+        read_resource=lambda key: resources.Record(
+            key, "DONE", "drive-draft-1", None, "folder", draft.sha256, False
+        ),
+    )
+    base: dict[str, object] = {
+        "topic_id": "topic-1",
+        "category": "docker",
+        "question": "등록된 질문?",
+        "originals": [{"source": 1, "lines": ["1: ok"]}],
+        "draft": {},
+        "requests": [],
+    }
+    checks = guard.review(
+        _prompt(base | payload),
+        evaluation_id="eval-1",
+        sources=((src.ref, src.source),),
+        draft=draft,
+        service=service,
+        project=DEST[1],
+    ).checks
+    if blocked_by is None:
+        assert all(c.allowed for c in checks)
+        assert [set(c.allowed_fields) for c in checks] == [
+            review_node.ORIGINAL_FIELDS,
+            review_node.REWRITE_FIELDS,
+        ]
+    else:
+        flags = {"sharing_ok", "fields_ok", "redaction_ok"}
+        for check in checks:
+            assert not check.allowed
+            assert {name for name in flags if not getattr(check, name)} == {blocked_by}
