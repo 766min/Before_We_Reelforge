@@ -9,11 +9,11 @@ from psycopg import Connection
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
-from common.exceptions import FatalError
-from ports.storyboards import StoredEvaluation, StoredStoryboard
+from common.exceptions import FatalError, ManualRequiredError
+from ports.storyboards import EvaluationDispatch, StoredEvaluation, StoredStoryboard
 from reelforge.contracts.documents import DocumentRef
 from reelforge.evaluation.domain import Finding, StoryboardIdentity
-from reelforge.evaluation.persona import IndependentInput, PersonaEvent, Result
+from reelforge.evaluation.persona import IndependentInput, PersonaEvent, Request, Result
 from reelforge.evaluation.scoring import score_storyboard
 from storyboard.pilot import validate_saved
 
@@ -242,20 +242,7 @@ def request_evaluation(packet: IndependentInput) -> None:
     target, request = packet.target, packet.request
     key = f"{target.candidate_id}@{target.version}"
     with connect() as conn:
-        conn.execute(LOCK_TIMEOUT)
-        # 잠가서 같은 콘티의 요청 순서를 한 번에 하나씩 정한다
-        board = conn.execute(
-            "select v.content_sha256, v.til_version, c.run_id, v.status, v.release"
-            " from storyboard_versions v"
-            " join storyboard_candidates c using (candidate_id)"
-            " where v.candidate_id = %s and v.version = %s for update of v",
-            (target.candidate_id, target.version),
-        ).fetchone()
-        expected = (request.content_sha256, target.til_version, target.run_id, "STORED")
-        if not board or board[:4] != expected:
-            raise FatalError(f"저장을 마친 콘티와 평가할 콘티가 다릅니다: {key}")
-        if board[4] == "BLOCK":
-            raise FatalError(f"공유가 금지된 콘티는 평가를 맡기지 않습니다: {key}")
+        _lock_evaluation_board(conn, packet)
         new = (target.candidate_id, target.version, request.input_sha256)
         old = conn.execute(
             "select candidate_id, version, input_sha256 from storyboard_evaluation_requests"
@@ -265,12 +252,78 @@ def request_evaluation(packet: IndependentInput) -> None:
         if old and old != new:
             raise FatalError(f"같은 요청 ID에 다른 평가가 있습니다: {key}")
         if not old:
-            conn.execute(
-                "insert into storyboard_evaluation_requests"
-                " (candidate_id, version, input_sha256, request_id, target)"
-                " values (%s, %s, %s, %s, %s)",
-                (*new, request.request_id, Jsonb(asdict(target))),
-            )
+            _insert_evaluation_request(conn, packet)
+
+
+def begin_evaluation(
+    packet: IndependentInput, dispatch: EvaluationDispatch
+) -> tuple[Request, StoredEvaluation | None]:
+    """Resume the latest matching graph attempt or issue a new request under the board lock."""
+    target, request = packet.target, packet.request
+    version = (target.candidate_id, target.version)
+    settings = asdict(dispatch)
+    with connect() as conn:
+        _lock_evaluation_board(conn, packet)
+        latest = conn.execute(
+            "select request_id, input_sha256, target, dispatch from storyboard_evaluation_requests"
+            " where candidate_id = %s and version = %s order by issued_order desc limit 1",
+            version,
+        ).fetchone()
+        if latest and latest[1:] == (request.input_sha256, asdict(target), settings):
+            original = Request(latest[0], request.input_sha256, request.content_sha256)
+            result = conn.execute(
+                f"select {EVALUATION} from storyboard_evaluations where request_id = %s",
+                (original.request_id,),
+            ).fetchone()
+            return original, StoredEvaluation(*result) if result else None
+        if latest and (latest[3] or {}).get("key") != dispatch.key:
+            if conn.execute(
+                "select 1 from storyboard_evaluation_requests"
+                " where candidate_id = %s and version = %s and dispatch->>'key' = %s limit 1",
+                (*version, dispatch.key),
+            ).fetchone():
+                raise ManualRequiredError("이 콘티 평가 회차보다 새로 맡긴 요청이 있습니다.")
+        _insert_evaluation_request(conn, packet, dispatch)
+        return request, None
+
+
+def _lock_evaluation_board(conn: Connection[tuple[Any, ...]], packet: IndependentInput) -> None:
+    target, request = packet.target, packet.request
+    key = f"{target.candidate_id}@{target.version}"
+    conn.execute(LOCK_TIMEOUT)
+    board = conn.execute(
+        "select v.content_sha256, v.til_version, c.run_id, v.status, v.release"
+        " from storyboard_versions v"
+        " join storyboard_candidates c using (candidate_id)"
+        " where v.candidate_id = %s and v.version = %s for update of v",
+        (target.candidate_id, target.version),
+    ).fetchone()
+    expected = (request.content_sha256, target.til_version, target.run_id, "STORED")
+    if not board or board[:4] != expected:
+        raise FatalError(f"저장을 마친 콘티와 평가할 콘티가 다릅니다: {key}")
+    if board[4] == "BLOCK":
+        raise FatalError(f"공유가 금지된 콘티는 평가를 맡기지 않습니다: {key}")
+
+
+def _insert_evaluation_request(
+    conn: Connection[tuple[Any, ...]],
+    packet: IndependentInput,
+    dispatch: EvaluationDispatch | None = None,
+) -> None:
+    target, request = packet.target, packet.request
+    conn.execute(
+        "insert into storyboard_evaluation_requests"
+        " (candidate_id, version, input_sha256, request_id, target, dispatch)"
+        " values (%s, %s, %s, %s, %s, %s)",
+        (
+            target.candidate_id,
+            target.version,
+            request.input_sha256,
+            request.request_id,
+            Jsonb(asdict(target)),
+            Jsonb(asdict(dispatch)) if dispatch is not None else None,
+        ),
+    )
 
 
 def save_evaluation(result: Result) -> StoredEvaluation:
@@ -281,14 +334,19 @@ def save_evaluation(result: Result) -> StoredEvaluation:
         conn.execute(LOCK_TIMEOUT)
         # 요청만 믿지 않고 결과에 적힌 값도 등록한 콘티와 대조한다
         request = conn.execute(
-            "select r.target, r.input_sha256, v.content_sha256"
+            "select r.target, r.input_sha256, v.content_sha256, r.dispatch"
             " from storyboard_evaluation_requests r"
             " join storyboard_versions v using (candidate_id, version)"
             " where r.request_id = %s for update of r",
             (new.request_id,),
         ).fetchone()
         expected = (asdict(event.target), asked.input_sha256, asked.content_sha256)
-        if request != expected or result.content_sha256 != asked.content_sha256:
+        if (
+            request is None
+            or request[:3] != expected
+            or result.content_sha256 != asked.content_sha256
+            or (request[3] is not None and request[3]["model"] != event.evaluator)
+        ):
             raise FatalError(f"등록한 요청의 평가가 아닙니다: {key}")
         old = conn.execute(
             f"select {EVALUATION} from storyboard_evaluations"
