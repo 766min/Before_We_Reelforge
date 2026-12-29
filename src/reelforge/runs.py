@@ -194,7 +194,7 @@ def _check_config(graph: Graph, values: Mapping[str, Any]) -> None:
     metadata에 config_rev를 넣지 않은 그래프는 대조하지 않는다.
     """
     built = (graph.config or {}).get("metadata", {}).get("config_rev")
-    if built is not None and values["config_rev"] != built:
+    if built is not None and values.get("config_rev") != built:
         raise FatalError("실행을 시작할 때와 설정 버전이 다릅니다.")
 
 

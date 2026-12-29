@@ -19,7 +19,13 @@ from .settings import LOCK_TIMEOUT
 
 Provider = Literal["drive", "notion", "buffer"]
 # Drive 문서의 resource_type. 작업 키에 들어가므로 한번 쓴 이름은 바꾸지 않는다
-DocumentType = Literal["til_raw", "til_normalized", "storyboard_json", "storyboard_markdown"]
+DocumentType = Literal[
+    "til_raw",
+    "til_normalized",
+    "storyboard_json",
+    "storyboard_markdown",
+    "persona_markdown",
+]
 Status = Literal["PENDING", "SENT", "DONE", "UNKNOWN"]
 
 CLAIM_MINUTES = 10

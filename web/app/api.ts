@@ -36,7 +36,13 @@ export async function api<T = null>(method: string, path: string, body?: object)
   } catch {
     throw new ApiError(0, "서버에 연결하지 못했어요. 잠시 뒤 다시 시도해 주세요.");
   }
-  if (response.ok) return (response.status === 204 ? null : await response.json()) as T;
+  if (response.ok) {
+    if (response.status === 204) return null as T;
+    // 답이 저장됐는지 알 수 없는 상태라 연결 실패와 같은 0으로 알린다
+    return await response.json().catch(() => {
+      throw new ApiError(0, "서버의 답을 읽지 못했어요. 잠시 뒤 다시 시도해 주세요.");
+    });
+  }
   const answer = await response.json().catch(() => ({}));
   throw new ApiError(
     response.status,
