@@ -38,7 +38,8 @@ body {
 h1,
 h2,
 p,
-ul {
+ul,
+ol {
   margin: 0;
 }
 h1 {
@@ -118,6 +119,7 @@ main {
 button,
 .button,
 input,
+textarea,
 select {
   min-height: 48px;
   padding: 11px 16px;
@@ -199,7 +201,8 @@ button:disabled {
   letter-spacing: 0.08em;
 }
 
-ul {
+ul,
+ol {
   padding: 0;
   list-style: none;
 }
@@ -223,6 +226,35 @@ nav {
   background: var(--soft);
   color: var(--blue);
 }
+.review {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: 28px;
+  align-items: start;
+}
+.review video {
+  width: 100%;
+  aspect-ratio: 9 / 16;
+  border-radius: 20px;
+  background: var(--ink);
+}
+.review input {
+  width: 100%;
+}
+.boards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.board {
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+}
+.board h2 {
+  font-size: 17px;
+}
 fieldset {
   margin: 0;
   padding: 0;
@@ -243,4 +275,10 @@ legend {
   min-height: 20px;
   flex: none;
   accent-color: var(--blue);
+}
+summary {
+  cursor: pointer;
+}
+.caption {
+  white-space: pre-wrap;
 }
