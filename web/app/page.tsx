@@ -3,9 +3,12 @@
 import { useEffect, useState } from "react";
 import { Adoptions } from "./adoptions";
 import { type Account, api, ApiError, type Me, type Notice, ROLES } from "./api";
+import { Confirmations } from "./confirmations";
 import { Login } from "./login";
 import { Members } from "./members";
 import { AskName } from "./name";
+import { Publications } from "./publications";
+import { Recovery } from "./recovery";
 import { Reviews } from "./reviews";
 import { Schedule } from "./schedule";
 import { Selections } from "./selections";
@@ -28,8 +31,20 @@ const TABS = {
   reviews: "영상 확인",
   schedule: "자동 실행",
   history: "업로드 기록",
+  confirmations: "저장 확인",
+  publications: "게시 확인",
+  recovery: "실행 복구",
 };
-const ADMIN_ONLY = ["members", "adoptions", "selections", "schedule"]; // 권한은 서버가 확인한다
+// 권한은 서버가 확인한다
+const ADMIN_ONLY = [
+  "members",
+  "adoptions",
+  "selections",
+  "schedule",
+  "confirmations",
+  "publications",
+  "recovery",
+];
 
 export default function Page() {
   // undefined는 아직 확인 중, null은 로그인하지 않은 상태
@@ -39,6 +54,7 @@ export default function Page() {
   const [notice, setNotice] = useState<Notice>();
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<keyof typeof TABS>("members"); // 선택한 화면
+  const [runId, setRunId] = useState(""); // 게시 확인에서 진단으로 넘긴 실행
 
   /** 로그인한 사람에게 맞는 화면을 연다. */
   async function enter(): Promise<Me | null> {
@@ -171,7 +187,14 @@ export default function Page() {
             {(Object.keys(TABS) as (keyof typeof TABS)[])
               .filter((name) => me.role === "ADMIN" || !ADMIN_ONLY.includes(name))
               .map((name) => (
-                <button key={name} aria-pressed={activeTab === name} onClick={() => setTab(name)}>
+                <button
+                  key={name}
+                  aria-pressed={activeTab === name}
+                  onClick={() => {
+                    setRunId("");
+                    setTab(name);
+                  }}
+                >
                   {TABS[name]}
                 </button>
               ))}
@@ -188,6 +211,22 @@ export default function Page() {
         )}
         {me?.name && me.role === "ADMIN" && tab === "schedule" && (
           <Schedule busy={busy} run={run} />
+        )}
+        {me?.name && me.role === "ADMIN" && tab === "confirmations" && (
+          <Confirmations busy={busy} run={run} />
+        )}
+        {me?.name && me.role === "ADMIN" && tab === "publications" && (
+          <Publications
+            busy={busy}
+            run={run}
+            diagnose={(id) => {
+              setRunId(id);
+              setTab("recovery");
+            }}
+          />
+        )}
+        {me?.name && me.role === "ADMIN" && tab === "recovery" && (
+          <Recovery initial={runId} busy={busy} run={run} />
         )}
         {me?.name && (tab === "reviews" && (me.role === "USER" || me.role === "ADMIN")) && (
           <Reviews role={me.role} busy={busy} run={run} />

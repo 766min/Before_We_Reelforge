@@ -1,0 +1,219 @@
+// 확인·복구·게시 화면이 서버 계약대로 보내는지, 모르는 결과를 성공으로 알리거나 다시 보내지 않는지 본다
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, test, vi } from "vitest";
+import { ApiError, type Notice, type Run } from "../app/api";
+import { Confirmations } from "../app/confirmations";
+import Page from "../app/page";
+import { Publications } from "../app/publications";
+import { Recovery } from "../app/recovery";
+
+afterEach(cleanup);
+
+type Reply = [status: number, body?: unknown];
+
+/** 요청마다 차례로 줄 답. status 0은 답이 끊긴 것이다. */
+function server(answers: Record<string, Reply[]>) {
+  const sent: [string, unknown][] = [];
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    const call = `${init.method} ${path}`;
+    if (init.method === "POST") sent.push([call, JSON.parse(String(init.body))]);
+    const next = answers[call]?.shift();
+    if (!next) throw new Error(`정하지 않은 요청: ${call}`);
+    const [status, body] = next;
+    if (!status) throw new TypeError("끊김");
+    return Response.json(body ?? {}, { status });
+  });
+  const notices: Notice[] = [];
+  const run: Run = (work) =>
+    void work()
+      .then((notice) => notice && notices.push(notice))
+      .catch((error) => {
+        expect(error).toBeInstanceOf(ApiError);
+        notices.push({ text: error.message, error: true });
+      });
+  return { sent, notices, run };
+}
+
+const button = (name: string | RegExp) => screen.getByRole<HTMLButtonElement>("button", { name });
+const check = (label: string | RegExp) => fireEvent.click(screen.getByLabelText(label));
+const type = (label: string | RegExp, value: string) =>
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
+
+const request = (needs: string) => ({
+  request_id: "run-1:S01:0",
+  node: "S01",
+  reason: "결과를 알 수 없습니다.",
+  needs,
+  error: "",
+});
+const listed = (needs: string): Reply => [
+  200,
+  [{ run_id: "run-1", working: false, status: "MANUAL_REQUIRED", request: request(needs) }],
+];
+const LIST = "GET /admin/confirmations";
+const ONE = "GET /admin/confirmations/run-1";
+const SEND = "POST /admin/confirmations/run-1";
+
+async function confirm(posted: Reply, extra: Record<string, Reply[]> = {}) {
+  const made = server({ [LIST]: [listed("drive_file_id")], [SEND]: [posted], ...extra });
+  render(<Confirmations busy={false} run={made.run} />);
+  await screen.findByText("결과를 알 수 없습니다.");
+  check("완료된 것을 확인했어요");
+  type(/Drive 파일 ID/, "file_1");
+  type("무엇을 보고 확인했나요?", "Drive에서 봤어요");
+  expect(button("확인 결과 보내기").disabled).toBe(true);
+  check("외부 서비스에서 직접 확인했어요");
+  fireEvent.click(button("확인 결과 보내기"));
+  await vi.waitFor(() => expect(made.notices).toHaveLength(1));
+  return made;
+}
+
+test("확인한 외부 ID를 보내고 run_status만 온 답을 처리 완료로 알린다", async () => {
+  const { sent, notices } = await confirm([
+    200,
+    { run_id: "run-1", run_status: "SCHEDULED", request: null },
+  ]);
+  expect(sent).toEqual([
+    [
+      SEND,
+      {
+        request_id: "run-1:S01:0",
+        decision: "done",
+        feedback: "Drive에서 봤어요",
+        drive_file_id: "file_1",
+      },
+    ],
+  ]);
+  expect(notices[0]).toEqual({ text: "확인 내용을 저장했고 게시가 예약돼 있어요.", error: false });
+});
+
+test("처리되지 않았다는 답에는 외부 ID를 보내지 않는다", async () => {
+  const made = server({
+    [LIST]: [listed("notion_id")],
+    [SEND]: [[200, { run_status: "MANUAL_REQUIRED", request: request("notion_id") }]],
+  });
+  render(<Confirmations busy={false} run={made.run} />);
+  await screen.findByText("결과를 알 수 없습니다.");
+  check(/처리되지 않았어요/);
+  expect(screen.queryByLabelText("노션 문서 ID")).toBeNull();
+  type("무엇을 보고 확인했나요?", "없었어요");
+  check("외부 서비스에서 직접 확인했어요");
+  fireEvent.click(button("확인 결과 보내기"));
+  // 같은 request_id가 다시 오면 받아들이지 않은 것이다
+  await vi.waitFor(() => expect(made.notices[0]?.error).toBe(true));
+  expect(made.sent[0][1]).toEqual({
+    request_id: "run-1:S01:0",
+    decision: "not_done",
+    feedback: "없었어요",
+  });
+});
+
+const still: Reply = [
+  200,
+  { run_id: "run-1", working: false, status: "MANUAL_REQUIRED", request: request("drive_file_id") },
+];
+
+test.each<[string, Reply, RegExp]>([
+  ["이미 처리된 요청(409)", [409, { detail: "지금 기다리는 요청이 아닙니다." }], /요청이 아닙니다/],
+  ["확인할 수 없는 서버(503)", [503, { detail: "해시를 확인할 수 없습니다." }], /해시를 확인/],
+  ["끊긴 답", [0], /저장됐는지 확인할 수 없어요/],
+])("%s 뒤에는 다시 읽기만 하고 다시 보내지 않는다", async (_, posted, text) => {
+  const { sent, notices } = await confirm(posted, { [ONE]: [still] });
+  expect(notices[0]).toMatchObject({ error: true, text: expect.stringMatching(text) });
+  expect(sent).toHaveLength(1);
+});
+
+const PLAN = {
+  run_id: "run-1",
+  action: "MANUAL",
+  stage: null,
+  reason: "BOOKING_OR_PUBLICATION_UNCERTAIN",
+  last_event: null,
+  retention_event: null,
+  post: null,
+};
+const DIAGNOSE = "GET /admin/recovery/run-1";
+const VERIFY = "POST /admin/recovery/run-1/verify-publication";
+
+test.each<[string, object]>([
+  ["정상 게시 대기", { action: "VERIFY_POST", stage: "V01" }],
+  ["이미 반영한 취소", { reason: "POST_CANCELLED" }],
+  ["파일 정리 확인", { reason: "REVALIDATE_CLEANUP_BEFORE_RESUMING" }],
+  ["저장된 단계 재개", { action: "RESUME", stage: "M01", reason: "CONTINUE_SAVED_STEP" }],
+])("%s 상태에는 재개 버튼이 없다", async (_, change) => {
+  const { run } = server({ [DIAGNOSE]: [[200, { ...PLAN, ...change }]] });
+  render(<Recovery initial="run-1" busy={false} run={run} />);
+  await screen.findByText(/실행 ID: run-1/);
+  expect(screen.queryByRole("button", { name: "게시 확인 요청하기" })).toBeNull();
+});
+
+test.each<[Reply, RegExp]>([
+  [[200, { run_status: "PUBLISHED" }], /이어 갔어요/],
+  [[409, { detail: "예약 작업 근거를 확인할 수 없습니다." }], /근거를 확인/],
+  [[0], /처리됐는지 확인할 수 없어요/],
+])("게시 확인은 직접 확인한 뒤 한 번만 보내고 다시 진단한다 %#", async (posted, text) => {
+  const { run, sent, notices } = server({
+    [DIAGNOSE]: [
+      [200, PLAN],
+      [200, PLAN],
+    ],
+    [VERIFY]: [posted],
+  });
+  render(<Recovery initial="run-1" busy={false} run={run} />);
+  await screen.findByText("게시 확인 이어 가기");
+  type("Buffer에서 무엇을 확인했나요?", "예약 목록에 있어요");
+  expect(button("게시 확인 요청하기").disabled).toBe(true);
+  check("Buffer에서 직접 확인했어요");
+  fireEvent.click(button("게시 확인 요청하기"));
+  await vi.waitFor(() => expect(notices[0]?.text).toMatch(text));
+  expect(sent).toEqual([[VERIFY, { feedback: "예약 목록에 있어요" }]]);
+  // 다시 보내려면 다시 확인해야 한다
+  await screen.findByText("게시 확인 이어 가기");
+  expect(button("게시 확인 요청하기").disabled).toBe(true);
+});
+
+const row = (run_id: string, action: string, publication: string) => ({
+  run_id,
+  action,
+  stage: "V01",
+  publication,
+  buffer_post_id: "p",
+  recorded_post_id: "p",
+});
+
+test("재확인 대기·실패·수동 확인을 나누고 진단으로 넘긴다", async () => {
+  const { run } = server({
+    "GET /admin/publications/schedule": [[503]],
+    "GET /admin/publications/unresolved": [
+      [
+        200,
+        [
+          row("a", "RETRY", "PENDING"),
+          row("b", "MANUAL", "FAILED"),
+          row("c", "MANUAL", "UNKNOWN"),
+        ],
+      ],
+    ],
+  });
+  const diagnose = vi.fn();
+  render(<Publications busy={false} run={run} diagnose={diagnose} />);
+  await screen.findByText("자동 재확인 대기 1건");
+  screen.getByText("게시 실패 1건");
+  screen.getByText("수동 확인 1건");
+  fireEvent.click(button("c 진단"));
+  expect(diagnose).toHaveBeenCalledWith("c");
+});
+
+test.each(["USER", "ADMIN"])("새 메뉴는 팀장에게만 보인다: %s", async (role) => {
+  server({
+    "GET /auth/me": [
+      [200, { user_id: "a", email: "a@b.test", role, verify_code: null, name: "이름" }],
+    ],
+    "GET /admin/users": [[200, []]],
+  });
+  render(<Page />);
+  await screen.findByRole("button", { name: "업로드 기록" });
+  for (const name of ["저장 확인", "게시 확인", "실행 복구"]) {
+    expect(!!screen.queryByRole("button", { name })).toBe(role === "ADMIN");
+  }
+});

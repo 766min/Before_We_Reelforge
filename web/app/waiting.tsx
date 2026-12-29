@@ -10,6 +10,8 @@ export type Answer = {
   feedback?: string;
   selected_id?: string;
   publish_at?: string;
+  drive_file_id?: string;
+  notion_id?: string;
 };
 
 const DONE = ["SCHEDULED", "PUBLISHED", "DISCARDED"];
@@ -81,7 +83,17 @@ export function Waiting<T extends Asked>({
   async function send(runId: string, body: Answer): Promise<Notice> {
     let found: Found<T>;
     try {
-      found = await api<Found<T>>("POST", `${path}/${encodeURIComponent(runId)}`, body);
+      // 확인 API의 답은 status 대신 run_status를 주고 working이 없다 (confirm_api.py)
+      const posted = await api<Found<T> & { run_status?: string }>(
+        "POST",
+        `${path}/${encodeURIComponent(runId)}`,
+        body,
+      );
+      found = {
+        ...posted,
+        working: posted.working ?? false,
+        status: posted.status ?? posted.run_status,
+      };
       replace(found);
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
@@ -90,7 +102,8 @@ export function Waiting<T extends Asked>({
       if (error.status > 0 && error.status < 500) throw error;
       found = await reload(runId);
       const current = found.request && !found.working ? "답을 기다리고 있어요." : state(found);
-      return { text: "내 답이 저장됐는지 확인할 수 없어요. 현재 상태: " + current, error: true };
+      const why = error.status === 503 ? ` (${error.message})` : "";
+      return { text: `내 답이 저장됐는지 확인할 수 없어요. 현재 상태: ${current}${why}`, error: true };
     }
     if (!found.working && found.request?.request_id === body.request_id) {
       const why = found.request.error || "답이 저장되지 않았어요. 다시 보내 주세요.";

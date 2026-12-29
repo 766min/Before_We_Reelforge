@@ -1,0 +1,242 @@
+import { type FormEvent, useEffect, useRef, useState } from "react";
+import { api, ApiError, type Notice, type Run } from "./api";
+
+// recovery_api.py의 GET /admin/recovery/{run_id}
+type Plan = {
+  run_id: string;
+  action: string;
+  stage: string | null;
+  reason: string;
+  last_event: string | null;
+  retention_event: string | null;
+  post: { status: string; published_at: string | null; url: string | null } | null;
+};
+type Verified = { run_status: string };
+
+const ACTIONS: Record<string, string> = {
+  ANSWER: "사람의 답을 기다려요",
+  RESUME: "저장된 단계부터 이어야 해요",
+  VERIFY_POST: "게시 결과를 확인해야 해요",
+  MANUAL: "수동 확인이 필요해요",
+  COMPLETE: "남은 단계가 없어요",
+};
+const REASONS: Record<string, string> = {
+  SAVED_HUMAN_REQUEST: "답을 기다리는 요청이 저장돼 있어요.",
+  REVALIDATE_CLEANUP_BEFORE_RESUMING: "파일 정리를 다시 확인해야 해요.",
+  EXTERNAL_WRITE_UNCONFIRMED: "외부에 저장됐는지 확인하지 못했어요.",
+  BOOKING_OR_PUBLICATION_UNCERTAIN: "예약이나 게시 결과가 불확실해요.",
+  LOOK_UP_POST_BEFORE_RESUMING: "이어 가기 전에 게시물을 조회해야 해요.",
+  RETENTION_EFFECT_UNVERIFIED: "파일 정리 결과를 확인하지 못했어요.",
+  RUN_HELD_FOR_REVIEW: "검토가 필요해 보류됐어요.",
+  APPROVED_RUN_WITHOUT_PROVEN_PUBLICATION: "승인한 영상의 게시가 확인되지 않았어요.",
+  NO_SAVED_STEP: "저장된 다음 단계가 없어요.",
+  MULTIPLE_SAVED_STEPS: "저장된 단계가 여러 개예요.",
+  FAILED_STEP_REQUIRES_INVESTIGATION: "실패한 단계를 조사해야 해요.",
+  CONTINUE_SAVED_STEP: "저장된 단계를 이어 갈 수 있는 상태예요.",
+  BOOKING_IN_PROGRESS: "예약 작업이 아직 진행 중이에요.",
+  BOOKING_EVIDENCE_INCOMPLETE: "예약 기록이 서로 맞지 않거나 부족해요.",
+  POST_LOOKUP_FAILED: "게시물을 조회하지 못했어요.",
+  POST_STATUS_UNKNOWN: "게시물 상태를 알 수 없어요.",
+  POST_CANCELLED: "Buffer에서 예약이 취소된 게시물이에요.",
+  POST_CANCELLED_NOTION_UNSYNCED: "예약은 취소됐는데 노션에 아직 반영되지 않았어요.",
+  POST_CANCELLED_NOTION_UNKNOWN: "예약 취소가 노션에 반영됐는지 직접 확인해야 해요.",
+  POST_CANCELLED_NOTION_UNVERIFIED: "노션의 취소 기록이 지금 카드와 달라요.",
+  BOOKING_CANCELLED_REQUIRES_REVIEW: "예약이 취소된 것으로 저장돼 있어요.",
+  BOOKING_CANCELLED_NOTION_UNSYNCED: "취소로 저장됐는데 노션에 아직 반영되지 않았어요.",
+  BOOKING_CANCELLED_NOTION_UNKNOWN: "취소가 노션에 반영됐는지 직접 확인해야 해요.",
+};
+// 사람의 답은 이 메뉴에서 보낸다
+const ANSWER_TABS: Record<string, string> = {
+  H00: "TIL 확인",
+  H01: "콘티 고르기",
+  H02: "영상 확인",
+  CONFIRM: "저장 확인",
+};
+// 게시 확인 재개와 상관없는 이유. 나머지 조건은 서버가 다시 확인한다
+const NOT_PUBLICATION = [
+  "REVALIDATE_CLEANUP_BEFORE_RESUMING",
+  "RETENTION_EFFECT_UNVERIFIED",
+  "RUN_HELD_FOR_REVIEW",
+];
+
+/** 끝났지만 게시를 확인하지 못한 실행만 게시 확인 재개를 요청할 수 있다. */
+const verifiable = (plan: Plan) =>
+  plan.stage === null &&
+  (plan.action === "VERIFY_POST" || plan.action === "MANUAL") &&
+  !NOT_PUBLICATION.includes(plan.reason) &&
+  // 취소된 예약은 노션 반영만 남았을 때 이어 갈 수 있다 (recovery_api.py)
+  (!plan.reason.includes("CANCELLED") || plan.reason === "POST_CANCELLED_NOTION_UNSYNCED") &&
+  !plan.reason.startsWith("VIDEO_REVIEW_");
+
+export function Recovery({ initial, busy, run }: { initial: string; busy: boolean; run: Run }) {
+  const [runId, setRunId] = useState(initial);
+  // undefined는 진단 결과가 없는 상태
+  const [plan, setPlan] = useState<Plan>();
+  const [feedback, setFeedback] = useState("");
+  const [checked, setChecked] = useState(false);
+
+  function reset() {
+    setPlan(undefined);
+    setFeedback("");
+    setChecked(false);
+  }
+
+  const read = async (id: string) => {
+    try {
+      setPlan(await api<Plan>("GET", `/admin/recovery/${encodeURIComponent(id)}`));
+    } catch (error) {
+      // 라우터를 붙이지 않은 서버는 FastAPI의 기본 404를 준다
+      if (error instanceof ApiError && error.status === 404 && error.message === "Not Found") {
+        throw new ApiError(404, "아직 서버에 연결되지 않아 쓸 수 없어요.");
+      }
+      throw error;
+    }
+  };
+  const inspect = (id: string) => {
+    reset();
+    run(() => read(id));
+  };
+
+  const opened = useRef(false);
+  useEffect(() => {
+    if (busy || opened.current || !initial) return;
+    opened.current = true;
+    inspect(initial);
+  }, [busy]);
+
+  async function verify(id: string, text: string): Promise<Notice> {
+    // 다시 읽기에 실패해도 POST의 결과 안내는 남긴다
+    const again = () =>
+      read(id).catch((error) => {
+        if (!(error instanceof ApiError) || [401, 403].includes(error.status)) throw error;
+      });
+    let after: Verified;
+    try {
+      after = await api<Verified>(
+        "POST",
+        `/admin/recovery/${encodeURIComponent(id)}/verify-publication`,
+        { feedback: text },
+      );
+    } catch (error) {
+      if (!(error instanceof ApiError) || [401, 403].includes(error.status)) throw error;
+      // 처리됐을 수도 있어 다시 보내지 않고 지금 상태를 읽는다. 읽지 못하면 폼도 없어진다
+      reset();
+      await again();
+      const unsure = error.status === 0 || error.status >= 500;
+      return {
+        text: unsure ? `처리됐는지 확인할 수 없어요. ${error.message}` : error.message,
+        error: true,
+      };
+    }
+    reset();
+    await again();
+    return { text: `게시 확인을 이어 갔어요. 실행 상태: ${after.run_status}` };
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    inspect(runId);
+  }
+
+  return (
+    <section className="panel stack">
+      <div className="field">
+        <h1>실행 복구</h1>
+        <p>멈춘 실행을 읽기만 해서 진단해요. 진단은 아무것도 바꾸지 않아요.</p>
+      </div>
+      <form className="row" onSubmit={submit}>
+        <input
+          className="email"
+          aria-label="실행 ID"
+          placeholder="실행 ID"
+          required
+          pattern="[a-z0-9_\-]+"
+          value={runId}
+          onChange={(event) => {
+            setRunId(event.target.value.trim());
+            reset();
+          }}
+        />
+        <button disabled={busy || !runId}>진단하기</button>
+      </form>
+      {plan && (
+        <>
+          <div className="field">
+            <h2>{ACTIONS[plan.action] ?? plan.action}</h2>
+            <p>{REASONS[plan.reason] ?? plan.reason}</p>
+            <small>
+              실행 ID: {plan.run_id} · 단계: {plan.stage ?? "없음"} · 마지막 기록:{" "}
+              {plan.last_event ?? "없음"}
+            </small>
+            {plan.retention_event && <small>정리 기록: {plan.retention_event}</small>}
+            {plan.post && (
+              <p>
+                Buffer 게시물: {plan.post.status}
+                {plan.post.published_at &&
+                  ` · ${new Date(plan.post.published_at).toLocaleString("ko-KR")}`}
+                {plan.post.url?.startsWith("https://") && (
+                  <>
+                    {" · "}
+                    <a href={plan.post.url} target="_blank" rel="noreferrer">
+                      게시물 보기
+                    </a>
+                  </>
+                )}
+              </p>
+            )}
+          </div>
+          {plan.action === "ANSWER" && ANSWER_TABS[plan.stage ?? ""] && (
+            <p>‘{ANSWER_TABS[plan.stage!]}’ 메뉴에서 답해 주세요.</p>
+          )}
+          {verifiable(plan) ? (
+            <form
+              className="field"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (checked && feedback.trim()) run(() => verify(plan.run_id, feedback));
+              }}
+            >
+              <h2>게시 확인 이어 가기</h2>
+              <p>
+                Buffer에서 예약, 게시, 취소 상태를 직접 확인한 뒤에만 보내 주세요. 새로 예약하지 않고 게시
+                확인만 이어 가요. 조건이 맞지 않으면 서버가 거절해요.
+              </p>
+              <label className="field">
+                Buffer에서 무엇을 확인했나요?
+                <textarea
+                  required
+                  maxLength={2000}
+                  rows={3}
+                  value={feedback}
+                  onChange={(event) => setFeedback(event.target.value)}
+                />
+              </label>
+              <label className="choice">
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={(event) => setChecked(event.target.checked)}
+                />
+                Buffer에서 직접 확인했어요
+              </label>
+              <button className="primary" disabled={busy || !checked || !feedback.trim()}>
+                게시 확인 요청하기
+              </button>
+            </form>
+          ) : (
+            plan.action !== "COMPLETE" &&
+            plan.action !== "ANSWER" && (
+              <p>
+                이 상태를 화면에서 다시 실행하는 기능은 아직 없어요. 백엔드 작업이 먼저 필요해요.
+              </p>
+            )
+          )}
+        </>
+      )}
+      <small>
+        Buffer에서 취소한 예약을 확인 처리하는 기능은 아직 없어요. confirm-cancelled API(#299)가
+        먼저 필요해요.
+      </small>
+    </section>
+  );
+}
