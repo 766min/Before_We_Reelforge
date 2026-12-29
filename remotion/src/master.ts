@@ -59,7 +59,7 @@ const joints: Actor["joints"] = {
 
 export const MASTER: Actor = {
   calm: model(1.033),
-  asking: model(1.055),
+  asking: model(1.078),
   joints,
   // 모은 손 가운데 오른쪽을 펴서 설명하고, 강조할 때는 두 손을 번쩍 편다
   pose: (acting) => {
