@@ -108,8 +108,8 @@ function describe(work: Work) {
   if (work.status === "PUBLISHED")
     return `${at(work.published_at ?? work.updated_at)}에 올라갔어요`;
   if (work.cancelled) return "예약을 취소해서 올라가지 않아요";
-  if (work.status === "DISCARDED" && work.node === "P02")
-    return "정제본이 평가를 통과하지 못했어요. 지나온 단계에서 이유를 보고, 노트를 고쳐 수정판으로 올려 주세요";
+  if (work.node === "P02" && !work.working && ["DISCARDED", "HELD"].includes(work.status))
+    return "정제본이 평가를 통과하지 못했어요. 지나온 단계에서 이유를 보고, 고친 노트를 새 질문으로 올려 주세요";
   if (work.status === "DISCARDED") return "폐기했어요";
   if (work.status === "COMPENSATED") return "예약을 취소하고 정리했어요";
   if (work.working) return `${doing ?? "시작"} 중 · ${at(work.since)}부터`;
@@ -117,7 +117,8 @@ function describe(work: Work) {
   if (work.status === "SCHEDULED") return "게시를 예약했어요";
   const todo = place(work);
   if (todo && todo !== "recovery") return `${doing ?? "확인"} 기다리는 중 · ${at(work.since)}부터`;
-  if (work.status === "HELD") return "자료가 부족하거나 조건을 통과하지 못해 멈췄어요";
+  if (work.status === "HELD")
+    return "자료가 부족하거나 조건을 통과하지 못해 멈췄어요. 지나온 단계에서 이유를 볼 수 있어요";
   return `${doing ? `${doing}에서 ` : ""}멈췄어요 · ${at(work.since)}`;
 }
 
@@ -166,13 +167,16 @@ export function ProgressBoard({
   const runs = overview?.runs ?? [];
   // 팀원이 할 수 있는 일은 영상 확인뿐이다
   const mine = (work: Work) => place(work) === "reviews" || (role === "ADMIN" && !!place(work));
+  const stopped = (work: Work) => place(work) === "recovery";
+  const booked = (work: Work) => work.status === "SCHEDULED";
   const groups: [title: string, runs: Work[]][] = [
     ["지금 할 일", runs.filter(mine)],
     [
       "만들고 있어요",
-      runs.filter((work) => !mine(work) && !finished(work) && work.status !== "SCHEDULED"),
+      runs.filter((work) => !mine(work) && !stopped(work) && !finished(work) && !booked(work)),
     ],
-    ["올라갈 릴스", runs.filter((work) => work.status === "SCHEDULED" && !finished(work))],
+    ["멈췄어요", runs.filter((work) => stopped(work) && !mine(work))],
+    ["올라갈 릴스", runs.filter((work) => booked(work) && !finished(work))],
     ["끝난 노트", runs.filter(finished)],
   ];
   return (

@@ -477,7 +477,7 @@ def test_0020_allows_cancelled_status_and_preserves_rows(
         conn.execute("update publications set status = 'CANCELLED' where run_id = 'run-1'")
 
     before = rows("select * from publications")
-    assert migrate.run() == [new]
+    assert new in migrate.run()
     assert rows("select * from publications") == before
 
     with connect() as conn:

@@ -105,12 +105,12 @@ def test_shows_the_current_step_and_hides_other_peoples_notes_from_members() -> 
     assert not runs["run-mine"]["working"]
 
 
-def test_the_review_step_carries_only_what_failed_in_the_last_draft(
+def test_steps_carry_why_the_last_draft_failed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owner, member = _join("member", "USER")
     _run("run-1", _note(1, owner))
-    for node in ("P01", "P02"):
+    for node in ("P01", "P02", "ADOPT"):
         run_records.started("run-1", node, "DRAFT")
         run_records.finished("run-1", node, "SUCCEEDED")
     log = [
@@ -120,10 +120,10 @@ def test_the_review_step_carries_only_what_failed_in_the_last_draft(
         "질문 하나에 맞게 답하지 않음",
     ]
     log += ["고칠 점 R1 반영 · 아니오", "새 오류 · 아니오"]
-    monkeypatch.setattr(progress, "review_log", lambda run_id: log)
+    monkeypatch.setattr(progress, "reasons", lambda run_id: (log, "비교한 결과가 없습니다."))
 
     found = [step["findings"] for step in member.get("/progress/run-1").json()]
-    assert found == [[], [], [], ["질문 하나에 맞게 답하지 않음"]]
+    assert found == [[], [], [], ["질문 하나에 맞게 답하지 않음"], [], ["비교한 결과가 없습니다."]]
 
 
 def test_a_note_waits_for_the_next_run_until_a_run_starts_or_after_it_changes() -> None:

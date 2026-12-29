@@ -46,7 +46,7 @@ class Step:
     node: str
     status: str
     created_at: datetime
-    findings: list[str] = field(default_factory=list)  # 정제본 평가에서 걸린 점
+    findings: list[str] = field(default_factory=list)  # 정제본 평가와 채택에서 걸린 점
 
 
 # 본인이 올린 원문이 든 질문만 고른다. 모든 사람의 것을 읽을 때만 None을 넣는다
@@ -100,11 +100,12 @@ def steps(run_id: str, user_id: str | None) -> list[Step]:
     return [Step(*row) for row in rows]
 
 
-def review_log(run_id: str) -> list[str]:
-    """P02가 사람이 보라고 남긴 평가 기록. 번호와 판정만 있고 원문은 없다."""
+def reasons(run_id: str) -> tuple[list[str], str]:
+    """P02의 평가 기록과 ADOPT가 남긴 이유. 시스템이 쓴 문구라 원문은 없다."""
     with open_to_read() as saver:
         saved = saver.get_tuple({"configurable": {"thread_id": run_id}})
-    return list(saved.checkpoint["channel_values"].get("review_log", [])) if saved else []
+    state = saved.checkpoint["channel_values"] if saved else {}
+    return list(state.get("review_log", [])), state.get("til_reason", "")
 
 
 def queued(user_id: str | None) -> list[Queued]:

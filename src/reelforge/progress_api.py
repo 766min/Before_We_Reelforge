@@ -12,8 +12,6 @@ from adapters.users import User
 from .auth import Token, current_user, logged_in
 from .schedule import next_run
 
-_REVIEWED = ("P02", "SUCCEEDED")
-
 
 @dataclass(frozen=True)
 class Overview:
@@ -66,10 +64,12 @@ def progress_router(*, scheduled: bool) -> APIRouter:
         found = progress.steps(run_id, None if user.role == "ADMIN" else user.user_id)
         if current_user(logged_in(token)).role != user.role or not found:
             raise HTTPException(404, "볼 수 있는 실행이 없어요.")
-        reviewed = [n for n, one in enumerate(found) if (one.node, one.status) == _REVIEWED]
-        if reviewed:
-            checks = _failed_checks(progress.review_log(run_id))
-            found[reviewed[-1]] = replace(found[reviewed[-1]], findings=checks)
+        last = {one.node: n for n, one in enumerate(found) if one.status == "SUCCEEDED"}
+        if "P02" in last:
+            log, reason = progress.reasons(run_id)
+            found[last["P02"]] = replace(found[last["P02"]], findings=_failed_checks(log))
+            if "ADOPT" in last and reason:
+                found[last["ADOPT"]] = replace(found[last["ADOPT"]], findings=[reason])
         response.headers["Cache-Control"] = "no-store"
         return found
 

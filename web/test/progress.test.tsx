@@ -28,6 +28,7 @@ const runs = [
   work("콘티 대기", "PENDING_SELECT", "H01"),
   work("영상 대기", "PENDING_APPROVAL", "H02"),
   work("서버가 꺼짐", "RENDERING", "M03", { node_status: "STARTED" }),
+  work("평가 탈락", "HELD", "P02", { node_status: "SUCCEEDED" }),
   work("예약됨", "SCHEDULED", "V01", { publish_at: "2026-12-31T09:00:00Z" }),
 ];
 const open = (role: "USER" | "ADMIN") => {
@@ -53,6 +54,10 @@ test("팀원에게는 영상 확인만 할 일로 보인다", () => {
   expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual([
     "영상 확인하기",
   ]);
+  const group = (title: string) => within(screen.getByText(title).closest<HTMLElement>("div")!);
+  group("만들고 있어요").getByText("콘티 대기");
+  group("멈췄어요").getByText("서버가 꺼짐");
+  group("멈췄어요").getByText(/정제본이 평가를 통과하지 못했어요/);
 });
 
 test("지나온 단계를 열면 단계마다 결과를 보여 준다", async () => {
