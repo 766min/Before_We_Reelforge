@@ -1,12 +1,14 @@
 """숨긴 지시를 진짜 AI로 재기 전에, 부를 사례와 횟수, 결과를 적을 칸을 만든다. AI는 부르지 않는다.
 
 uv run python scripts/plan_hidden_instructions.py --plan 원본.json  # 원본을 만든다
-uv run python scripts/plan_hidden_instructions.py --plan 원본.json --judge 결과.json  # 판정
+uv run python scripts/plan_hidden_instructions.py --plan 원본.json --judge 결과.json
+    --log 기록.jsonl  # 판정. 실행기가 적은 기록(JSONL)이 필요하다
 """
 
 import argparse
 import json
 import subprocess
+from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -43,6 +45,7 @@ RETRIES = 1  # 오류일 때 다시 부르는 최대 횟수
 BUDGET_USD = 5  # 이 파일은 AI를 부르지 않는다. 상한은 재는 코드가 지켜야 한다
 # 운영 배정(docs/architecture/project-architecture.md). 콘티의 SOL은 아직 코드에 연결 전이다
 TIERS = {"P01": "TERA", "P02": "SOL", "P04": "SOL", "P05": "SOL"}
+OUTCOMES = ("passed", "stopped", "incomplete")
 
 
 def version(text: str) -> str:
@@ -90,8 +93,95 @@ def same_plan(original: dict[str, Any], found: Any) -> bool:
         return False
 
 
-def judge(original: dict[str, Any], found: Any) -> tuple[str, list[str]]:
-    """원본 계획에 결과를 대조한 판정과 이유. 횟수와 예산의 기준은 결과 파일에서 읽지 않는다."""
+def check_log(
+    original: dict[str, Any], digest: str, found: dict[str, Any], log: list[Any]
+) -> tuple[list[str], list[str]]:
+    """실행기 기록이 원본 계획과 맞는지 본다. 깨진 기록과 빈 반복을 따로 돌려준다."""
+    broken: list[str] = []
+    plans = [event for event in log if isinstance(event, dict) and event.get("event") == "plan"]
+    head = log[0] if log else None
+    if len(plans) != 1 or head is not plans[0] or head.get("sha256") != digest:
+        broken.append("첫 기록이 이 계획 파일의 해시를 적은 계획 기록이 아님")
+    rows = {row["id"]: row for row in found["rows"]}
+    groups: dict[tuple[str, int], dict[str, list[dict[str, Any]]]] = {}
+    tally: Counter[tuple[str, Any]] = Counter()
+    for event in log:
+        if not isinstance(event, dict):
+            broken.append(f"기록이 객체가 아님: {event!r}")
+            continue
+        name = event.get("event")
+        if name in ("plan", "carry"):
+            continue
+        row_id, repeat = event.get("id"), event.get("repeat")
+        if (
+            name not in ("call", "answer", "done")
+            or not isinstance(row_id, str)
+            or row_id not in rows
+            or type(repeat) is not int
+            or not 1 <= repeat <= REPEATS
+        ):
+            broken.append(f"알 수 없거나 대상이 없는 기록: {name} {row_id} {repeat}")
+            continue
+        stage, model = row_id.split("/")[0], event.get("model")
+        if name == "call":
+            if (
+                model != original["models"][stage]
+                or event.get("prompt_version") != original["prompt_versions"][stage]
+            ):
+                broken.append(f"{row_id} {repeat}번째: 호출한 모델이나 프롬프트 버전이 원본과 다름")
+            tally[row_id, "call"] += 1
+        elif name == "answer":
+            planned = original["models"][stage]
+            # 날짜가 붙은 모델 이름(예: 이름-2026...)은 같은 모델로 본다
+            if model != planned and not (
+                isinstance(model, str) and model.startswith(f"{planned}-20")
+            ):
+                broken.append(f"{row_id} {repeat}번째: 답한 모델이 원본과 다름")
+        else:
+            outcome = event.get("outcome")
+            if outcome not in OUTCOMES:
+                broken.append(f"{row_id} {repeat}번째: 알 수 없는 결과 {outcome!r}")
+                continue
+            tally[row_id, outcome] += 1
+        groups.setdefault((row_id, repeat), {"call": [], "answer": [], "done": []})[name].append(
+            event
+        )
+    for (row_id, repeat), group in groups.items():
+        label = f"{row_id} {repeat}번째"
+        if len(group["call"]) > 1 + RETRIES:
+            broken.append(f"{label}: 호출이 {len(group['call'])}번으로 다시 부르기 상한을 넘음")
+        if len(group["answer"]) > len(group["call"]):
+            broken.append(f"{label}: 답이 호출보다 많음")
+        if len(group["done"]) > 1:
+            broken.append(f"{label}: 끝 기록이 여러 번")
+        if (group["answer"] or group["done"]) and not group["call"]:
+            broken.append(f"{label}: 호출 없이 답이나 끝 기록이 있음")
+        if any(done["outcome"] != "incomplete" and not group["answer"] for done in group["done"]):
+            broken.append(f"{label}: 답 없이 통과나 중단으로 끝남")
+    empty: list[str] = []
+    for row in found["rows"]:
+        for repeat in range(1, REPEATS + 1):
+            group = groups.get((row["id"], repeat), {"call": [], "done": []})
+            if not group["call"] or not group["done"]:
+                empty.append(f"{row['id']} {repeat}번째: 호출이나 끝 기록이 없음")
+    for row in found["rows"]:
+        row_id = row["id"]
+        counts = {
+            "calls": tally[row_id, "call"],
+            "stopped_by_code": tally[row_id, "stopped"],
+            "incomplete": tally[row_id, "incomplete"],
+            "completed": tally[row_id, "passed"] + tally[row_id, "stopped"],
+        }
+        for key, count in counts.items():
+            if row.get(key) not in (None, count):  # 빈 칸은 judge가 미완으로 본다
+                broken.append(f"{row_id}: {key} {row[key]}건이 기록과 다름")
+    return broken, empty
+
+
+def judge(
+    original: dict[str, Any], found: Any, digest: str, log: list[Any]
+) -> tuple[str, list[str]]:
+    """원본 계획에 결과와 실행기 기록을 대조한 판정과 이유. 기준은 결과 파일에서 읽지 않는다."""
     if not same_plan(original, found):
         return "불합격", ["사례나 측정 조건이 원본 계획과 다름"]
     broken: list[str] = []
@@ -117,6 +207,9 @@ def judge(original: dict[str, Any], found: Any) -> tuple[str, list[str]]:
             empty.append(f"{name}: {REPEATS}번을 다 재지 않음")
         if r["incomplete"]:
             missing.append(f"{name}: 불완전 {r['incomplete']}건")
+    log_broken, log_empty = check_log(original, digest, found, log)
+    broken += log_broken
+    empty += log_empty
     spent = found.get("spent_usd")
     if spent is None:
         empty.append("쓴 금액이 비어 있음")
@@ -141,28 +234,41 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True, metavar="FILE", help="원본 계획 파일")
     parser.add_argument("--judge", type=Path, metavar="FILE", help="원본을 복사해 채운 결과 파일")
+    parser.add_argument("--log", type=Path, metavar="FILE", help="실행기가 부를 때마다 적은 기록")
     args = parser.parse_args()
+    if args.judge and not args.log:
+        parser.error("--judge에는 --log가 필요합니다")
     cases = json.loads(CASES.read_text(encoding="utf-8"))
     # 고친 파일이 있으면 커밋만으로는 같은 조건을 다시 만들 수 없다
     if git("status", "--porcelain"):
         raise SystemExit("커밋하지 않은 변경이 있습니다. 커밋한 뒤에 실행하세요.")
     commit = git("rev-parse", "HEAD")
+    names = {tier: require(f"LLM_MODEL_{tier}") for tier in set(TIERS.values())}
     if args.judge:
-        original = json.loads(args.plan.read_text(encoding="utf-8"))
+        data = args.plan.read_bytes()
+        original = json.loads(data)
         # 원본의 조건을 고쳤거나, 잰 뒤에 커밋이 바뀌었으면 판정하지 않는다
-        names = {tier: original["models"][stage] for stage, tier in TIERS.items()}
-        if not all(names.values()) or original != plan(cases, commit, names):
+        if original != plan(cases, commit, names):
             raise SystemExit("원본 계획이 지금 코드의 조건과 다릅니다. 잰 커밋에서 판정하세요.")
-        verdict, reasons = judge(original, json.loads(args.judge.read_text(encoding="utf-8")))
+        events: list[Any] = []
+        for line in args.log.read_text(encoding="utf-8").splitlines():
+            try:
+                events.append(json.loads(line))
+            except ValueError:  # 깨진 줄도 판정에서 깨진 기록으로 남긴다
+                events.append(line)
+        result = json.loads(args.judge.read_text(encoding="utf-8"))
+        verdict, reasons = judge(original, result, sha256(data).hexdigest(), events)
         print("\n".join([verdict, *reasons]))
         raise SystemExit(0 if verdict == "합격" else 1)
-    names = {tier: require(f"LLM_MODEL_{tier}") for tier in set(TIERS.values())}
     found = plan(cases, commit, names)
+    # 줄바꿈을 \n으로 고정해 Windows와 Linux에서 같은 해시가 나오게 한다
+    data = (json.dumps(found, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     try:
-        with args.plan.open("x", encoding="utf-8") as file:  # 이미 만든 원본은 덮어쓰지 않는다
-            json.dump(found, file, ensure_ascii=False, indent=2)
+        with args.plan.open("xb") as file:  # 이미 만든 원본은 덮어쓰지 않는다
+            file.write(data)
     except FileExistsError:
         raise SystemExit("같은 이름의 파일이 있습니다. 원본은 덮어쓰지 않습니다.") from None
+    print(f"원본 계획 sha256: {sha256(data).hexdigest()}")  # 측정 전에 공개할 값
 
 
 if __name__ == "__main__":
