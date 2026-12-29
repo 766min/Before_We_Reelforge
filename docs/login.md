@@ -58,17 +58,18 @@ uv run python -m reelforge.server
 처음에는 승인해 줄 사람이 없습니다. 배포 환경에서는 [자동 등록](#배포할-때-자동-등록)을 쓰거나 명령으로 정합니다.
 
 ### 배포할 때 자동 등록
-서버 환경변수 `INITIAL_ADMIN_EMAIL`에 팀장의 구글 이메일 하나를 넣습니다. **팀장이 처음 로그인하기 전에** 넣어야 합니다. 실제 이메일은 커밋하지 않습니다.
+서버 환경변수 `INITIAL_ADMIN_EMAIL`에 팀장의 Gmail 주소(`@gmail.com`) 하나를 넣습니다. **팀장이 처음 로그인하기 전에** 넣어야 합니다. 실제 이메일은 커밋하지 않습니다.
 
 아래를 모두 만족하는 로그인만 바로 `ADMIN`이 되고, `role_changes`에 `changed_by`가 `initial-admin`으로 남습니다.
 
 - [구글 로그인](#구글-로그인-설정)이고, 구글이 확인한 이메일이 설정값과 같습니다(대소문자 무시).
+- 이메일이 `@gmail.com` 주소입니다. Google Workspace 등 그 밖의 도메인은 설정해도 승인 대기이며, [명령으로 만듭니다](#명령으로-만들기).
 - 그 계정의 첫 로그인입니다. 이미 가입해 승인 대기 중이면 아래 명령을 씁니다.
 - DB에 `ADMIN`이 없고, 역할 기록에 `ADMIN`을 주거나 뺀 적도 없습니다. 그래서 권한을 회수한 뒤에는 다시 주지 않습니다.
 
 그 밖에는 승인 대기입니다. 설정이 비었거나 주소 하나가 아니면(쉼표, 앞뒤 따옴표 등) 아무도 자동으로 올리지 않고, 로그인 자체는 그대로 됩니다. 팀장이 정해진 뒤에는 설정을 지워도 됩니다.
 
-`@gmail.com`이나 Google Workspace가 아닌 주소는 구글이 지금의 주인까지 보증하지 않으므로([구글 설명](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)) 설정하지 않는 편이 안전합니다.
+구글은 `@gmail.com`이 아닌 주소의 지금 주인까지 보증하지 않으므로([구글 설명](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)) 자동 등록은 Gmail 주소만 합니다.
 
 ### 명령으로 만들기
 DB를 켜고 표를 만드는 방법은 [DB 표 만들기와 바꾸기](database.md)에 있습니다.
@@ -108,7 +109,7 @@ uv run python -m adapters.users 이메일 --password
 | `GOOGLE_LOGIN_CLIENT_ID` | 클라이언트 ID |
 | `GOOGLE_LOGIN_CLIENT_SECRET` | 클라이언트 보안 비밀번호 |
 | `GOOGLE_LOGIN_REDIRECT_URI` | 2번에서 넣은 주소와 글자까지 똑같이 |
-| `INITIAL_ADMIN_EMAIL` | 선택. [첫 관리자로 자동 등록](#배포할-때-자동-등록)할 구글 이메일 |
+| `INITIAL_ADMIN_EMAIL` | 선택. [첫 관리자로 자동 등록](#배포할-때-자동-등록)할 Gmail 주소(`@gmail.com`) |
 
 `localhost`가 아닌 주소는 HTTPS여야 하고, IP 주소는 쓸 수 없습니다.
 

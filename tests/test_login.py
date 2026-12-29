@@ -434,13 +434,15 @@ def empty_db(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     name = "bef285_" + os.urandom(4).hex()
     with psycopg.connect(url, autocommit=True) as conn:
         conn.execute(f"create database {name}".encode())
-        monkeypatch.setenv("DATABASE_URL", make_conninfo(url, dbname=name))
-        migrate.run()
-        yield
-        conn.execute(f"drop database {name} with (force)".encode())
+        try:
+            monkeypatch.setenv("DATABASE_URL", make_conninfo(url, dbname=name))
+            migrate.run()
+            yield
+        finally:
+            conn.execute(f"drop database {name} with (force)".encode())
 
 
-BOSS = "boss@example.test"
+BOSS = "fake-boss@gmail.com"
 
 
 def _roles() -> tuple[list[str | None], list[tuple[Any, ...]]]:
@@ -455,7 +457,7 @@ def _roles() -> tuple[list[str | None], list[tuple[Any, ...]]]:
 def test_initial_admin_signs_in_once_and_is_never_promoted_again(
     empty_db: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", "Boss@Example.test")
+    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", "Fake-Boss@Gmail.com")
     monkeypatch.setattr(signup_mail, "allowed", lambda *args: True)
     with _client() as other, _client() as boss:
         _google(other, monkeypatch, GoogleUser("sub-other", "other@example.test"))
@@ -468,8 +470,8 @@ def test_initial_admin_signs_in_once_and_is_never_promoted_again(
         _google(boss, monkeypatch, GoogleUser("sub-boss", BOSS))
         assert boss.get("/auth/me").json()["role"] is None
         # 회수한 기록만 남아도, 새 계정의 첫 로그인이어도 주지 않는다
-        monkeypatch.setenv("INITIAL_ADMIN_EMAIL", "next@example.test")
-        _google(boss, monkeypatch, GoogleUser("sub-next", "next@example.test"))
+        monkeypatch.setenv("INITIAL_ADMIN_EMAIL", "next@gmail.com")
+        _google(boss, monkeypatch, GoogleUser("sub-next", "next@gmail.com"))
         assert boss.get("/auth/me").json()["role"] is None
     assert len(_roles()[1]) == 2
 
@@ -488,6 +490,25 @@ def test_unset_wrong_or_broken_setting_grants_nothing(
 
 
 @needs_db
+@pytest.mark.parametrize(
+    ("login", "sub"),
+    [
+        ("boss@example.test", "sub-boss"),  # 외부 도메인
+        ("boss@gmail.com.example.test", "sub-boss"),  # gmail.com을 앞에 붙인 도메인
+        (BOSS, ""),
+        (BOSS, "sub boss"),
+        (BOSS, "sub-한글"),
+    ],
+)
+def test_initial_admin_needs_a_gmail_address_and_a_valid_sub(
+    empty_db: None, monkeypatch: pytest.MonkeyPatch, login: str, sub: str
+) -> None:
+    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", login)
+    assert users.google_login(sub, login)
+    assert _roles() == ([None], [])
+
+
+@needs_db
 def test_password_signup_and_existing_admin_get_no_initial_admin(
     empty_db: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -498,8 +519,8 @@ def test_password_signup_and_existing_admin_get_no_initial_admin(
     # 기록 없이 DB에 직접 만든 관리자도 있는 것으로 본다
     with connect() as conn:
         conn.execute("update users set role = 'ADMIN', verify_code = null")
-    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", "late@example.test")
-    assert users.google_login("sub-late", "late@example.test")
+    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", "late@gmail.com")
+    assert users.google_login("sub-late", "late@gmail.com")
     assert _roles() == (["ADMIN", None], [])
 
 

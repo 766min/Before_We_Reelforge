@@ -140,17 +140,20 @@ def google_login(sub: str, email: str) -> str | None:
             (_new_id(), email.lower(), sub),
         )
         row = conn.execute("select user_id from users where google_sub = %s", (sub,)).fetchone()
-        if added.rowcount and row and _is_initial_admin(email):
+        if added.rowcount and row and _is_initial_admin(email, sub):
             _grant_first_admin(conn, row[0])
     return _open_session(row[0], None) if row else None
 
 
-def _is_initial_admin(email: str) -> bool:
-    """INITIAL_ADMIN_EMAIL과 같은가. 비었거나 주소 하나가 아니면 누구도 아니다."""
+def _is_initial_admin(email: str, sub: str) -> bool:
+    """INITIAL_ADMIN_EMAIL과 같은 @gmail.com 계정이고 sub가 정상일 때만 True."""
+    # 구글은 다른 도메인 주소의 현재 주인을 email_verified만으로 보증하지 않으므로 gmail만 본다
     # 형식을 먼저 본다. ASCII가 아닌 글자는 소문자로 바꾸면 ASCII가 될 수 있다
     wanted = optional("INITIAL_ADMIN_EMAIL", "")
     both = re.fullmatch(EMAIL, wanted) and re.fullmatch(EMAIL, email)
-    return bool(both) and wanted.lower() == email.lower()
+    sub_ok = isinstance(sub, str) and re.fullmatch(r"[!-~]{1,255}", sub)
+    gmail = email.lower().endswith("@gmail.com")
+    return bool(both) and wanted.lower() == email.lower() and gmail and bool(sub_ok)
 
 
 def _grant_first_admin(conn: Any, user_id: str) -> None:
