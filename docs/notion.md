@@ -273,7 +273,7 @@ row = create_row(
 - 더 높은 판본의 행을 만들었는지 모르면 없다고 보지 않습니다. 작업 기록이 `UNKNOWN`이면 페이지 ID가 없어도 `ManualRequiredError`, `SENT`인데 조회에 안 보이면 `RetryableError`로 멈추고 상태를 바꾸지 않습니다.
 - 더 높은 판본의 행은 원본과 관계를 모두 확인한 뒤 마지막에 읽습니다. 그다음 채택 결정, 저장 기록, 작업 기록을 DB에서 다시 읽어 처음과 다르면 그 결과를 쓰지 않고 `RetryableError`를 냅니다.
 - 채택한 정제본과 그 앞 판본, 거기에 쓴 원문과 원문의 앞 revision까지 모두 공유가 허용돼 있어야 행을 만듭니다. 정제본은 가장 최근 평가의 `release`가 `CLEAR`이고, 원문은 지우지 않았으며 `sharing`이 `ALLOWED`여야 합니다. 하나라도 아니면 어느 행도 만들지 않고 `ManualRequiredError`를 냅니다. [공유 제한은 뒤의 모든 판에 이어진다](schema.md#til-평가-기록)는 규칙을 따릅니다. Notion을 조회하는 사이 철회될 수 있어 행을 만들기 직전에 다시 확인하고, 그때 바뀌어 있으면 만들지 않고 `RetryableError`를 냅니다. 이미 만든 행은 지우지 않습니다.
-- 이미 있는 행도 `Version Status`와 `Review Status`를 바꾸기 직전, 페이지 ID를 돌려주기 직전에 같은 공유 조건을 다시 확인합니다. 철회됐으면 바꾸지 않고 `ManualRequiredError`로 멈춥니다. `ACTIVE`로 바꾼 뒤에 철회되면 `ACTIVE`가 둘로 남지 않게 앞 판본의 강등만 마치고 멈춥니다.
+- 이미 있는 행도 `Version Status`와 `Review Status`를 바꾸기 직전, 페이지 ID를 돌려주기 직전에 같은 공유 조건을 다시 확인합니다. 철회됐으면 바꾸지 않고 `ManualRequiredError`로 멈춥니다. 그때 대상 행이 `ACTIVE`면(새로 만들었거나 방금 바꾼 경우 포함) 채택본으로 보이지 않게 `DRAFT`로 내리고, 앞 판본은 강등하지 않습니다. `DRAFT`로 내리지 못했으면 `ACTIVE`로 남았을 수 있다는 `ManualRequiredError`를 내고 사람이 정리합니다. `Review Status`와 DB의 평가 판정은 바꾸지 않습니다. 이미 `SUPERSEDED`로 바꾼 앞 판본은 자동으로 되돌리지 않으며, 그 판본을 다시 등록하면 `ACTIVE`가 됩니다.
 - 이미 끝난(`DONE`) 원문·앞 판본·대상 행은 작업 기록의 해시와 데이터 소스가 같으면 다시 쓰기 전에 `RecordStore.read`로 페이지를 직접 읽어 데이터 소스, ID·버전, 고정 컬럼, `Drive URL`이 맞고 휴지통에 없는지 확인합니다. 다르거나 휴지통에 있으면 작업을 `UNKNOWN`으로 남기고 `ManualRequiredError`를 냅니다. 작업 기록의 해시나 데이터 소스가 다르면 행을 건드리지 않고 `FatalError`로 멈춥니다. 모두 만든 뒤에 다시 부르면 `rows` 조회 없이 직접 읽기만 씁니다(`rows` 0번).
 - 채택한 파일의 해시가 다르거나, 원문을 저장하지 않았거나, revision이 `rN` 모양이 아니면 `ManualRequiredError`를 냅니다. 나머지 오류의 뜻은 `create_row`와 같습니다.
 - 가짜 Notion으로만 시험했습니다. 실제 Notion에서는 확인하지 않았습니다.
