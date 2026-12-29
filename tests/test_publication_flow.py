@@ -19,7 +19,7 @@ from adapters import drive, videos
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError
 from ports.publisher import PostResult
-from ports.records import RecordStore
+from ports.records import RecordStore, ScheduleExpectation
 from reelforge.contracts.publication import PublicationRequest, VideoRef
 from reelforge.graph import approval_digest
 from reelforge.publication_flow import build_publication_nodes
@@ -158,7 +158,14 @@ class Cards:
         self.card = dict(values) | {"url": "https://www.notion.so/" + PAGE}
         return self.card
 
-    def set_publish_info(self, key: object, values: object, *, page_id: str) -> None:
+    def set_publish_info(
+        self,
+        key: object,
+        values: object,
+        *,
+        page_id: str,
+        expected_scheduled_at: ScheduleExpectation | None = None,
+    ) -> None:
         assert page_id == PAGE
         self.writes.append(values)
         if self.card is not None and isinstance(values, dict):
@@ -338,12 +345,12 @@ def test_publication_production_nodes_reopen_postgres_graph_without_repeating_ef
     fail_initial_time = scenario == "s02-initial-time-retry"
     set_initial_time = cards.set_publish_info
 
-    def initial_time(key: object, values: Any, *, page_id: str) -> None:
+    def initial_time(key: object, values: Any, *, page_id: str, **kwargs: Any) -> None:
         nonlocal fail_initial_time
         if fail_initial_time:
             fail_initial_time = False
             raise RetryableError("synthetic interruption before first schedule write")
-        set_initial_time(key, values, page_id=page_id)
+        set_initial_time(key, values, page_id=page_id, **kwargs)
 
     monkeypatch.setattr(cards, "set_publish_info", initial_time)
 
@@ -651,6 +658,10 @@ def test_publication_finish_preserves_late_fields_before_extended_card_lookup_re
         "time",
         "time-tz",
         "time-minute",
+        "s02-first-edit",
+        "s02-reapproval-edit",
+        "s02-reapproval-clear",
+        "s02-reapproval-equivalent",
     ],
 )
 def test_publication_real_notion_adapter_inside_buffer_async_guard(
@@ -721,6 +732,7 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
             return {"pages": [{"id": PAGE}]}
         if tool == "notion-update-page":
             assert card
+            operations.append(tool)
             card.update(arguments["properties"])
             return {}
         pytest.fail("unexpected Notion tool " + tool)
@@ -778,17 +790,66 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
     monkeypatch.setattr(
         httpx, "AsyncClient", lambda **kw: original_client(transport=httpx.MockTransport(put), **kw)
     )
+    records = notion.NotionRecords()
+    set_publish_info = records.set_publish_info
+    edited_time = {
+        "s02-first-edit": "2099-12-25T01:00:00+00:00",
+        "s02-reapproval-edit": "2099-12-25T01:00:00+00:00",
+        "s02-reapproval-clear": None,
+        "s02-reapproval-equivalent": "2099-12-25T09:00:59+09:00",
+    }
+    edit_before_write = change == "s02-first-edit"
+
+    def edit_then_write(*args: Any, **kwargs: Any) -> None:
+        if edit_before_write:
+            assert card is not None
+            card["date:Scheduled At:start"] = edited_time[change]
+        set_publish_info(*args, **kwargs)
+
+    monkeypatch.setattr(records, "set_publish_info", edit_then_write)
     flow = build_publication_nodes(
         storage=storage,
-        records=notion.NotionRecords(),
+        records=records,
         publisher=buffer.BufferPublisher(),
         can_share=lambda s: sharing,
     ).as_graph_nodes()
     s["drive_file_id"] = flow["S01"](s)["drive_file_id"]
+    if change.startswith("s02-reapproval-"):
+        s["notion_id"] = flow["S02"](s)["notion_id"]
+        review = videos.reviews(run_id)[-1]
+        assert review.request is not None
+        new_time = (datetime.fromisoformat(DUE) + timedelta(hours=2)).isoformat()
+        reviewed_at = review.reviewed_at + timedelta(minutes=1)
+        videos.add_review(
+            videos.Review(
+                run_id,
+                2,
+                run_id,
+                1,
+                "approve",
+                run_id,
+                reviewed_at,
+                request=review.request.model_copy(update={"publish_at": new_time}),
+            )
+        )
+        s["publish_at"] = new_time
+        s["reviewed_at"] = reviewed_at.isoformat()
+        s["approval_digest"] = approval_digest(s)
+        edit_before_write = True
+        operations.clear()
+    if change in edited_time and change != "s02-reapproval-equivalent":
+        with pytest.raises(ManualRequiredError):
+            s["notion_id"] = flow["S02"](s)["notion_id"]
+            flow["B01"](s)
+        assert card and card["date:Scheduled At:start"] == edited_time[change]
+        assert "notion-update-page" not in operations
+        assert "create_post" not in operations
+        assert videos.publication(run_id) is None
+        return
     s["notion_id"] = flow["S02"](s)["notion_id"]
     assert card and card["Review Decision"] == "APPROVED"
-    assert card["date:Scheduled At:start"] == DUE
-    accepted = change in ("allow", "time-tz", "time-minute")
+    assert card["date:Scheduled At:start"] == s["publish_at"]
+    accepted = change in ("allow", "time-tz", "time-minute", "s02-reapproval-equivalent")
     if change in ("card", "caption", "channel", "review", "booked", "time"):
         with pytest.raises(ManualRequiredError):
             flow["B01"](s)

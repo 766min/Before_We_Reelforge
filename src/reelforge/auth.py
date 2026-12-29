@@ -46,6 +46,11 @@ def current_admin(user: Annotated[User, Depends(current_user)]) -> str:
     return user.user_id
 
 
+def recheck_admin(token: str | None) -> None:
+    """요청을 처리하는 사이에 로그아웃했거나 권한이 바뀌었으면 막는다."""
+    current_admin(current_user(logged_in(token)))
+
+
 Email = Annotated[str, Field(pattern=users.EMAIL, max_length=254)]
 Name = Annotated[str, AfterValidator(users.clean_name)]
 
@@ -169,6 +174,8 @@ def google_callback(
         if found is None:
             return _failed("google")
         token = users.google_login(found.sub, found.email)
+    except HTTPException:  # 시도 제한. 브라우저가 직접 연 주소라 JSON 대신 로그인 화면을 보여 준다
+        return _failed("unavailable")
     except ReelforgeError as error:
         return _unavailable(error)
     if token is None:

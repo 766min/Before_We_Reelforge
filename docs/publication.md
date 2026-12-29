@@ -65,14 +65,19 @@ written with `set_publish_info`; actual publication time remains unset.
 
 S02 writes the initial approved schedule only when no card ID is checkpointed, the
 card has no schedule yet and the `notion:publication_first_schedule` journal does
-not show an earlier send. The journal is marked sent before the write, so a retry
-after a definite refusal can still write it. If the process stops after that mark,
-or the write result is unknown, an empty schedule is not filled in again. A
+not show an earlier send. The journal is marked sent before the write. A definite
+service refusal releases the attempt for retry. If the process stops after that
+mark, or the write result is unknown, an empty schedule is left untouched. A
 schedule that was written and then cleared also requires manual confirmation, even
 when the S02 checkpoint was lost. An operator who sets the approved time on the
-card lets S02 continue. S02 rereads the card after the sharing check and just
-before writing, so a time set during that check is kept. A change made between
-that read and the Notion update cannot be prevented.
+card lets S02 continue. S02 rereads the card after the sharing check. At write
+time the Notion adapter checks its own fresh lookup against the expected schedule:
+empty for the first write, or the previous approved time for a time-only
+reapproval. A mismatch leaves the card untouched and stops S02 for human
+confirmation before B01 can book. For a first-write mismatch, the journal keeps
+S02 from later filling in the time if the operator clears it again. A change
+between the adapter's final lookup and the update request is still possible.
+
 After a lost S02 checkpoint, an
 existing scheduled time is read and compared instead of written again. An
 equivalent instant (including another time zone or the existing minute precision)

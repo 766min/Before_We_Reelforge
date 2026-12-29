@@ -4,6 +4,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -20,7 +21,8 @@ from reelforge.contracts.documents import DocumentRef
 from reelforge.state import State
 from reelforge.storyboard_node import AdoptedTil, FoundBody, MaySend, StoryboardNode
 from reelforge.storyboard_preflight import StoryboardPreflight
-from storyboard.pilot import Feedback, Persona, PilotInput, Revision, Storyboard, to_saved
+from storyboard.generate import generate_storyboard
+from storyboard.pilot import Feedback, Persona, PilotInput, Revision, Source, Storyboard, to_saved
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 
@@ -56,14 +58,21 @@ def _gen_payload(**override: Any) -> dict[str, object]:
     return base | override
 
 
+_DEFAULT_BOARD = to_saved(
+    Storyboard.model_validate_json(_OUTPUT),
+    candidate_id=BOARD_ID,
+    version=1,
+    speaker_id="doldori",
+    persona_version="doldori@1",
+)
+_DEFAULT_TIL = AdoptedTil(
+    TIL, SHA, SOURCE.topic, SOURCE.answer, SOURCE.visual_requirement, tuple(SOURCE.sources)
+)
+_UNSET: Any = object()
+
+
 def _revise_payload(saved: dict[str, Any] | None = None, **override: Any) -> dict[str, object]:
-    board = saved or to_saved(
-        Storyboard.model_validate_json(_OUTPUT),
-        candidate_id=BOARD_ID,
-        version=1,
-        speaker_id="doldori",
-        persona_version="doldori@1",
-    )
+    board = _DEFAULT_BOARD if saved is None else saved
     revision = Revision(
         candidate_id=board["candidate_id"],
         previous_version=board["version"],
@@ -77,6 +86,7 @@ def _stored_board(
     *,
     candidate_id: str = BOARD_ID,
     version: int = 1,
+    content_sha256: str = _DEFAULT_BOARD["content_sha256"],
     status: str = "STORED",
     drive_file_id: str | None = "file-1",
     til_version: str = TIL.key,
@@ -85,7 +95,7 @@ def _stored_board(
     return StoredStoryboard(
         candidate_id=candidate_id,
         version=version,
-        content_sha256=SHA,
+        content_sha256=content_sha256,
         status=cast(Any, status),
         drive_file_id=drive_file_id,
         til_version=til_version,
@@ -99,14 +109,21 @@ def _guard(
     board: StoredStoryboard | None = None,
     missing_board: bool = False,
     check_til: Callable[[str], bool | None] | None = lambda _: True,
+    read_til: Any = _UNSET,
+    find_body: Callable[[StoredStoryboard], FoundBody | None] | None = None,
     service: str = DEST[0],
     project: str = DEST[1],
 ) -> StoryboardPreflight:
     resolved = None if missing_board else (board or _stored_board())
+    til_reader: Callable[[str], AdoptedTil | None] | None = (
+        (lambda key: _DEFAULT_TIL if key == TIL.key else None) if read_til is _UNSET else read_til
+    )
     return StoryboardPreflight(
         destinations=destinations,
         read_board=lambda candidate_id, version: resolved,
         check_til=check_til,
+        read_til=til_reader,
+        find_body=find_body,
         service=service,
         project=project,
     )
@@ -252,6 +269,8 @@ def test_invalid_target_or_destination_skips_lookup_and_hides_input(
         destinations=frozenset({DEST, (service, project)}),
         read_board=fail_lookup,
         check_til=fail_lookup,
+        read_til=fail_lookup,
+        find_body=fail_lookup,
         service=DEST[0],
         project=DEST[1],
     )
@@ -346,6 +365,7 @@ def test_revise_blocks_when_board_changes_during_check_til(
         destinations=frozenset({DEST}),
         read_board=lambda *_: current,
         check_til=mutate_during_check,
+        read_til=lambda key: _DEFAULT_TIL if key == TIL.key else None,
         service=DEST[0],
         project=DEST[1],
     )
@@ -577,6 +597,8 @@ def test_storyboard_node_with_pg16_and_preflight_allows_and_blocks(
         destinations=frozenset({DEST}),
         read_board=storyboards.read,
         check_til=lambda key: til_allowed and key == TIL.key,
+        read_til=lambda key: _DEFAULT_TIL if key == TIL.key else None,
+        find_body=find_body,
         service=DEST[0],
         project=DEST[1],
     )
@@ -668,6 +690,8 @@ def test_pg_revise_storyboard_allows_unknown_and_blocks_blocked_board(
         destinations=frozenset({DEST}),
         read_board=storyboards.read,
         check_til=lambda key: key == TIL.key,
+        read_til=lambda key: _DEFAULT_TIL if key == TIL.key else None,
+        find_body=lambda b: FoundBody(f"drv-{pg_run}-1", saved),
         service=DEST[0],
         project=DEST[1],
     )
@@ -691,3 +715,607 @@ def test_pg_revise_storyboard_allows_unknown_and_blocks_blocked_board(
     )
     assert blocked.allowed is False
     assert blocked.sharing_ok is False
+
+
+# ---- 중첩 스키마, 원장 해시·저장 원본, TIL 사실 원문 및 AI 호출 0회 회귀 시험 ----
+
+
+def _with_extra(
+    mapping: dict[str, Any], key: str = "smuggled", val: str = "비밀값"
+) -> dict[str, Any]:
+    return {**mapping, key: val}
+
+
+def _revise_with_mutated_prev(
+    mutator: Callable[[dict[str, Any]], dict[str, Any]],
+) -> dict[str, object]:
+    base = _revise_payload()
+    revision = dict(cast(dict[str, Any], base["revision"]))
+    revision["previous_storyboard"] = mutator(dict(revision["previous_storyboard"]))
+    return base | {"revision": revision}
+
+
+def _other_body_same_id_and_version() -> dict[str, Any]:
+    return to_saved(
+        Storyboard.model_validate(json.loads(_OUTPUT) | {"title": "다른 본문 제목"}),
+        candidate_id=BOARD_ID,
+        version=1,
+        speaker_id="doldori",
+        persona_version="doldori@1",
+    )
+
+
+def test_revise_rejects_same_id_version_with_different_body_or_hash() -> None:
+    guard = _guard(find_body=lambda b: FoundBody(b.drive_file_id or "", _DEFAULT_BOARD))
+
+    # (a) 본문을 바꾸고 해시도 다시 계산해 validate_saved는 통과하지만 DB 원장 해시와 다름
+    rehashed_other = _other_body_same_id_and_version()
+    assert rehashed_other["content_sha256"] != _DEFAULT_BOARD["content_sha256"]
+    check_rehashed = guard.check(
+        _prompt(_revise_payload(rehashed_other)),
+        purpose="REVISE_STORYBOARD",
+        target_id=BOARD_ID,
+        version=1,
+    )
+    assert check_rehashed.allowed is False
+    assert check_rehashed.fields_ok is False
+    assert check_rehashed.reason == "FIELDS_UNVERIFIED"
+
+    # (b) 본문만 바꾸고 이전 해시를 그대로 남긴 위조 입력
+    forged_prev = {**_DEFAULT_BOARD, "title": "위조된 제목"}
+    check_forged = guard.check(
+        _prompt(_revise_with_mutated_prev(lambda _prev: forged_prev)),
+        purpose="REVISE_STORYBOARD",
+        target_id=BOARD_ID,
+        version=1,
+    )
+    assert check_forged.allowed is False
+    assert check_forged.fields_ok is False
+    assert check_forged.reason == "FIELDS_UNVERIFIED"
+
+    # (c) find_body가 없거나 file_id 불일치 또는 다른 본문을 돌려줌
+    for bad_find in (
+        lambda _b: None,
+        lambda _b: FoundBody("other-file-id", _DEFAULT_BOARD),
+        lambda b: FoundBody(b.drive_file_id or "", rehashed_other),
+    ):
+        bad_guard = _guard(find_body=bad_find)
+        check_body = bad_guard.check(
+            _prompt(_revise_payload(_DEFAULT_BOARD)),
+            purpose="REVISE_STORYBOARD",
+            target_id=BOARD_ID,
+            version=1,
+        )
+        assert check_body.allowed is False
+        assert check_body.fields_ok is False
+        assert check_body.reason == "FIELDS_UNVERIFIED"
+
+
+@pytest.mark.parametrize("mutate_during", ["read_til", "find_body"])
+def test_revise_blocks_when_board_changes_during_til_or_body_lookup(mutate_during: str) -> None:
+    current = _stored_board()
+
+    def read_til(key: str) -> AdoptedTil | None:
+        nonlocal current
+        if mutate_during == "read_til":
+            current = _stored_board(release="BLOCK")
+        return _DEFAULT_TIL if key == TIL.key else None
+
+    def find_body(b: StoredStoryboard) -> FoundBody | None:
+        nonlocal current
+        if mutate_during == "find_body":
+            current = _stored_board(release="BLOCK")
+        return FoundBody(b.drive_file_id or "", _DEFAULT_BOARD)
+
+    guard = StoryboardPreflight(
+        destinations=frozenset({DEST}),
+        read_board=lambda *_: current,
+        check_til=lambda _: True,
+        read_til=read_til,
+        find_body=find_body,
+        service=DEST[0],
+        project=DEST[1],
+    )
+    check = guard.check(
+        _prompt(_revise_payload()),
+        purpose="REVISE_STORYBOARD",
+        target_id=BOARD_ID,
+        version=1,
+    )
+    assert check.allowed is False
+    assert check.sharing_ok is False
+    assert check.reason == "SHARING_UNVERIFIED"
+
+
+@pytest.mark.parametrize(
+    ("purpose", "text"),
+    [
+        (
+            "GENERATE_STORYBOARD",
+            _prompt(_gen_payload(persona=_with_extra(SOURCE.persona.model_dump()))),
+        ),
+        (
+            "GENERATE_STORYBOARD",
+            _prompt(
+                _gen_payload(
+                    sources=[
+                        _with_extra(SOURCE.sources[0].model_dump()),
+                        *[s.model_dump() for s in SOURCE.sources[1:]],
+                    ]
+                )
+            ),
+        ),
+        (
+            "GENERATE_STORYBOARD",
+            _prompt(_gen_payload(channel=_with_extra(SOURCE.channel.model_dump()))),
+        ),
+        (
+            "GENERATE_STORYBOARD",
+            _prompt(
+                _gen_payload(channel=SOURCE.channel.model_dump() | {"restrictions": ["완화됨"]})
+            ),
+        ),
+        (
+            "GENERATE_STORYBOARD",
+            _prompt(_gen_payload(topic="   ")),
+        ),
+        (
+            "GENERATE_STORYBOARD",
+            "콘티 지침\n\n## 입력\n\n"
+            + json.dumps(_gen_payload(), ensure_ascii=False)[:-1]
+            + ', "topic": "중복"}',
+        ),
+        (
+            "REVISE_STORYBOARD",
+            _prompt(
+                _revise_payload()
+                | {"revision": _with_extra(cast(dict[str, Any], _revise_payload()["revision"]))}
+            ),
+        ),
+        (
+            "REVISE_STORYBOARD",
+            _prompt(
+                _revise_payload()
+                | {
+                    "revision": cast(dict[str, Any], _revise_payload()["revision"])
+                    | {
+                        "feedback": [
+                            _with_extra({"location": "전체", "detail": "수정", "evidence_refs": []})
+                        ]
+                    }
+                }
+            ),
+        ),
+        (
+            "REVISE_STORYBOARD",
+            _prompt(
+                _revise_payload()
+                | {
+                    "revision": cast(dict[str, Any], _revise_payload()["revision"])
+                    | {"previous_version": True}
+                }
+            ),
+        ),
+        (
+            "REVISE_STORYBOARD",
+            _prompt(
+                _revise_payload()
+                | {
+                    "revision": cast(dict[str, Any], _revise_payload()["revision"])
+                    | {"feedback": []}
+                }
+            ),
+        ),
+        (
+            "REVISE_STORYBOARD",
+            _prompt(
+                _revise_payload()
+                | {
+                    "revision": cast(dict[str, Any], _revise_payload()["revision"])
+                    | {
+                        "feedback": [
+                            {"location": "s99.narration", "detail": "수정", "evidence_refs": []}
+                        ]
+                    }
+                }
+            ),
+        ),
+        (
+            "REVISE_STORYBOARD",
+            _prompt(_revise_payload(comment="동시 금지 의견")),
+        ),
+        (
+            "REVISE_STORYBOARD",
+            _prompt(_revise_with_mutated_prev(lambda prev: _with_extra(prev))),
+        ),
+        (
+            "REVISE_STORYBOARD",
+            _prompt(
+                _revise_with_mutated_prev(
+                    lambda prev: (
+                        prev | {"scenes": [_with_extra(prev["scenes"][0]), *prev["scenes"][1:]]}
+                    )
+                )
+            ),
+        ),
+        (
+            "REVISE_STORYBOARD",
+            _prompt(
+                _revise_with_mutated_prev(
+                    lambda prev: (
+                        prev
+                        | {
+                            "scenes": [
+                                prev["scenes"][0]
+                                | {"visual": _with_extra(prev["scenes"][0]["visual"])},
+                                *prev["scenes"][1:],
+                            ]
+                        }
+                    )
+                )
+            ),
+        ),
+    ],
+)
+def test_nested_schema_violations_and_extra_fields_are_rejected_without_leaking(
+    purpose: Literal["GENERATE_STORYBOARD", "REVISE_STORYBOARD"], text: str
+) -> None:
+    guard = _guard()
+    target_id, version = (
+        (TIL.document_id, TIL.version) if purpose == "GENERATE_STORYBOARD" else (BOARD_ID, 1)
+    )
+    check = guard.check(text, purpose=purpose, target_id=target_id, version=version)
+    assert check.allowed is False
+    assert check.fields_ok is False
+    assert check.reason == "FIELDS_UNVERIFIED"
+    assert "smuggled" not in (check.reason or "")
+    assert "비밀값" not in (check.reason or "")
+
+
+def test_sources_must_match_allowed_til_facts_verbatim() -> None:
+    guard = _guard()
+    dumped = [s.model_dump() for s in SOURCE.sources]
+
+    cases = [
+        # 같은 ref인데 사실 본문이 다름
+        [dumped[0] | {"text": "조작된 사실"}, *dumped[1:]],
+        # 사실 누락
+        dumped[:-1],
+        # 추가 사실 삽입
+        [*dumped, {"ref": TIL.fact(len(dumped) + 1), "text": "허용되지 않은 추가 사실"}],
+        # 두 사실 본문 맞바꿈
+        [
+            dumped[0] | {"text": dumped[1]["text"]},
+            dumped[1] | {"text": dumped[0]["text"]},
+            *dumped[2:],
+        ],
+    ]
+    for bad_sources in cases:
+        check = guard.check(
+            _prompt(_gen_payload(sources=bad_sources)),
+            purpose="GENERATE_STORYBOARD",
+            target_id=TIL.document_id,
+            version=TIL.version,
+        )
+        assert check.allowed is False
+        assert check.fields_ok is False
+        assert check.reason == "FIELDS_UNVERIFIED"
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        None,
+        lambda _k: None,
+        lambda _k: replace(_DEFAULT_TIL, facts=()),
+        lambda _k: replace(_DEFAULT_TIL, facts=_DEFAULT_TIL.facts + _DEFAULT_TIL.facts[:1]),
+        lambda _k: replace(_DEFAULT_TIL, ref=TIL.model_copy(update={"version": 2})),
+    ],
+)
+def test_missing_or_mismatched_til_fails_closed(reader: Any) -> None:
+    guard = _guard(read_til=reader)
+    check = guard.check(
+        _prompt(_gen_payload()),
+        purpose="GENERATE_STORYBOARD",
+        target_id=TIL.document_id,
+        version=TIL.version,
+    )
+    assert check.allowed is False
+    assert check.fields_ok is False
+    assert check.reason == "FIELDS_UNVERIFIED"
+
+
+@pytest.mark.parametrize("purpose", ["GENERATE_STORYBOARD", "REVISE_STORYBOARD"])
+@pytest.mark.parametrize("field", ["topic", "answer", "visual_requirement"])
+@pytest.mark.parametrize("value", ["다른 문서의 내용", " 앞뒤 빈칸만 다름 "])
+def test_every_til_field_must_match_the_original(
+    purpose: Literal["GENERATE_STORYBOARD", "REVISE_STORYBOARD"], field: str, value: str
+) -> None:
+    if value.startswith(" "):
+        value = f" {getattr(SOURCE, field)} "
+    generating = purpose == "GENERATE_STORYBOARD"
+    payload = (_gen_payload() if generating else _revise_payload()) | {field: value}
+    check = _guard().check(
+        _prompt(payload),
+        purpose=purpose,
+        target_id=TIL.document_id if generating else BOARD_ID,
+        version=1,
+    )
+    assert check.sharing_ok is True
+    assert check.reason == "FIELDS_UNVERIFIED"
+    assert "다른 문서의 내용" not in repr(check)
+
+
+@pytest.mark.parametrize(
+    ("purpose", "during"),
+    [
+        ("GENERATE_STORYBOARD", "read_til"),
+        ("REVISE_STORYBOARD", "read_til"),
+        ("REVISE_STORYBOARD", "find_body"),
+    ],
+)
+@pytest.mark.parametrize("change", ["none", "revoked", "sha", "answer", "gone"])
+def test_til_changed_while_reading_originals_calls_no_ai(
+    monkeypatch: pytest.MonkeyPatch,
+    purpose: Literal["GENERATE_STORYBOARD", "REVISE_STORYBOARD"],
+    during: str,
+    change: str,
+) -> None:
+    monkeypatch.setattr("storyboard.generate.load_persona", lambda _: (SOURCE.persona, "doldori@1"))
+    # generate_storyboard는 이번 실행의 콘티만 고친다
+    saved = to_saved(
+        Storyboard.model_validate_json(_OUTPUT),
+        candidate_id="run-1-doldori",
+        version=1,
+        speaker_id="doldori",
+        persona_version="doldori@1",
+    )
+    allowed = True
+    til: AdoptedTil | None = _DEFAULT_TIL
+    calls: list[str] = []
+
+    def happen(place: str) -> None:
+        nonlocal allowed, til
+        if place != during or change == "none":
+            return
+        if change == "revoked":
+            allowed = False
+        elif change == "sha":
+            til = replace(_DEFAULT_TIL, sha256="b" * 64)
+        elif change == "answer":
+            til = replace(_DEFAULT_TIL, answer="바뀐 답")
+        else:
+            til = None
+
+    def read_til(_key: str) -> AdoptedTil | None:
+        found = til
+        happen("read_til")  # 읽은 직후에 바뀐다
+        return found
+
+    def find_body(board: StoredStoryboard) -> FoundBody:
+        happen("find_body")
+        return FoundBody(board.drive_file_id or "", saved)
+
+    class CountingLLM:
+        def generate(self, prompt: str) -> str:
+            calls.append(prompt)
+            return str(_OUTPUT)
+
+    guard = _guard(
+        board=_stored_board(
+            candidate_id=saved["candidate_id"], content_sha256=saved["content_sha256"]
+        ),
+        check_til=lambda _: allowed,
+        read_til=read_til,
+        find_body=find_body,
+    )
+    generating = purpose == "GENERATE_STORYBOARD"
+    payload = _gen_payload() if generating else _revise_payload(saved)
+    with nullcontext() if change == "none" else pytest.raises(FatalError, match="보낼 수 없습니다"):
+        generate_storyboard(
+            PilotInput.model_validate(payload),
+            run_id="run-1",
+            prompt=Prompt("storyboard-pilot", "local-test", "지침", "bundled"),
+            llm=CountingLLM(),
+            may_send=lambda text: guard(
+                text,
+                purpose=purpose,
+                target_id=TIL.document_id if generating else saved["candidate_id"],
+                version=1,
+            ),
+        )
+    assert len(calls) == (1 if change == "none" else 0)
+
+
+def test_rejected_inputs_cause_zero_llm_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("storyboard.generate.load_persona", _persona)
+    calls: list[str] = []
+
+    class FailIfCalledLLM:
+        def generate(self, prompt: str) -> str:
+            calls.append(prompt)
+            raise AssertionError("사전 검사 거절 시 AI를 호출하면 안 됩니다")
+
+    # (a) 같은 ref인데 다른 사실 본문
+    bad_facts = [
+        Source(ref=SOURCE.sources[0].ref, text="다른 사실"),
+        *SOURCE.sources[1:],
+    ]
+    gen_data = PilotInput(
+        topic=SOURCE.topic,
+        answer=SOURCE.answer,
+        visual_requirement=SOURCE.visual_requirement,
+        persona=_persona("doldori")[0],
+        sources=bad_facts,
+    )
+    gen_guard = _guard()
+    with pytest.raises(FatalError, match="보낼 수 없습니다"):
+        generate_storyboard(
+            gen_data,
+            run_id="run-1",
+            prompt=Prompt("storyboard-pilot", "local-test", "지침", "bundled"),
+            llm=FailIfCalledLLM(),
+            may_send=lambda text: gen_guard(
+                text,
+                purpose="GENERATE_STORYBOARD",
+                target_id=TIL.document_id,
+                version=TIL.version,
+            ),
+        )
+    assert calls == []
+
+    # (b) 같은 ID/버전이지만 원장 해시와 본문이 다른 이전 콘티
+    other_prev = to_saved(
+        Storyboard.model_validate(json.loads(_OUTPUT) | {"title": "다른 이전 본문"}),
+        candidate_id="run-1-doldori",
+        version=1,
+        speaker_id="doldori",
+        persona_version="doldori@1",
+    )
+    rev_data = PilotInput(
+        topic=SOURCE.topic,
+        answer=SOURCE.answer,
+        visual_requirement=SOURCE.visual_requirement,
+        persona=_persona("doldori")[0],
+        sources=list(SOURCE.sources),
+        revision=Revision(
+            candidate_id="run-1-doldori",
+            previous_version=1,
+            previous_storyboard=other_prev,
+            feedback=[Feedback(location="전체", detail="수정", evidence_refs=[])],
+        ),
+    )
+    rev_guard = _guard(board=_stored_board(candidate_id="run-1-doldori"))
+    with pytest.raises(FatalError, match="보낼 수 없습니다"):
+        generate_storyboard(
+            rev_data,
+            run_id="run-1",
+            prompt=Prompt("storyboard-pilot", "local-test", "지침", "bundled"),
+            llm=FailIfCalledLLM(),
+            may_send=lambda text: rev_guard(
+                text,
+                purpose="REVISE_STORYBOARD",
+                target_id="run-1-doldori",
+                version=1,
+            ),
+        )
+    assert calls == []
+
+    # (c) 허용되지 않은 중첩 필드 포함 전송 텍스트
+    nested_text = _prompt(_gen_payload(persona=_with_extra(SOURCE.persona.model_dump())))
+    if gen_guard(
+        nested_text,
+        purpose="GENERATE_STORYBOARD",
+        target_id=TIL.document_id,
+        version=TIL.version,
+    ):
+        FailIfCalledLLM().generate(nested_text)
+    assert calls == []
+
+
+@needs_db
+def test_pg_storyboard_node_preflight_blocks_wrong_facts_and_tampered_body_with_zero_ai_calls(
+    pg_run: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("storyboard.generate.load_persona", _persona)
+    monkeypatch.setattr("reelforge.storyboard_node.load_persona", _persona)
+
+    til_sha = "e" * 64
+    wrong_facts = (
+        Source(ref=SOURCE.sources[0].ref, text="위조된 사실 본문"),
+        *SOURCE.sources[1:],
+    )
+    wrong_til = AdoptedTil(
+        TIL,
+        til_sha,
+        SOURCE.topic,
+        SOURCE.answer,
+        SOURCE.visual_requirement,
+        wrong_facts,
+    )
+    calls: list[str] = []
+
+    class FailIfCalledLLM:
+        def generate(self, prompt: str) -> str:
+            calls.append(prompt)
+            raise AssertionError("AI가 호출되면 안 됩니다")
+
+    guard = StoryboardPreflight(
+        destinations=frozenset({DEST}),
+        read_board=storyboards.read,
+        check_til=lambda key: key == TIL.key,
+        read_til=lambda key: _DEFAULT_TIL if key == TIL.key else None,
+        service=DEST[0],
+        project=DEST[1],
+    )
+    node = StoryboardNode(
+        speakers=("doldori", "ieum", "suseong"),
+        load_til=lambda _: wrong_til,
+        store=storyboards,
+        folder=tmp_path / "sb",
+        save_body=lambda sb: f"drv-{sb['candidate_id']}@{sb['version']}",
+        find_body=lambda _: None,
+        load_prompt=lambda _: Prompt("storyboard-pilot", "local-test", "지침", "bundled"),
+        llm=FailIfCalledLLM(),
+        may_send=guard,
+    )
+    base_state = cast(
+        State,
+        {
+            "run_id": pg_run,
+            "dedup_key": pg_run,
+            "config_rev": "1",
+            "topic_id": "volume",
+            "source_refs": ["upload/S01@r1"],
+            "normalized_ref": TIL.key,
+            "til_sha256": til_sha,
+        },
+    )
+    with pytest.raises(FatalError, match="보낼 수 없습니다"):
+        node(base_state)
+    assert calls == []
+
+    # 저장된 콘티가 있을 때 find_body의 저장 원본이 다르면 전송 거절 + AI 호출 0회
+    saved = to_saved(
+        Storyboard.model_validate_json(_OUTPUT),
+        candidate_id=f"{pg_run}-doldori",
+        version=1,
+        speaker_id="doldori",
+        persona_version="doldori@1",
+    )
+    storyboards.reserve(
+        saved,
+        run_id=pg_run,
+        til=TIL,
+        facts=[s.ref for s in SOURCE.sources],
+        technical_retry_count=0,
+        after_evaluation=False,
+    )
+    storyboards.mark_stored(saved["candidate_id"], 1, f"drv-{pg_run}-doldori@1")
+
+    other_saved = to_saved(
+        Storyboard.model_validate(json.loads(_OUTPUT) | {"title": "변경된 Drive 본문"}),
+        candidate_id=f"{pg_run}-doldori",
+        version=1,
+        speaker_id="doldori",
+        persona_version="doldori@1",
+    )
+    rev_guard = StoryboardPreflight(
+        destinations=frozenset({DEST}),
+        read_board=storyboards.read,
+        check_til=lambda key: key == TIL.key,
+        read_til=lambda key: _DEFAULT_TIL if key == TIL.key else None,
+        find_body=lambda b: FoundBody(b.drive_file_id or "", other_saved),
+        service=DEST[0],
+        project=DEST[1],
+    )
+    rev_check = rev_guard.check(
+        _prompt(_revise_payload(saved)),
+        purpose="REVISE_STORYBOARD",
+        target_id=saved["candidate_id"],
+        version=1,
+    )
+    assert rev_check.allowed is False
+    assert rev_check.fields_ok is False
+    assert rev_check.reason == "FIELDS_UNVERIFIED"
+    assert calls == []

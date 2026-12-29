@@ -22,7 +22,7 @@ from adapters.mcp_call import UnreadableAnswerError, call, is_id, run
 from common.config import optional, require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.private_folder import make_private_folder
-from ports.records import Database, Key, Values
+from ports.records import Database, Key, ScheduleExpectation, Values
 
 # 로그인 토큰을 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://mcp.notion.com/mcp"
@@ -309,12 +309,15 @@ class NotionRecords:
         values: Mapping[str, str | datetime | None],
         *,
         page_id: str | None = None,
+        expected_scheduled_at: ScheduleExpectation | None = None,
     ) -> None:
         database: Database = "Publications"
         if _identity(database, key) != key:
             raise FatalError("게시 정보를 적을 행은 ID와 버전으로만 찾습니다.")
         if not values:
             raise FatalError("적을 게시 정보가 없습니다.")
+        if expected_scheduled_at is not None and values.get("Scheduled At") is None:
+            raise FatalError("예약 시각을 바꿀 때만 기존 시각을 대조할 수 있습니다.")
         for column, value in values.items():
             if column not in ("Scheduled At", *_PUBLISH_RECORD):
                 raise FatalError(f"게시 정보로 적을 수 없는 컬럼입니다: {column}")
@@ -334,6 +337,22 @@ class NotionRecords:
             if row is None:
                 raise FatalError(f"{database}에서 게시 정보를 적을 행을 찾지 못했습니다.")
             _check_page(row, page_id)
+            if expected_scheduled_at is not None:
+                if expected_scheduled_at == "empty":
+                    matches = all(
+                        row.get(column) in (None, "")
+                        for column in (
+                            "Scheduled At",
+                            "date:Scheduled At:start",
+                            "date:Scheduled At:end",
+                        )
+                    )
+                else:
+                    matches = _holds(row, "Scheduled At", expected_scheduled_at)
+                if not matches:
+                    raise ManualRequiredError(
+                        "쓰기 전에 Notion 예약 시각이 바뀌었습니다. 다시 승인받으세요."
+                    )
             wanted = {column: value for column, value in values.items() if value is not None}
             new = {
                 column: value for column, value in wanted.items() if not _holds(row, column, value)

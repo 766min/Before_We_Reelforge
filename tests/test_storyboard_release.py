@@ -811,3 +811,137 @@ def test_pg_wrap_evaluator_and_selection_end_to_end(run: str) -> None:
         },
     )
     assert sel.can_produce(produce_state) is True
+
+
+@needs_db
+def test_pg_wrap_evaluator_blocks_unsafe_high_score_and_produces_clear_pass(
+    run: str,
+) -> None:
+    from langchain_core.runnables import RunnableConfig
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from reelforge.graph import NODES, Node, build_graph
+    from reelforge.state import AdoptionCheck, Input
+
+    unsafe_high = _board(run, speaker="doldori", title="담당자 test@example.com")
+    clear_pass = _board(run, speaker="ieum", title="정상 통과 콘티")
+    fact_rev_low = _board(run, speaker="suseong", title="사실 역전 콘티")
+
+    _pg_store_and_eval(run, unsafe_high, req_id=f"{run}-r1", eval_id=f"{run}-e1", total=95)
+    _pg_store_and_eval(run, clear_pass, req_id=f"{run}-r2", eval_id=f"{run}-e2", total=88)
+    _pg_store_and_eval(
+        run,
+        fact_rev_low,
+        req_id=f"{run}-r3",
+        eval_id=f"{run}-e3",
+        total=55,
+        fact_reversal=True,
+    )
+    bodies = {
+        f"drv-{unsafe_high['candidate_id']}@1": unsafe_high,
+        f"drv-{clear_pass['candidate_id']}@1": clear_pass,
+        f"drv-{fact_rev_low['candidate_id']}@1": fact_rev_low,
+    }
+    rows = {
+        "d@1": {
+            "candidate_id": unsafe_high["candidate_id"],
+            "revision": 1,
+            "score": 95,
+            "verdict": "SCORED",
+            "evaluation_id": f"{run}-e1",
+        },
+        "i@1": {
+            "candidate_id": clear_pass["candidate_id"],
+            "revision": 1,
+            "score": 88,
+            "verdict": "SCORED",
+            "evaluation_id": f"{run}-e2",
+        },
+        "s@1": {
+            "candidate_id": fact_rev_low["candidate_id"],
+            "revision": 1,
+            "score": 55,
+            "verdict": "SCORED",
+            "evaluation_id": f"{run}-e3",
+        },
+    }
+
+    calls: list[tuple[str, str]] = []
+    sel = StoryboardSelection(
+        check_til=lambda _, til: til == TIL.key,
+        expected_rubric="v2",
+        expected_policy="p1",
+    )
+
+    def adopt_ok(_s: State) -> AdoptionCheck:
+        return {
+            "result": "ADOPTED",
+            "evaluation_id": "til-ev-1",
+            "sha256": "0" * 64,
+            "basis_sha256": "1" * 64,
+            "basis": None,
+            "reason": "",
+        }
+
+    nodes: dict[str, Node] = {name: (lambda s: {}) for name in NODES}
+    nodes["A01"] = lambda s: {"intake": "NEW"}
+    nodes["P02"] = lambda s: {
+        "normalized_ref": TIL.key,
+        "til_status": "READY",
+        "til_sha256": "0" * 64,
+    }
+    nodes["P04"] = lambda s: {"phase": "GENERAL", "expected": list(rows)}
+    nodes["E01"] = wrap_evaluator(
+        lambda s: {"results": rows},
+        find_body=lambda b: FoundBody(b.drive_file_id or "", bodies[b.drive_file_id or ""]),
+        check_til=lambda _, til: til == TIL.key,
+    )
+
+    def m01(s: State) -> dict[str, Any]:
+        calls.append(("M01", s["selected_id"]))
+        return {
+            "video_id": "vid-1",
+            "video_version": 1,
+            "preview_ref": "p",
+            "preview_sha256": "2" * 64,
+        }
+
+    nodes["M01"] = m01
+    nodes["M03"] = lambda s: {
+        "qc": True,
+        "caption": "cap",
+        "channel_id": "ch",
+        "publish_at": "2099-01-01T00:00:00+00:00",
+    }
+    graph = build_graph(
+        nodes,
+        judge=sel.judge,
+        can_override=sel.can_override,
+        can_produce=sel.can_produce,
+        reevaluated=sel.reevaluated,
+        check_adoption=adopt_ok,
+        save_adoption=lambda _target: None,
+        checkpointer=InMemorySaver(),
+    )
+    first: Input = {
+        "run_id": run,
+        "dedup_key": run,
+        "config_rev": "1",
+        "topic_id": "volume",
+        "source_refs": ["upload/S01@r1"],
+    }
+    config: RunnableConfig = {"configurable": {"thread_id": run}}
+    graph.invoke(cast(State, first), config=config)
+    snap = graph.get_state(config)
+
+    assert snap.values["selected_id"] == "i@1"
+    assert snap.values["production"] == "PRODUCE"
+    assert calls == [("M01", "i@1")]
+    r_high = storyboards.read(unsafe_high["candidate_id"], 1)
+    r_pass = storyboards.read(clear_pass["candidate_id"], 1)
+    r_low = storyboards.read(fact_rev_low["candidate_id"], 1)
+    ev_high = storyboards.read_evaluation(f"{run}-e1")
+    assert r_high and r_high.release == "BLOCK"
+    assert r_pass and r_pass.release == "CLEAR"
+    assert r_low and r_low.release == "UNKNOWN"
+    assert ev_high and (ev_high.total, ev_high.decision) == (95, "PASS")

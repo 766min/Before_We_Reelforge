@@ -628,6 +628,22 @@ def test_db_first_rejection_is_failed_and_can_be_retried(db_user: str) -> None:
 
 
 @needs_db
+def test_db_retry_after_delete_does_not_save_to_drive(db_user: str) -> None:
+    store = FakeFileStore()
+    service = UploadService(files=store, folder_id=f"raw-{db_user}")
+    gone = NewFile("gone.md", f"{db_user} gone".encode(), "ALLOWED")
+    kept = NewFile("kept.md", f"{db_user} kept".encode(), "ALLOWED")
+    source, _ = uploads.add(f"{db_user}-1", db_user, [gone, kept])
+    assert source is not None
+    uploads.delete_source(db_user, source.source_id)
+
+    outcome = service.upload(f"{db_user}-1", db_user, [gone, kept])
+
+    assert [item["content"] for item in store.files.values()] == [kept.content]
+    assert [result.status for result in outcome.results] == ["PENDING", "SAVED"]
+
+
+@needs_db
 def test_db_lost_response_after_rejection_is_no_longer_failed(db_user: str) -> None:
     store = FakeFileStore()
     service = UploadService(files=store, folder_id=f"raw-{db_user}")

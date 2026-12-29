@@ -1,7 +1,7 @@
 import { type FormEvent, useEffect, useState } from "react";
 import { api, ApiError, type Run } from "./api";
 
-type Result = {
+export type Result = {
   file_number: number;
   file_name: string;
   status: "PENDING" | "SAVED" | "FAILED";
