@@ -17,7 +17,7 @@ from common.exceptions import FatalError, ManualRequiredError
 from ports.notifier import Notifier
 
 from . import runs
-from .auth import Token, current_admin, current_user, logged_in
+from .auth import Token, current_admin, recheck_admin
 from .graph import run_status
 from .runs import Build
 
@@ -124,10 +124,6 @@ def confirm_router(
 ) -> APIRouter:
     """CONFIRM 단계에 멈춘 실행 목록, 단건 상태, 관리자 확인 응답 라우터를 만든다."""
     router = APIRouter(prefix="/admin/confirmations", dependencies=[Depends(current_admin)])
-
-    def recheck_admin(token: str | None) -> None:
-        """읽거나 해시를 구하는 사이에 로그아웃했거나 권한이 바뀌었으면 막는다."""
-        current_admin(current_user(logged_in(token)))
 
     @router.get("")
     def list_confirmations(token: Token = None) -> list[dict[str, Any]]:
