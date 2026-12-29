@@ -806,3 +806,45 @@ def test_preflight_checks_question_payload_topic_match_and_latest_revision() -> 
         _prompt(base_payload), sources=(src.ref,), service=DEST[0], project=DEST[1]
     )
     assert not stale.allowed and stale.checks[0].sharing_ok is False
+
+    # 삭제된 원문은 refine/review 모두 차단
+    deleted_src = replace(linked, deleted_at=datetime(2026, 12, 28, tzinfo=UTC))
+    deleted_guard = TilPreflight(
+        destinations=frozenset({DEST}),
+        find_source=lambda *_: deleted_src,
+        find_latest=lambda _: deleted_src,
+        read_document=lambda *_: Issued("TIL-DOC-001", 1, "STORED", "drive-draft-1", "b" * 64),
+        read_resource=lambda *_: resources.Record(
+            "drive:til_normalized:TIL-DOC-001:v1",
+            "DONE",
+            "drive-draft-1",
+            None,
+            "folder",
+            "a" * 64,
+            False,
+        ),
+    )
+    del_refine = deleted_guard.refine(
+        _prompt(base_payload), sources=(src.ref,), service=DEST[0], project=DEST[1]
+    )
+    assert not del_refine.allowed and del_refine.checks[0].sharing_ok is False
+    del_review = deleted_guard.review(
+        _prompt({"originals": originals, "draft": ["1: line"], "items": ["answer"]}),
+        evaluation_id="eval-1",
+        sources=(
+            (
+                src.ref,
+                src.source.model_copy(
+                    update={
+                        "upload_id": "up-1",
+                        "file_number": 1,
+                        "sha256": deleted_src.sha256,
+                    }
+                ),
+            ),
+        ),
+        draft=_stored_til(),
+        service=DEST[0],
+        project=DEST[1],
+    )
+    assert not del_review.checks[0].allowed and del_review.checks[0].sharing_ok is False

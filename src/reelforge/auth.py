@@ -169,6 +169,8 @@ def google_callback(
         if found is None:
             return _failed("google")
         token = users.google_login(found.sub, found.email)
+    except HTTPException:  # 시도 제한. 브라우저가 직접 연 주소라 JSON 대신 로그인 화면을 보여 준다
+        return _failed("unavailable")
     except ReelforgeError as error:
         return _unavailable(error)
     if token is None:

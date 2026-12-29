@@ -136,13 +136,15 @@ def test_reservation_checked_again_is_announced_once(run_id: str) -> None:
     assert slack.titles.count("게시가 예약됐어요") == 1
 
 
-def test_failed_slack_does_not_stop_the_run(run_id: str) -> None:
-    slack = Slack(ManualRequiredError("답을 받지 못했습니다."))
+def test_failed_slack_does_not_stop_the_run(run_id: str, caplog: pytest.LogCaptureFixture) -> None:
+    slack = Slack(ManualRequiredError("FAKE_PRIVATE_70"))
     done = runs.start(first(run_id), on_db(Run()), slack)
     assert done.next == ("H02",)
     # 갔는지 모르는 알림은 다시 열어도 자동으로 보내지 않는다
     runs.answer(run_id, reply(done, decision="없는 답"), on_db(Run()), slack)
     assert slack.titles == ["콘티가 정해졌어요", "영상을 확인해 주세요"]
+    assert f"알림 전송 실패: 실행 ID {run_id}, CHECK_VIDEO" in caplog.text
+    assert "FAKE_PRIVATE_70" not in caplog.text
 
 
 def test_notice_is_sent_after_the_run_is_unlocked(run_id: str) -> None:

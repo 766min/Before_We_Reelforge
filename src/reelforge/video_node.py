@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from adapters import videos
 from adapters.buffer import publishing_channel
-from adapters.video import choose_background, make_timeline, make_video
+from adapters.video import FPS, choose_background, make_timeline, make_video
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.storyboards import StoredStoryboard, StoryboardStore
 
@@ -108,6 +108,10 @@ class RenderNode(_Producing):
         made_from = [timeline[name] for name in ("candidate_id", "version", "timings_sha256")]
         if made_from != [selected["candidate_id"], selected["revision"], s["timings_sha256"]]:
             raise FatalError("영상 시간표가 지금 고른 콘티로 만든 것이 아닙니다.")
+        # 장면 전환까지 포함한 총 프레임 수는 make_video가 새 파일과 재개 파일 모두에서 대조한다.
+        frames = sum(scene["frames"] for scene in timeline["scenes"])
+        if not 45 * FPS <= frames <= 90 * FPS:
+            raise FatalError(f"영상 길이가 45~90초 범위를 벗어났습니다({frames}프레임).")
         version = s.get("video_retry", 0) + 1  # M01의 음성 폴더와 같은 번호
         audio = [Path(name) for name in voice.audio_refs]
         channel_id = self.check_channel()
