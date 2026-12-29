@@ -352,7 +352,53 @@ def _problem(path: Path, frames: int, source: str) -> str:
         wrong.append("audio duration")
     if info.get("format", {}).get("tags", {}).get("comment") != source:
         wrong.append("source")
-    return f"만든 영상이 규격과 다릅니다: {', '.join(wrong)}" if wrong else ""
+    if wrong:
+        return f"만든 영상이 규격과 다릅니다: {', '.join(wrong)}"
+    return _check_tiles(path, frames)
+
+
+def _check_tiles(path: Path, frames: int) -> str:
+    """상단 약 413px이 세로로 반복된 캡처를 찾는다. 새 파일과 재개 파일에 같이 적용한다."""
+    width, height = 32, 192
+    size = width * height
+    done = _run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-xerror",
+            "-i",
+            str(path),
+            "-map",
+            "0:v:0",
+            "-vf",
+            f"scale={width}:{height},format=gray",
+            "-vsync",
+            "0",
+            "-frames:v",
+            str(frames),
+            "-f",
+            "rawvideo",
+            "-",
+        ],
+        FFMPEG_SECONDS,
+    )
+    if done.returncode or len(done.stdout) != size * frames:
+        raise RetryableError("영상의 전체 프레임을 검사하지 못했습니다.")
+
+    # 1920행을 192행으로 줄이면 반복 간격은 41행이다. 절반 간격에서도
+    # 비슷한 단색 화면은 제외한다. 3칸씩 읽어 행마다 다른 열을 비교한다.
+    def difference(frame: bytes, rows: int) -> float:
+        offset = width * rows
+        samples = range(0, size - offset, 3)
+        return sum(abs(frame[i] - frame[i + offset]) for i in samples) / len(samples)
+
+    for start in range(0, len(done.stdout), size):
+        frame = done.stdout[start : start + size]
+        if difference(frame, 41) < 3 and difference(frame, 20) > 8:
+            return f"영상의 {start // size + 1}번째 프레임에서 화면 상단이 반복됩니다."
+    return ""
 
 
 def _made_before(target: Path, frames: int, source: str) -> Video:

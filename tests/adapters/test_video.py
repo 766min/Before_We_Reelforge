@@ -132,6 +132,8 @@ class Tools:
         self.seconds: list[int] = []
         self.mixed: list[bytes] = []
         self.tail = ""  # 출처와 규격은 같고 바이트만 다른 영상을 만든다
+        self.tiles: dict[int, bytes] = {}
+        self.decoded_frames = 232
         self.while_rendering: Callable[[], object] = lambda: None
 
     def __call__(
@@ -144,6 +146,10 @@ class Tools:
             self.props = json.loads(Path(args[2]).read_text(encoding="utf-8"))
             Path(args[3]).write_bytes(b"silent")
             self.while_rendering()
+        elif args[0] == "ffmpeg" and "rawvideo" in args:
+            plain = bytes(32 * 192)
+            data = b"".join(self.tiles.get(i, plain) for i in range(self.decoded_frames))
+            return subprocess.CompletedProcess(args, 0, data, b"")
         elif args[0] == "ffmpeg":
             source = args[args.index("-metadata") + 1].removeprefix("comment=")
             Path(args[-1]).write_bytes((source + self.tail).encode())
@@ -376,6 +382,30 @@ def test_video_needs_one_picture_and_one_sound(
     with pytest.raises(RetryableError, match="하나씩"):
         make_video(timeline(), audio, "run-1", 1, tmp_path / "videos")
     assert files(tmp_path / "videos") == []
+
+
+def test_tiled_title_is_rejected_before_save_and_on_resume(
+    tools: Tools, audio: list[Path], tmp_path: Path
+) -> None:
+    # 정상적인 단색 배경과 한 번만 나타나는 제목은 통과한다.
+    stripe = bytes([180]) * (32 * 30) + bytes([30]) * (32 * 11)
+    tools.tiles[28] = stripe + bytes([180]) * (32 * 151)
+    made = make_video(timeline(), audio, "run-1", 1, tmp_path)
+    tools.tiles[28] = (stripe * 5)[: 32 * 192]
+    with pytest.raises(RetryableError, match="반복"):
+        make_video(timeline(), audio, "run-1", 2, tmp_path)
+    assert not made.path.with_name("video-v002.mp4").exists()
+    with pytest.raises(FatalError):
+        make_video(timeline(), audio, "run-1", 1, tmp_path)
+    assert hashlib.sha256(made.path.read_bytes()).hexdigest() == made.sha256
+
+
+def test_incomplete_frame_scan_cannot_pass_qc(
+    tools: Tools, audio: list[Path], tmp_path: Path
+) -> None:
+    tools.decoded_frames -= 1
+    with pytest.raises(RetryableError, match="프레임"):
+        make_video(timeline(), audio, "run-1", 1, tmp_path)
 
 
 def test_running_again_returns_the_same_video(

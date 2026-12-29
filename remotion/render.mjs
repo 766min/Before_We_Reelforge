@@ -17,7 +17,11 @@ try {
     serveUrl: fileURLToPath(new URL("build", import.meta.url)),
     inputProps,
     logLevel: "error",
-    chromiumOptions: { gl: "swangle" }, // 그래픽 카드 없이 3D를 그린다
+    chromiumOptions: {
+      gl: "swangle", // 그래픽 카드 없이 3D를 그린다
+      // 작은 창에서 상단이 반복 캡처되지 않게 테두리와 도구 영역까지 확보한다.
+      flags: { "window-size": `${inputProps.width + 64},${inputProps.height + 256}` },
+    },
     onBrowserLog: () => {},
     timeoutInMilliseconds: 120_000, // 털을 심는 첫 화면은 느린 CPU에서 기본값 30초를 넘긴다
   };
