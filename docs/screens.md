@@ -40,7 +40,7 @@ TIL 확인, 콘티 고르기, 영상 확인, 저장 확인, 게시 확인, 실�
 팀원에게는 본인이 올린 원문이 든 실행과 영상 확인을 기다리는 실행만 주고, 오류의 종류는 뺍니다. 역할은 읽기 전과 후에 확인합니다.
 
 ## TIL 올리기
-[`upload_api.py`](../src/reelforge/upload_api.py)의 `POST /uploads`가 받을 수 있는 파일인지 확인하고, [`UploadService`](../src/reelforge/upload_service.py)가 [업로드 기록](database.md#업로드-기록-보기)에 남긴 뒤 Drive에 원문 그대로 저장합니다. 실제 Drive에 올려 보는 것은 아직 확인하지 않았습니다.
+[`upload_api.py`](../src/reelforge/upload_api.py)의 `POST /uploads`가 받을 수 있는 파일인지 확인하고, [`UploadService`](../src/reelforge/upload_service.py)가 [업로드 기록](database.md#업로드-기록-보기)에 남긴 뒤 Drive에 원문 그대로 저장합니다. 2026-12-30에 `.md` 파일 네 개를 이 화면에서 실제 Drive에 저장했습니다.
 
 수정판을 올리려면 먼저 `.md` 파일을 하나 고른 뒤 **수정판으로 올리기**에서 본인 원문을 선택하세요. 파일을 바꾸면 원문을 다시 선택해야 합니다. 여러 파일을 한꺼번에 올리면 각각 새 원문으로 등록합니다.
 
