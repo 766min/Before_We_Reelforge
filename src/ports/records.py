@@ -1,13 +1,89 @@
 """사람이 보는 표에 바라는 것: 행을 만들고, 찾고, 상태와 게시 정보를 바꾼다."""
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
+
+from common.exceptions import ManualRequiredError, RetryableError
 
 Database = Literal["Documents", "Personas", "Storyboards", "Publications"]
 Key = Mapping[str, str | int]
 Values = Mapping[str, str | int | float | list[str]]
 ScheduleExpectation = datetime | Literal["empty"]
+
+
+class CreatePreconditionFailed(RetryableError):
+    """관련 행 검증에서 멈췄으며 생성 요청은 보내지 않았다."""
+
+
+@dataclass(frozen=True)
+class RelatedRowGuard:
+    """생성 직전 관련 행을 확인한다. 연결을 재사용하는 저장소는 같은 세션에서 조회한다."""
+
+    database: Database
+    key: Key
+    source_id: str
+    read: Callable[[], dict[str, Any] | None]
+    validate: Callable[[dict[str, Any] | None], None]
+    before_write: Callable[[], None]
+
+    def __call__(self) -> None:
+        try:
+            self.validate(self.read())
+        except ManualRequiredError as error:
+            raise CreatePreconditionFailed(str(error)) from None
+        self.before_write()
+
+
+class PublicationWritePreconditionFailed(ManualRequiredError):
+    """최종 조회에서 게시 카드가 달라 갱신 요청을 보내지 않았다."""
+
+
+@dataclass(frozen=True)
+class PublicationWriteGuard:
+    """이미 확인한 게시 카드와 쓰기 직전에 읽은 행을 대조한다."""
+
+    validate: Callable[[dict[str, Any]], None]
+
+    def __call__(self, row: dict[str, Any]) -> None:
+        try:
+            self.validate(row)
+        except ManualRequiredError as error:
+            raise PublicationWritePreconditionFailed(str(error)) from None
+
+
+@runtime_checkable
+class GuardedPublicationWrites(Protocol):
+    """최종 조회 행을 갱신 전에 검사할 수 있는 저장소의 추가 계약."""
+
+    @property
+    def supports_publication_write_guard(self) -> bool: ...
+
+    def set_status(
+        self,
+        database: Database,
+        key: Key,
+        column: str,
+        value: str,
+        *,
+        page_id: str | None = None,
+        before_write: PublicationWriteGuard | None = None,
+    ) -> None:
+        """갱신에 사용할 최종 조회 행에서 before_write를 실행한다."""
+        ...
+
+    def set_publish_info(
+        self,
+        key: Key,
+        values: Mapping[str, str | datetime | None],
+        *,
+        page_id: str | None = None,
+        expected_scheduled_at: ScheduleExpectation | None = None,
+        before_write: PublicationWriteGuard | None = None,
+    ) -> None:
+        """기존 시각과 게시 근거를 확인한 뒤 같은 조회 행에서 before_write를 실행한다."""
+        ...
 
 
 class RecordStore(Protocol):
@@ -45,6 +121,8 @@ class RecordStore(Protocol):
         ManualRequiredError면 만들어졌을 수 있어 다시 부르지 않는다. 재시작이나 동시 실행에서
         중복을 막으려면 부르는 쪽이 보내기 전에 기록을 남겨야 한다. source_id는 find와 같다.
         before_write는 행을 만들기 직전에 부르고, 예외를 내면 만들지 않고 그대로 넘긴다.
+        RelatedRowGuard를 받으면 관련 행 검증을 거쳐 before_write를 실행한다. 한 번에
+        하나의 연결만 여는 구현은 guard의 read 대신 현재 연결로 관련 행을 조회한다.
         """
         ...
 
