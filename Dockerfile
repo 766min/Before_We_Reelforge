@@ -1,4 +1,4 @@
-FROM python:3.13-slim AS builder
+FROM python:3.15-slim AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.12.2 /uv /usr/local/bin/uv
 
@@ -12,7 +12,7 @@ COPY src ./src
 RUN uv sync --locked --no-dev
 
 
-FROM node:24-trixie-slim AS remotion
+FROM node:26-trixie-slim AS remotion
 
 WORKDIR /app/remotion
 COPY remotion/package.json remotion/package-lock.json ./
@@ -28,7 +28,7 @@ COPY remotion ./
 RUN npm run build
 
 
-FROM python:3.13-slim
+FROM python:3.15-slim
 
 # ffmpeg는 소리를 합치고 영상을 검사한다. 나머지는 브라우저가 쓰는 라이브러리와 한글, 이모지 글꼴이다
 RUN apt-get update \
