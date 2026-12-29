@@ -39,6 +39,7 @@
 html {
   background: #f3e6d2;
   overflow-y: scroll;
+  scrollbar-gutter: stable;
 }
 body {
   margin: 0;
@@ -51,16 +52,6 @@ body {
     sans-serif;
   word-break: keep-all;
   overflow-wrap: anywhere;
-}
-/* 작업실 그림 위에 크림색을 덮어 글이 잘 보이게 한다 */
-body::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  z-index: -1;
-  background:
-    linear-gradient(#fff6e4b8, #fff6e4b8),
-    url("/studio.webp") center / cover;
 }
 h1,
 h2,

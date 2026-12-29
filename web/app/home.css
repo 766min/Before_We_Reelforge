@@ -1,0 +1,319 @@
+/* 메인 화면. 그림과 3D가 창을 꽉 채우고 글은 그 위에 뜬다 */
+.home {
+  --pad: clamp(28px, 3.4vw, 60px);
+  color: #1c2540;
+}
+.home canvas,
+.still {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.still {
+  object-fit: cover;
+  z-index: -1;
+}
+.home canvas {
+  opacity: 0;
+  transition: opacity 0.6s;
+}
+.home[data-view="3d"] canvas {
+  opacity: 1;
+}
+.home-bar {
+  position: fixed;
+  z-index: 4;
+  inset: 0 0 auto;
+  justify-content: flex-start;
+  gap: 10px;
+}
+.home-bar .brand {
+  margin-right: auto;
+}
+.home-bar button {
+  min-height: 44px;
+  padding: 0 18px;
+  font-size: 16px;
+}
+.home-bar button:not(.primary) {
+  background: #ffffffc9;
+  box-shadow: none;
+}
+.home-bar button:not(.primary):hover {
+  background: #fff;
+}
+.home-bar .primary {
+  width: auto;
+}
+.status {
+  position: fixed;
+  z-index: 3;
+  top: 84px;
+  left: 50%;
+  translate: -50%;
+  max-width: calc(100% - 2 * var(--pad));
+  display: flex;
+  align-items: center;
+  padding: 6px 12px 6px 6px;
+  border-radius: 99px;
+  background: #fffaf08c;
+  box-shadow: inset 0 0 0 1px #ffffff80;
+  color: #4a3526;
+  overflow-x: auto;
+}
+.status > * {
+  flex: none;
+  font-size: 16px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.status .week {
+  margin-right: 8px;
+  padding: 11px 18px;
+  border-radius: 99px;
+  background: #d9693c4d;
+  color: #74290c;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  outline: 1.5px dashed #b9502c80;
+  outline-offset: -4px;
+}
+.status span:not(.week) {
+  padding: 0 14px;
+}
+.status button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 38px;
+  min-height: 0;
+  padding: 0 14px;
+  border-radius: 99px;
+  background: none;
+  box-shadow: none;
+  color: inherit;
+  font-weight: 550;
+}
+.status button:hover {
+  background: #fffaf0b3;
+}
+.status b {
+  font-size: 17px;
+  font-weight: 750;
+  color: #47210f;
+}
+.status .now,
+.status .now b {
+  font-weight: 700;
+  color: #8f3714;
+}
+.pages {
+  position: fixed;
+  z-index: 2;
+  inset: clamp(76px, 16.5vh, 188px) 0 auto;
+  display: grid;
+  justify-items: center;
+  width: auto;
+  margin: 0;
+  padding: 0;
+  text-align: center;
+  pointer-events: none;
+}
+/* 창이 좁으면 로고와 부딪히므로 한 줄 내린다 */
+@media (max-aspect-ratio: 8/5) {
+  .pages {
+    top: clamp(98px, 17.5vh, 190px);
+  }
+}
+.home[data-role] .pages {
+  top: clamp(158px, 19.5vh, 206px);
+}
+.page {
+  grid-area: 1/1;
+  padding: 0 5vw;
+}
+.page h1,
+.page h2 {
+  font-size: min(5.6vw, 8.5vh);
+  font-weight: 680;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: #1c2540;
+  filter: url(#round);
+}
+.home[data-role] .page :is(h1, h2) {
+  font-size: min(5vw, 6.6vh);
+}
+/* 3D가 없으면 첫 제목만 보여 준다 */
+.home:not([data-view="3d"]) .page:not(:first-child),
+.home:not([data-view="3d"]) .dots {
+  visibility: hidden;
+}
+.home[data-view="flat"] .track {
+  display: none;
+}
+.page .word {
+  display: inline-block;
+  white-space: nowrap;
+}
+.page i {
+  display: inline-block;
+  font-style: normal;
+  will-change: transform;
+}
+.dots {
+  position: fixed;
+  z-index: 3;
+  right: 22px;
+  top: 50%;
+  translate: 0 -50%;
+  display: grid;
+}
+.dots a {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+}
+.dots a::after {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #1c254055;
+}
+.dots a[aria-current="step"]::after {
+  height: 22px;
+  border-radius: 5px;
+  background: #155fd6;
+}
+.bubble,
+.alarm {
+  position: fixed;
+  z-index: 2;
+  translate: -50% -100%;
+  white-space: nowrap;
+}
+.bubble {
+  padding: 11px 18px;
+  border-radius: 18px;
+  background: #fff;
+  font-weight: 600;
+  opacity: 0;
+  transition: opacity 0.2s;
+  pointer-events: none;
+}
+.bubble::after,
+.alarm::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -8px;
+  margin-left: -9px;
+  border: 9px solid transparent;
+  border-top-color: #fff;
+  border-bottom: 0;
+}
+.bubble.on {
+  opacity: 1;
+}
+.bubble.tag {
+  background: #b9502c;
+  color: #fff6e4;
+}
+.bubble.tag::after {
+  border-top-color: #b9502c;
+}
+.alarm {
+  display: none;
+  align-items: center;
+  gap: 10px;
+  min-height: 0;
+  padding: 10px 10px 10px 18px;
+  border-radius: 99px;
+  background: #fffdf7;
+  box-shadow:
+    0 0 0 2.5px var(--c),
+    0 8px 18px #4a342030;
+  color: #47210f;
+  font-weight: 700;
+  animation: nudge 3.2s ease-in-out infinite;
+}
+.alarm.suseong {
+  animation-delay: -1.4s;
+}
+.alarm.doldori {
+  animation-delay: -2.3s;
+}
+.alarm b {
+  display: grid;
+  place-items: center;
+  min-width: 28px;
+  height: 28px;
+  border-radius: 99px;
+  background: var(--c);
+  color: #fff;
+  font-size: 15px;
+}
+.alarm::after {
+  bottom: -11px;
+  border-top: 11px solid var(--c);
+}
+.home[data-view="3d"] .alarm[data-on] {
+  display: flex;
+}
+.alarm:hover {
+  background: #fff;
+  animation: none;
+}
+@keyframes nudge {
+  0%,
+  84%,
+  100% {
+    transform: none;
+  }
+  88%,
+  96% {
+    transform: translateY(-6px) rotate(-2deg);
+  }
+  92% {
+    transform: rotate(2deg);
+  }
+}
+.track {
+  pointer-events: none;
+}
+.track div {
+  height: 130vh;
+}
+.track div:last-child {
+  height: 100vh;
+}
+
+/* 업무 화면은 메인 위를 덮고 따로 스크롤한다 */
+html:has(.work:not([hidden])) {
+  overflow: hidden;
+}
+.work {
+  position: fixed;
+  z-index: 5;
+  inset: 0;
+  overflow-y: scroll;
+  overscroll-behavior: contain;
+  background:
+    linear-gradient(#fff6e4b8, #fff6e4b8),
+    url("/studio.webp") center / cover;
+}
+.work:focus {
+  outline: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .home canvas {
+    transition: none;
+  }
+  .alarm {
+    animation: none;
+  }
+}
