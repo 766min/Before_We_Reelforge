@@ -1,7 +1,7 @@
 import { type Ref, useEffect, useImperativeHandle, useRef, useState } from "react";
 import type { Role } from "./api";
 import "./home.css";
-import { type Overview, type Place, place, type Work } from "./progress";
+import { finished, type Overview, type Place, place, type Work } from "./progress";
 
 const TITLES = [
   "배운 걸 적으면 릴스가 됩니다",
@@ -16,7 +16,6 @@ const CALLS: Record<string, string> = {
   suseong: "제 영상, 보고 정하시죠",
 };
 const NAMES: Record<string, string> = { doldori: "돌돌이", ieum: "이음", suseong: "수성" };
-const FINISHED = ["PUBLISHED", "DISCARDED", "COMPENSATED"];
 
 /** 그날이 든 한 주의 월요일. */
 function monday(day: Date) {
@@ -33,11 +32,11 @@ export function week(day: Date) {
   return `${from.join(".")}~${to.slice(same).join(".")}`;
 }
 
-export type Goto = Place | "progress" | "uploads";
+export type Goto = Place | "progress" | "uploads" | "bookings";
 
 /** 위쪽 줄에 보여 줄 숫자. 끝난 노트는 세지 않는다. */
 export function tally(overview: Overview, role: Role, now: Date) {
-  const left = overview.runs.filter((work) => !FINISHED.includes(work.status));
+  const left = overview.runs.filter((work) => !finished(work));
   const stopped = left.filter((work) => place(work) === "recovery");
   const going = left.filter((work) => !stopped.includes(work));
   const at = (...statuses: string[]) => going.filter((work) => statuses.includes(work.status));
@@ -62,7 +61,7 @@ export function tally(overview: Overview, role: Role, now: Date) {
     {
       name: "게시 예약",
       count: at("SCHEDULED", "PUBLISHING", "MANUAL_REQUIRED").length,
-      to: "progress" as Goto,
+      to: "bookings" as Goto,
     },
     {
       name: "지난주에 남은 노트",

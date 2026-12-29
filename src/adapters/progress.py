@@ -22,7 +22,8 @@ class Progress:
     since: datetime  # 그 단계의 기록을 남긴 시각
     error: str | None  # 오류의 종류
     speaker: str | None  # 영상을 만든 화자. 영상이 없으면 None
-    publish_at: datetime | None  # 마지막으로 승인한 게시 시각
+    publish_at: datetime | None  # 승인한 게시 시각. 팀장이 옮겼으면 옮긴 시각
+    cancelled: bool  # 예약을 취소했는가
     published_at: datetime | None
     permalink: str | None
     updated_at: datetime
@@ -60,7 +61,8 @@ def runs(user_id: str | None) -> list[Progress]:
         rows = conn.execute(
             f"select w.run_id, t.question, t.category, w.status, {LOCKED.format('w.run_id')},"
             " e.node, e.status, coalesce(e.created_at, w.updated_at), e.error, v.speaker_id,"
-            " a.publish_at, p.published_at, p.permalink, w.updated_at"
+            " coalesce(b.publish_at, a.publish_at), coalesce(p.status = 'CANCELLED', false),"
+            " p.published_at, p.permalink, w.updated_at"
             " from workflow_runs w join learning_topic_runs r using (run_id)"
             " join learning_topics t using (topic_id)"
             # 알림과 게시 확인 재개는 단계가 아니다
@@ -72,6 +74,9 @@ def runs(user_id: str | None) -> list[Progress]:
             " order by version desc limit 1) v on true"
             " left join lateral (select publish_at from review_records where run_id = w.run_id"
             " and decision = 'approve' order by review_round desc limit 1) a on true"
+            " left join lateral (select publish_at from booking_changes where run_id = w.run_id"
+            " and action = 'MOVE' and done_at is not null"
+            " order by change_id desc limit 1) b on true"
             " left join publications p on p.run_id = w.run_id"
             f" where w.status = 'PENDING_APPROVAL' or {_MINE}"
             " order by w.updated_at desc, w.run_id limit %s",

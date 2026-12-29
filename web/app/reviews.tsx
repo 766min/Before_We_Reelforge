@@ -36,7 +36,7 @@ const STATUS = {
 };
 
 /** 화면의 시각 칸은 시간대를 모른다. 보여 줄 때도 보낼 때도 한국 시각으로 맞춘다. */
-const toKorean = (at: string) =>
+export const toKorean = (at: string) =>
   new Date(at).toLocaleString("sv-SE", { timeZone: "Asia/Seoul" }).slice(0, 16).replace(" ", "T");
 
 export function Reviews({ role, busy, run }: { role: Role; busy: boolean; run: Run }) {

@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Adoptions } from "./adoptions";
 import { type Account, api, ApiError, type Me, type Notice, ROLES } from "./api";
+import { Bookings } from "./bookings";
 import { Confirmations } from "./confirmations";
 import { Home, type Studio } from "./home";
 import { Login } from "./login";
@@ -32,6 +33,7 @@ const TABS = {
   adoptions: "TIL 확인",
   selections: "콘티 고르기",
   reviews: "영상 확인",
+  bookings: "게시 예약",
   schedule: "자동 실행",
   history: "업로드 기록",
   confirmations: "저장 확인",
@@ -42,7 +44,7 @@ const MENUS: { label: string; minor: boolean; tabs: (keyof typeof TABS)[] }[] = 
   {
     label: "업무",
     minor: false,
-    tabs: ["progress", "uploads", "adoptions", "selections", "reviews"],
+    tabs: ["progress", "uploads", "adoptions", "selections", "reviews", "bookings"],
   },
   {
     label: "관리",
@@ -242,8 +244,9 @@ export default function Page() {
     return () => removeEventListener("keydown", leave);
   }, [working, busy]);
 
-  const overview = useOverview(ready && (!working || tab === "progress"), () =>
-    run(async () => void (await enter())),
+  const [overview, reload] = useOverview(
+    ready && (!working || tab === "progress" || tab === "bookings"),
+    () => run(async () => void (await enter())),
   );
   const logout = () =>
     run(async () => {
@@ -354,6 +357,9 @@ export default function Page() {
           )}
           {live && me.role && activeTab === "progress" && (
             <ProgressBoard overview={overview} role={me.role} go={open} />
+          )}
+          {live && me.role && activeTab === "bookings" && (
+            <Bookings overview={overview} role={me.role} run={run} reload={reload} />
           )}
           {live && me.role === "ADMIN" && tab === "members" && (
             <Members me={me} accounts={accounts} busy={busy} run={run} refresh={refresh} />

@@ -98,7 +98,7 @@ class BufferPublisher:
         url = post.get("externalLink")
         match post.get("status"):
             case "scheduled" | "sending":
-                return PostResult("SCHEDULED", None)
+                return PostResult("SCHEDULED", None, due_at=_moment(post.get("dueAt")))
             case "sent":
                 return PostResult(
                     "PUBLISHED", url if isinstance(url, str) else None, _moment(post.get("sentAt"))

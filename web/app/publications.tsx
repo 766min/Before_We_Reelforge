@@ -33,9 +33,14 @@ const GROUPS: [
     (row) => row.action !== "RETRY" && row.publication === "FAILED",
   ],
   [
+    "취소한 예약",
+    "예약을 취소해서 게시하지 않아요. 따로 할 일은 없어요.",
+    (row) => row.action !== "RETRY" && row.publication === "CANCELLED",
+  ],
+  [
     "수동 확인",
     "Buffer를 직접 확인해야 해요.",
-    (row) => row.action !== "RETRY" && row.publication !== "FAILED",
+    (row) => row.action !== "RETRY" && !["FAILED", "CANCELLED"].includes(row.publication ?? ""),
   ],
 ];
 

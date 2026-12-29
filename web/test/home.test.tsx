@@ -20,6 +20,7 @@ const work = (status: string, node: string, more = {}): Work => ({
   error: null,
   speaker: null,
   publish_at: null,
+  cancelled: false,
   published_at: null,
   permalink: null,
   updated_at: "2026-12-30T00:00:00Z",
@@ -33,6 +34,7 @@ const runs = [
   work("PENDING_APPROVAL", "H02", { speaker: "ieum" }),
   work("SCHEDULED", "V01"),
   work("PUBLISHED", "F01"),
+  work("MANUAL_REQUIRED", "X01", { cancelled: true }),
 ];
 const overview = { runs, queued: [], next_run_at: null };
 
@@ -57,7 +59,7 @@ test("노트는 지금 단계에 한 번만 세고 할 일이 있으면 그 화�
     "콘티 비교 2 selections",
     "영상 제작 0 progress",
     "확인할 영상 1 reviews",
-    "게시 예약 1 progress",
+    "게시 예약 1 bookings",
     "지난주에 남은 노트 1 progress",
     "멈춘 노트 1 progress",
   ]);

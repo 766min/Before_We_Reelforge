@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, ApiError, type Role } from "./api";
 
 // 서버가 주는 값 (progress_api.py)
@@ -14,6 +14,7 @@ export type Work = {
   error: string | null;
   speaker: string | null;
   publish_at: string | null;
+  cancelled: boolean;
   published_at: string | null;
   permalink: string | null;
   updated_at: string;
@@ -71,7 +72,9 @@ const QUEUED: Record<Queued["state"], string> = {
   FORBIDDEN: "외부 AI에 보내지 않기로 해서 시작하지 않아요",
   UNSAVED: "파일이 아직 저장되지 않아 시작하지 않아요",
 };
-const FINISHED = ["PUBLISHED", "DISCARDED", "COMPENSATED"];
+/** 더 할 일이 없는 노트인지. 취소한 예약은 서버에 확인 필요(MANUAL_REQUIRED)로 남는다. */
+export const finished = (work: Work) =>
+  work.cancelled || ["PUBLISHED", "DISCARDED", "COMPENSATED"].includes(work.status);
 
 const at = (time: string) =>
   new Date(time).toLocaleString("ko-KR", {
@@ -90,7 +93,7 @@ export function place(work: Work): Place | undefined {
   if (work.status === "PENDING_SELECT") return "selections";
   if (work.status === "HELD" && work.node === "H00") return "adoptions";
   if (work.status === "MANUAL_REQUIRED" && work.node === "CONFIRM") return "confirmations";
-  if (!FINISHED.includes(work.status) && work.status !== "SCHEDULED") return "recovery";
+  if (!finished(work) && work.status !== "SCHEDULED") return "recovery";
 }
 const DO: Record<Place, string> = {
   adoptions: "TIL 확인하기",
@@ -104,6 +107,7 @@ function describe(work: Work) {
   const doing = NODES[work.node ?? ""]?.[1];
   if (work.status === "PUBLISHED")
     return `${at(work.published_at ?? work.updated_at)}에 올라갔어요`;
+  if (work.cancelled) return "예약을 취소해서 올라가지 않아요";
   if (work.status === "DISCARDED") return "폐기했어요";
   if (work.status === "COMPENSATED") return "예약을 취소하고 정리했어요";
   if (work.working) return `${doing ?? "시작"} 중 · ${at(work.since)}부터`;
@@ -119,6 +123,7 @@ function describe(work: Work) {
 export function useOverview(on: boolean, denied: () => void) {
   // undefined는 아직 불러오지 못한 상태, null은 불러오지 못한 상태
   const [overview, setOverview] = useState<Overview | null>();
+  const again = useRef(async () => {});
   useEffect(() => {
     if (!on) return;
     let live = true;
@@ -133,6 +138,7 @@ export function useOverview(on: boolean, denied: () => void) {
         if (error instanceof ApiError && [401, 403].includes(error.status)) denied();
       }
     }
+    again.current = read;
     read();
     const timer = setInterval(read, 10_000);
     document.addEventListener("visibilitychange", read);
@@ -143,7 +149,7 @@ export function useOverview(on: boolean, denied: () => void) {
       setOverview(undefined);
     };
   }, [on]);
-  return overview;
+  return [overview, () => again.current()] as const;
 }
 
 export function ProgressBoard({
@@ -162,12 +168,10 @@ export function ProgressBoard({
     ["지금 할 일", runs.filter(mine)],
     [
       "만들고 있어요",
-      runs.filter(
-        (work) => !mine(work) && !FINISHED.includes(work.status) && work.status !== "SCHEDULED",
-      ),
+      runs.filter((work) => !mine(work) && !finished(work) && work.status !== "SCHEDULED"),
     ],
-    ["올라갈 릴스", runs.filter((work) => work.status === "SCHEDULED" && !work.working)],
-    ["끝난 노트", runs.filter((work) => FINISHED.includes(work.status))],
+    ["올라갈 릴스", runs.filter((work) => work.status === "SCHEDULED" && !finished(work))],
+    ["끝난 노트", runs.filter(finished)],
   ];
   return (
     <section className="panel stack">

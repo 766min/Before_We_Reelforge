@@ -17,6 +17,7 @@ const work = (question: string, status: string, node: string, more = {}): Work =
   error: null,
   speaker: null,
   publish_at: null,
+  cancelled: false,
   published_at: null,
   permalink: null,
   updated_at: "2026-12-30T00:00:00Z",
@@ -34,8 +35,7 @@ const open = (role: "USER" | "ADMIN") => {
   render(<ProgressBoard overview={{ runs, queued: [], next_run_at: null }} role={role} go={go} />);
   return go;
 };
-const row = (question: string) =>
-  within(screen.getByText(question).closest<HTMLElement>("li")!);
+const row = (question: string) => within(screen.getByText(question).closest<HTMLElement>("li")!);
 
 test("팀장은 멈춘 단계와 할 일을 보고 그 화면으로 간다", () => {
   const go = open("ADMIN");
