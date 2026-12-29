@@ -120,11 +120,12 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
 | `outcomes` | 저장을 마친 뒤 올린 사람에게 결과를 돌려줄 때. `results`와 같은 결과에 원문 정보를 붙여 한 번에 읽습니다. 화면에는 결과만 보냅니다 |
 | `results` | 결과만 다시 볼 때. `upload_id`와 로그인한 사용자 ID가 모두 맞는 행의 파일 순번·이름·상태·실패 사유만 돌려줍니다. 다른 사용자의 업로드는 빈 목록입니다. 지난 업로드를 보는 화면은 `upload_history.py`를 쓰므로, 이 함수는 테스트에서만 부릅니다 |
 | `find` | 원문 번호로 파일과 지금의 공유 여부를 찾을 때. 공유 여부는 바뀔 수 있으므로 외부로 보내기 전에 매번 다시 부릅니다 |
-| `originals` | 고친 파일을 올릴 때 고를 본인 원문 목록을 최근 것부터 보여 줄 때. 이름·판본과 연결된 `topic_id`는 가장 최근 판본의 값이며, 같은 시각이면 원문 번호가 큰 것부터 돌려줍니다 |
-| `latest_for_topic` | 학습 질문(`topic_id`)에 속한 원문별 최신 판본 목록을 읽을 때. 금지·실패 행도 포함하므로 호출부가 이후 조건을 확인합니다 |
+| `originals` | 고친 파일을 올릴 때 고를 본인 원문 목록을 최근 것부터 보여 줄 때. 이름·판본과 연결된 `topic_id`는 가장 최근 판본의 값이며, 삭제된 원문(`deleted_at`)은 제외하고, 같은 시각이면 원문 번호가 큰 것부터 돌려줍니다 |
+| `latest_for_topic` | 학습 질문(`topic_id`)에 속한 원문별 최신 판본 목록을 읽을 때. 삭제·금지·실패·대기 행도 포함하므로 호출부가 이후 조건을 확인합니다 |
 | `latest_for_source` | 원문 하나의 최신 판본을 찾을 때 |
-| `topic_changes` | `change_id` 이후에 추가·공유 변경·저장 상태 변경·연결 변경이 일어난 `topic_id`를 순서대로 읽을 때. `learning_topic_changes` 기록은 트랜잭션의 마지막 쓰기에서 표 잠금(`SHARE ROW EXCLUSIVE`)으로 직렬화하므로 높은 `change_id`가 낮은 ID보다 먼저 커밋되지 않습니다 |
+| `topic_changes` | `change_id` 이후에 추가·공유 변경·저장 상태 변경·연결 변경·삭제가 일어난 `topic_id`를 순서대로 읽을 때. `learning_topic_changes` 기록은 트랜잭션의 마지막 쓰기에서 표 잠금(`SHARE ROW EXCLUSIVE`)으로 직렬화하므로 높은 `change_id`가 낮은 ID보다 먼저 커밋되지 않습니다 |
 | `assign_topic` | 기존 원문의 모든 판본과 같은 바이트를 가리키는 중복 참조 행에 등록된 학습 질문을 연결하거나 다른 질문으로 옮길 때. 소유자 또는 관리자(`is_admin=True`)만 허용하며 변경 전·후 `topic_id`를 `learning_topic_changes`에 남깁니다 |
+| `delete_source` | 소유자 또는 관리자(`is_admin=True`)가 원문의 모든 판본과 같은 바이트를 가리키는 중복 참조 행에 `deleted_at = now()`를 기록해 논리 삭제할 때. 영향받은 `topic_id`를 `learning_topic_changes`에 남깁니다 |
 
 - 원문 번호는 `upload`, `S01`, `r1` 모양으로 발급합니다. 내용이 같은 파일을 다시 올리면 새 번호를 만들지 않고 처음 줄을 가리킵니다.
 - 응답을 받지 못해 다시 부를 때는 같은 `upload_id`를 씁니다. 줄이 늘지 않습니다. 다른 사람이나 다른 파일, 다른 수정 대상, 다른 질문에 쓰면 거절합니다. 이미 다른 원문으로 등록한 내용을 수정본으로 올리거나 같은 바이트를 다른 질문으로 올려도 거절합니다. 모두 `UploadConflict`이고 새 줄이 남지 않으며, `POST /uploads`는 저장 장애(500)와 구분해 409로 답합니다.
@@ -136,6 +137,15 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
 - `0015_learning_topics.sql`을 적용하면 기존 `uploaded_files` 행은 모두 `topic_id = NULL`로 보존됩니다. `.md`가 아닌 파일은 질문 입력 형식과 존재 여부만 확인하고 새 질문을 만들지 않으며 `topic_id = NULL`로 남깁니다.
 - API는 `GET /uploads/topics`(공개 질문 목록, `Cache-Control: no-store`), `POST /uploads/originals/{source_id}/topic`(본인·관리자 기존 원문 연결), `POST /uploads`의 `topics`(수정판이 아닐 때 파일별 기존 `topic_id` 또는 새 `question`+`category` JSON 목록)를 제공합니다.
 - 되돌려야 할 때는 앱 코드를 이전 판으로 내린 뒤 `learning_topic_changes`, `uploaded_files_topic_id`, `uploaded_files.topic_id`, `learning_topics`, `learning_topic_ids` 순서로 제거합니다. `uploaded_files`의 기존 행과 다른 컬럼은 그대로 남지만, 이미 등록된 질문 매핑과 변경 이력은 사라지므로 먼저 [백업](#백업)합니다.
+
+### 변경 질문 탐지와 완료 커서 (`0016_topic_discovery.sql`)
+
+- `0016_topic_discovery.sql`은 `uploaded_files.deleted_at`(nullable `timestamptz`, 기존 행은 `NULL` 보존)과 `learning_topic_discoveries(topic_id, completed_change_id, updated_at)`, `learning_topic_runs(run_id, topic_id, dedup_key)`를 추가합니다.
+- [`topic_discovery.py`](../src/reelforge/topic_discovery.py)는 `learning_topic_changes`에서 `max(change_id) > coalesce(completed_change_id, 0)`인 질문만 골라 `latest_for_topic`으로 원문별 최신 판본을 읽습니다. 최신 판본이 삭제(`deleted_at`)·공유 금지(`FORBIDDEN`/`UNKNOWN`)·저장 실패/대기(`status <> 'SAVED'`)·Drive ID 누락이면 과거 허용 판본으로 대체하지 않고 제외하며, 남은 유효 원문이 없는 빈 주제는 빈 배치를 만들지 않습니다.
+- `completed_change_id`는 `mark_topic_completed()`가 `greatest(...)`로 단조 증가시키되 실제 종료 상태(`PUBLISHED`, `DISCARDED`, `COMPENSATED`)일 때만 올립니다. `FAILED`나 대기 상태(`HELD`, `PENDING_APPROVAL` 등)에서는 커서를 올리지 않습니다.
+- `topic_run_id()`는 시작하기 전에 실행 ID와 원문 구성을 `learning_topic_runs`에 적습니다. 같은 구성의 끝나지 않은 실행이 있거나 마지막으로 끝난 실행의 구성이 같으면 그 실행을 다시 써서 중복 시작을 막습니다. 마지막으로 끝난 실행과 구성이 다르면 예전에 끝난 구성이라도 새로 실행합니다.
+- 일시 오류로 `FAILED`가 된 실행은 다음 회차에 이어 갑니다. 사람의 확인이나 승인을 기다리는 실행은 자동으로 잇지 않습니다.
+- 되돌려야 할 때는 앱 코드를 내린 뒤 `learning_topic_runs`, `learning_topic_discoveries`와 `uploaded_files.deleted_at`을 제거합니다. 완료 커서와 논리 삭제 시각이 사라지므로 필요하면 먼저 [백업](#백업)합니다.
 
 화면, API, Drive 저장은 [TIL 올리기](screens.md#til-올리기)에 있습니다. 고친 파일은 `NewFile.revises`에 본인이 처음 등록한 원문 ID를 넣어 올리면 같은 `source_id`의 다음 판본(`r2`, `r3`, …)으로 등록합니다. 기존 판본의 파일 ID와 해시는 바꾸지 않고, 앞선 판본 중 하나라도 `FORBIDDEN`이면 새 판본과 뒤 판본도 `FORBIDDEN`을 이어받습니다(뒤 판본을 금지해도 앞선 판본은 바꾸지 않습니다). API는 `GET /uploads/originals`로 고를 원문을 돌려주고 `POST /uploads`의 `revises`로 받습니다. 화면에서 고르는 연결은 #45에서 이어서 합니다. 등록한 뒤 공유 여부만 따로 바꾸는 기능도 없습니다. 확인하지 않은(`UNKNOWN`) 원문은 같은 파일을 다시 올린 다른 사람도 `ALLOWED`로 바꿀 수 있습니다. 그 뒤 처음 올린 사람이 직접 허용하면 확인한 사람이 그 사람으로 바뀝니다. 이 경우 P01을 연결하기 전에 확인할 전송 권한은 [공통 스키마의 공유 여부 확인](schema.md#업로드한-파일)에 정리했습니다.
 
