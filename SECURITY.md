@@ -26,11 +26,11 @@
 소유자로 세 팀원을 지정합니다. 새 워크플로가 같은 이름의 체크를 만들 수 있어 `.github/workflows/` 전체가 대상입니다.
 이 파일들을 바꾸는 PR은 작성자가 아닌 소유자 한 명의 승인을 받습니다.
 
-승인이 강제되려면 다음이 모두 필요합니다.
+2026-12-29에 `protect-dev`, `protect-main`의 `require_code_owner_review`를 켰습니다. 다만 승인 강제는
+`CODEOWNERS`가 대상 브랜치에 있어야 적용됩니다.
 
-- `CODEOWNERS`가 PR의 대상 브랜치에 머지돼 있어야 합니다. 이 파일을 처음 넣는 PR에는 적용되지 않고,
-  `main`에는 `dev`에서 `main`으로 머지한 뒤부터 적용됩니다.
-- `protect-dev`, `protect-main`의 `require_code_owner_review`가 켜져 있어야 합니다. 2026-12-29 확인 시에는 꺼져 있었습니다.
+- `CODEOWNERS`가 대상 브랜치에 머지되기 전에는 적용을 보장하지 않습니다. 이 파일을 처음 넣는 PR이 그렇습니다.
+- `main`에는 `dev`에서 `main`으로 머지한 뒤부터 적용됩니다.
 
 ### 승인을 강제해도 남는 한계
 
