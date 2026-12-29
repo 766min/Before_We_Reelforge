@@ -3,8 +3,9 @@
 import json
 import re
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,6 +36,14 @@ from .state import State
 
 # 첫 예약 시각을 쓴 작업의 resource_type. 작업 키에 들어가므로 바꾸지 않는다
 _FIRST_SCHEDULE = "publication_first_schedule"
+_SCHEDULED_SYNC = "publication_scheduled"
+_SCHEDULED_SYNC_RETRY_SECONDS = 300
+_PUBLISHED_EVIDENCE = (
+    "Instagram URL",
+    "Published At",
+    "date:Published At:start",
+    "date:Published At:end",
+)
 _VIDEO_CARD_FIELDS = (
     "Run ID",
     "Video ID",
@@ -115,6 +124,20 @@ def _page(value: object) -> str:
     return value
 
 
+def _parse_utc(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC) if parsed.utcoffset() is not None else None
+
+
+def _empty_published_evidence(row: Mapping[str, Any]) -> bool:
+    return all(row.get(name) in (None, "") for name in _PUBLISHED_EVIDENCE)
+
+
 def _guarded_writer(
     records: RecordStore, key: Key, guard: PublicationWriteGuard
 ) -> GuardedPublicationWrites | None:
@@ -155,6 +178,22 @@ def _write_publication_info(
         )
         return
     records.set_publish_info(key, values, page_id=page_id, **schedule)
+
+
+def _write_publication_status(
+    records: RecordStore,
+    database: Database,
+    key: Key,
+    column: str,
+    value: str,
+    *,
+    page_id: str | None,
+    guard: PublicationWriteGuard,
+) -> None:
+    if (writer := _guarded_writer(records, key, guard)) is not None:
+        writer.set_status(database, key, column, value, page_id=page_id, before_write=guard)
+        return
+    records.set_status(database, key, column, value, page_id=page_id)
 
 
 @dataclass(frozen=True)
@@ -443,16 +482,8 @@ class PublicationCardNode:
             or not _scheduled_at_matches(row, previous.request.publish_at)
             or not videos.can_book(request)
             or row.get("Publish Status") not in ("NOT_STARTED", "READY_TO_SCHEDULE")
-            or any(
-                row.get(name) not in (None, "")
-                for name in (
-                    "Buffer Post ID",
-                    "Instagram URL",
-                    "Published At",
-                    "date:Published At:start",
-                    "date:Published At:end",
-                )
-            )
+            or row.get("Buffer Post ID") not in (None, "")
+            or not _empty_published_evidence(row)
         ):
             return None
         # 이전 승인으로 예약을 시도했다면 새 승인으로 우회해 다시 보내지 않는다.
@@ -518,11 +549,11 @@ class PublicationCardNode:
         if _relations(row.get("Storyboard")) != {page}:
             raise ManualRequiredError("Notion 카드의 콘티 판본이 다릅니다.")
 
-    def check(self, s: State) -> dict[str, Any]:
+    def check(self, s: State, *, verify_storyboard: bool = True) -> dict[str, Any]:
         """예약 시각을 쓰거나 예약하기 전에 최신 카드와 연결 관계를 확인한다."""
         video = _stored_video(s)
         board = self.records.find("Storyboards", self._storyboard_key(video))
-        page = self._storyboard_page(video, board, verify_hash=True)
+        page = self._storyboard_page(video, board, verify_hash=verify_storyboard)
         previous = self._previous_relation(video)
         # 콘티와 이전 판본을 읽는 동안 바뀐 영상, 관계, 예약 시각도 확인한다.
         row = self._check_video_card(s, video)
@@ -562,15 +593,10 @@ class PublicationCardNode:
     def check_new_booking(self, s: State) -> None:
         """새 예약 전용 검사. 같은 시각이어도 기존 예약·게시 근거를 무시하지 않는다."""
         row = self.check(s)
-        evidence = (
-            "Buffer Post ID",
-            "Instagram URL",
-            "Published At",
-            "date:Published At:start",
-            "date:Published At:end",
-        )
-        if row.get("Publish Status") not in ("NOT_STARTED", "READY_TO_SCHEDULE") or any(
-            row.get(name) not in (None, "") for name in evidence
+        if (
+            row.get("Publish Status") not in ("NOT_STARTED", "READY_TO_SCHEDULE")
+            or row.get("Buffer Post ID") not in (None, "")
+            or not _empty_published_evidence(row)
         ):
             raise ManualRequiredError(
                 "Notion 카드에 기존 예약·게시 근거가 있습니다. 새로 예약하지 않고 확인하세요."
@@ -660,13 +686,15 @@ class _ResultCards:
         page_id: str | None = None,
     ) -> None:
         assert self.before_write is not None
-        records = self.card.records
-        if (writer := _guarded_writer(records, key, self.before_write)) is not None:
-            writer.set_status(
-                database, key, column, value, page_id=page_id, before_write=self.before_write
-            )
-            return
-        records.set_status(database, key, column, value, page_id=page_id)
+        _write_publication_status(
+            self.card.records,
+            database,
+            key,
+            column,
+            value,
+            page_id=page_id,
+            guard=self.before_write,
+        )
 
 
 @dataclass(frozen=True)
@@ -682,9 +710,198 @@ class PublicationNodes:
             "S01": self.stored,
             "S02": self.card,
             "B01": self.book,
-            "V01": self.result,
+            "V01": self.verify,
             "F01": self.finish,
         }
+
+    def verify(self, s: State) -> Update:
+        update = self.result(s)
+        if update.get("publication") != "PENDING":
+            return update
+        return self._sync_scheduled_card(s, update)
+
+    def _sync_scheduled_card(self, s: State, update: Update) -> Update:
+        wait_until = _parse_utc(s.get("scheduled_sync_after"))
+        if wait_until is not None and datetime.now(UTC) < wait_until:
+            base = datetime.fromisoformat(update["next_check_at"])
+            return {**update, "next_check_at": min(base, wait_until).isoformat()}
+
+        def _done_update() -> Update:
+            if s.get("scheduled_sync_after"):
+                return {**update, "scheduled_sync_after": ""}
+            return update
+
+        def _deferred(next_check_at: str, retry_after: float) -> Update:
+            base = datetime.fromisoformat(next_check_at)
+            retry_at = datetime.now(UTC) + timedelta(
+                seconds=max(_SCHEDULED_SYNC_RETRY_SECONDS, retry_after)
+            )
+            return {
+                **update,
+                "next_check_at": min(base, retry_at).isoformat(),
+                "scheduled_sync_after": retry_at.isoformat(),
+            }
+
+        try:
+            page_id = _page(s.get("notion_id"))
+            post_id = s["buffer_post_id"]
+            source_id = self.card.records.source_id("Publications")
+            digest = sha256(json.dumps([page_id, post_id]).encode("utf-8")).hexdigest()
+            key = resources.operation_key(
+                "notion", _SCHEDULED_SYNC, s["video_id"], s["video_version"]
+            )
+            record = resources.read(key)
+            if record is not None:
+                if record.status == "DONE":
+                    if (record.parent_id, record.external_id, record.content_hash) != (
+                        source_id,
+                        page_id,
+                        digest,
+                    ):
+                        raise ManualRequiredError(
+                            "Notion 예약 상태 작업 기록이 현재 카드와 다릅니다."
+                        )
+                    return _done_update()
+                if record.status == "UNKNOWN":
+                    raise ManualRequiredError("이전 Notion 예약 상태 반영 결과를 확인해야 합니다.")
+
+            claim = resources.claim(
+                "notion",
+                _SCHEDULED_SYNC,
+                s["video_id"],
+                s["video_version"],
+                content_hash=digest,
+                run_id=s["run_id"],
+                parent_id=source_id,
+            )
+            try:
+                if claim.status == "DONE":
+                    if claim.external_id != page_id:
+                        raise ManualRequiredError(
+                            "Notion 예약 상태 작업 기록이 현재 카드와 다릅니다."
+                        )
+                    return _done_update()
+                if claim.status == "SENT":
+                    row = self.card.check(s, verify_storyboard=False)
+                    if (
+                        row.get("Publish Status") == "SCHEDULED"
+                        and row.get("Buffer Post ID") == post_id
+                        and _scheduled_at_matches(row, s["publish_at"])
+                        and _empty_published_evidence(row)
+                    ):
+                        resources.done(claim, page_id)
+                        return _done_update()
+                    resources.unknown(claim)
+                    raise ManualRequiredError("이전 Notion 예약 상태 반영 결과를 확인해야 합니다.")
+                if claim.status == "PENDING":
+                    row = self.card.check(s, verify_storyboard=False)
+                    bp = row.get("Buffer Post ID")
+                    if bp not in (None, "", post_id):
+                        raise ManualRequiredError("Notion 카드에 다른 Buffer Post ID가 있습니다.")
+                    if not _empty_published_evidence(row):
+                        raise ManualRequiredError("Notion 카드에 이미 게시 근거가 있습니다.")
+                    if not _scheduled_at_matches(row, s["publish_at"]):
+                        raise ManualRequiredError("Notion 예약 시각이 승인받은 시각과 다릅니다.")
+                    if row.get("Publish Status") == "SCHEDULED" and bp == post_id:
+                        sent = resources.mark_sent(claim)
+                        resources.done(sent.claim, page_id)
+                        return _done_update()
+                    if row.get("Publish Status") not in ("NOT_STARTED", "READY_TO_SCHEDULE"):
+                        raise ManualRequiredError("Notion 카드 상태가 예약할 수 없습니다.")
+
+                    base_guard = self.card.write_guard(row)
+
+                    def check_before_info(latest: dict[str, Any]) -> None:
+                        if _page(latest.get("url")) != page_id:
+                            raise ManualRequiredError("Notion 카드가 S02의 소유 기록과 다릅니다.")
+                        base_guard.validate(latest)
+                        latest_bp = latest.get("Buffer Post ID")
+                        if latest_bp not in (None, "", post_id):
+                            raise ManualRequiredError(
+                                "Notion 카드에 다른 Buffer Post ID가 있습니다."
+                            )
+                        if not _empty_published_evidence(latest):
+                            raise ManualRequiredError("Notion 카드에 이미 게시 근거가 있습니다.")
+                        if not _scheduled_at_matches(latest, s["publish_at"]):
+                            raise ManualRequiredError(
+                                "Notion 예약 시각이 승인받은 시각과 다릅니다."
+                            )
+                        status = latest.get("Publish Status")
+                        if status not in ("NOT_STARTED", "READY_TO_SCHEDULE") and not (
+                            status == "SCHEDULED" and latest_bp == post_id
+                        ):
+                            raise ManualRequiredError("Notion 카드 상태가 예약할 수 없습니다.")
+
+                    def check_before_status(latest: dict[str, Any]) -> None:
+                        if _page(latest.get("url")) != page_id:
+                            raise ManualRequiredError("Notion 카드가 S02의 소유 기록과 다릅니다.")
+                        base_guard.validate(latest)
+                        if latest.get("Buffer Post ID") != post_id:
+                            raise ManualRequiredError(
+                                "Notion 카드의 Buffer Post ID가 쓰기 전에 달라졌습니다."
+                            )
+                        if not _empty_published_evidence(latest):
+                            raise ManualRequiredError("Notion 카드에 이미 게시 근거가 있습니다.")
+                        if not _scheduled_at_matches(latest, s["publish_at"]):
+                            raise ManualRequiredError(
+                                "Notion 예약 시각이 승인받은 시각과 다릅니다."
+                            )
+                        if latest.get("Publish Status") not in (
+                            "NOT_STARTED",
+                            "READY_TO_SCHEDULE",
+                            "SCHEDULED",
+                        ):
+                            raise ManualRequiredError("Notion 카드 상태가 예약할 수 없습니다.")
+
+                    sent = resources.mark_sent(claim)
+                    key_dict: Key = {
+                        "Video ID": s["video_id"],
+                        "Video Version": s["video_version"],
+                    }
+                    wrote_any = False
+                    try:
+                        if bp != post_id:
+                            _write_publication_info(
+                                self.card.records,
+                                key_dict,
+                                {"Buffer Post ID": post_id},
+                                page_id=page_id,
+                                guard=PublicationWriteGuard(check_before_info),
+                            )
+                            wrote_any = True
+                        _write_publication_status(
+                            self.card.records,
+                            "Publications",
+                            key_dict,
+                            "Publish Status",
+                            "SCHEDULED",
+                            page_id=page_id,
+                            guard=PublicationWriteGuard(check_before_status),
+                        )
+                    except PublicationWritePreconditionFailed as error:
+                        if wrote_any:
+                            with suppress(RetryableError):
+                                resources.unknown(sent.claim)
+                        else:
+                            with suppress(RetryableError):
+                                resources.rejected(sent)
+                        raise ManualRequiredError(str(error)) from None
+                    except ManualRequiredError:
+                        with suppress(RetryableError):
+                            resources.unknown(sent.claim)
+                        raise
+                    except (FatalError, RetryableError):
+                        with suppress(RetryableError):
+                            resources.rejected(sent)
+                        raise
+                    resources.done(sent.claim, page_id)
+                    return _done_update()
+                return _done_update()
+            finally:
+                with suppress(RetryableError):
+                    resources.release(claim)
+        except RetryableError as error:
+            return _deferred(update["next_check_at"], error.retry_after)
 
     def book(self, s: State) -> Update:
         # DONE 복구는 DB 원장만으로 먼저 끝낸다. 새 전송의 검사는 gate가 전후로 수행한다.

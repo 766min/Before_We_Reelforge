@@ -1,9 +1,10 @@
 """S01/S02와 운영 B01/V01/F01 조립을 격리한 PostgreSQL에서 확인한다."""
 
+import json
 import os
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
@@ -26,7 +27,7 @@ from ports.records import (
     ScheduleExpectation,
 )
 from reelforge.contracts.publication import PublicationRequest, VideoRef
-from reelforge.graph import approval_digest
+from reelforge.graph import approval_digest, run_status
 from reelforge.publication_flow import build_publication_nodes
 from reelforge.state import Input, State
 
@@ -169,6 +170,7 @@ class Cards:
         self.board = storyboard_row(run_id)
         self.card: dict[str, Any] | None = None
         self.creates = 0
+        self.finds = 0
         self.writes: list[Any] = []
 
     def source_id(self, database: str) -> str:
@@ -178,6 +180,7 @@ class Cards:
         return "source-publications"
 
     def find(self, database: str, key: object, *, source_id: str | None = None) -> Any:
+        self.finds += 1
         if database == "Storyboards":
             assert key == {"Candidate ID": self.run_id, "Version": 1}
             assert source_id in (None, BOARD_SOURCE)
@@ -213,6 +216,10 @@ class Cards:
             scheduled = values.get("Scheduled At")
             if isinstance(scheduled, datetime):
                 self.card["date:Scheduled At:start"] = scheduled.isoformat()
+            for field in ("Buffer Post ID", "Instagram URL", "Published At"):
+                if field in values:
+                    val = values[field]
+                    self.card[field] = val.isoformat() if isinstance(val, datetime) else val
 
     def set_status(
         self,
@@ -229,6 +236,8 @@ class Cards:
             assert self.card is not None
             before_write(self.card)
         self.writes.append((column, value))
+        if self.card is not None:
+            self.card[column] = value
 
 
 def approved(run_id: str, tmp_path: Path) -> State:
@@ -608,7 +617,12 @@ def test_publication_production_nodes_reopen_postgres_graph_without_repeating_ef
             assert len(cards.writes) == 1 and publisher.schedule_calls == 0
             assert videos.publication(run_id) is None
             return
-        assert cards.card["date:Scheduled At:start"] == new_due and len(cards.writes) == 2
+        assert cards.card["date:Scheduled At:start"] == new_due
+        assert len(cards.writes) == 4
+        assert cards.writes[2:] == [
+            {"Buffer Post ID": "post"},
+            ("Publish Status", "SCHEDULED"),
+        ]
     elif scenario.startswith("s02-"):
         with pytest.raises(RetryableError):
             runs.answer(run_id, reply, build, notifier)
@@ -640,7 +654,11 @@ def test_publication_production_nodes_reopen_postgres_graph_without_repeating_ef
             return
         if scenario != "s02-initial-time-retry":
             assert cards.card["date:Scheduled At:start"] == changed
-            assert len(cards.writes) == writes_before_resume
+            assert len(cards.writes) == writes_before_resume + 2
+            assert cards.writes[writes_before_resume:] == [
+                {"Buffer Post ID": "post"},
+                ("Publish Status", "SCHEDULED"),
+            ]
     elif scenario == "stored-retry":
         with pytest.raises(RetryableError):
             runs.answer(run_id, reply, build, notifier)
@@ -707,9 +725,11 @@ def test_publication_finish_rejects_invalid_reference_before_any_external_io(
     s = approved(run_id, tmp_path)
     storage, cards, publisher = Storage(), Cards(run_id), Publisher()
     flow = nodes(storage, cards, publisher)
-    s.update(flow["S01"](s))
-    s.update(flow["S02"](s))
-    s.update(flow["B01"](s))
+    s["drive_file_id"] = flow["S01"](s)["drive_file_id"]
+    s["notion_id"] = flow["S02"](s)["notion_id"]
+    booked = flow["B01"](s)
+    s["buffer_post_id"] = booked["buffer_post_id"]
+    s["publication"] = booked["publication"]
     publisher.post = PostResult("PUBLISHED", REEL, SENT)
     s.update(flow["V01"](s))
     if reference is None:
@@ -735,9 +755,11 @@ def test_publication_finish_preserves_late_fields_before_extended_card_lookup_re
     s = approved(run_id, tmp_path)
     storage, cards, publisher = Storage(), Cards(run_id), Publisher()
     flow = nodes(storage, cards, publisher)
-    s.update(flow["S01"](s))
-    s.update(flow["S02"](s))
-    s.update(flow["B01"](s))
+    s["drive_file_id"] = flow["S01"](s)["drive_file_id"]
+    s["notion_id"] = flow["S02"](s)["notion_id"]
+    booked = flow["B01"](s)
+    s["buffer_post_id"] = booked["buffer_post_id"]
+    s["publication"] = booked["publication"]
     publisher.post = PostResult("PUBLISHED", None)
     s.update(flow["V01"](s))
     publisher.post = PostResult("PUBLISHED", REEL, SENT)
@@ -1429,8 +1451,11 @@ def test_publication_done_booking_recovers_without_external_io_before_v01(
     saved = videos.publication(run_id)
     assert saved and (saved.status, saved.buffer_post_id) == ("SCHEDULED", "post")
     s.update(recovered)
+    with pytest.raises(ManualRequiredError):
+        flow["V01"](s)
+    cards.card["date:Scheduled At:start"] = DUE
     assert flow["V01"](s)["publication"] == "PENDING"
-    assert publisher.lookups == ["post"]
+    assert publisher.lookups == ["post", "post"]
 
 
 @pytest.mark.parametrize("storyboard_edited", [False, True])
@@ -1440,9 +1465,11 @@ def test_publication_f01_accepts_legitimate_published_card_evidence(
     s = approved(run_id, tmp_path)
     storage, cards, publisher = Storage(), Cards(run_id), Publisher()
     flow = nodes(storage, cards, publisher)
-    s.update(flow["S01"](s))
-    s.update(flow["S02"](s))
-    s.update(flow["B01"](s))
+    s["drive_file_id"] = flow["S01"](s)["drive_file_id"]
+    s["notion_id"] = flow["S02"](s)["notion_id"]
+    booked = flow["B01"](s)
+    s["buffer_post_id"] = booked["buffer_post_id"]
+    s["publication"] = booked["publication"]
     publisher.post = PostResult("PUBLISHED", REEL, SENT)
     s.update(flow["V01"](s))
     if storyboard_edited:
@@ -1617,3 +1644,715 @@ def test_publication_keeps_time_set_while_sharing_is_rechecked(run_id: str, tmp_
         flow["S02"](s)
     assert cards.card and cards.card["date:Scheduled At:start"] == changed
     assert cards.writes == []
+
+
+def _booked(run_id: str, tmp_path: Path) -> tuple[State, Storage, Cards, Publisher, Any, str]:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s["drive_file_id"] = flow["S01"](s)["drive_file_id"]
+    s["notion_id"] = flow["S02"](s)["notion_id"]
+    booked = flow["B01"](s)
+    s["buffer_post_id"] = booked["buffer_post_id"]
+    s["publication"] = booked["publication"]
+    key = resources.operation_key(
+        "notion", "publication_scheduled", s["video_id"], s["video_version"]
+    )
+    return s, storage, cards, publisher, flow, key
+
+
+def test_publication_scheduled_sync_happy_path(run_id: str, tmp_path: Path) -> None:
+    """B01 직후 V01(verify)이 Buffer PENDING을 보고 Notion에 Buffer Post ID와 SCHEDULED를 쓴다."""
+    s, _storage, cards, _publisher, flow, key = _booked(run_id, tmp_path)
+    assert cards.card and cards.card["Publish Status"] == "READY_TO_SCHEDULE"
+    assert resources.read(key) is None
+
+    update = flow["V01"](s)
+    assert update == {"publication": "PENDING", "next_check_at": DUE}
+    assert cards.card["Buffer Post ID"] == "post"
+    assert cards.card["Publish Status"] == "SCHEDULED"
+    assert cards.writes[-2:] == [{"Buffer Post ID": "post"}, ("Publish Status", "SCHEDULED")]
+    record = resources.read(key)
+    assert record is not None and (record.status, record.external_id) == ("DONE", PAGE)
+
+    finds_before, writes_before = cards.finds, len(cards.writes)
+    assert flow["V01"](s) == update
+    assert cards.finds == finds_before and len(cards.writes) == writes_before
+
+
+def test_publication_scheduled_sync_already_scheduled(run_id: str, tmp_path: Path) -> None:
+    """카드가 이미 알맞은 Buffer Post ID와 SCHEDULED 상태면 Notion 쓰기 없이 DONE 저널을 남긴다."""
+    s, _storage, cards, _publisher, flow, key = _booked(run_id, tmp_path)
+    assert cards.card
+    cards.card["Buffer Post ID"] = "post"
+    cards.card["Publish Status"] = "SCHEDULED"
+    writes_before = len(cards.writes)
+
+    update = flow["V01"](s)
+    assert update == {"publication": "PENDING", "next_check_at": DUE}
+    assert len(cards.writes) == writes_before
+    record = resources.read(key)
+    assert record is not None and (record.status, record.external_id) == ("DONE", PAGE)
+
+
+def test_publication_scheduled_sync_existing_post_id_only_sets_status(
+    run_id: str, tmp_path: Path
+) -> None:
+    """Buffer Post ID가 이미 일치하고 상태가 READY_TO_SCHEDULE이면 set_status만 호출한다."""
+    s, _storage, cards, _publisher, flow, key = _booked(run_id, tmp_path)
+    assert cards.card
+    cards.card["Buffer Post ID"] = "post"
+    writes_before = len(cards.writes)
+
+    update = flow["V01"](s)
+    assert update == {"publication": "PENDING", "next_check_at": DUE}
+    assert cards.writes[writes_before:] == [("Publish Status", "SCHEDULED")]
+    assert cards.card["Publish Status"] == "SCHEDULED"
+    record = resources.read(key)
+    assert record is not None and (record.status, record.external_id) == ("DONE", PAGE)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["done-parent", "done-external", "done-hash", "unknown", "claim-done-external"],
+)
+def test_publication_scheduled_sync_journal_mismatch_and_unknown(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """DONE 불일치(fast-path 및 claim), UNKNOWN fast-path는 0회 쓰기로 ManualRequiredError."""
+    s, _storage, cards, _publisher, flow, key = _booked(run_id, tmp_path)
+    digest = sha256(json.dumps([PAGE, "post"]).encode("utf-8")).hexdigest()
+    source_id = cards.source_id("Publications")
+    parent = "other-source" if case == "done-parent" else source_id
+    content_hash = "f" * 64 if case == "done-hash" else digest
+    claim = resources.claim(
+        "notion",
+        "publication_scheduled",
+        s["video_id"],
+        s["video_version"],
+        content_hash=content_hash,
+        run_id=s["run_id"],
+        parent_id=parent,
+    )
+    if case == "unknown":
+        resources.unknown(claim)
+    else:
+        resources.mark_sent(claim)
+        ext = "e" * 32 if case in ("done-external", "claim-done-external") else PAGE
+        resources.done(claim, ext)
+
+    if case == "claim-done-external":
+        original_read = resources.read
+
+        def skip_fast_path(read_key: str) -> resources.Record | None:
+            if read_key == key:
+                return None
+            return original_read(read_key)
+
+        monkeypatch.setattr(resources, "read", skip_fast_path)
+
+    writes_before = len(cards.writes)
+    with pytest.raises(ManualRequiredError):
+        flow["V01"](s)
+    assert len(cards.writes) == writes_before
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("Publish Status", "CANCELLED"),
+        ("Publish Status", "FAILED"),
+        ("Publish Status", "PUBLISHED"),
+        ("Publish Status", "UNKNOWN"),
+        ("Publish Status", ""),
+        ("Publish Status", None),
+        ("Buffer Post ID", "other-post"),
+        ("Instagram URL", "https://instagram.com/p/123"),
+        ("Published At", SENT.isoformat()),
+        ("date:Published At:start", SENT.isoformat()),
+        ("date:Published At:end", SENT.isoformat()),
+        ("date:Scheduled At:start", "2099-12-25T02:00:00+00:00"),
+    ],
+)
+def test_publication_scheduled_sync_refuses_invalid_card_states(
+    run_id: str, tmp_path: Path, field: str, bad_value: Any
+) -> None:
+    """잘못된 카드 상태·게시 근거·ID·시각은 0회 쓰기로 거부하고 저널을 PENDING으로 남긴다."""
+    s, _storage, cards, _publisher, flow, key = _booked(run_id, tmp_path)
+    assert cards.card
+    cards.card[field] = bad_value
+    writes_before = len(cards.writes)
+
+    with pytest.raises(ManualRequiredError):
+        flow["V01"](s)
+    assert len(cards.writes) == writes_before
+    record = resources.read(key)
+    assert record is not None and record.status == "PENDING" and not record.in_progress
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "allowed"),
+    [
+        ("Content Hash", "changed", True),
+        ("Drive File ID", "other", False),
+    ],
+)
+def test_publication_scheduled_sync_ignores_storyboard_modifications(
+    run_id: str, tmp_path: Path, field: str, value: str, allowed: bool
+) -> None:
+    """예약 후 콘티 해시 변경은 허용하되 Drive 파일 ID 변경은 0회 쓰기로 거부한다."""
+    s, _storage, cards, _publisher, flow, key = _booked(run_id, tmp_path)
+    cards.board[field] = value
+    writes_before = len(cards.writes)
+
+    if allowed:
+        update = flow["V01"](s)
+        assert update.get("publication") == "PENDING"
+        assert cards.card and cards.card["Buffer Post ID"] == "post"
+        assert cards.card["Publish Status"] == "SCHEDULED"
+        record = resources.read(key)
+        assert record is not None and (record.status, record.external_id) == ("DONE", PAGE)
+    else:
+        with pytest.raises(ManualRequiredError):
+            flow["V01"](s)
+        assert len(cards.writes) == writes_before
+        record = resources.read(key)
+        assert record is not None and record.status == "PENDING" and not record.in_progress
+
+
+def _retryable(message: str, retry_after: int) -> RetryableError:
+    error = RetryableError(message)
+    error.retry_after = retry_after
+    return error
+
+
+@pytest.mark.parametrize("point", ["claim", "check", "set_publish_info", "set_status", "done"])
+def test_publication_scheduled_sync_retryable_error_and_timing(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, point: str
+) -> None:
+    """RetryableError 지점별(claim/check/write/done) 지연 시각과 저널 전이를 검증한다."""
+    s, _storage, cards, _publisher, flow, key = _booked(run_id, tmp_path)
+    digest = sha256(json.dumps([PAGE, "post"]).encode("utf-8")).hexdigest()
+    source_id = cards.source_id("Publications")
+    held: resources.Claim | None = None
+    calls = 0
+
+    if point == "claim":
+        held = resources.claim(
+            "notion",
+            "publication_scheduled",
+            s["video_id"],
+            s["video_version"],
+            content_hash=digest,
+            run_id=s["run_id"],
+            parent_id=source_id,
+        )
+    elif point == "check":
+        orig_find = cards.find
+
+        def flaky_find(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise _retryable("temp find", 900)
+            return orig_find(*args, **kwargs)
+
+        monkeypatch.setattr(cards, "find", flaky_find)
+    elif point == "set_publish_info":
+        orig_info = cards.set_publish_info
+
+        def flaky_info(*args: Any, **kwargs: Any) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise _retryable("temp info", 900)
+            orig_info(*args, **kwargs)
+
+        monkeypatch.setattr(cards, "set_publish_info", flaky_info)
+    elif point == "set_status":
+        orig_status = cards.set_status
+
+        def flaky_status(*args: Any, **kwargs: Any) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise _retryable("temp status", 900)
+            orig_status(*args, **kwargs)
+
+        monkeypatch.setattr(cards, "set_status", flaky_status)
+    elif point == "done":
+        orig_done = resources.done
+
+        def flaky_done(*args: Any, **kwargs: Any) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise _retryable("temp done", 900)
+            orig_done(*args, **kwargs)
+
+        monkeypatch.setattr(resources, "done", flaky_done)
+
+    before = datetime.now(UTC)
+    update = flow["V01"](s)
+    after = datetime.now(UTC)
+    assert update.get("publication") == "PENDING"
+    next_at = datetime.fromisoformat(update["next_check_at"])
+    backoff_at = datetime.fromisoformat(update["scheduled_sync_after"])
+    assert next_at < datetime.fromisoformat(DUE)
+    expected_min_delay = 300 if point == "claim" else 900
+    assert before + timedelta(seconds=expected_min_delay - 2) <= next_at
+    assert next_at <= after + timedelta(seconds=expected_min_delay + 2)
+    assert backoff_at == next_at
+
+    record = resources.read(key)
+    assert record is not None
+    if point == "done":
+        assert record.status == "SENT"
+    else:
+        assert record.status == "PENDING"
+
+    if held is not None:
+        resources.release(held)
+    # 백오프 시각 전에는 Notion을 다시 부르지 않고 Buffer만 확인한다.
+    finds_before_skip, writes_before_skip = cards.finds, len(cards.writes)
+    skipped = flow["V01"]({**s, "scheduled_sync_after": update["scheduled_sync_after"]})
+    assert skipped["publication"] == "PENDING"
+    assert (cards.finds, len(cards.writes)) == (finds_before_skip, writes_before_skip)
+
+    # 백오프 시각이 지난 뒤에는 Notion을 재시도하고 scheduled_sync_after를 비운다.
+    past = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    writes_after_first = len(cards.writes)
+    update2 = flow["V01"]({**s, "scheduled_sync_after": past})
+    assert update2 == {
+        "publication": "PENDING",
+        "next_check_at": DUE,
+        "scheduled_sync_after": "",
+    }
+    assert cards.card and cards.card["Buffer Post ID"] == "post"
+    assert cards.card["Publish Status"] == "SCHEDULED"
+    done_record = resources.read(key)
+    assert done_record is not None and done_record.status == "DONE"
+    if point == "done":
+        assert len(cards.writes) == writes_after_first
+
+
+def test_publication_scheduled_sync_does_not_delay_past_publish_at(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """게시 시각이 지났거나 더 빠르면 Buffer 확인 시각은 유지하고 Notion 백오프만 분리한다."""
+    s, storage, cards, publisher, _flow, _key = _booked(run_id, tmp_path)
+    pub_nodes = build_publication_nodes(
+        storage=storage,
+        records=cast(RecordStore, cards),
+        publisher=publisher,
+        can_share=lambda _s: True,
+    )
+    monkeypatch.setattr(
+        cards,
+        "set_status",
+        lambda *args, **kwargs: (_ for _ in ()).throw(_retryable("temp", 900)),
+    )
+    before = datetime.now(UTC)
+    soon = (before + timedelta(seconds=45)).isoformat()
+    deferred = pub_nodes._sync_scheduled_card(s, {"publication": "PENDING", "next_check_at": soon})
+    after = datetime.now(UTC)
+    assert deferred["publication"] == "PENDING"
+    assert deferred["next_check_at"] == soon
+    backoff_at = datetime.fromisoformat(deferred["scheduled_sync_after"])
+    assert before + timedelta(seconds=898) <= backoff_at <= after + timedelta(seconds=902)
+
+
+def test_publication_scheduled_sync_respects_notion_backoff_after_publish_at(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """게시 시각이 지난 뒤에도 긴 Retry-After 동안 Notion 호출 없이 Buffer만 1분 간격으로 본다."""
+    s, _storage, cards, publisher, flow, key = _booked(run_id, tmp_path)
+    past_due = (datetime.now(UTC) - timedelta(minutes=5)).replace(microsecond=0).isoformat()
+    review = videos.reviews(run_id)[-1]
+    assert review.request is not None
+    reviewed_at = review.reviewed_at + timedelta(minutes=1)
+    updated_req = review.request.model_copy(update={"publish_at": past_due})
+    videos.add_review(
+        videos.Review(run_id, 2, run_id, 1, "approve", run_id, reviewed_at, request=updated_req)
+    )
+    s["publish_at"] = past_due
+    s["reviewed_at"] = reviewed_at.isoformat()
+    s["approval_digest"] = approval_digest(s)
+    assert cards.card is not None
+    cards.card["date:Scheduled At:start"] = past_due
+    # 새 승인 해시로 예약 원장을 다시 준비한다.
+    booking_key = resources.operation_key(
+        "buffer", "publication", f"{run_id}:{s['approval_digest']}", 1
+    )
+    claim = resources.claim(
+        "buffer",
+        "publication",
+        f"{run_id}:{s['approval_digest']}",
+        1,
+        content_hash=s["approval_digest"],
+        run_id=run_id,
+    )
+    resources.done(resources.mark_sent(claim).claim, "post")
+    with connect() as conn:
+        conn.execute(
+            "update publications set approval_digest = %s, review_round = 2 where run_id = %s",
+            (s["approval_digest"], run_id),
+        )
+    assert resources.read(booking_key) is not None
+
+    monkeypatch.setattr(
+        cards,
+        "set_status",
+        lambda *args, **kwargs: (_ for _ in ()).throw(_retryable("rate limited", 900)),
+    )
+    before = datetime.now(UTC)
+    first = flow["V01"](s)
+    after = datetime.now(UTC)
+    next_at = datetime.fromisoformat(first["next_check_at"])
+    backoff_at = datetime.fromisoformat(first["scheduled_sync_after"])
+    assert before + timedelta(seconds=55) <= next_at <= after + timedelta(seconds=65)
+    assert before + timedelta(seconds=898) <= backoff_at <= after + timedelta(seconds=902)
+
+    s.update(first)
+    finds_before, writes_before, lookups_before = (
+        cards.finds,
+        len(cards.writes),
+        len(publisher.lookups),
+    )
+    monkeypatch.setattr(cards, "source_id", lambda _db: pytest.fail("백오프 중 Notion 호출"))
+    skipped = flow["V01"](s)
+    assert len(publisher.lookups) == lookups_before + 1
+    assert (cards.finds, len(cards.writes)) == (finds_before, writes_before)
+    assert "scheduled_sync_after" not in skipped
+    assert datetime.fromisoformat(skipped["next_check_at"]) < backoff_at
+    record = resources.read(key)
+    assert record is not None and record.status == "PENDING"
+
+
+def test_publication_scheduled_sync_pg_graph_retry_completes_cleanly(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PG 그래프(runs.start/answer/proceed)에서 RetryableError 후 SCHEDULED 유지 및 재시도 완료."""
+    from test_graph import Run
+
+    from adapters.approved_video import ApprovedVideos
+    from reelforge import runs
+
+    install_transport(monkeypatch)
+    path = tmp_path / "approved.mp4"
+    path.write_bytes(CONTENT)
+    cards, publisher = Cards(run_id), Publisher()
+    effects: list[str] = []
+    fail_once = True
+    orig_set_status = cards.set_status
+
+    def flaky_set_status(*args: Any, **kwargs: Any) -> None:
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise _retryable("transient notion status error", 600)
+        orig_set_status(*args, **kwargs)
+
+    monkeypatch.setattr(cards, "set_status", flaky_set_status)
+
+    class Notifier:
+        def send(self, text: str) -> None:
+            effects.append(text)
+
+    def build(saver: Any) -> Any:
+        flow = build_publication_nodes(
+            storage=ApprovedVideos(root_folder_id="root"),
+            records=cast(RecordStore, cards),
+            publisher=publisher,
+            can_share=lambda _s: True,
+        )
+        assessed = {
+            run_id + "@1": selected_result(run_id),
+            "b@1": {**selected_result("b"), "score": 59},
+            "c@1": {**selected_result("c"), "score": 58},
+        }
+        return Run(
+            saver=saver,
+            P04=lambda _s: {"phase": "GENERAL", "expected": list(assessed)},
+            E01=lambda _s: {"results": assessed},
+            M03=lambda _s: {
+                "video_id": run_id,
+                "video_version": 1,
+                "preview_ref": str(path),
+                "preview_sha256": HASH,
+                "qc": True,
+                "caption": "문구",
+                "channel_id": "channel",
+                "publish_at": DUE,
+            },
+            **flow.as_graph_nodes(),
+        ).app
+
+    first: Input = {
+        "run_id": run_id,
+        "dedup_key": run_id,
+        "config_rev": "1",
+        "topic_id": "topic",
+        "source_refs": ["source"],
+    }
+    notifier = Notifier()
+    waiting = runs.start(first, build, notifier)
+    reply = {
+        "request_id": waiting.interrupts[0].value["request_id"],
+        "decision": "approve",
+        "reviewer_id": run_id,
+        "role": "USER",
+    }
+    pending = runs.answer(run_id, reply, build, notifier)
+    assert run_status(pending) == "SCHEDULED"
+    assert pending.interrupts[0].value["stage"] == "V01"
+    assert datetime.fromisoformat(pending.interrupts[0].value["next_check_at"]) < (
+        datetime.fromisoformat(DUE)
+    )
+    key = resources.operation_key("notion", "publication_scheduled", run_id, 1)
+    mid_record = resources.read(key)
+    assert mid_record is not None and mid_record.status == "PENDING"
+    assert pending.values.get("scheduled_sync_after")
+
+    # 백오프가 남아 있는 동안에는 Notion을 다시 호출하지 않고 SCHEDULED를 유지한다.
+    finds_before = cards.finds
+    still_waiting = runs.proceed(run_id, build, notifier)
+    assert run_status(still_waiting) == "SCHEDULED"
+    assert cards.finds == finds_before
+    assert cards.card and cards.card["Publish Status"] == "READY_TO_SCHEDULE"
+
+    # 백오프가 지난 뒤 재개하면 Notion에 반영하고 scheduled_sync_after를 비운다.
+    from adapters.checkpoint import open_run
+
+    with open_run(run_id) as saver:
+        build(saver).update_state(
+            {"configurable": {"thread_id": run_id}},
+            {"scheduled_sync_after": (datetime.now(UTC) - timedelta(seconds=1)).isoformat()},
+            as_node="LATER",
+        )
+    pending2 = runs.proceed(run_id, build, notifier)
+    assert run_status(pending2) == "SCHEDULED"
+    assert pending2.interrupts[0].value == {"stage": "V01", "next_check_at": DUE}
+    assert pending2.values.get("scheduled_sync_after") == ""
+    assert cards.card and cards.card["Buffer Post ID"] == "post"
+    assert cards.card["Publish Status"] == "SCHEDULED"
+    done_record = resources.read(key)
+    assert done_record is not None and done_record.status == "DONE"
+
+    publisher.post = PostResult("PUBLISHED", REEL, SENT)
+    finished = runs.proceed(run_id, build, notifier)
+    assert finished.values["publication"] == "PUBLISHED" and not finished.next
+    assert cards.card["Publish Status"] == "PUBLISHED"
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_publication_scheduled_sync_crash_recovery_sent(
+    run_id: str, tmp_path: Path, matches: bool
+) -> None:
+    """크래시 복구: SENT 저널에서 매칭 카드는 0회 쓰기로 DONE, 불일치는 0회 쓰기로 UNKNOWN."""
+    s, _storage, cards, _publisher, flow, key = _booked(run_id, tmp_path)
+    digest = sha256(json.dumps([PAGE, "post"]).encode("utf-8")).hexdigest()
+    claim = resources.claim(
+        "notion",
+        "publication_scheduled",
+        s["video_id"],
+        s["video_version"],
+        content_hash=digest,
+        run_id=s["run_id"],
+        parent_id=cards.source_id("Publications"),
+    )
+    resources.mark_sent(claim)
+    with connect() as conn:
+        conn.execute(
+            "update external_resources set claim_expires_at = clock_timestamp()"
+            " - interval '1 minute' where operation_key = %s",
+            (key,),
+        )
+
+    assert cards.card
+    if matches:
+        cards.card["Buffer Post ID"] = "post"
+        cards.card["Publish Status"] = "SCHEDULED"
+    writes_before = len(cards.writes)
+
+    if matches:
+        update = flow["V01"](s)
+        assert update.get("publication") == "PENDING"
+        assert len(cards.writes) == writes_before
+        record = resources.read(key)
+        assert record is not None and (record.status, record.external_id) == ("DONE", PAGE)
+    else:
+        with pytest.raises(ManualRequiredError):
+            flow["V01"](s)
+        assert len(cards.writes) == writes_before
+        record = resources.read(key)
+        assert record is not None and record.status == "UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_status"),
+    [(FatalError("boom"), "PENDING"), (ManualRequiredError("manual"), "UNKNOWN")],
+)
+def test_publication_scheduled_sync_post_mark_sent_errors(
+    run_id: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException,
+    expected_status: str,
+) -> None:
+    """mark_sent 이후 FatalError는 rejected(PENDING), ManualRequiredError는 unknown(UNKNOWN)."""
+    s, _storage, cards, _publisher, flow, key = _booked(run_id, tmp_path)
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(cards, "set_status", fail)
+    with pytest.raises(type(error)):
+        flow["V01"](s)
+    record = resources.read(key)
+    assert record is not None and record.status == expected_status
+
+
+def test_publication_scheduled_sync_elapsed_published_skips(run_id: str, tmp_path: Path) -> None:
+    """publish_at 경과 후 Buffer가 PUBLISHED를 반환하면 SCHEDULED 동기화 없이 F01로 진행한다."""
+    s, _storage, cards, publisher, flow, key = _booked(run_id, tmp_path)
+    publisher.post = PostResult("PUBLISHED", REEL, SENT)
+    writes_before = len(cards.writes)
+
+    update = flow["V01"](s)
+    assert update.get("publication") == "PUBLISHED"
+    assert resources.read(key) is None
+    assert len(cards.writes) == writes_before
+
+
+@pytest.mark.parametrize(
+    ("stage", "column", "value"),
+    [
+        ("write1", "Drive File ID", "other-drive-file"),
+        ("write1", "Storyboard", json.dumps(["c" * 32])),
+        ("write1", "date:Scheduled At:start", "2099-12-25T01:00:00+00:00"),
+        ("write1", "Publish Status", "CANCELLED"),
+        ("write2", "Publish Status", "CANCELLED"),
+        ("write2", "Buffer Post ID", "other-post"),
+        ("write2", "Drive File ID", "other-drive-file"),
+        ("write2", "Instagram URL", REEL),
+        ("write2", "date:Scheduled At:start", "2099-12-25T01:00:00+00:00"),
+    ],
+)
+def test_publication_scheduled_sync_real_notion_guard_blocks_stale_write(
+    run_id: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    column: str,
+    value: Any,
+) -> None:
+    """실제 NotionRecords 최종 조회에서 카드가 달라지면 해당 갱신 요청을 보내지 않는다."""
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+
+    from fastmcp import Client
+
+    from adapters import notion
+
+    s = approved(run_id, tmp_path)
+    storage, publisher = Storage(), Publisher()
+    source = "notion_publications_data_source_id"
+    board = storyboard_row(run_id)
+    board["Drive File ID"] = BOARD_FILE.replace("_", r"\_")
+    card: dict[str, Any] | None = None
+    updates: list[dict[str, Any]] = []
+    mutate_on_fetch = False
+    for name in notion.DATA_SOURCES:
+        monkeypatch.setenv(name, name.lower())
+
+    @asynccontextmanager
+    async def connection() -> AsyncIterator[Client[Any]]:
+        yield cast(Client[Any], object())
+
+    async def notion_call(client: Any, tool: str, arguments: dict[str, Any], **kw: Any) -> Any:
+        nonlocal card, mutate_on_fetch
+        if tool == "notion-query-data-sources":
+            query = arguments["data"]
+            is_board = query["data_source_url"] == "collection://" + BOARD_SOURCE
+            row = board if is_board else card
+            expected = {f["property"]: f["value"]["value"] for f in query["filter"]["filters"]}
+            matched = row is not None and all(row.get(k) == v for k, v in expected.items())
+            return {"results": [row] if matched else [], "has_more": False}
+        if tool == "notion-fetch":
+            is_board = arguments["id"].endswith(BOARD)
+            row = board if is_board else card
+            assert row is not None
+            if not is_board and mutate_on_fetch:
+                mutate_on_fetch = False
+                row[column] = value
+            owner = BOARD_SOURCE if is_board else source
+            return {
+                "metadata": {"type": "page"},
+                "url": row["url"],
+                "text": (
+                    f'<page url="{row["url"]}"><ancestor-path>'
+                    f'<parent-data-source url="collection://{owner}"></parent-data-source>'
+                    "</ancestor-path><properties>" + json.dumps(row) + "</properties></page>"
+                ),
+            }
+        if tool == "notion-create-pages":
+            card = dict(arguments["pages"][0]["properties"])
+            card["Storyboard"] = json.dumps(["https://www.notion.so/Chosen-storyboard-" + BOARD])
+            card["Previous Version"] = "[]"
+            card["url"] = "https://www.notion.so/" + PAGE
+            return {"pages": [{"id": PAGE}]}
+        if tool == "notion-update-page":
+            assert card is not None
+            updates.append(dict(arguments["properties"]))
+            card.update(arguments["properties"])
+            return {}
+        pytest.fail("unexpected Notion tool " + tool)
+
+    monkeypatch.setattr(notion, "connect", connection)
+    monkeypatch.setattr(notion, "call", notion_call)
+    records = notion.NotionRecords()
+    orig_set_publish_info = records.set_publish_info
+    orig_set_status = records.set_status
+
+    def hooked_publish_info(*args: Any, **kwargs: Any) -> None:
+        nonlocal mutate_on_fetch
+        if stage == "write1":
+            mutate_on_fetch = True
+        orig_set_publish_info(*args, **kwargs)
+
+    def hooked_set_status(*args: Any, **kwargs: Any) -> None:
+        nonlocal mutate_on_fetch
+        if stage == "write2":
+            mutate_on_fetch = True
+        orig_set_status(*args, **kwargs)
+
+    flow = build_publication_nodes(
+        storage=storage,
+        records=cast(RecordStore, records),
+        publisher=publisher,
+        can_share=lambda _s: True,
+    ).as_graph_nodes()
+    s["drive_file_id"] = flow["S01"](s)["drive_file_id"]
+    s["notion_id"] = flow["S02"](s)["notion_id"]
+    booked = flow["B01"](s)
+    s["buffer_post_id"] = booked["buffer_post_id"]
+    s["publication"] = booked["publication"]
+    assert card is not None
+    # S02가 최초 예약 시각을 한 번 갱신한 이후의 쓰기만 센다.
+    updates.clear()
+    monkeypatch.setattr(records, "set_publish_info", hooked_publish_info)
+    monkeypatch.setattr(records, "set_status", hooked_set_status)
+
+    with pytest.raises(ManualRequiredError):
+        flow["V01"](s)
+
+    key = resources.operation_key("notion", "publication_scheduled", s["video_id"], 1)
+    record = resources.read(key)
+    assert record is not None
+    if stage == "write1":
+        assert updates == []
+        assert record.status == "PENDING"
+    else:
+        assert updates == [{"Buffer Post ID": "post"}]
+        assert record.status == "UNKNOWN"
