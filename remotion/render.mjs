@@ -26,6 +26,9 @@ try {
     ...options,
     composition,
     codec: "h264",
+    // 지정하지 않으면 Windows에서 yuvj420p(전체 색 범위)가 나와 영상 규격 검사에 걸린다
+    colorSpace: "bt709",
+    pixelFormat: "yuv420p",
     crf: 22, // 기본값 18은 털 때문에 파일이 두 배로 커져, 1분이 조금 넘으면 Buffer의 100MB를 넘긴다
     muted: true,
     outputLocation: output,

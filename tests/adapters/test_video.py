@@ -347,6 +347,7 @@ def test_failure_leaves_no_video(
         ({"width": 720}, {}, "width"),
         ({"height": 1280}, {}, "height"),
         ({"pix_fmt": "yuv444p"}, {}, "pix_fmt"),
+        ({"pix_fmt": "yuvj420p"}, {}, "pix_fmt"),  # Windows에서 색 지정 없이 그리면 나온다
         ({"avg_frame_rate": "24/1"}, {}, "avg_frame_rate"),
         ({"nb_read_frames": "231"}, {}, "nb_read_frames"),  # 한 장이라도 빠지면 안 된다
         ({}, {"codec_name": "mp3"}, "audio codec_name"),
