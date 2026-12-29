@@ -6,10 +6,11 @@ each call. The judge receives only the approved bodies and correlation fields.
 No result means manual review, never permission to adopt.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from hashlib import sha256
+from typing import Self
 from uuid import uuid4
 
 from reelforge.contracts.adoption import AdoptionSource, OriginalComparison
@@ -18,6 +19,8 @@ from reelforge.contracts.documents import SourceRef, StoredTil
 from reelforge.contracts.preflight import RefinementBatch, TransmissionCheck, check_fields
 
 RULE = "original-v1"
+_PASS_BY_FINDING = {"preserved": True, "omission": False, "error": False, "unknown": None}
+_INVALID_ROW = "Invalid original comparison row"
 
 
 @dataclass(frozen=True)
@@ -76,6 +79,77 @@ class Result:
     comparison: OriginalComparison
     verdict: Verdict
     refs: tuple[SourceRef, ...]
+
+    def to_row(self) -> dict[str, object]:
+        """Build storage values for this proof, including the ordered citations."""
+        comparison, verdict = self.comparison, self.verdict
+        if (verdict.comparison_id, verdict.rule_version) != (
+            comparison.comparison_id,
+            comparison.rule_version,
+        ):
+            raise ValueError(_INVALID_ROW)
+        row = {
+            **comparison.model_dump(mode="json"),
+            "finding": verdict.finding,
+            "source_refs": [ref.model_dump(mode="json") for ref in self.refs],
+            "source_lines": list(verdict.source_lines),
+            "first_line": verdict.first_line,
+        }
+        self.from_row(row)
+        return row
+
+    @classmethod
+    def from_row(cls, row: object) -> Self:
+        """Validate stored values before exposing comparison evidence to ADOPT."""
+        if not isinstance(row, Mapping):
+            raise ValueError(_INVALID_ROW)
+        try:
+            fields = dict(row)
+            finding = fields.pop("finding")
+            source_rows = fields.pop("sources")
+            ref_rows = fields.pop("source_refs")
+            source_lines = fields.pop("source_lines")
+            first_line = fields.pop("first_line")
+            if (
+                not isinstance(finding, str)
+                or finding not in _PASS_BY_FINDING
+                or not isinstance(source_rows, list)
+                or not all(isinstance(source, dict) for source in source_rows)
+                or not isinstance(ref_rows, list)
+                or not all(isinstance(ref, dict) for ref in ref_rows)
+                or not isinstance(source_lines, list)
+                or not all(type(line) is int and line >= 1 for line in source_lines)
+                or type(first_line) is not int
+                or first_line < 1
+            ):
+                raise ValueError
+
+            comparison = OriginalComparison.model_validate(
+                {**fields, "sources": tuple(source_rows)}
+            )
+            refs = tuple(SourceRef.model_validate(ref) for ref in ref_rows)
+            sources = comparison.sources
+            if (
+                comparison.rule_version != RULE
+                or comparison.comparison_passed is not _PASS_BY_FINDING[finding]
+                or len(sources) != len(refs)
+                or len(sources) != len(source_lines)
+                or len(set(refs)) != len(refs)
+                or len({(source.upload_id, source.file_number) for source in sources})
+                != len(sources)
+            ):
+                raise ValueError
+        except (KeyError, ValueError):
+            raise ValueError(_INVALID_ROW) from None
+
+        verdict = Verdict(
+            comparison.comparison_id,
+            comparison.rule_version,
+            finding,
+            tuple(source_lines),
+            first_line,
+        )
+        return cls(comparison, verdict, refs)
 
 
 def _matches(body: str, expected: str) -> bool:
@@ -176,9 +250,7 @@ def compare_originals(
             )
         ):
             return None
-        passed = {"preserved": True, "omission": False, "error": False, "unknown": None}[
-            reply.finding
-        ]
+        passed = _PASS_BY_FINDING[reply.finding]
         comparison = OriginalComparison(
             comparison_id=request.comparison_id,
             rule_version=RULE,

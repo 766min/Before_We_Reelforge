@@ -51,7 +51,7 @@ and `first_line=1`. Line numbers must point to nonblank lines. Each original
 needs one in request order. For an omission, the TIL citation points to a line
 that exists in the TIL.
 
-The example reloads the comparison from JSON and uses in-memory adoption
+The example reloads the full proof from a JSON row and uses in-memory adoption
 history and storage. The adoption cases supply a `READY`, `CLEAR` assessment
 and allowed sources.
 
@@ -69,8 +69,7 @@ from test_original_comparison import (
 
 from adapters import adoptions
 from reelforge import adoption_node as node
-from reelforge.contracts.adoption import OriginalComparison
-from reelforge.original_comparison import compare_originals
+from reelforge.original_comparison import Result, compare_originals
 
 with (
     patch.object(node, "_db", side_effect=lambda: nullcontext(None)),
@@ -98,9 +97,10 @@ with (
         if result is not None:
             assert result.verdict.finding == finding
             assert result.refs == tuple(original.ref for original in data.originals)
-            stored = json.loads(result.comparison.model_dump_json())
-            stored["sources"] = tuple(stored["sources"])
-            comparison = OriginalComparison.model_validate(stored)
+            stored = json.loads(json.dumps(result.to_row()))
+            restored = Result.from_row(stored)
+            assert restored == result
+            comparison = restored.comparison
             assert (comparison.comparison_id, comparison.comparison_passed) == (
                 request.comparison_id, passed,
             )
@@ -154,13 +154,28 @@ rejects a verdict from another request, and compares actual v2 and v3 fixture
 results with identical body hashes. v2 can be the first `STORED` version while
 v1 is still `RESERVED`. The v3 result cannot stand in for v2.
 
-#### Read back the comparison in ADOPT
+#### Store and read back the full comparison proof
 
-| Contract or record | Fields used at handoff |
+`Result.to_row()` and `Result.from_row()` serialize and validate the evidence
+values of an `original-v1` result as a JSON object. These eleven fields match
+the evidence columns proposed in [PR #273](https://github.com/766min/Before_We_Reelforge/pull/273)
+at `a39ecba`. The SQL row also has `run_id`, `evaluator`, and `created_at` for
+storage provenance. To restore a `Result` from those columns, pass just the
+eleven evidence fields below, including `comparison_passed` when it is `null`.
+
+| Fields | Row values |
 | --- | --- |
-| `Result.comparison` ([`OriginalComparison`](../src/reelforge/contracts/adoption.py)) | `comparison_id`, `rule_version`, `comparison_passed`; `document_id`, `version`, `sha256` of the first stored TIL; `sources` with each `upload_id`, `file_number`, and `sha256`. |
-| `Result.refs` and `Result.verdict` | Keep the ordered source refs next to `source_lines`, plus `first_line` and `finding`, with the same comparison ID and rule version. They explain the decision without storing request bodies in the proof. |
-| [`TilAdoption` → `til_adoptions`](../src/adapters/migrations/0005_til_adoptions.sql) | `comparison_id`, `rule_version`, and `comparison_passed` describe the comparison read by ADOPT. `sources` is the checked original set. The row's `document_id`, `version`, `sha256`, and `evaluation_id` describe the current TIL and its evaluation. |
+| `comparison_id`, `rule_version` | Strings. The request ID and `original-v1` bind `OriginalComparison` and `Verdict`. |
+| `document_id`, `version`, `sha256` | Document ID, positive version, and 64-character lowercase hex SHA-256 of the lowest `STORED` TIL. The version can be greater than 1. |
+| `sources` | Ordered array of objects with `upload_id`, `file_number`, and `sha256` for each original. An upload/file pair occurs once. |
+| `source_refs`, `source_lines` | Ordered arrays with one `SourceRef` (`source_namespace`, `source_id`, `revision`, `location`) and one positive line number per original, aligned with `sources`. Preserve the request order when saving the three arrays. |
+| `first_line`, `finding`, `comparison_passed` | Positive line number in the first TIL, verdict string, and the corresponding boolean or `null`. |
+
+The row carries references and line numbers. Request bodies and prompt text
+stay outside it. Restore checks that the input is an object, the finding and
+flag agree, and the three arrays have matching lengths and unique source
+identities. Comparison validates that the cited lines exist and are nonblank.
+The adapter needs the upload ledger to verify each ref against its file row.
 
 When the other checks pass, `preserved` maps to `True` and can support automatic
 adoption. `omission` and `error` map to `False`. An `unknown` verdict keeps the
@@ -170,23 +185,51 @@ to `ASK` when the other checks pass. A mismatched version, hash, or original set
 in a returned comparison leads to `BLOCK`. Forbidden sharing also blocks
 adoption, even with an administrator response.
 
-[The current reader](../src/reelforge/adoption_evidence.py) already resolves the
-whole source set and the lowest `STORED` TIL from the ledgers and checks the stored
-TIL bytes. The current [graph wiring](../src/reelforge/pipeline.py) uses the default
-`read_comparison(first, sources)`, which returns `None`. For the pending [#86
-integration](https://github.com/766min/Before_We_Reelforge/issues/86#issuecomment-8173070342),
-connect the comparison call and proof storage, then have this reader load the
-proof for the reread first TIL and source set. Check the same evidence on resume
-and compare the reread proof with the saved decision using `TilAdoption.matches`.
-When saved evidence or the evaluation changes after automatic adoption, ADOPT asks
-again if the mandatory checks still pass. A newer TIL also needs the separate
-previous-version comparison required by ADOPT.
+[The reader](../src/reelforge/adoption_evidence.py) resolves the whole source
+set and lowest `STORED` TIL and checks the stored bytes. The [pipeline at
+the pinned base](../src/reelforge/pipeline.py) uses the default
+`read_comparison(first, sources)`, which returns `None`. Open PR #273 adds
+`0018_original_comparisons.sql`, `save` and `read` by comparison ID, and a
+`latest` lookup by first TIL and source set. Its P02 wrapper can run the judge
+and save the proof. ADOPT reads the adapter's `OriginalComparison`. A lookup
+with no row returns `None`. A malformed proof raises `ValueError` from
+`Result.from_row()` and a malformed DB record raises `FatalError` in the
+proposed adapter. The `Result` codec can validate the shared evidence value
+without a DB connection.
 
-The evaluation materials, pass criteria, and transmission purpose in
-[#99](https://github.com/766min/Before_We_Reelforge/issues/99) await team confirmation.
-The provider, destination project, and proof storage format are open. The fake
-judge run verifies the decision rule. Model accuracy and durable readback still
-need verification.
+The existing [`TilAdoption` record](../src/adapters/migrations/0005_til_adoptions.sql)
+stores the comparison ID, rule version, and pass flag alongside the current
+TIL's document ID, version, hash, and evaluation ID. On resume, resolve the
+first TIL and current source set independently and compare the loaded proof
+with the decision using `TilAdoption.matches` and ADOPT's basis check. Added,
+removed, or changed originals and a different first TIL invalidate the previous
+proof. A later TIL needs a passing revision comparison and a `CLEAR` evaluation
+for the previous version. Mandatory gates also apply after administrator
+approval. After automatic adoption, a changed basis or evaluation requires
+administrator confirmation if those gates pass.
+
+[`OriginalJudge`](../src/reelforge/original_judge.py) from [PR #264](https://github.com/766min/Before_We_Reelforge/pull/264)
+can run the comparison, returning `None` when the first and current versions
+refer to different originals or the first TIL's latest evaluation fails the
+sharing check. Its prompt treats input as data, asks for every source to be
+considered, and uses the full file's line numbering for the first TIL body
+after removing the header. One citation per source records the judge's basis.
+
+[The #273 discussion](https://github.com/766min/Before_We_Reelforge/pull/273#issuecomment-8175640595)
+tracks two P2 items at `a39ecba`. The cache-hit path still needs to check the
+first TIL's latest `BLOCK`. The adapter also needs to match each ordered source
+ref to its upload row. These checks require fresh ledger reads outside the
+standalone `Result` codec.
+
+At that revision, #273 can reuse a stored `unknown` result for the same first
+TIL, source set, and rule version. The lookup does not filter by evaluator
+or prompt version. [#99](https://github.com/766min/Before_We_Reelforge/issues/99)
+still needs team agreement on evaluation materials, pass criteria, approved
+transmission purpose and destination, retention, and when a repeat should
+reuse a row, call the judge again, or record a failed attempt. The codec
+distinguishes an explicit `unknown` from a missing row. The offline example
+checks decision mapping and value readback. Model accuracy and the proposed
+production integration need separate evidence.
 
 ### Offline evaluation contracts
 
