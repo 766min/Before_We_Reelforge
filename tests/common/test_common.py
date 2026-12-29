@@ -132,6 +132,9 @@ def test_log_keeps_normal_values(monkeypatch: pytest.MonkeyPatch) -> None:
         ("Authorization: Bearer abc.def-1", "Authorization: Bearer ***"),
         ("authorization: bearer abc", "authorization: bearer ***"),
         ("key=sk-fake-12345678", "key=sk-***"),
+        ("키는" + "sk-" + "fake" * 3 + "입니다", "키는sk-***입니다"),  # 한글 바로 뒤에 붙은 키
+        ("sk-" + "fake" * 3, "sk-***"),  # 키 하나만 있는 경우
+        ("task-" + "fake" * 3, "task-" + "fake" * 3),  # 영문 단어 속 sk-는 그대로
         ("/me?access_token=abc&fields=id", "/me?access_token=***&fields=id"),
         ("postgresql://user:pw@host/db", "postgresql://user:***@host/db"),
         ("https://example.com/a:b", "https://example.com/a:b"),
