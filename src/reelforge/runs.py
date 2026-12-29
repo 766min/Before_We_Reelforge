@@ -8,6 +8,7 @@ import logging
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime
+from functools import partial
 from typing import Any, cast
 
 from langchain_core.runnables import RunnableConfig
@@ -65,12 +66,16 @@ def answer(
     *,
     expected_stage: str | None = None,
     check: Callable[[], object] | None = None,
+    on_adopted: Callable[[bool], None] | None = None,
+    defer_notice: Callable[[Callable[[], None]], None] | None = None,
 ) -> StateSnapshot:
     """기다리는 요청에 사람의 답을 넣어 재개한다. 이미 처리했거나 다른 요청의 답은 넣지 않는다.
 
     재개 전에 거절한 답(단계·요청 불일치 등)은 상태·검수 원장·알림 정리를 실행하지 않는다.
     reviewer_id와 role은 부르는 쪽이 로그인 정보로 채운다.
     check는 실행을 잠근 채 답을 넣기 직전에 불러, 그사이 권한이 바뀌었으면 예외를 낸다.
+    on_adopted는 채택 저장을 확인한 뒤 제작 시작 기록의 성공 여부를 넘긴다.
+    defer_notice를 주면 호출자가 결과를 전달한 뒤 알림을 보낸다.
     """
     notice = None
     try:
@@ -92,13 +97,23 @@ def answer(
             if check:
                 check()
             try:
-                return _run(graph, config, Command(resume=dict(reply)), notifier)
+                return _run(
+                    graph,
+                    config,
+                    Command(resume=dict(reply)),
+                    notifier,
+                    on_adopted=on_adopted,
+                )
             finally:
                 notice = _stopped(graph, config, run_id)
     finally:
         # 전송이 오래 걸려도 그사이 온 답을 막지 않도록 실행의 잠금을 푼 뒤 보낸다
         if notice:
-            notify(notifier, run_id, notice.alert, notice.details)
+            send = partial(notify, notifier, run_id, notice.alert, notice.details)
+            if defer_notice:
+                defer_notice(send)
+            else:
+                send()
 
 
 def proceed(
@@ -200,7 +215,14 @@ def _check_config(graph: Graph, values: Mapping[str, Any]) -> None:
         raise FatalError("실행을 시작할 때와 설정 버전이 다릅니다.")
 
 
-def _run(graph: Graph, config: RunnableConfig, value: Any, notifier: Notifier) -> StateSnapshot:
+def _run(
+    graph: Graph,
+    config: RunnableConfig,
+    value: Any,
+    notifier: Notifier,
+    *,
+    on_adopted: Callable[[bool], None] | None = None,
+) -> StateSnapshot:
     # 기본값은 저장이 끝나기 전에 다음 노드를 시작해, 꺼지면 끝난 노드가 다시 돌 수 있다
     recorded = 0
     for event in graph.stream(value, config, stream_mode="tasks", durability="sync"):
@@ -211,8 +233,38 @@ def _run(graph: Graph, config: RunnableConfig, value: Any, notifier: Notifier) -
             _record_answers(config["configurable"]["thread_id"], answers)
             _record_review(found["input"])
             recorded = len(answers)
-        _record(config, found, notifier)
+        if on_adopted and found["name"] == "P04" and "input" in found:
+            # H00 답을 적은 뒤에도 ADOPT가 다시 확인을 요구할 수 있다.
+            # 같은 실행 잠금 안에서 P04 직전의 확정 판본만 읽는다.
+            pinned = graph.get_state(graph.get_state(config).config)
+            if not _approved(pinned, config["configurable"]["thread_id"], value.resume):
+                raise FatalError("저장된 채택 결정이 요청과 다릅니다.")
+            try:
+                _record(config, found, notifier)
+            except Exception:
+                on_adopted(False)
+                raise
+            on_adopted(True)
+            on_adopted = None
+        else:
+            _record(config, found, notifier)
     return graph.get_state(config)
+
+
+def _approved(snapshot: StateSnapshot, run_id: str, reply: Mapping[str, object]) -> bool:
+    values = snapshot.values
+    answers = values.get("answers", [])
+    if not answers or snapshot.next != ("P04",) or values.get("run_id") != run_id:
+        return False
+    last = answers[-1]
+    return bool(
+        values.get("til_adoption") == "ADOPTED"
+        and last["stage"] == "H00"
+        and last["target"] == reply["request_id"]
+        and last["decision"] == reply["decision"] == "approve"
+        and last["answered_by"] == reply["reviewer_id"]
+        and last["feedback"] == reply.get("feedback", "")
+    )
 
 
 def _record(config: RunnableConfig, event: dict[str, Any], notifier: Notifier) -> None:

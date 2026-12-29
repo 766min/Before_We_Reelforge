@@ -2,6 +2,7 @@ import { type FormEvent, useEffect, useState } from "react";
 import { api, ApiError, type Notice, type Run } from "./api";
 
 type Decision = "approve" | "reject";
+type AdoptionResult = { run_status: string; adoption_saved?: boolean; working?: boolean };
 // 답을 기다리는 TIL 확인 요청(H00). 두 값은 adoption_view.py가 준다
 type Asked = { run_id: string; request_id: string; reason: string; normalized_ref: string };
 type Texts = { request_id: string; originals: { name: string; text: string }[]; refined: string };
@@ -81,13 +82,25 @@ function Adoption({ asked, run }: { asked: Asked; run: Run }) {
     });
 
   async function send(decision: Decision): Promise<Notice> {
+    const recovery = `‘실행 복구’에서 실행 ID ${asked.run_id}로 상태를 확인해 주세요.`;
     const body = { request_id: asked.request_id, decision, feedback };
     try {
-      const { run_status } = await api<{ run_status: string }>("POST", path, body);
+      const { run_status, adoption_saved, working } = await api<AdoptionResult>("POST", path, body);
+      if (decision === "approve" && adoption_saved === true) {
+        if (run_status === "DRAFT" && working === true) {
+          return end(`승인을 저장했어요. 제작 중이에요. ${recovery}`);
+        }
+        if (working === false && (run_status === "FAILED" || run_status === "MANUAL_REQUIRED")) {
+          return end(`승인은 저장됐지만 제작이 멈췄어요. ${recovery}`, true);
+        }
+      }
+      if (run_status === "DRAFT") {
+        return end(`답이 저장됐는지 알 수 없어요. ${recovery}`, true);
+      }
       const text = DONE[decision][run_status];
       return text
         ? end(text)
-        : end("답은 저장했지만 다음 단계로 가지 못하고 멈췄어요. 작업 상태를 확인해 주세요.", true);
+        : end(`답은 저장했지만 다음 단계로 가지 못하고 멈췄어요. ${recovery}`, true);
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
       if (error.status === 409) {
@@ -95,7 +108,7 @@ function Adoption({ asked, run }: { asked: Asked; run: Run }) {
       }
       // 답을 못 받았거나 서버 오류면 저장됐을 수도 있다. 그 밖의 4xx는 저장하지 않고 거절한 것이다
       if (error.status > 0 && error.status < 500) throw error;
-      return end("답이 저장됐는지 알 수 없어요. 작업 상태를 먼저 확인해 주세요.", true);
+      return end(`답이 저장됐는지 알 수 없어요. ${recovery}`, true);
     }
   }
 
