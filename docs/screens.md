@@ -1,6 +1,6 @@
 # 화면
 
-브라우저에서 쓰는 이용자·관리자 화면입니다. 데스크톱만 지원합니다. 켜는 방법은 [서버 켜기](login.md#서버-켜기)에, 역할별 권한은 [권한 표](schema.md#역할과-권한)에 있습니다.
+브라우저에서 쓰는 이용자·관리자 화면입니다. 데스크톱 기준입니다. 좁은 화면용 배치는 넣었지만 실제 브라우저에서 확인하지 않았습니다. 켜는 방법은 [서버 켜기](login.md#서버-켜기)에, 역할별 권한은 [권한 표](schema.md#역할과-권한)에 있습니다.
 
 ## 지금 있는 화면
 `http://localhost:8080/` 하나로 열고, 로그인한 사람에 따라 다른 화면이 보입니다.
@@ -18,8 +18,11 @@
 | 영상 확인 | 팀장 | 이유를 적어 영상만 다시 만들기, 콘티를 고쳐 다시 만들기, 폐기 |
 | 업로드 기록 | 팀원, 팀장 | 최근 1년 동안 올린 파일의 저장 결과와 실패 이유 보기. 본인 것만 보이고, 서버에서 [설정](database.md#업로드-기록-보기)을 켜면 팀장은 모든 사람의 것도 볼 수 있음 |
 | 자동 실행 | 팀장 | TIL 정제를 시작할 시각과 다음 실행 보기, 0시·6시·12시·18시(한국 시간) 중에서 바꾸기 |
+| 저장 확인 | 팀장 | 외부 저장 결과를 알 수 없어 멈춘 작업에 확인 결과 보내기 |
+| 게시 확인 | 팀장 | 게시 확인이 멈춘 실행 보기 |
+| 실행 복구 | 팀장 | 멈춘 실행 진단, 직접 확인한 게시 결과로 게시 확인 이어 가기 |
 
-TIL 확인, 콘티 고르기, 영상 확인은 화면과 API만 만들었고 서버에는 아직 붙이지 않았습니다. 그래서 지금 열면 연결되지 않았다는 안내가 나옵니다. 붙이는 방법은 [답을 받는 API](#답을-받는-api)에 있습니다. 시험용 DB와 가짜 노드로만 확인했고, 실제 그래프와 Drive에 저장한 콘티로는 아직 확인하지 않았습니다.
+TIL 확인, 콘티 고르기, 영상 확인, 저장 확인, 게시 확인, 실행 복구는 [`REELFORGE_GRAPH_ENABLED=true`](../src/reelforge/server.py)로 [운영 그래프](../src/reelforge/graph_server.py)를 켠 서버에 붙습니다. 끄면 연결되지 않았다는 안내가 나옵니다. 화면은 가짜 서버 답으로만 시험했고, 실제 DB, Drive, Buffer와 함께 확인하지 않았습니다.
 
 ## TIL 올리기
 [`upload_api.py`](../src/reelforge/upload_api.py)의 `POST /uploads`가 받을 수 있는 파일인지 확인하고, [`UploadService`](../src/reelforge/upload_service.py)가 [업로드 기록](database.md#업로드-기록-보기)에 남긴 뒤 Drive에 원문 그대로 저장합니다. 실제 Drive에 올려 보는 것은 아직 확인하지 않았습니다.
@@ -89,27 +92,29 @@ TIL 확인, 콘티 고르기, 영상 확인은 화면과 API만 만들었고 서
 | 지금 설정도 읽지 못함 | 저장됐는지 알 수 없다고 알림. 다시 불러오기 전에는 바꿀 수 없음 |
 | 서버 설정(`SCAN_CRON`)이 선택지에 없는 시각 | 적힌 값을 그대로 보여 줌 |
 
+## 저장 확인, 게시 확인, 실행 복구
+- **저장 확인**([`confirm_api.py`](../src/reelforge/confirm_api.py)): 완료 여부, 확인한 내용, 필요하면 Drive 파일 ID나 노션 문서 ID를 보냅니다. "처리되지 않았어요"는 그 단계를 다시 실행합니다. 직접 확인했다고 표시해야 보낼 수 있고, 답이 끊기거나 서버 오류가 나면 다시 보내지 않고 상태만 읽습니다.
+- **게시 확인**([`publication_schedule.py`](../src/reelforge/publication_schedule.py)): 자동 재확인 대기, 게시 실패, 수동 확인으로 나눠 보여 줍니다. 정상으로 예약 시각을 기다리는 실행은 API가 주지 않아 나오지 않습니다.
+- **실행 복구**([`recovery_api.py`](../src/reelforge/recovery_api.py)): 진단은 읽기만 합니다. 게시 확인 이어 가기는 Buffer에서 직접 확인했다고 표시한 뒤에만 보내며, 받아들일지는 서버가 정합니다. 그 밖의 단계를 다시 실행하는 기능과 Buffer에서 취소한 예약을 확인 처리하는 API(#299)는 아직 없습니다.
+
 ## 만들 화면
 계획이며 아직 구현하지 않았습니다. 완료 기준은 [#45](https://github.com/766min/Before_We_Reelforge/issues/45)와 [#46](https://github.com/766min/Before_We_Reelforge/issues/46)에 있습니다.
 
 | 화면 | 누가 쓰나 | 넣을 기능 | 먼저 필요한 것 |
 |---|---|---|---|
 | 작업 목록 | 팀원, 팀장 | 제목과 상태 | 실행 목록 API |
-| 작업 확인 | 팀장 | 저장 결과 확인(CONFIRM) | #86 |
 
-### 영상 예약 (제안)
-**팀 확인이 필요한 제안입니다.** 민지는 Buffer 화면 링크를 보내지 않고 우리 화면에서 직접 예약하는 방식을 제안합니다. 예약 버튼을 따로 두지 않고, 영상 확인에서 게시 시각을 정해 승인하면 [그래프](../src/reelforge/graph.py)가 저장을 마친 뒤 예약하는 방식입니다.
+### 영상 예약
+영상 확인에서 게시 시각을 정해 승인하면 [그래프](../src/reelforge/graph.py)가 저장을 마친 뒤 Buffer에 예약합니다. 영상 확인 화면([#215](https://github.com/766min/Before_We_Reelforge/pull/215)), 예약([#221](https://github.com/766min/Before_We_Reelforge/pull/221)), 운영 그래프([#236](https://github.com/766min/Before_We_Reelforge/pull/236))는 머지됐습니다. 실제 계정으로 첫 예약을 확인하는 일은 남았습니다.
 
-**아직 예약할 수 없습니다.** 영상 확인 화면([#215](https://github.com/766min/Before_We_Reelforge/pull/215)), 승인한 영상의 저장과 Buffer 예약([#221](https://github.com/766min/Before_We_Reelforge/pull/221)), 운영 그래프([#236](https://github.com/766min/Before_We_Reelforge/pull/236))가 머지되지 않았고 서로 이어지지도 않았습니다.
-
+- 게시 시각은 바로 올리기(약 3분 뒤), 5분 뒤, 10분 뒤 중에서 고르거나 한국 시각(KST)으로 직접 넣습니다([#303](https://github.com/766min/Before_We_Reelforge/pull/303)).
 - 팀원과 팀장이 승인하고 게시 시각을 정할 수 있습니다([권한 표](schema.md#역할과-권한)).
 - 품질 검사를 통과하지 못한 영상은 팀장도 승인할 수 없습니다. 게시 시각은 미래여야 합니다. 이 규칙은 화면이 아니라 그래프의 `review`(H02)가 정합니다.
-- 예약한 뒤에 시각을 바꾸거나 취소하는 기능과, 예약한 영상의 목록은 아직 없습니다.
+- 화면에서 예약 시각을 바꾸거나 취소하는 기능과, 예약한 영상의 목록은 아직 없습니다.
 
 ### 아직 정하지 않은 것
 - 원문의 주제(`topic_id`)와 대주제, 학습일을 올리는 사람이 화면에서 고를지, 다른 방법으로 받을지 (#101, #104)
 - 고친 파일을 올릴 때 어느 원문을 고친 것인지 확인하는 방법 (#45)
-- 예약 화면을 직접 만들지, Buffer 화면 링크를 보낼지 (#45, #47). 위 제안을 팀이 확인해야 합니다
 - 수동 시작 버튼을 둘지 (#46)
 
 ## 답을 받는 API
@@ -148,7 +153,7 @@ TIL 확인, 콘티 고르기, 영상 확인은 화면과 API만 만들었고 서
 
 처음 빌드하는 명령은 [서버 켜기](login.md#서버-켜기)에 있습니다. 고친 뒤에는 `npm --prefix web run build`를 다시 하고 새로고침합니다. `next dev`에는 로그인 API가 없어서 이 방법으로 확인합니다.
 
-`npm --prefix web test`는 저장한 뒤 다음 요청만 실패했거나 저장됐는지 모를 때 같은 일을 다시 보내지 않는지, 받아들이지 않은 답을 됐다고 알리지 않는지 업로드 재시도를 포함해 확인합니다([uploads.test.tsx](../web/test/uploads.test.tsx), [page.test.tsx](../web/test/page.test.tsx), [reviews.test.tsx](../web/test/reviews.test.tsx)). 내용을 읽지 못한 콘티를 고를 수 없는지도 봅니다([selections.test.tsx](../web/test/selections.test.tsx)). 자동 실행과 TIL 확인 메뉴가 팀장에게만 보이는지는 [schedule.test.tsx](../web/test/schedule.test.tsx)에서 봅니다. 서버 답은 가짜이고 색과 배치는 보지 않습니다. CI에서도 돌립니다. 필요한 Node.js 버전은 [package.json](../web/package.json)의 `engines`에 있습니다(22.22.2 이상의 22, 24.15.0 이상의 24, 26 이상). CI는 24를 씁니다.
+`npm --prefix web test`는 저장한 뒤 다음 요청만 실패했거나 저장됐는지 모를 때 같은 일을 다시 보내지 않는지, 받아들이지 않은 답을 됐다고 알리지 않는지 업로드 재시도를 포함해 확인합니다([uploads.test.tsx](../web/test/uploads.test.tsx), [page.test.tsx](../web/test/page.test.tsx), [reviews.test.tsx](../web/test/reviews.test.tsx)). 내용을 읽지 못한 콘티를 고를 수 없는지도 봅니다([selections.test.tsx](../web/test/selections.test.tsx)). 저장 확인, 게시 확인, 실행 복구는 [recovery.test.tsx](../web/test/recovery.test.tsx)에서 봅니다. 자동 실행과 TIL 확인 메뉴가 팀장에게만 보이는지는 [schedule.test.tsx](../web/test/schedule.test.tsx)에서 봅니다. 서버 답은 가짜이고 색과 배치는 보지 않습니다. CI에서도 돌립니다. 필요한 Node.js 버전은 [package.json](../web/package.json)의 `engines`에 있습니다(22.22.2 이상의 22, 24.15.0 이상의 24, 26 이상). CI는 24를 씁니다.
 
 | 파일 (`web/app/`) | 내용 |
 |---|---|
@@ -156,13 +161,16 @@ TIL 확인, 콘티 고르기, 영상 확인은 화면과 API만 만들었고 서
 | `login.tsx` | 로그인과 가입 |
 | `name.tsx` | 이름 묻기 |
 | `members.tsx` | 팀원 관리 |
-| `waiting.tsx` | 답을 기다리는 목록, 답 보내기와 결과 안내. 아래 두 화면이 함께 씁니다 |
+| `waiting.tsx` | 답을 기다리는 목록, 답 보내기와 결과 안내. 콘티 고르기, 영상 확인, 저장 확인이 함께 씁니다 |
 | `selections.tsx` | 콘티 고르기 |
 | `reviews.tsx` | 영상 확인 |
 | `schedule.tsx` | 자동 실행 시각 보기와 바꾸기 |
 | `uploads.tsx` | TIL 올리기와 결과 |
 | `upload-history.tsx` | 업로드 기록 |
 | `adoptions.tsx` | TIL 확인 |
+| `confirmations.tsx` | 저장 확인 |
+| `publications.tsx` | 게시 확인 |
+| `recovery.tsx` | 실행 복구 |
 | `api.ts` | API 호출과 오류 처리 |
 | `layout.tsx`, `globals.css` | 배경, 색, 카드, 버튼 |
 
