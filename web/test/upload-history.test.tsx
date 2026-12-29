@@ -1,8 +1,9 @@
-// 팀장에게만 지난 업로드 결과를 보여 주고, 못 불러온 것을 빈 목록이나 옛 목록으로 보이지 않는지 확인한다
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+// 역할에 맞는 지난 업로드 결과만 보여 주고, 못 불러온 것을 빈 목록이나 옛 목록으로 보이지 않는지 확인한다
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 import { ApiError, type Notice, type Role } from "../app/api";
+import Page from "../app/page";
 import { UploadHistory } from "../app/upload-history";
 
 afterEach(cleanup);
@@ -23,7 +24,8 @@ const OLD = {
   uploaded_at: "2026-12-27T03:00:00Z",
   files: [{ file_number: 1, file_name: "옛글.md", status: "SAVED", failure_reason: null }],
 };
-const LAST = { uploads: [NEW], next: null };
+const LAST = { uploads: [NEW], next: null, all_available: false };
+const EMPTY = { uploads: [], next: null, all_available: true };
 
 /** page.tsx의 run처럼 처리하는 동안 busy를 켜고 오류를 알린다. */
 function Host({ role }: { role: Role | null }) {
@@ -62,13 +64,16 @@ function open(role: Role | null, ...answers: [status: number, body: object][]) {
 
 const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
 
-test("업로드마다 파일 수와 저장 결과, 실패 이유를 보이고 더 보기로 이어 붙인다", async () => {
+test("관리자는 본인 기록으로 열고, 모든 사람 기록 보기를 눌러야 전체 목록을 부른다", async () => {
   const sent = open(
     "ADMIN",
-    [200, { uploads: [NEW], next: "a" }],
+    [200, EMPTY],
+    [200, { uploads: [NEW], next: "a", all_available: true }],
     [503, { detail: "잠시 뒤 다시 시도해 주세요." }],
-    [200, { uploads: [OLD], next: null }],
+    [200, { uploads: [OLD], next: null, all_available: true }],
   );
+  await screen.findByText("보여 줄 업로드 결과가 없어요.");
+  press("모든 사람 기록 보기");
   await screen.findByRole("heading", { name: "팀원 가 · 2026년 12월 29일 00:05" });
   expect(screen.getByText("3개 중 1개 저장")).toBeTruthy();
   press("더 보기");
@@ -84,19 +89,107 @@ test("업로드마다 파일 수와 저장 결과, 실패 이유를 보이고 �
   ]);
   expect(screen.queryByRole("button", { name: "더 보기" })).toBeNull();
   expect(sent).toEqual([
+    "GET /uploads/history",
     "GET /admin/uploads",
     "GET /admin/uploads?before=a",
     "GET /admin/uploads?before=a",
   ]);
 });
 
-test.each(["USER", null] as const)("팀장이 아니면(%s) 불러오지도 보여 주지도 않는다", (role) => {
-  expect(open(role)).toEqual([]);
+test("승인 전이면 불러오지도 보여 주지도 않는다", () => {
+  expect(open(null)).toEqual([]);
   expect(screen.queryByRole("heading")).toBeNull();
 });
 
+test("서버가 전체 보기를 허용하지 않으면 관리자도 전환 버튼이 없다", async () => {
+  const sent = open("ADMIN", [200, LAST]);
+  await screen.findByText("rag.md");
+  expect(screen.getByText(/^내가 최근 1년/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "모든 사람 기록 보기" })).toBeNull();
+  expect(sent).toEqual(["GET /uploads/history"]);
+});
+
+test("전환하면 전체 목록을 부르고, 다시 내 기록 보기로 돌아온다", async () => {
+  const sent = open(
+    "ADMIN",
+    [200, { uploads: [OLD], next: null, all_available: true }],
+    [200, { uploads: [NEW], next: "a", all_available: true }],
+    [200, { uploads: [OLD], next: null, all_available: true }],
+    [200, { uploads: [OLD], next: null, all_available: true }],
+  );
+  await screen.findByText("옛글.md");
+  press("모든 사람 기록 보기");
+  await screen.findByText("rag.md");
+  expect(screen.getByText(/^모든 사람이 최근 1년/)).toBeTruthy();
+  expect(screen.queryByText("옛글.md")).toBeNull();
+  press("더 보기");
+  await screen.findByText("옛글.md");
+  press("내 기록 보기");
+  await screen.findByText("옛글.md");
+  expect(screen.queryByText("rag.md")).toBeNull();
+  expect(screen.getByText(/^내가 최근 1년/)).toBeTruthy();
+  expect(sent).toEqual([
+    "GET /uploads/history",
+    "GET /admin/uploads",
+    "GET /admin/uploads?before=a",
+    "GET /uploads/history",
+  ]);
+});
+
+test("팀원은 처음에도 더 보기에서도 본인 기록만 부르고 전환 버튼이 없다", async () => {
+  const sent = open(
+    "USER",
+    [200, { uploads: [NEW], next: "a", all_available: false }],
+    [200, { uploads: [OLD], next: null, all_available: false }],
+  );
+  await screen.findByText("rag.md");
+  expect(screen.queryByRole("button", { name: "모든 사람 기록 보기" })).toBeNull();
+  press("더 보기");
+  await screen.findByText("옛글.md");
+  expect(sent).toEqual(["GET /uploads/history", "GET /uploads/history?before=a"]);
+});
+
+/** 로그인한 사람의 전체 화면을 연다. roles는 역할을 물을 때마다 차례로 줄 답이다. */
+function openPage(history: Record<string, [status: number, body: object]>, ...roles: Role[]) {
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (path === "/auth/me") {
+      const role = roles.shift();
+      return Response.json({ user_id: "u", email: "me@b.test", role, verify_code: null, name: "나" });
+    }
+    const [status, body] = history[path] ?? [200, []];
+    return Response.json(body, { status });
+  });
+  render(<Page />);
+}
+
+test("팀원은 메뉴에서 본인 기록을 열고, 팀원 관리는 보이지 않는다", async () => {
+  openPage({ "/uploads/history": [200, LAST] }, "USER");
+  await screen.findByRole("heading", { name: "TIL 올리기" });
+  expect(screen.queryByRole("button", { name: "팀원 관리" })).toBeNull();
+  press("업로드 기록");
+  await screen.findByText("rag.md");
+});
+
+test("팀장이 팀원으로 바뀌면 모든 사람의 기록을 지운다", async () => {
+  const history: Record<string, [number, object]> = {
+    "/uploads/history": [200, { ...LAST, all_available: true }],
+    "/admin/uploads": [200, LAST],
+  };
+  openPage(history, "ADMIN", "USER");
+  await screen.findByRole("heading", { name: "팀원 관리" });
+  press("업로드 기록");
+  await screen.findByText("rag.md");
+  press("모든 사람 기록 보기");
+  await screen.findByText("rag.md");
+  history["/admin/uploads"] = [403, { detail: "관리자만 사용할 수 있습니다." }];
+  history["/uploads/history"] = [200, { uploads: [OLD], next: null, all_available: false }];
+  press("다시 불러오기");
+  await screen.findByText("옛글.md");
+  expect(screen.queryByText("rag.md")).toBeNull();
+});
+
 test("불러오는 중과 빈 목록을 구분한다", async () => {
-  open("ADMIN", [200, { uploads: [], next: null }]);
+  open("ADMIN", [200, EMPTY]);
   expect(screen.getByText("업로드 결과를 불러오고 있어요.")).toBeTruthy();
   expect(screen.queryByText("보여 줄 업로드 결과가 없어요.")).toBeNull();
   await screen.findByText("보여 줄 업로드 결과가 없어요.");
@@ -115,11 +208,46 @@ test("다시 불러오지 못하면 옛 목록을 지우고, 다시 누르면 �
 });
 
 // role이 ADMIN으로 남는 것은 page.tsx의 enter()가 실패한 경우다
-test.each([401, 403])("더 보기가 %i이면 역할을 다시 확인하지 못해도 목록을 지운다", async (status) => {
-  open("ADMIN", [200, { uploads: [NEW], next: "a" }], [status, { detail: "볼 수 없어요." }]);
+test.each([401, 403])("전체 보기 더 보기가 %i이면 목록을 지우고 다음은 본인 기록을 부른다", async (status) => {
+  const sent = open(
+    "ADMIN",
+    [200, EMPTY],
+    [200, { uploads: [NEW], next: "a", all_available: true }],
+    [status, { detail: "볼 수 없어요." }],
+    [200, LAST],
+  );
+  await screen.findByText("보여 줄 업로드 결과가 없어요.");
+  press("모든 사람 기록 보기");
   await screen.findByText("rag.md");
   press("더 보기");
   await screen.findByText("볼 수 없어요.");
   expect(screen.queryByText("rag.md")).toBeNull();
   expect(screen.queryByRole("button", { name: "더 보기" })).toBeNull();
+  press("다시 불러오기");
+  await screen.findByText("rag.md");
+  expect(sent).toEqual([
+    "GET /uploads/history",
+    "GET /admin/uploads",
+    "GET /admin/uploads?before=a",
+    "GET /uploads/history",
+  ]);
+});
+
+test("업로드 기록을 보던 팀장이 다시 로그인해도 목록을 불러온다", async () => {
+  openPage({ "/uploads/history": [200, LAST] }, "ADMIN", "ADMIN");
+  const answer = fetch;
+  vi.stubGlobal("fetch", async (path: string) => {
+    // 로그인한 뒤 팀원 목록을 받는 동안에는 다른 요청을 시작하지 못한다
+    if (path === "/admin/users") await new Promise((done) => setTimeout(done, 30));
+    return answer(path);
+  });
+  await screen.findByRole("heading", { name: "팀원 관리" });
+  await waitFor(() => expect(screen.getByRole("main").inert).toBeFalsy());
+  press("업로드 기록");
+  await screen.findByText("rag.md");
+  press("로그아웃");
+  fireEvent.change(await screen.findByLabelText("이메일"), { target: { value: "me@b.test" } });
+  fireEvent.change(screen.getByLabelText("비밀번호"), { target: { value: "password-1" } });
+  fireEvent.submit(screen.getByLabelText("비밀번호").closest("form")!);
+  await screen.findByText("rag.md");
 });
