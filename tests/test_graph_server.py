@@ -7,8 +7,9 @@ import socket
 import time
 from collections.abc import Iterator
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import psycopg
 import pytest
@@ -320,9 +321,46 @@ def test_config_rev_tracks_video_cleanup_enabled(
         assert isinstance(runner, TopicDiscoveryRunner)
         return runner.config_rev
 
+    previous_settings = {
+        name: os.getenv(name) or "" for name in (*graph_server.SETTINGS, graph_server.PROMPT_LABEL)
+    }
+    previous_rev = sha256(json.dumps(previous_settings, sort_keys=True).encode()).hexdigest()[:16]
     unset_rev = rev("")
+    assert unset_rev == previous_rev
     assert rev("false") == unset_rev
-    assert rev("true") != unset_rev
+    enabled_rev = rev("true")
+    assert enabled_rev != unset_rev
+
+    from langchain_core.runnables import RunnableConfig
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, StateGraph
+    from typing_extensions import TypedDict
+
+    from reelforge import runs
+
+    class Saved(TypedDict):
+        run_id: str
+        config_rev: str
+        resumed: bool
+
+    builder = StateGraph(Saved)
+    builder.add_node("resume", lambda state: {"resumed": True})
+    builder.add_edge(START, "resume")
+    builder.add_edge("resume", END)
+    saver = InMemorySaver()
+    old = builder.compile(checkpointer=saver).with_config(
+        {"metadata": {"config_rev": previous_rev}}
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "old-run"}}
+    old.update_state(config, {"run_id": "old-run", "config_rev": previous_rev}, as_node=START)
+    new = builder.compile(checkpointer=saver).with_config({"metadata": {"config_rev": unset_rev}})
+    assert runs._saved(cast(runs.Graph, new), config, "old-run").next == ("resume",)
+    enabled = builder.compile(checkpointer=saver).with_config(
+        {"metadata": {"config_rev": enabled_rev}}
+    )
+    with pytest.raises(FatalError, match="설정 버전"):
+        runs._saved(cast(runs.Graph, enabled), config, "old-run")
+    assert new.invoke(None, config)["resumed"] is True
 
 
 @pytest.fixture

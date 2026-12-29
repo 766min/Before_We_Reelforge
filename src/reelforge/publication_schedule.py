@@ -127,30 +127,33 @@ def _next_step(snapshot: StateSnapshot, current: datetime) -> Literal["CHECK", "
     return "CHECK" if all(e.startswith("RetryableError(") for e in errors) else "MANUAL"
 
 
+def _verification_matches(snapshot: StateSnapshot) -> bool:
+    intent = run_records.pending_verification(snapshot.values["run_id"])
+    if intent is None:
+        return True
+    try:
+        booking = read_booking(cast(State, snapshot.values))
+    except (FatalError, ManualRequiredError):
+        return False
+    return bool(
+        snapshot.next == ("V01",)
+        and booking is not None
+        and booking.status == "DONE"
+        and not booking.in_progress
+        and (
+            snapshot.values.get("approval_digest"),
+            booking.operation_key,
+            snapshot.values.get("buffer_post_id"),
+        )
+        == intent
+        and booking.external_id == intent[2]
+    )
+
+
 def _require_check(current: datetime) -> Callable[[StateSnapshot], None]:
     def check(snapshot: StateSnapshot) -> None:
-        if _next_step(snapshot, current) != "CHECK":
+        if _next_step(snapshot, current) != "CHECK" or not _verification_matches(snapshot):
             raise _SkipPublicationCheck()
-        intent = run_records.pending_verification(snapshot.values["run_id"])
-        if intent is not None:
-            try:
-                booking = read_booking(cast(State, snapshot.values))
-            except (FatalError, ManualRequiredError):
-                raise _SkipPublicationCheck() from None
-            if (
-                snapshot.next != ("V01",)
-                or booking is None
-                or booking.status != "DONE"
-                or booking.in_progress
-                or (
-                    snapshot.values.get("approval_digest"),
-                    booking.operation_key,
-                    snapshot.values.get("buffer_post_id"),
-                )
-                != intent
-                or booking.external_id != intent[2]
-            ):
-                raise _SkipPublicationCheck()
 
     return check
 
@@ -177,10 +180,12 @@ def unresolved(build: Build) -> list[dict[str, Any]]:
                 continue
             stages = snapshot.next or tuple(task.name for task in snapshot.tasks)
             recorded = videos.publication(run_id)
+            mismatch = step == "CHECK" and not _verification_matches(snapshot)
             found.append(
                 {
                     "run_id": run_id,
-                    "action": "RETRY" if step == "CHECK" else "MANUAL",
+                    "action": "RETRY" if step == "CHECK" and not mismatch else "MANUAL",
+                    **({"reason": "VERIFICATION_MISMATCH"} if mismatch else {}),
                     "stage": stages[0] if stages else None,
                     "publication": snapshot.values.get("publication"),
                     # 체크포인트와 게시 원장의 게시물 ID가 다르면 둘 다 보고 판단한다

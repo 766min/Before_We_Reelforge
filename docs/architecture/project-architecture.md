@@ -178,7 +178,7 @@ LLM_MODEL_LUNA=
 - `REELFORGE_VIDEO_CLEANUP_ENABLED`는 선택 값(`""`, `"false"`, `"true"`)이며 기본은 `false`다. `true`이고 전용 영상 폴더 권한(`others_allowed` 거짓), PostgreSQL 저장소 권고 잠금(`video_storage:<target_key>`), 영상 원장 소유권이 모두 맞을 때만 C01의 서버 MP4 정리와 `CONFIRM=done` 정합이 허용된다.
 - `APPROVED_DESTINATIONS`에는 자료를 보내도 된다고 사람이 확인한 `서비스/프로젝트`만 적는다. AI와 음성이 실제로 보내는 곳이 여기에 없으면 켜지지 않는다.
 - P01·P04·P05는 TERA, P02·E01은 SOL을 쓴다. 위 배정안은 P04·P05와 E01을 모두 SOL로 두지만, 쓴 모델로는 평가할 수 없게 막혀 있어 쓰는 쪽을 TERA로 뒀다. 두 모델 이름은 달라야 한다.
-- `config_rev`는 비밀값을 뺀 `SETTINGS`, `REELFORGE_VIDEO_CLEANUP_ENABLED`, 프롬프트 라벨로 만든 해시다. 라벨을 쓰면 Langfuse 주소와 공개 키도 넣어, 다른 저장소의 프롬프트로 이어 가지 않게 한다. 이 설정을 바꾸고 다시 켜면 그 전에 시작한 실행은 이어 갈 수 없고, 되돌리면 다시 이어 간다. 비밀 키만 바꾸는 것은 괜찮다.
+- `config_rev`는 비밀값을 뺀 `SETTINGS`와 프롬프트 라벨로 만들고 정리가 활성화되면 `REELFORGE_VIDEO_CLEANUP_ENABLED=true`도 포함한 해시다. 비활성화 상태의 해시는 #269 서버와 같다. 라벨을 쓰면 Langfuse 주소와 공개 키도 넣어, 다른 저장소의 프롬프트로 이어 가지 않게 한다. 이 설정을 바꾸고 다시 켜면 그 전에 시작한 실행은 이어 갈 수 없고, 되돌리면 다시 이어 간다. 비밀 키만 바꾸는 것은 괜찮다.
 - `/admin/recovery/{run_id}`는 읽기 전용 `RecoveryPlan`을 반환하고, `POST /admin/recovery/{run_id}/verify-publication`은 X01 이후 완료된 Buffer 예약(`DONE`)을 다시 확인한 뒤 `B01`을 다시 돌리지 않고 `V01`부터 이어 간다. 세부 규칙은 [`docs/recovery.md`](../recovery.md)에 있다.
 - 자동 실행은 0시, 6시, 12시, 18시 중 저장한 시각에 바뀐 학습 질문을 찾아 시작한다. 수동 시작 버튼은 없다. 관리자가 시각을 저장한 적이 없으면 `SCAN_CRON`을 따른다.
 

@@ -50,7 +50,8 @@ def graph_app_from_env() -> FastAPI:
 
     cleanup_enabled = _video_cleanup_enabled()
     settings = {name: optional(name, "") for name in (*SETTINGS, PROMPT_LABEL)}
-    settings[CLEANUP_ENABLED] = "true" if cleanup_enabled else "false"
+    if cleanup_enabled:
+        settings[CLEANUP_ENABLED] = "true"
     if settings[PROMPT_LABEL]:
         # 라벨이 같아도 저장소가 다르면 다른 프롬프트다. prompts.py가 출처를 가리는 두 값과 같다
         settings["LANGFUSE_BASE_URL"] = langfuse_base_url().rstrip("/")

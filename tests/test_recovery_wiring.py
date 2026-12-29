@@ -431,7 +431,7 @@ def test_verify_publication_resumes_published_post_to_f01(
 def test_verify_restart_resumes_only_v01_and_records_admin(
     studio: Studio, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from reelforge.publication_schedule import PublicationCheckRunner, _list_candidates
+    from reelforge.publication_schedule import PublicationCheckRunner, _list_candidates, unresolved
 
     waiting = studio.made()
     _private_video(studio)
@@ -474,7 +474,16 @@ def test_verify_restart_resumes_only_v01_and_records_admin(
     runner = PublicationCheckRunner(build, Silent(), list_candidates=lambda: [studio.run_id])
     with monkeypatch.context() as patch:
         patch.setattr(run_records, "pending_verification", lambda run_id: ("wrong", row[2], row[3]))
-        assert runner().outcomes[0].status == "SKIPPED"
+
+        def no_lookup(post_id: str) -> PostResult:
+            pytest.fail("불일치한 근거로 Buffer를 조회했습니다")
+
+        patch.setattr(studio.outside, "result", no_lookup)
+        guarded = _build_with_cleanup(studio)
+        blocked = PublicationCheckRunner(guarded, Silent(), list_candidates=lambda: [studio.run_id])
+        assert blocked().outcomes[0].status == "SKIPPED"
+        found = next(item for item in unresolved(guarded) if item["run_id"] == studio.run_id)
+        assert (found["action"], found["reason"]) == ("MANUAL", "VERIFICATION_MISMATCH")
     assert len(studio.outside.booked) == booked
     result = runner()
     assert result.checked_count == 1
