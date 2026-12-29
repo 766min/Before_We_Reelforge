@@ -5,6 +5,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from multiprocessing import get_context
 from threading import Event
 from types import SimpleNamespace
 from typing import Any
@@ -13,14 +14,35 @@ import pytest
 from fastapi.testclient import TestClient
 from langgraph.types import StateSnapshot
 from test_graph import Run  # type: ignore[import-not-found]
-from test_runs import QUIET, first, on_db, reply, reviewable  # type: ignore[import-not-found]
+from test_publication_nodes import (  # type: ignore[import-not-found]
+    DUE,
+    HASH,
+    PAGE,
+    SENT,
+    download,
+    selected_result,
+)
+from test_publication_nodes import Publisher as FakeBuffer
+from test_publication_nodes import run_id as ledger_run  # noqa: F401
+from test_runs import (  # type: ignore[import-not-found]
+    QUIET,
+    Recorder,
+    first,
+    on_db,
+    reply,
+    reviewable,
+    when_free,
+)
 
-from adapters import migrate, run_records, users
+from adapters import migrate, run_records, users, videos
 from adapters.checkpoint import open_run
+from adapters.db import connect
 from common.exceptions import FatalError, RetryableError
+from ports.publisher import PostResult
 from reelforge import server
 from reelforge.auth import COOKIE
 from reelforge.graph import Update
+from reelforge.publication_nodes import BookingNode, PublicationResultNode
 from reelforge.publication_schedule import (
     PublicationCheckRunner,
     PublicationCheckSchedule,
@@ -110,7 +132,7 @@ def test_runner_unit_skips_not_due_working_and_isolates_failures(
         build=lambda saver: FakeGraph(),  # type: ignore[arg-type, return-value]
         notifier=QUIET,
         now=lambda: now,
-        list_scheduled=lambda: ["future", "working", "failing", "due"],
+        list_candidates=lambda: ["future", "working", "failing", "due"],
         is_working=lambda rid: rid == "working",
         open_read=fake_open_read,
         proceed_run=fake_proceed,
@@ -148,7 +170,13 @@ def test_schedule_validation_lifecycle_and_error_redaction(
         raise err
 
     schedule = PublicationCheckSchedule(failing, interval_seconds=60)
-    assert schedule.status() == {"running": False, "interval_seconds": 60, "next_run_at": None}
+    assert schedule.status() == {
+        "running": False,
+        "interval_seconds": 60,
+        "next_run_at": None,
+        "retrying": [],
+        "manual_required": [],
+    }
     schedule.start()
     try:
         started = schedule.status()
@@ -279,7 +307,7 @@ def test_pg_runner_checks_due_v01_and_skips_future_and_working(
     assert v01_calls == 3
     assert "F01" in run.calls
 
-    # non-SCHEDULED 상태(FAILED / CONFIRM / H00)는 list_scheduled가 잘못 넘겨도 절대 재개하지 않는다
+    # V01이 아닌 실행(M01 실패, H00)은 list_candidates가 넘겨도 재개하지 않는다
     def fail_m01(s: Any) -> Update:
         raise FatalError("치명 오류")
 
@@ -305,7 +333,7 @@ def test_pg_runner_checks_due_v01_and_skips_future_and_working(
         on_db(Run()),
         QUIET,
         now=lambda: t0 + timedelta(hours=1),
-        list_scheduled=lambda: [working_id, other_id],
+        list_candidates=lambda: [working_id, other_id],
     )()
     assert mixed.skipped_count == 2
     assert failed_run.calls == []
@@ -347,7 +375,7 @@ def test_pg_runner_locked_check_skips_when_checked_concurrently(
         build,
         QUIET,
         now=lambda: t0,
-        list_scheduled=lambda: [run_id],
+        list_candidates=lambda: [run_id],
         proceed_run=race_proceed,
     )
     summary = runner()
@@ -355,3 +383,214 @@ def test_pg_runner_locked_check_skips_when_checked_concurrently(
     assert v01_calls == 2
     rec = run_records.get_run(run_id)
     assert rec is not None and rec.status == "PUBLISHED"
+
+
+def _booked_build(run_id: str, buffer: Any) -> Build:
+    """B01과 V01은 실제 노드이고 Buffer만 가짜인 그래프."""
+
+    def save_video(s: Any) -> Update:
+        drive_id = f"drive-{run_id}"
+        videos.stored(s["video_id"], s["video_version"], drive_id)
+        return {"drive_file_id": drive_id}
+
+    chosen = f"{run_id}@1"
+    results = {
+        chosen: selected_result(run_id),
+        "b@1": {**selected_result("b"), "score": 59},
+        "c@1": {**selected_result("c"), "score": 58},
+    }
+    return on_db(  # type: ignore[no-any-return]
+        Run(
+            P04=lambda s: {"phase": "GENERAL", "expected": list(results)},
+            E01=lambda s: {"results": results},
+            M03=lambda s: {
+                "video_id": run_id,
+                "video_version": 1,
+                "preview_ref": "preview",
+                "preview_sha256": HASH,
+                "qc": True,
+                "caption": "문구",
+                "channel_id": "channel",
+                "publish_at": DUE,
+            },
+            S01=save_video,
+            S02=lambda s: {"notion_id": PAGE},
+            B01=BookingNode(buffer, download, lambda s: True),
+            V01=PublicationResultNode(buffer),
+        )
+    )
+
+
+def _approve(run_id: str, build: Build, notifier: Any = QUIET) -> StateSnapshot:
+    waiting = start(first(run_id), build, notifier)
+    return answer(run_id, reply(waiting, decision="approve", reviewer_id=run_id), build, notifier)
+
+
+def _die_at(run_id: str, stop: str, recheck: bool) -> None:
+    """stop의 시작을 기록한 직후 프로세스를 끈다. recheck면 저장된 실행을 이어 가다가 끈다."""
+    build = _booked_build(run_id, FakeBuffer())
+    real = run_records.started
+
+    def started(run_id: str, node: str, status: str) -> None:
+        real(run_id, node, status)
+        if node == stop:
+            os._exit(9)
+
+    run_records.started = started
+    if recheck:
+        proceed(run_id, build, QUIET)
+    else:
+        _approve(run_id, build)
+
+
+def _killed_at(run_id: str, node: str, *, recheck: bool = False) -> None:
+    child = get_context("spawn").Process(target=_die_at, args=(run_id, node, recheck))
+    child.start()
+    child.join(30)
+    assert child.exitcode == 9
+
+    def unlocked() -> None:
+        with open_run(run_id):
+            pass
+
+    when_free(unlocked)
+    assert _status(run_id) == "PUBLISHING"
+
+
+def _status(run_id: str) -> str | None:
+    record = run_records.get_run(run_id)
+    return record.status if record else None
+
+
+def _bookings(run_id: str) -> tuple[Any, Any]:
+    """게시 원장과 외부 작업 기록에 남은 게시물 ID."""
+    with connect() as conn:
+        return tuple(  # type: ignore[return-value]
+            conn.execute(f"select {column} from {table} where run_id = %s", (run_id,)).fetchall()
+            for table, column in (
+                ("publications", "buffer_post_id"),
+                ("external_resources", "external_id"),
+            )
+        )
+
+
+ONE_BOOKING = ([("post",)], [("post",)])
+
+
+@pytest.fixture
+def booked_run(ledger_run: str) -> Iterator[str]:  # noqa: F811
+    yield ledger_run
+    with open_run(ledger_run) as saver:
+        saver.delete_thread(ledger_run)
+    with connect() as conn:
+        conn.execute("delete from execution_events where run_id = %s", (ledger_run,))
+
+
+def _outcome(runner: PublicationCheckRunner, run_id: str) -> Any:
+    return next(item for item in runner().outcomes if item.run_id == run_id)
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+@pytest.mark.parametrize(
+    ("node", "recheck", "lookups"),
+    [("V01", False, ["post"]), ("V01", True, ["post"]), ("LATER", False, [])],
+)
+def test_pg_run_killed_while_checking_is_checked_again_without_booking(
+    booked_run: str, node: str, recheck: bool, lookups: list[str]
+) -> None:
+    if recheck:
+        _approve(booked_run, _booked_build(booked_run, FakeBuffer()))
+    _killed_at(booked_run, node, recheck=recheck)
+    assert _bookings(booked_run) == ONE_BOOKING
+    buffer = FakeBuffer()
+    build = _booked_build(booked_run, buffer)
+
+    found = _outcome(PublicationCheckRunner(build, QUIET), booked_run)
+    assert (found.status, found.run_status, found.next_check_at) == ("CHECKED", "SCHEDULED", DUE)
+    assert buffer.lookups == lookups
+    assert _status(booked_run) == "SCHEDULED"
+
+    # 예약 시각이 되면 평소처럼 게시를 확인한다
+    buffer.post = PostResult("PUBLISHED", None, SENT)
+    later = PublicationCheckRunner(build, QUIET, now=lambda: SENT)
+    assert _outcome(later, booked_run).run_status == "PUBLISHED"
+    assert buffer.schedule_calls == 0
+    assert _bookings(booked_run) == ONE_BOOKING
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+def test_pg_temporary_lookup_error_is_retried_next_round(booked_run: str) -> None:
+    buffer = FakeBuffer()
+    build = _booked_build(booked_run, buffer)
+    ok = buffer.result
+
+    def unavailable(post_id: str) -> PostResult:
+        ok(post_id)
+        raise RetryableError("비밀Buffer문구")
+
+    buffer.result = unavailable
+    with pytest.raises(RetryableError):
+        _approve(booked_run, build)
+    assert _status(booked_run) == "FAILED"
+
+    schedule = PublicationCheckSchedule(PublicationCheckRunner(build, QUIET))
+    schedule._fire()
+    assert booked_run in schedule.status()["retrying"]
+    assert booked_run not in schedule.status()["manual_required"]
+
+    buffer.result = ok
+    schedule._fire()
+    assert booked_run not in schedule.status()["retrying"]
+    assert _status(booked_run) == "SCHEDULED"
+    assert buffer.lookups == ["post"] * 3
+    assert buffer.schedule_calls == 1
+    assert _bookings(booked_run) == ONE_BOOKING
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+def test_pg_mismatched_booking_goes_to_a_person_without_buffer_calls(booked_run: str) -> None:
+    """체크포인트와 게시 원장의 게시물 ID가 다르면 조회하지 않고 사람에게 넘긴다."""
+    _killed_at(booked_run, "V01")
+    with connect() as conn:
+        conn.execute(
+            "update publications set buffer_post_id = 'other' where run_id = %s", (booked_run,)
+        )
+    buffer, notifier = FakeBuffer(), Recorder()
+    runner = PublicationCheckRunner(_booked_build(booked_run, buffer), notifier)
+
+    found = _outcome(runner, booked_run)
+    assert (found.status, found.run_status) == ("CHECKED", "MANUAL_REQUIRED")
+    assert _status(booked_run) == "MANUAL_REQUIRED"
+    assert len(notifier.sent) == 1
+    assert booked_run not in {item.run_id for item in runner().outcomes}
+    assert (buffer.lookups, buffer.schedule_calls) == ([], 0)
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+@pytest.mark.parametrize("node", ["B01", "X01", "V01"])
+def test_pg_run_that_cannot_continue_is_shown_as_manual(booked_run: str, node: str) -> None:
+    """예약됐는지 모르거나 다시 돌려도 소용없는 실행은 건드리지 않고 드러낸다."""
+    buffer = FakeBuffer()
+    build = _booked_build(booked_run, buffer)
+    if node == "V01":
+        buffer.result = lambda post_id: (_ for _ in ()).throw(FatalError("비밀Buffer문구"))
+        with pytest.raises(FatalError):
+            _approve(booked_run, build)
+    elif node == "B01":
+        _killed_at(booked_run, "B01")
+    else:
+        _killed_at(booked_run, "V01")
+        with connect() as conn:
+            conn.execute(
+                "update publications set buffer_post_id = 'other' where run_id = %s", (booked_run,)
+            )
+        _killed_at(booked_run, "X01", recheck=True)
+    calls, status = buffer.schedule_calls, _status(booked_run)
+    events = run_records.read(booked_run)
+
+    schedule = PublicationCheckSchedule(PublicationCheckRunner(build, QUIET))
+    schedule._fire()
+    assert booked_run in schedule.status()["manual_required"]
+    assert booked_run not in schedule.status()["retrying"]
+    assert buffer.schedule_calls == calls
+    assert (_status(booked_run), run_records.read(booked_run)) == (status, events)

@@ -1,4 +1,4 @@
-"""V01 예약 게시 확인 대기(SCHEDULED) 실행을 주기적으로 점검하고 재개하는 스케줄러."""
+"""V01 게시 확인을 기다리거나 확인하다 멈춘 실행을 주기적으로 점검하고 재개하는 스케줄러."""
 
 import logging
 import traceback
@@ -46,7 +46,7 @@ class PublicationCheckOutcome:
     """실행 한 건의 게시 확인 점검 결과."""
 
     run_id: str
-    status: Literal["CHECKED", "SKIPPED", "FAILED"]
+    status: Literal["CHECKED", "SKIPPED", "MANUAL", "FAILED"]
     run_status: RunStatus | None = None
     next_check_at: str | None = None
     error_type: str | None = None
@@ -75,8 +75,14 @@ def _default_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _list_scheduled() -> list[str]:
-    return run_views.with_status("SCHEDULED")
+def _list_candidates() -> list[str]:
+    """V01에서 꺼지면 PUBLISHING, 조회가 실패하면 FAILED로 남는다."""
+    # shortcut: 다른 단계에서 멈춘 FAILED도 매번 열어 본다. 느려지면 단계를 DB에서 거른다
+    return [
+        run_id
+        for status in ("SCHEDULED", "PUBLISHING", "FAILED")
+        for run_id in run_views.with_status(status)
+    ]
 
 
 def _parse_due(value: object) -> datetime | None:
@@ -100,11 +106,25 @@ def _v01_interrupt(snapshot: StateSnapshot) -> Mapping[str, Any] | None:
     return req
 
 
-def _require_due_v01(current: datetime) -> Callable[[StateSnapshot], None]:
-    def check(snapshot: StateSnapshot) -> None:
+def _next_step(snapshot: StateSnapshot, current: datetime) -> Literal["CHECK", "SKIP", "MANUAL"]:
+    """지금 이어 가도 되는지. CHECK인 단계는 조회만 하므로 다시 돌려도 예약하지 않는다."""
+    if snapshot.interrupts:
         req = _v01_interrupt(snapshot)
         due = _parse_due(req.get("next_check_at")) if req is not None else None
-        if due is None or due > current:
+        return "CHECK" if due is not None and due <= current else "SKIP"
+    stages = snapshot.next or tuple(task.name for task in snapshot.tasks)
+    if stages in (("B01",), ("X01",)):  # 예약됐는지 모르거나 이미 사람이 확인할 차례다
+        return "MANUAL"
+    if stages not in (("V01",), ("LATER",)):
+        return "SKIP"
+    # runs.proceed도 RetryableError로 멈춘 단계만 다시 돌린다
+    errors = [str(task.error) for task in snapshot.tasks if task.error]
+    return "CHECK" if all(e.startswith("RetryableError(") for e in errors) else "MANUAL"
+
+
+def _require_check(current: datetime) -> Callable[[StateSnapshot], None]:
+    def check(snapshot: StateSnapshot) -> None:
+        if _next_step(snapshot, current) != "CHECK":
             raise _SkipPublicationCheck()
 
     return check
@@ -112,12 +132,16 @@ def _require_due_v01(current: datetime) -> Callable[[StateSnapshot], None]:
 
 @dataclass(frozen=True)
 class PublicationCheckRunner:
-    """확인 시각이 지난 SCHEDULED 실행을 찾아 V01로 재개한다."""
+    """확인 시각이 지났거나 V01에서 꺼진 실행을 찾아 V01부터 재개한다.
+
+    게시물 ID와 원장이 맞는지는 V01이 조회하기 전에 대조하고, 다르면 X01로 보내 사람에게 알린다.
+    자동으로 이어 갈 수 없는 실행은 돌리지 않고 MANUAL로 드러낸다.
+    """
 
     build: Build
     notifier: Notifier
     now: Callable[[], datetime] = _default_now
-    list_scheduled: Callable[[], Sequence[str]] = _list_scheduled
+    list_candidates: Callable[[], Sequence[str]] = _list_candidates
     is_working: Callable[[str], bool] = run_views.is_working
     open_read: Callable[[], AbstractContextManager[BaseCheckpointSaver[Any]]] = (
         run_views.open_to_read
@@ -127,7 +151,7 @@ class PublicationCheckRunner:
     def __call__(self) -> PublicationCheckSummary:
         outcomes: list[PublicationCheckOutcome] = []
         current = self.now().astimezone(UTC)
-        for run_id in self.list_scheduled():
+        for run_id in self.list_candidates():
             try:
                 if self.is_working(run_id):
                     outcomes.append(PublicationCheckOutcome(run_id=run_id, status="SKIPPED"))
@@ -139,14 +163,14 @@ class PublicationCheckRunner:
                 if snapshot.values.get("run_id") != run_id:
                     outcomes.append(PublicationCheckOutcome(run_id=run_id, status="SKIPPED"))
                     continue
-                req = _v01_interrupt(snapshot)
-                raw_next = req.get("next_check_at") if req is not None else None
-                due = _parse_due(raw_next)
-                if req is None or due is None or due > current:
+                step = _next_step(snapshot, current)
+                if step != "CHECK":
+                    req = _v01_interrupt(snapshot)
+                    raw_next = req.get("next_check_at") if req is not None else None
                     outcomes.append(
                         PublicationCheckOutcome(
                             run_id=run_id,
-                            status="SKIPPED",
+                            status="MANUAL" if step == "MANUAL" else "SKIPPED",
                             next_check_at=raw_next if isinstance(raw_next, str) else None,
                         )
                     )
@@ -155,7 +179,7 @@ class PublicationCheckRunner:
                     run_id,
                     self.build,
                     self.notifier,
-                    check=_require_due_v01(current),
+                    check=_require_check(current),
                 )
             except _SkipPublicationCheck:
                 outcomes.append(PublicationCheckOutcome(run_id=run_id, status="SKIPPED"))
@@ -196,6 +220,7 @@ class PublicationCheckSchedule:
             raise FatalError("게시 확인 주기는 1초에서 3600초 사이의 정수여야 합니다.")
         self._run = run
         self._interval_seconds = interval_seconds
+        self._last: tuple[PublicationCheckOutcome, ...] = ()
         self._scheduler: Any = BackgroundScheduler(timezone=UTC)
 
     def start(self) -> None:
@@ -221,11 +246,16 @@ class PublicationCheckSchedule:
             "running": bool(self._scheduler.running),
             "interval_seconds": self._interval_seconds,
             "next_run_at": job.next_run_time if job else None,
+            # 마지막 회차의 결과. 다시 켜면 다음 회차에 다시 채운다
+            "retrying": [item.run_id for item in self._last if item.status == "FAILED"],
+            "manual_required": [item.run_id for item in self._last if item.status == "MANUAL"],
         }
 
     def _fire(self) -> None:
         try:
-            self._run()
+            summary = self._run()
+            if isinstance(summary, PublicationCheckSummary):
+                self._last = summary.outcomes
         except Exception as error:
             where = "".join(traceback.format_tb(error.__traceback__))
             logger.error("게시 확인 스케줄 실행 실패: %s\n%s", type(error).__name__, where)
