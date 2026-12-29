@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
@@ -286,16 +286,28 @@ def has_place(saved: dict[str, Any], location: str) -> bool:
     return True
 
 
-def parse_output(raw: str, sources: list[Source]) -> Storyboard | SourceConflict:
-    """형식이 틀리면 RetryableError. 같은 입력으로 다시 부르고, 고칠 기회에서 빼지 않는다."""
+def parse_output(
+    raw: str, sources: list[Source], *, on_invalid: Callable[[str, str], None] | None = None
+) -> Storyboard | SourceConflict:
+    """기술 재시도에는 검증 종류와 알려진 출력 필드만 전달한다."""
     try:
         output = _OUTPUT.validate_json(raw)
     except ValidationError as error:
+        if on_invalid:
+            first = error.errors(include_input=False, include_context=False, include_url=False)[0]
+            kind = first["type"]
+            # 판별자(OK/SOURCE_CONFLICT) 다음의 최상위 필드만 허용한다.
+            fields = Storyboard.model_fields.keys() | SourceConflict.model_fields.keys()
+            loc = first["loc"]
+            field = loc[1] if len(loc) > 1 and loc[1] in fields else "output"
+            on_invalid(kind if kind in ("missing", "json_invalid") else "invalid", str(field))
         # 원래 오류에는 AI가 쓴 값이 들어 있어, 위치와 종류만 남기고 끊는다
         raise RetryableError(f"콘티 형식 오류: {_summary(error)}") from None
 
     items = output.scenes if isinstance(output, Storyboard) else output.conflicts
     if unknown := _unknown_refs(items, sources):
+        if on_invalid:
+            on_invalid("evidence", "scenes" if isinstance(output, Storyboard) else "conflicts")
         raise RetryableError(f"sources에 없는 근거 번호를 쓴 순서: {unknown}")
     return output
 

@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from common.exceptions import FatalError, RetryableError
+from ports.llm import SplitPrompt
 from ports.prompt import Prompt
 from reelforge.evaluation import StoryboardIdentity
 from reelforge.evaluation.persona import IndependentInput, PersonaEvent, Request
@@ -319,8 +320,39 @@ def test_technical_failure_is_retried(failure: str | Exception, waits: list[floa
     draft = _draft(ai)
     assert draft.technical_retry_count == 2
     assert draft.storyboard["version"] == 1  # 고친 횟수로 세지 않는다
-    assert ai.prompts == ai.prompts[:1] * 3
+    first, second, third = ai.prompts
+    assert third == second
+    if failure is RETRYABLE:
+        assert second == first
+    else:
+        assert isinstance(first, SplitPrompt) and isinstance(second, SplitPrompt)
+        assert second.instructions == first.instructions
+        expected = "json_invalid output" if failure == "{" else "missing hook_type"
+        assert second.data == f"이전 응답 검증 오류: {expected}\n\n{first.data}"
     assert waits == [1, 2]
+
+
+@pytest.mark.parametrize("speaker", ["ieum", "master"])
+def test_validation_feedback_survives_provider_retry(speaker: str) -> None:
+    bad = json.loads(OUTPUT)
+    del bad["title"]
+    bad["caption"] = "PRIVATE_OUTPUT"
+    ai = FakeAI(json.dumps(bad), RetryableError("PRIVATE_PROVIDER"), OUTPUT)
+    checked: list[str] = []
+
+    def allow(text: str) -> bool:
+        checked.append(text)
+        return True
+
+    draft = generate(_input(speaker), run_id="run-1", prompt=PROMPT, llm=ai, may_send=allow)
+    assert isinstance(draft, Draft) and draft.technical_retry_count == 2
+    assert checked == ai.prompts
+    first, second, third = ai.prompts
+    assert (
+        second
+        == third
+        == first.replace("## 입력", "이전 응답 검증 오류: missing title\n\n## 입력", 1)
+    )
 
 
 def test_gives_up_after_max_calls(waits: list[float]) -> None:

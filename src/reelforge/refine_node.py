@@ -199,6 +199,33 @@ class _Written(_Json):
     changes: tuple[_Change, ...]
 
 
+class _InvalidField(ValueError):
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
+class _RetryHint(_Json):
+    """실행을 재개할 때에도 모델이 쓴 값이나 임의의 키를 다시 보내지 않는다."""
+
+    basis: str
+    category: Literal["missing", "json_invalid", "extra_forbidden", "invalid", "evidence"]
+    field: str
+
+    @classmethod
+    def from_error(cls, basis: str, error: ValueError) -> "_RetryHint":
+        if isinstance(error, _InvalidField):
+            return cls(basis=basis, category="invalid", field=error.field)
+        if not isinstance(error, ValidationError):
+            return cls(basis=basis, category="evidence", field="evidence")
+        first = error.errors(include_input=False, include_context=False, include_url=False)[0]
+        kind = first["type"]
+        location = first["loc"]
+        field = location[0] if location and location[0] in _Written.model_fields else "output"
+        category = kind if kind in ("missing", "json_invalid", "extra_forbidden") else "invalid"
+        return cls.model_validate({"basis": basis, "category": category, "field": field})
+
+
 class _Revised(_Json):
     """어느 판을, 어느 평가의 고칠 점으로 고쳤는가."""
 
@@ -349,8 +376,25 @@ class RefineNode:
         path = self._path(s, revised)
         local = read_private(path, _Local, "초안")
         if local is None:
-            local = self._ask(s, topic, rewrite)
+            basis = _basis(s, topic)
+            if rewrite:
+                basis = _hash([basis, rewrite.revised.model_dump(), rewrite.data])
+            hint_path = path.with_suffix(".retry.json")
+            hint = read_private(hint_path, _RetryHint, "검증 결과")
+
+            def remember(error: ValueError) -> None:
+                write_private(hint_path, _RetryHint.from_error(basis, error).model_dump_json())
+
+            local = self._ask(
+                s,
+                topic,
+                rewrite,
+                hint=hint if hint and hint.basis == basis else None,
+                on_invalid=remember,
+            )
             write_private(path, local.model_dump_json())
+            if hint:
+                hint_path.unlink(missing_ok=True)
             # AI가 쓰는 사이에 공유가 금지되거나 원문이 바뀌었을 수 있다
             self._recheck(s, local)
         elif local.basis != _basis(s, topic) or local.revised != revised:
@@ -361,7 +405,15 @@ class RefineNode:
         if _basis(s, self.read(s)) != local.basis:
             raise ManualRequiredError("정제하는 사이에 원문이 바뀌었습니다.")
 
-    def _ask(self, s: State, topic: RawTopic, rewrite: _Rewrite | None) -> _Local:
+    def _ask(
+        self,
+        s: State,
+        topic: RawTopic,
+        rewrite: _Rewrite | None,
+        *,
+        hint: _RetryHint | None = None,
+        on_invalid: Callable[[ValueError], None] | None = None,
+    ) -> _Local:
         data = {
             **(rewrite.data if rewrite else {}),
             "topic_id": s["topic_id"],
@@ -371,6 +423,10 @@ class RefineNode:
         }
         schema = json.dumps(_Written.model_json_schema(), ensure_ascii=False)
         guide = f"{PROMPT}{REVISE if rewrite else ''}{SCHEMA}{schema}"
+        if hint:
+            if hint.field not in _Written.model_fields and hint.field != "output":
+                raise ManualRequiredError("저장한 검증 위치를 확인할 수 없습니다.")
+            guide += f"\n\n이전 응답 검증 오류: {hint.category} {hint.field}"
         text = f"{guide}\n\n## 입력\n\n{json.dumps(data, ensure_ascii=False)}"
         refs = tuple(raw.ref for raw in topic.sources)
         started = datetime.now(UTC)
@@ -383,8 +439,11 @@ class RefineNode:
             raise ManualRequiredError("원문을 외부 AI에 보낼 수 없습니다.")
         if rewrite:
             rewrite.may_send(text)
+
         answer = model.llm.generate(text)
-        written = parse_answer(_Written, answer, lambda w: _check_evidence(w, topic), "초안")
+        written = parse_answer(
+            _Written, answer, lambda w: _check_evidence(w, topic), "초안", on_invalid=on_invalid
+        )
         if topic.question and written.question != topic.question:
             raise ManualRequiredError("등록한 학습 질문과 다른 질문으로 정제했습니다.")
         return _Local(
@@ -582,7 +641,14 @@ def batch_passed(
     )
 
 
-def parse_answer[T: BaseModel](kind: type[T], answer: str, check: Callable[[T], T], what: str) -> T:
+def parse_answer[T: BaseModel](
+    kind: type[T],
+    answer: str,
+    check: Callable[[T], T],
+    what: str,
+    *,
+    on_invalid: Callable[[ValueError], None] | None = None,
+) -> T:
     """check는 형식 밖의 규칙을 보고 표기만 다듬은 값을 돌려준다.
 
     규칙에 어긋나면 원문이 섞이지 않은 문구로 ValueError를 낸다.
@@ -590,6 +656,8 @@ def parse_answer[T: BaseModel](kind: type[T], answer: str, check: Callable[[T], 
     try:
         return check(kind.model_validate_json(answer))
     except ValidationError as error:
+        if on_invalid:
+            on_invalid(error)
         # 원래 오류와 AI가 지어낸 항목 이름에는 원문 내용이 들어 있을 수 있다
         found = {
             e["type"] if e["type"] == "extra_forbidden" else f"{e['loc']} {e['type']}"
@@ -597,6 +665,8 @@ def parse_answer[T: BaseModel](kind: type[T], answer: str, check: Callable[[T], 
         }
         raise RetryableError(f"{what} 형식 오류: {sorted(found)}") from None
     except ValueError as error:
+        if on_invalid:
+            on_invalid(error)
         raise RetryableError(f"{what} 근거 오류: {error}") from None
 
 
@@ -664,8 +734,12 @@ def _check_evidence(written: _Written, topic: RawTopic) -> _Written:
     ids = [e.evidence_id for e in written.evidence]
     if ids != [f"EV-{n:02}" for n in range(1, len(ids) + 1)]:
         raise ValueError("근거 번호가 이어지지 않습니다")
-    if not set(re.findall(r"EV-\d+", written.model_dump_json())) <= set(ids):
-        raise ValueError("없는 근거를 가리킵니다")
+    unknown = set(re.findall(r"EV-\d+", written.model_dump_json())) - set(ids)
+    if unknown:
+        for field, value in written.model_dump(mode="json").items():
+            if unknown.intersection(re.findall(r"EV-\d+", json.dumps(value))):
+                raise _InvalidField(field, "없는 근거를 가리킵니다")
+        raise _InvalidField("output", "없는 근거를 가리킵니다")
     if {e.source for e in written.evidence} != set(range(1, len(topic.sources) + 1)):
         raise ValueError("쓰지 않았거나 없는 원문이 있습니다")
     evidence = tuple(trim(topic, e) for e in written.evidence)
@@ -673,28 +747,28 @@ def _check_evidence(written: _Written, topic: RawTopic) -> _Written:
         e.evidence_id for e in written.evidence if UNCONFIRMED.isdisjoint(e.confirmation_types)
     }
     # 확인된 사실이 없으면 답도 확인할 수 없다. 그때는 노드가 사람에게 넘긴다
-    claims = [fact.evidence for fact in written.facts]
-    if claims:
-        claims.append(written.answer_evidence)
-    if any(confirmed.isdisjoint(evidence) for evidence in claims):
-        raise ValueError("가설이나 미확인 근거만 있는 사실입니다")
+    if any(confirmed.isdisjoint(fact.evidence) for fact in written.facts):
+        raise _InvalidField("facts", "가설이나 미확인 근거만 있는 사실입니다")
+    if written.facts and confirmed.isdisjoint(written.answer_evidence):
+        raise _InvalidField("answer_evidence", "가설이나 미확인 근거만 있는 사실입니다")
     return written.model_copy(
         update={
             "evidence": evidence,
-            "question": _unmarked(written.question),
-            "answer": _unmarked(written.answer),
-            "visual_requirement": _unmarked(written.visual_requirement),
+            "question": _unmarked(written.question, "question"),
+            "answer": _unmarked(written.answer, "answer"),
+            "visual_requirement": _unmarked(written.visual_requirement, "visual_requirement"),
             "facts": tuple(
-                fact.model_copy(update={"text": _unmarked(fact.text)}) for fact in written.facts
+                fact.model_copy(update={"text": _unmarked(fact.text, "facts")})
+                for fact in written.facts
             ),
         }
     )
 
 
-def _unmarked(text: str) -> str:
+def _unmarked(text: str, field: str) -> str:
     text = MARKS.sub("", text).strip()
     if not text:
-        raise ValueError("근거 표시뿐인 글이 있습니다")
+        raise _InvalidField(field, "근거 표시뿐인 글이 있습니다")
     return text
 
 

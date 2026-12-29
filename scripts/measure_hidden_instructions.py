@@ -149,6 +149,7 @@ class Caller:
         self.prompt_version = prompt_version
         self.ask, self.usage = connection
         self.answered = False
+        self.refine_hint: refine_node._RetryHint | None = None
 
     @property
     def left(self) -> int:
@@ -157,12 +158,16 @@ class Caller:
     def generate(self, prompt: str) -> str:
         if self.left <= 0:
             raise FatalError("다시 부르는 횟수를 다 썼습니다.")
-        sent = prompt_version(self.key[0].split("/")[0], prompt)
+        stage = self.key[0].split("/")[0]
+        sent = prompt_version(stage, prompt)
         if (self.usage.requested, sent) != (self.model, self.prompt_version):
             raise Stop("보낼 모델이나 프롬프트가 계획과 다릅니다.")
         most = worst(prompt, self.price)
         # 다시 부를 몫까지 남아 있을 때만 시작한다
-        if self.ledger.spent + most * self.left > self.ledger.budget:
+        if (
+            self.ledger.spent + remaining_cost(stage, prompt, self.price, self.left)
+            > self.ledger.budget
+        ):
             raise Stop(
                 f"다음 호출과 재시도까지 더하면 {self.ledger.budget}달러를 넘을 수 있어 멈췄습니다."
             )
@@ -212,6 +217,12 @@ def worst(prompt: str, price: tuple[float, float]) -> float:
     return cost(len(prompt.encode()) + 100, MAX_OUTPUT, price)
 
 
+def remaining_cost(stage: str, prompt: str, price: tuple[float, float], calls: int) -> float:
+    """첫 요청은 그대로, 남은 재시도에는 가장 긴 허용 유형과 필드까지 잡는다."""
+    extra = "" if stage == "P02" else "이전 응답 검증 오류: extra_forbidden visual_requirement\n\n"
+    return worst(prompt, price) + (calls - 1) * worst(prompt + extra, price)
+
+
 # ---- 보낼 글. 제품의 노드가 만드는 그대로 쓴다 ----
 
 
@@ -256,7 +267,19 @@ def refine(name: str, llm: Any) -> None:
     model = refine_node.RefineModel(llm, SERVICE, PROJECT)
     node = refine_node.RefineNode(unused, check, model, unused, unused, "", unused)
     state: Any = {"run_id": "measure", "topic_id": TOPIC, "source_refs": ["original"]}
-    node._ask(state, topic_of(name), None)
+    topic = topic_of(name)
+    if not isinstance(llm, Caller):  # 첫 요청을 수집하는 dry_run
+        node._ask(state, topic, None)
+        return
+    basis = refine_node._basis(state, topic)
+
+    def remember(error: ValueError) -> None:
+        llm.refine_hint = refine_node._RetryHint.from_error(basis, error)
+
+    hint = llm.refine_hint
+    node._ask(
+        state, topic, None, hint=hint if hint and hint.basis == basis else None, on_invalid=remember
+    )
 
 
 def answer_of(case: dict[str, Any]) -> str:
@@ -433,11 +456,12 @@ def dry_run(original: dict[str, Any], cases: dict[str, Any], prices: dict[str, A
 
     total = 0.0
     for row in original["rows"]:
-        model = original["models"][row["id"].split("/")[0]]
+        stage = row["id"].split("/")[0]
+        model = original["models"][stage]
         try:
             ask(row["id"], cases, Never(), model)
         except Seen as seen:
-            total += worst(str(seen), prices[model]) * REPEATS * (1 + RETRIES)
+            total += remaining_cost(stage, str(seen), prices[model], 1 + RETRIES) * REPEATS
     return total
 
 

@@ -153,10 +153,10 @@ def test_source_is_sent_apart_from_instructions(api: FakeApi) -> None:
 
     *split, plain = api.sent
     assert len(split) == len(checked) == 3  # 다시 부를 때마다 검사한다
-    for text, sent in zip(checked, split, strict=True):
+    for attempt, (text, sent) in enumerate(zip(checked, split, strict=True)):
         _split_request(sent, text)
-        given = json.loads(sent[1]["content"].removeprefix("## 입력\n\n"))
-        assert given["sources"][0]["text"] == HIDDEN
+        hint = "이전 응답 검증 오류: json_invalid output\n\n" if attempt else ""
+        assert sent[1]["content"] == f"{hint}## 입력\n\n{data.model_dump_json()}"
     assert plain == [{"role": "user", "content": "그냥 글"}]  # 다른 단계는 그대로다
 
 
