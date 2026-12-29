@@ -61,8 +61,10 @@ export function Publications({
         read(`${PATH}/schedule`, setSchedule),
         read(`${PATH}/unresolved`, setRows),
       ]);
-      const failed = results.find((result) => result.status === "rejected");
-      if (failed) throw failed.reason;
+      const errors = results.flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
+      // 로그인과 권한 오류는 화면을 옮겨야 해서 먼저 던진다
+      const denied = errors.find((e) => e instanceof ApiError && [401, 403].includes(e.status));
+      if (errors.length) throw denied ?? errors[0];
     });
   const opened = useRef(false);
   useEffect(() => {

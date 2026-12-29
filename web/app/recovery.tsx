@@ -11,7 +11,7 @@ type Plan = {
   retention_event: string | null;
   post: { status: string; published_at: string | null; url: string | null } | null;
 };
-type Verified = { run_status: string };
+type Verified = { run_status: string; publication: string | null };
 
 const ACTIONS: Record<string, string> = {
   ANSWER: "사람의 답을 기다려요",
@@ -44,6 +44,7 @@ const REASONS: Record<string, string> = {
   BOOKING_CANCELLED_REQUIRES_REVIEW: "예약이 취소된 것으로 저장돼 있어요.",
   BOOKING_CANCELLED_NOTION_UNSYNCED: "취소로 저장됐는데 노션에 아직 반영되지 않았어요.",
   BOOKING_CANCELLED_NOTION_UNKNOWN: "취소가 노션에 반영됐는지 직접 확인해야 해요.",
+  BOOKING_CANCELLED_NOTION_UNVERIFIED: "노션의 취소 기록이 지금 카드와 달라요.",
 };
 // 사람의 답은 이 메뉴에서 보낸다
 const ANSWER_TABS: Record<string, string> = {
@@ -57,6 +58,7 @@ const NOT_PUBLICATION = [
   "REVALIDATE_CLEANUP_BEFORE_RESUMING",
   "RETENTION_EFFECT_UNVERIFIED",
   "RUN_HELD_FOR_REVIEW",
+  "MULTIPLE_SAVED_STEPS",
 ];
 
 /** 끝났지만 게시를 확인하지 못한 실행만 게시 확인 재개를 요청할 수 있다. */
@@ -64,9 +66,14 @@ const verifiable = (plan: Plan) =>
   plan.stage === null &&
   (plan.action === "VERIFY_POST" || plan.action === "MANUAL") &&
   !NOT_PUBLICATION.includes(plan.reason) &&
-  // 취소된 예약은 노션 반영만 남았을 때 이어 갈 수 있다 (recovery_api.py)
-  (!plan.reason.includes("CANCELLED") || plan.reason === "POST_CANCELLED_NOTION_UNSYNCED") &&
+  // 취소된 예약은 노션 반영만 남았거나, 취소로 저장됐는데 실제로는 게시됐을 때 이어 갈 수 있다 (recovery_api.py)
+  (!plan.reason.includes("CANCELLED") ||
+    plan.reason === "POST_CANCELLED_NOTION_UNSYNCED" ||
+    (plan.reason === "BOOKING_CANCELLED_REQUIRES_REVIEW" && plan.post?.status === "PUBLISHED")) &&
   !plan.reason.startsWith("VIDEO_REVIEW_");
+
+// 노션에 취소 반영만 남은 상태는 같은 요청이 게시 확인 대신 그 반영을 이어 간다
+const CANCEL_SYNC = "POST_CANCELLED_NOTION_UNSYNCED";
 
 export function Recovery({ initial, busy, run }: { initial: string; busy: boolean; run: Run }) {
   const [runId, setRunId] = useState(initial);
@@ -130,6 +137,16 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
     }
     reset();
     await again();
+    if (after.publication === "CANCELLED") {
+      return {
+        text: `취소 상태를 이어 갔어요. 노션 반영은 진단 결과를 확인해 주세요. 실행 상태: ${after.run_status}`,
+        error: after.run_status !== "COMPENSATED",
+      };
+    }
+    // 200이어도 다시 사람이 확인할 상태로 멈출 수 있다
+    if (!["SCHEDULED", "PUBLISHED"].includes(after.run_status)) {
+      return { text: `아직 확인이 필요해요. 실행 상태: ${after.run_status}`, error: true };
+    }
     return { text: `게시 확인을 이어 갔어요. 실행 상태: ${after.run_status}` };
   }
 
@@ -196,10 +213,11 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
                 if (checked && feedback.trim()) run(() => verify(plan.run_id, feedback));
               }}
             >
-              <h2>게시 확인 이어 가기</h2>
+              <h2>{plan.reason === CANCEL_SYNC ? "취소 반영 이어 가기" : "게시 확인 이어 가기"}</h2>
               <p>
-                Buffer에서 예약, 게시, 취소 상태를 직접 확인한 뒤에만 보내 주세요. 새로 예약하지 않고 게시
-                확인만 이어 가요. 조건이 맞지 않으면 서버가 거절해요.
+                Buffer에서 예약, 게시, 취소 상태를 직접 확인한 뒤에만 보내 주세요. 새로 예약하지 않고{" "}
+                {plan.reason === CANCEL_SYNC ? "노션에 취소 반영만" : "게시 확인만"} 이어 가요. 조건이
+                맞지 않으면 서버가 거절해요.
               </p>
               <label className="field">
                 Buffer에서 무엇을 확인했나요?
@@ -220,7 +238,7 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
                 Buffer에서 직접 확인했어요
               </label>
               <button className="primary" disabled={busy || !checked || !feedback.trim()}>
-                게시 확인 요청하기
+                {plan.reason === CANCEL_SYNC ? "취소 반영 요청하기" : "게시 확인 요청하기"}
               </button>
             </form>
           ) : (
@@ -234,8 +252,8 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
         </>
       )}
       <small>
-        Buffer에서 취소한 예약을 확인 처리하는 기능은 아직 없어요. confirm-cancelled API(#299)가
-        먼저 필요해요.
+        Buffer에서 지워 조회되지 않는 예약을 취소로 확인 처리하는 기능은 아직 없어요.
+        confirm-cancelled API(#299)가 먼저 필요해요.
       </small>
     </section>
   );

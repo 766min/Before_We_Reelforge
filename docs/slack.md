@@ -108,12 +108,13 @@ notify(
 | 다른 노드에서 오류가 남 | `FAILED`. 이미 예약됐을 수 있으면 `주의`를 꼭 넣습니다 |
 | `MANUAL_REQUIRED`이고 `CONFIRM`에서 기다림 | `CHECK_RESULT`. `F01`이면 `CHECK_RECORD` |
 | `MANUAL_REQUIRED`이고 `publication`이 `UNKNOWN`이거나, 승인했는데(`approval_digest`가 있음) `publication`이 없음 | `CHECK_POST` |
+| `MANUAL_REQUIRED`나 `COMPENSATED`이고 `publication`이 `CANCELLED` | `PUBLISH_CANCELLED` |
 | `MANUAL_REQUIRED`나 `COMPENSATED`이고 `publication`이 `FAILED` | `PUBLISH_FAILED` |
 | 그 밖의 `MANUAL_REQUIRED`, `FAILED` | `FAILED` |
 
 위에서부터 먼저 맞는 것을 보내고, 표에 없는 상태에서는 보내지 않습니다. 게시 시간(`publish_at`)은 승인할 때 정해지고 예약은 그 뒤에 하므로, 그 값만 보고 `SCHEDULED`를 보내지 않습니다.
 
-`PUBLISH_CANCELLED`([#300](https://github.com/766min/Before_We_Reelforge/pull/300))는 `publication`이 `CANCELLED`일 때 고릅니다. 자동 테스트만 있고, 실제 Buffer에서 취소한 예약을 감지해 Slack에 알림이 가는 것은 아직 확인하지 않았습니다.
+`PUBLISH_CANCELLED`([#300](https://github.com/766min/Before_We_Reelforge/pull/300))는 자동 테스트만 있고, 실제 Buffer에서 취소한 예약을 감지해 Slack에 알림이 가는 것은 아직 확인하지 않았습니다.
 
 `STORYBOARD_SELECTED`만 멈춘 뒤가 아니라 음성 제작(`M01`)을 시작할 때 보냅니다. 영상만 다시 만들 때는 콘티가 같으니 또 보내지 않습니다.
 

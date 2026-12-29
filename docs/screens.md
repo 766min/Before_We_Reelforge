@@ -62,7 +62,7 @@ TIL 확인, 콘티 고르기, 영상 확인, 저장 확인, 게시 확인, 실�
 ## TIL 확인 (H00)
 자동으로 채택하지 못한 정제본을 팀장이 원문과 나란히 놓고 비교해, 쓸지 말지 정하는 화면입니다. 언제 묻고 답한 뒤 어떻게 되는지는 [그래프 설계](architecture/graph-design.md)가 정합니다.
 
-**지금은 메뉴를 열어도 "아직 서버에 연결되지 않아 쓸 수 없어요"가 나옵니다.** 메뉴와 화면([adoptions.tsx](../web/app/adoptions.tsx))은 있지만 기본 [server.py](../src/reelforge/server.py)가 이 API를 붙이지 않습니다. [`create_graph_app`](../src/reelforge/server_wiring.py)에 `adoption_view`를 넣으면 켜집니다. 시험용 DB에서 실제 그래프를 돌려 확인했지만 AI와 Drive는 가짜였습니다.
+기본 [server.py](../src/reelforge/server.py)는 이 API를 붙이지 않아 "아직 서버에 연결되지 않아 쓸 수 없어요"가 나옵니다. [`REELFORGE_GRAPH_ENABLED=true`](../src/reelforge/server.py)로 켠 [운영 그래프](../src/reelforge/graph_server.py)는 `adoption_view`를 넣어 붙입니다. 시험용 DB에서 실제 그래프를 돌려 확인했지만 AI와 Drive는 가짜였습니다.
 
 | 요청 | 돌려주는 것 |
 |---|---|
@@ -83,7 +83,7 @@ TIL 확인, 콘티 고르기, 영상 확인, 저장 확인, 게시 확인, 실�
 ## 자동 실행
 [`schedule.py`](../src/reelforge/schedule.py)의 `/admin/schedule`을 씁니다. 저장 규칙과 선택지는 [앱 설정](schema.md#앱-설정)에 있습니다.
 
-**지금은 메뉴를 열어도 "아직 서버에 연결되지 않아 쓸 수 없어요"가 나옵니다.** [`server.py`](../src/reelforge/server.py)가 정제 함수 없이 `create_app()`을 불러 이 주소가 `404`입니다. `create_app(scheduled_run=정제 함수)`나 [`create_graph_app`](../src/reelforge/server_wiring.py)의 `scheduled_run`으로 켜야 쓸 수 있습니다.
+그래프를 끈 서버는 정제 함수가 없어 이 주소가 `404`이고 "아직 서버에 연결되지 않아 쓸 수 없어요"가 나옵니다. [`REELFORGE_GRAPH_ENABLED=true`](../src/reelforge/server.py)로 켠 [운영 그래프](../src/reelforge/graph_server.py)는 `scheduled_run`을 넣어 붙입니다.
 
 | 상황 | 화면 |
 |---|---|
@@ -97,14 +97,7 @@ TIL 확인, 콘티 고르기, 영상 확인, 저장 확인, 게시 확인, 실�
 - **게시 확인**([`publication_schedule.py`](../src/reelforge/publication_schedule.py)): 자동 재확인 대기, 게시 실패, 수동 확인으로 나눠 보여 줍니다. 정상으로 예약 시각을 기다리는 실행은 API가 주지 않아 나오지 않습니다.
 - **실행 복구**([`recovery_api.py`](../src/reelforge/recovery_api.py)): 진단은 읽기만 합니다. 게시 확인 이어 가기는 Buffer에서 직접 확인했다고 표시한 뒤에만 보내며, 받아들일지는 서버가 정합니다. 그 밖의 단계를 다시 실행하는 기능과 Buffer에서 취소한 예약을 확인 처리하는 API(#299)는 아직 없습니다.
 
-## 만들 화면
-계획이며 아직 구현하지 않았습니다. 완료 기준은 [#45](https://github.com/766min/Before_We_Reelforge/issues/45)와 [#46](https://github.com/766min/Before_We_Reelforge/issues/46)에 있습니다.
-
-| 화면 | 누가 쓰나 | 넣을 기능 | 먼저 필요한 것 |
-|---|---|---|---|
-| 작업 목록 | 팀원, 팀장 | 제목과 상태 | 실행 목록 API |
-
-### 영상 예약
+## 영상 예약
 영상 확인에서 게시 시각을 정해 승인하면 [그래프](../src/reelforge/graph.py)가 저장을 마친 뒤 Buffer에 예약합니다. 영상 확인 화면([#215](https://github.com/766min/Before_We_Reelforge/pull/215)), 예약([#221](https://github.com/766min/Before_We_Reelforge/pull/221)), 운영 그래프([#236](https://github.com/766min/Before_We_Reelforge/pull/236))는 머지됐습니다. 실제 계정으로 첫 예약을 확인하는 일은 남았습니다.
 
 - 게시 시각은 바로 올리기(약 3분 뒤), 5분 뒤, 10분 뒤 중에서 고르거나 한국 시각(KST)으로 직접 넣습니다([#303](https://github.com/766min/Before_We_Reelforge/pull/303)).
@@ -112,13 +105,21 @@ TIL 확인, 콘티 고르기, 영상 확인, 저장 확인, 게시 확인, 실�
 - 품질 검사를 통과하지 못한 영상은 팀장도 승인할 수 없습니다. 게시 시각은 미래여야 합니다. 이 규칙은 화면이 아니라 그래프의 `review`(H02)가 정합니다.
 - 화면에서 예약 시각을 바꾸거나 취소하는 기능과, 예약한 영상의 목록은 아직 없습니다.
 
+## 만들 화면
+계획이며 아직 구현하지 않았습니다. 완료 기준은 [#45](https://github.com/766min/Before_We_Reelforge/issues/45)와 [#46](https://github.com/766min/Before_We_Reelforge/issues/46)에 있습니다.
+
+| 화면 | 누가 쓰나 | 넣을 기능 | 먼저 필요한 것 |
+|---|---|---|---|
+| 작업 목록 | 팀원, 팀장 | 제목과 상태 | 실행 목록 API |
+
 ### 아직 정하지 않은 것
 - 원문의 주제(`topic_id`)와 대주제, 학습일을 올리는 사람이 화면에서 고를지, 다른 방법으로 받을지 (#101, #104)
 - 고친 파일을 올릴 때 어느 원문을 고친 것인지 확인하는 방법 (#45)
+- 예약 화면을 직접 만들지, Buffer 화면 링크를 보낼지 (#45, #47). 영상 확인에서 시각을 정하는 방식은 구현돼 머지됐고, 팀 합의 기록은 확인하지 않았습니다
 - 수동 시작 버튼을 둘지 (#46)
 
 ## 답을 받는 API
-실행이 멈추고 사람의 답을 기다릴 때 씁니다. 실제 노드를 모두 넣은 그래프가 아직 없어 [server.py](../src/reelforge/server.py)에 붙이지 않았습니다. 그래프가 생기면 `runs.start`에 넣는 것과 같은 `build`(그래프를 만드는 함수)와 `notifier`(알림)로 붙입니다.
+실행이 멈추고 사람의 답을 기다릴 때 씁니다. [운영 그래프](../src/reelforge/graph_server.py)는 아래 라우터를 `runs.start`에 넣는 것과 같은 `build`(그래프를 만드는 함수)와 `notifier`(알림)로 붙입니다.
 
 | 화면 | 라우터 | 주소 | 누가 |
 |---|---|---|---|

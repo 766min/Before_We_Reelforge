@@ -151,6 +151,7 @@ test.each<[Reply, RegExp]>([
   [[200, { run_status: "PUBLISHED" }], /이어 갔어요/],
   [[409, { detail: "예약 작업 근거를 확인할 수 없습니다." }], /근거를 확인/],
   [[0], /처리됐는지 확인할 수 없어요/],
+  [[200, { run_status: "MANUAL_REQUIRED" }], /아직 확인이 필요해요/],
 ])("게시 확인은 직접 확인한 뒤 한 번만 보내고 다시 진단한다 %#", async (posted, text) => {
   const { run, sent, notices } = server({
     [DIAGNOSE]: [
@@ -170,6 +171,21 @@ test.each<[Reply, RegExp]>([
   // 다시 보내려면 다시 확인해야 한다
   await screen.findByText("게시 확인 이어 가기");
   expect(button("게시 확인 요청하기").disabled).toBe(true);
+});
+
+test.each<[string, object, string | null]>([
+  [
+    "취소 저장 뒤 실제 게시",
+    { reason: "BOOKING_CANCELLED_REQUIRES_REVIEW", post: { status: "PUBLISHED" } },
+    "게시 확인 요청하기",
+  ],
+  ["노션 취소 미반영", { reason: "POST_CANCELLED_NOTION_UNSYNCED" }, "취소 반영 요청하기"],
+  ["여러 저장 단계", { reason: "MULTIPLE_SAVED_STEPS" }, null],
+])("%s: 서버가 받을 수 있는 요청만 연다", async (_, change, name) => {
+  const { run } = server({ [DIAGNOSE]: [[200, { ...PLAN, ...change }]] });
+  render(<Recovery initial="run-1" busy={false} run={run} />);
+  await screen.findByText(/실행 ID: run-1/);
+  expect(screen.queryByRole("button", { name: /요청하기$/ })?.textContent ?? null).toBe(name);
 });
 
 const row = (run_id: string, action: string, publication: string) => ({
