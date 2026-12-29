@@ -148,7 +148,7 @@ TIL 확인, 콘티 고르기, 영상 확인은 화면과 API만 만들었고 서
 
 처음 빌드하는 명령은 [서버 켜기](login.md#서버-켜기)에 있습니다. 고친 뒤에는 `npm --prefix web run build`를 다시 하고 새로고침합니다. `next dev`에는 로그인 API가 없어서 이 방법으로 확인합니다.
 
-`npm --prefix web test`는 저장한 뒤 다음 요청만 실패했거나 저장됐는지 모를 때 같은 일을 다시 보내지 않는지, 받아들이지 않은 답을 됐다고 알리지 않는지 업로드 재시도를 포함해 확인합니다([uploads.test.tsx](../web/test/uploads.test.tsx), [page.test.tsx](../web/test/page.test.tsx), [reviews.test.tsx](../web/test/reviews.test.tsx)). 내용을 읽지 못한 콘티를 고를 수 없는지도 봅니다([selections.test.tsx](../web/test/selections.test.tsx)). 자동 실행과 TIL 확인 메뉴가 팀장에게만 보이는지는 [schedule.test.tsx](../web/test/schedule.test.tsx)에서 봅니다. 서버 답은 가짜이고 색과 배치는 보지 않습니다. CI에서도 돌립니다. 빌드와 달리 Node.js 20.19 이상(21과 22.12 미만의 22 제외)이 필요합니다.
+`npm --prefix web test`는 저장한 뒤 다음 요청만 실패했거나 저장됐는지 모를 때 같은 일을 다시 보내지 않는지, 받아들이지 않은 답을 됐다고 알리지 않는지 업로드 재시도를 포함해 확인합니다([uploads.test.tsx](../web/test/uploads.test.tsx), [page.test.tsx](../web/test/page.test.tsx), [reviews.test.tsx](../web/test/reviews.test.tsx)). 내용을 읽지 못한 콘티를 고를 수 없는지도 봅니다([selections.test.tsx](../web/test/selections.test.tsx)). 자동 실행과 TIL 확인 메뉴가 팀장에게만 보이는지는 [schedule.test.tsx](../web/test/schedule.test.tsx)에서 봅니다. 서버 답은 가짜이고 색과 배치는 보지 않습니다. CI에서도 돌립니다. 필요한 Node.js 버전은 [package.json](../web/package.json)의 `engines`에 있습니다(22.22.2 이상의 22, 24.15.0 이상의 24, 26 이상). CI는 24를 씁니다.
 
 | 파일 (`web/app/`) | 내용 |
 |---|---|
