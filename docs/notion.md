@@ -250,3 +250,18 @@ row = create_row(
   - 같은 값으로 다시 부르거나, 작업 기록이 결과를 모르는 `SENT`이거나, 작업 기록 없이 행만 있을 때 모두 새로 만들지 않고 그 행을 돌려줬습니다. `SENT`는 임시 DB의 기록을 바꿔 만들었습니다.
   - 해시가 다르면 작업 기록이 있을 때는 `FatalError`, `create`로 Notion의 행과 직접 비교할 때는 `ManualRequiredError`로 멈췄습니다.
   - 두 번째 판본과 `Previous Version`, 같은 키의 행이 여러 개인 경우는 실제 Notion에서 해 보지 않았습니다. 가짜 응답 테스트로만 확인했습니다.
+
+### 정제 TIL 행 저장
+
+[`til_documents.register`](../src/reelforge/til_documents.py)는 채택한 정제본의 NORMALIZED 행을 확인하거나 만들고 페이지 ID를 돌려줍니다. 필요한 원문(RAW) 행과 앞 판본의 행도 먼저 만듭니다. 아직 부르는 노드는 없습니다. 채택이 지금도 유효한지는 부르는 쪽이 먼저 확인합니다.
+
+| 행 | `Document ID` | `Version` | `Title` | `Previous Version` |
+|---|---|---|---|---|
+| 원문 | `SRC::{source_namespace}::{source_id}` | 업로드할 때 발급한 `rN`의 N | `{source_id} rN` | 바로 앞 `r(N-1)`을 저장했을 때만 |
+| 정제본 | 정제본의 `document_id` | 정제본의 `version` | 채택한 판의 질문. 앞 판본도 같음 | 저장을 마친 바로 앞 판 |
+
+- 업로드한 파일 이름과 올린 사람은 보내지 않습니다.
+- `Version Status`는 채택한 판이 `ACTIVE`, 앞 판본이 `DRAFT`입니다. 앞 판본에 승인한 채택 기록이 있으면 새 행을 만들기 전에 `SUPERSEDED`로 바꿉니다. `Review Status`에는 행을 만들 때의 최근 평가를 넣고, 평가가 없으면 비웁니다.
+- 이미 만든 원문과 앞 판본의 행은 `external_resources`의 기록을 쓰고 Notion에서 다시 읽지 않습니다. 모두 만든 뒤에 다시 부르면 `rows` 조회는 채택한 판을 확인하는 1번입니다.
+- 채택한 파일의 해시가 다르거나, 원문을 저장하지 않았거나, revision이 `rN` 모양이 아니면 `ManualRequiredError`를 냅니다. 나머지 오류의 뜻은 `create_row`와 같습니다.
+- 가짜 Notion으로만 시험했습니다. 실제 Notion에서는 확인하지 않았습니다.
