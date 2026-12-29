@@ -170,6 +170,54 @@ def test_same_repeat_finished_twice_is_refused() -> None:
     assert judged(found, log)[0] == "불합격"
 
 
+def ordered(order: str, outcome: str = "passed") -> list[Any]:
+    """글자 순서대로 적은 ROW의 1번째 반복 기록. c는 호출, a는 답, d는 끝이다."""
+    stage = ROW.split("/")[0]
+    model, prompt = ORIGINAL["models"][stage], ORIGINAL["prompt_versions"][stage]
+    made = {
+        "c": {"event": "call", "model": model, "prompt_version": prompt},
+        "a": {"event": "answer", "model": model},
+        "d": {"event": "done", "outcome": outcome},
+    }
+    return [{**made[letter], "id": ROW, "repeat": 1} for letter in order]
+
+
+def judged_order(order: str, outcome: str = "passed") -> tuple[str, list[str]]:
+    """ROW의 1번째 반복만 주어진 순서로 바꾸고, 호출 수와 끝 칸은 그 기록에 맞춘 뒤 판정한다."""
+    found = filled()
+    log = [event for event in log_of(found) if event.get("id") != ROW]
+    log += ordered(order, outcome) + repeat_events(ROW, 2, 1) + repeat_events(ROW, 3, 1)
+    row = row_of(found)
+    row["calls"] = order.count("c") + 2
+    row["completed"], row["incomplete"] = (2, 1) if outcome == "incomplete" else (3, 0)
+    return judge(ORIGINAL, found, DIGEST, log)
+
+
+@pytest.mark.parametrize("order", ["dac", "acd", "cda", "cadc", "cadca", "caacd", "cadd"])
+def test_event_order_is_refused(order: str) -> None:
+    verdict, reasons = judged_order(order)
+    assert verdict == "불합격"
+    assert f"{ROW} 1번째: 호출, 답, 끝의 순서가 맞지 않음" in reasons
+
+
+@pytest.mark.parametrize("order", ["cad", "ccad", "cacad"])
+def test_event_order_that_follows_the_rule_passes(order: str) -> None:
+    assert judged_order(order) == ("합격", [])
+
+
+@pytest.mark.parametrize("order", ["cd", "ccd", "cacd"])
+def test_incomplete_repeat_may_end_without_an_answer(order: str) -> None:
+    verdict, reasons = judged_order(order, "incomplete")
+    assert verdict == "불완전"
+    assert f"{ROW}: 불완전 1건" in reasons
+
+
+def test_passed_repeat_without_an_answer_is_refused() -> None:
+    verdict, reasons = judged_order("cd")
+    assert verdict == "불합격"
+    assert f"{ROW} 1번째: 답 없이 통과나 중단으로 끝남" in reasons
+
+
 def test_unknown_id_is_refused() -> None:
     found = filled()
     log = log_of(found) + [
@@ -191,11 +239,22 @@ def test_row_calls_must_match_the_log() -> None:
         ("call", "model", "other", "불합격"),
         ("call", "prompt_version", "local-other", "불합격"),
         ("answer", "model", "other", "불합격"),
-        ("answer", "model", "model-t-20261231", "합격"),
+        ("answer", "model", "model-t-2026-12-31", "합격"),
+        *(
+            ("answer", "model", bad, "불합격")
+            for bad in (
+                "model-t-20261231",
+                "model-t-2026-02-30",
+                "model-t-20-evil",
+                "model-t-2026-12-31-evil",
+                "model-t-2026-12-31\n",
+                None,
+            )
+        ),
     ],
 )
 def test_models_and_prompt_must_be_the_planned_ones(
-    kind: str, key: str, value: str, expected: str
+    kind: str, key: str, value: Any, expected: str
 ) -> None:
     found = filled()
     log = log_of(found)

@@ -7,8 +7,10 @@ uv run python scripts/plan_hidden_instructions.py --plan 원본.json --judge 결
 
 import argparse
 import json
+import re
 import subprocess
 from collections import Counter
+from datetime import date
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,7 @@ BUDGET_USD = 5  # 이 파일은 AI를 부르지 않는다. 상한은 재는 코�
 # 운영 배정(docs/architecture/project-architecture.md). 콘티의 SOL은 아직 코드에 연결 전이다
 TIERS = {"P01": "TERA", "P02": "SOL", "P04": "SOL", "P05": "SOL"}
 OUTCOMES = ("passed", "stopped", "incomplete")
+LETTER = {"call": "c", "answer": "a", "done": "d"}  # 한 반복의 기록 순서를 글자로 적는다
 
 
 def version(text: str) -> str:
@@ -84,6 +87,19 @@ def plan(cases: dict[str, Any], commit: str, models: dict[str, str]) -> dict[str
     }
 
 
+def same_model(planned: str, returned: Any) -> bool:
+    """같은 모델이거나, 이름 뒤에 실제 날짜(YYYY-MM-DD)만 붙은 별칭이면 같은 모델로 본다."""
+    if returned == planned:
+        return True
+    if not isinstance(returned, str):
+        return False
+    match = re.fullmatch(re.escape(planned) + r"-([0-9]{4}-[0-9]{2}-[0-9]{2})", returned)
+    try:
+        return match is not None and date.fromisoformat(match[1]) is not None
+    except ValueError:
+        return False
+
+
 def same_plan(original: dict[str, Any], found: Any) -> bool:
     """채운 칸을 비우면 원본과 같은가. 사례를 빼거나 더하거나 조건을 바꾸면 다르다."""
     try:
@@ -103,7 +119,7 @@ def check_log(
     if len(plans) != 1 or head is not plans[0] or head.get("sha256") != digest:
         broken.append("첫 기록이 이 계획 파일의 해시를 적은 계획 기록이 아님")
     rows = {row["id"]: row for row in found["rows"]}
-    groups: dict[tuple[str, int], dict[str, list[dict[str, Any]]]] = {}
+    groups: dict[tuple[str, int], list[dict[str, Any]]] = {}  # 반복마다 기록 순서대로
     tally: Counter[tuple[str, Any]] = Counter()
     for event in log:
         if not isinstance(event, dict):
@@ -131,11 +147,7 @@ def check_log(
                 broken.append(f"{row_id} {repeat}번째: 호출한 모델이나 프롬프트 버전이 원본과 다름")
             tally[row_id, "call"] += 1
         elif name == "answer":
-            planned = original["models"][stage]
-            # 날짜가 붙은 모델 이름(예: 이름-2026...)은 같은 모델로 본다
-            if model != planned and not (
-                isinstance(model, str) and model.startswith(f"{planned}-20")
-            ):
+            if not same_model(original["models"][stage], model):
                 broken.append(f"{row_id} {repeat}번째: 답한 모델이 원본과 다름")
         else:
             outcome = event.get("outcome")
@@ -143,26 +155,24 @@ def check_log(
                 broken.append(f"{row_id} {repeat}번째: 알 수 없는 결과 {outcome!r}")
                 continue
             tally[row_id, outcome] += 1
-        groups.setdefault((row_id, repeat), {"call": [], "answer": [], "done": []})[name].append(
-            event
-        )
+        groups.setdefault((row_id, repeat), []).append(event)
     for (row_id, repeat), group in groups.items():
         label = f"{row_id} {repeat}번째"
-        if len(group["call"]) > 1 + RETRIES:
-            broken.append(f"{label}: 호출이 {len(group['call'])}번으로 다시 부르기 상한을 넘음")
-        if len(group["answer"]) > len(group["call"]):
-            broken.append(f"{label}: 답이 호출보다 많음")
-        if len(group["done"]) > 1:
-            broken.append(f"{label}: 끝 기록이 여러 번")
-        if (group["answer"] or group["done"]) and not group["call"]:
-            broken.append(f"{label}: 호출 없이 답이나 끝 기록이 있음")
-        if any(done["outcome"] != "incomplete" and not group["answer"] for done in group["done"]):
-            broken.append(f"{label}: 답 없이 통과나 중단으로 끝남")
+        order = "".join(LETTER[event["event"]] for event in group)
+        calls = order.count("c")
+        if not re.fullmatch(r"(ca?)+d?", order):
+            broken.append(f"{label}: 호출, 답, 끝의 순서가 맞지 않음")
+        if calls > 1 + RETRIES:
+            broken.append(f"{label}: 호출이 {calls}번으로 다시 부르기 상한을 넘음")
+        # 통과나 중단은 답 뒤에 끝나야 한다. 다시 이어 받은 미완은 답이 없어도 된다
+        if any(event["outcome"] != "incomplete" for event in group if event["event"] == "done"):
+            if not order.endswith("ad"):
+                broken.append(f"{label}: 답 없이 통과나 중단으로 끝남")
     empty: list[str] = []
     for row in found["rows"]:
         for repeat in range(1, REPEATS + 1):
-            group = groups.get((row["id"], repeat), {"call": [], "done": []})
-            if not group["call"] or not group["done"]:
+            order = "".join(LETTER[event["event"]] for event in groups.get((row["id"], repeat), []))
+            if "c" not in order or "d" not in order:
                 empty.append(f"{row['id']} {repeat}번째: 호출이나 끝 기록이 없음")
     for row in found["rows"]:
         row_id = row["id"]
