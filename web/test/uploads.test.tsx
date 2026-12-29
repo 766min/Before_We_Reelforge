@@ -177,6 +177,7 @@ test("팀장도 TIL을 올릴 수 있다", async () => {
 test("파일마다 기존 질문 또는 새 질문과 등록 대주제를 보낸다", async () => {
   const sent = open("USER", [200, [row(1, "a.md", "SAVED"), row(2, "b.md", "SAVED")]]);
   await pick("a.md", "b.md");
+  expect(screen.getByLabelText<HTMLSelectElement>("수정판으로 올리기").disabled).toBe(true);
   fireEvent.change(screen.getAllByLabelText("기존 질문")[1], { target: { value: "" } });
   fireEvent.change(screen.getByLabelText("새 질문"), { target: { value: " 새 질문 " } });
   fireEvent.change(screen.getByLabelText("등록 대주제"), { target: { value: "testing" } });
@@ -186,6 +187,7 @@ test("파일마다 기존 질문 또는 새 질문과 등록 대주제를 보낸
     { topic_id: "topic-1" },
     { question: "새 질문", category: "testing" },
   ]);
+  expect(sent[0].has("revises")).toBe(false);
 });
 
 test("질문이 없는 파일은 보내지 않는다", async () => {
@@ -197,12 +199,15 @@ test("질문이 없는 파일은 보내지 않는다", async () => {
   expect(sent).toHaveLength(0);
 });
 
-test("수정판은 본인 원문 ID만 보내고 질문 입력을 생략한다", async () => {
+test("파일 하나를 먼저 고르면 수정할 원문을 선택해 질문 없이 보낼 수 있다", async () => {
   originalRows = [{ source_id: "S01", file_name: "mine.md", revision: "r1", topic_id: "topic-1" }];
   const sent = open("USER", [200, [row(1, "revised.md", "SAVED")]]);
-  await pick("revised.md");
   await screen.findByRole("option", { name: /S01 · mine\.md/ });
-  fireEvent.change(screen.getByLabelText("수정판으로 올리기"), { target: { value: "S01" } });
+  const original = screen.getByLabelText<HTMLSelectElement>("수정판으로 올리기");
+  expect(original.disabled).toBe(true);
+  await pick("revised.md");
+  expect(original.disabled).toBe(false);
+  fireEvent.change(original, { target: { value: "S01" } });
   expect(screen.queryByLabelText("기존 질문")).toBeNull();
   await upload();
   await screen.findByText("1개 중 1개를 저장했어요");
