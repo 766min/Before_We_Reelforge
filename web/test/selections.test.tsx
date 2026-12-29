@@ -71,8 +71,9 @@ test("공유 확인이 안 된 콘티는 골라도 영상을 만들지 않는다
   open({}, [[200, [candidate("a@1", { release: "UNKNOWN" }), candidate("b@1")]]]);
   await screen.findByText("a@1 제목");
   const [unchecked, checked] = screen.getAllByLabelText("이 콘티 고르기");
+  expect(screen.getByText(/공유해도 되는지 확인하지 않은 콘티예요/).textContent).toContain("이 상태에서는 영상 제작이 차단돼요.");
   fireEvent.click(unchecked);
-  button("이 콘티로 정하기 (영상은 안 만들어요)");
+  button("이 콘티로 정하기 (현재 제작 불가)");
   fireEvent.click(checked);
   button("이 콘티로 영상 만들기");
 });
@@ -86,11 +87,12 @@ test("자료를 채우길 기다릴 때 폐기가 먼저 골라져 있지 않다
 });
 
 test("기준 미달은 골라도 영상을 만들지 않는다고 알린다", async () => {
-  open({ choices: ["m@1"], override: true, can_regenerate: false }, [
+  open({ reason: "HUMAN_REVIEW_REQUIRED", choices: ["m@1"], override: true, can_regenerate: false }, [
     [200, [candidate("m@1", { score: 59 })]],
   ]);
   fireEvent.click(await screen.findByLabelText("이 콘티 고르기"));
-  expect(button("이 콘티로 정하기 (영상은 안 만들어요)").disabled).toBe(false);
+  await screen.findByText(/현재 평가로는 콘티를 골라도 영상 제작으로 넘어가지 않아요/);
+  expect(button("이 콘티로 정하기 (현재 제작 불가)").disabled).toBe(false);
 });
 
 test("기준 미달이면 이유를 꼭 받고, 할 수 없는 일은 보여 주지 않는다", async () => {

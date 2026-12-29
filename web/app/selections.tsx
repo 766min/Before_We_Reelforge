@@ -31,7 +31,7 @@ const REASONS: Record<string, string> = {
   HUMAN_SELECT: "최고점이 같거나 고친 콘티가 떨어져서, 자동으로 한 편을 정하지 못했어요.",
   // 미달작으로 영상을 만들어도 되는지 팀이 정하지 않아 graph.py의 CHECK가 막는다
   HUMAN_REVIEW_REQUIRED:
-    "마스터 콘티까지 기준을 넘지 못했어요. 콘티를 골라 기록할 수는 있지만, 영상은 만들지 않고 이 작업이 끝나요.",
+    "마스터 콘티까지 기준을 넘지 못했어요. 현재 평가로는 콘티를 골라도 영상 제작으로 넘어가지 않아요.",
   EDIT_ON_HOLD: "고친 콘티를 평가할 자료가 부족해요.",
   OVER_LIMIT: "평가 횟수를 넘은 재평가가 들어왔어요.",
 };
@@ -107,7 +107,7 @@ function Card({
   const chosen = boards?.find((found) => found.key === picked);
   const blocked = override || (chosen && chosen.release !== "CLEAR");
   const label = (name: Decision) =>
-    blocked && name === "select" ? "이 콘티로 정하기 (영상은 안 만들어요)" : DECISIONS[name];
+    blocked && name === "select" ? "이 콘티로 정하기 (현재 제작 불가)" : DECISIONS[name];
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -192,11 +192,11 @@ function Board({ found, held, pick }: { found: Candidate; held: boolean; pick: R
       </div>
       {pick || <small>{held ? "자료가 부족해 보류됐어요" : "이번에는 고를 수 없어요"}</small>}
       {found.release === "BLOCK" && (
-        <small>공유가 금지된 콘티예요. 고르면 영상을 만들지 않고 이 작업이 끝나요.</small>
+        <small>공유가 금지된 콘티예요. 이 상태에서는 영상 제작이 차단돼요.</small>
       )}
       {found.release === "UNKNOWN" && (
         <small>
-          공유해도 되는지 확인하지 않은 콘티예요. 고르면 영상을 만들지 않고 이 작업이 끝나요.
+          공유해도 되는지 확인하지 않은 콘티예요. 이 상태에서는 영상 제작이 차단돼요.
         </small>
       )}
       {board ? (
