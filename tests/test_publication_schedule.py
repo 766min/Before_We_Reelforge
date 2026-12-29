@@ -37,9 +37,9 @@ from test_runs import (  # type: ignore[import-not-found]
 from adapters import migrate, run_records, users, videos
 from adapters.checkpoint import open_run
 from adapters.db import connect
-from common.exceptions import FatalError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.publisher import PostResult
-from reelforge import server
+from reelforge import publication_schedule, server
 from reelforge.auth import COOKIE
 from reelforge.graph import Update
 from reelforge.publication_nodes import BookingNode, PublicationResultNode
@@ -170,13 +170,7 @@ def test_schedule_validation_lifecycle_and_error_redaction(
         raise err
 
     schedule = PublicationCheckSchedule(failing, interval_seconds=60)
-    assert schedule.status() == {
-        "running": False,
-        "interval_seconds": 60,
-        "next_run_at": None,
-        "retrying": [],
-        "manual_required": [],
-    }
+    assert schedule.status() == {"running": False, "interval_seconds": 60, "next_run_at": None}
     schedule.start()
     try:
         started = schedule.status()
@@ -191,6 +185,28 @@ def test_schedule_validation_lifecycle_and_error_redaction(
     finally:
         schedule.stop()
     assert schedule.status()["running"] is False
+
+
+def test_unresolved_rechecks_admin_after_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    admin = users.User("a-1", "a@example.org", "ADMIN", None, "관리자")
+    user = users.User("a-1", "a@example.org", "USER", None, "관리자")
+    now = {"admin-token": admin}
+    monkeypatch.setattr(users, "find", now.get)
+
+    def read(build: Build) -> list[dict[str, Any]]:
+        now["admin-token"] = user
+        return [{"run_id": "secret-run"}]
+
+    monkeypatch.setattr(publication_schedule, "unresolved", read)
+    app = server.create_app(
+        extra_routers=(publication_schedule_router(on_db(Run()), QUIET, runner=lambda: None),)
+    )
+    path = "/admin/publications/unresolved"
+    assert TestClient(app, base_url=server.ORIGIN).get(path).status_code == 401
+    client = TestClient(app, base_url=server.ORIGIN, cookies={COOKIE: "admin-token"})
+    response = client.get(path)
+    assert response.status_code == 403
+    assert "secret-run" not in response.text
 
 
 def test_publication_schedule_router_auth_and_status(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -486,6 +502,20 @@ def booked_run(ledger_run: str) -> Iterator[str]:  # noqa: F811
         conn.execute("delete from execution_events where run_id = %s", (ledger_run,))
 
 
+def _unresolved(run_id: str, build: Build, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """새로 켠 앱의 관리자 API가 이 실행을 어떻게 보여 주는지. 없으면 None."""
+    admin = users.User("a-1", "a@example.org", "ADMIN", None, "관리자")
+    monkeypatch.setattr(users, "find", {"admin-token": admin}.get)
+    app = server.create_app(
+        extra_routers=(publication_schedule_router(build, QUIET, runner=lambda: None),)
+    )
+    client = TestClient(app, base_url=server.ORIGIN, cookies={COOKIE: "admin-token"})
+    response = client.get("/admin/publications/unresolved")
+    assert response.status_code == 200
+    assert "비밀" not in response.text
+    return next((row for row in response.json() if row["run_id"] == run_id), None)
+
+
 def _outcome(runner: PublicationCheckRunner, run_id: str) -> Any:
     return next(item for item in runner().outcomes if item.run_id == run_id)
 
@@ -519,7 +549,9 @@ def test_pg_run_killed_while_checking_is_checked_again_without_booking(
 
 
 @pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
-def test_pg_temporary_lookup_error_is_retried_next_round(booked_run: str) -> None:
+def test_pg_temporary_lookup_error_is_retried_next_round(
+    booked_run: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     buffer = FakeBuffer()
     build = _booked_build(booked_run, buffer)
     ok = buffer.result
@@ -533,14 +565,20 @@ def test_pg_temporary_lookup_error_is_retried_next_round(booked_run: str) -> Non
         _approve(booked_run, build)
     assert _status(booked_run) == "FAILED"
 
-    schedule = PublicationCheckSchedule(PublicationCheckRunner(build, QUIET))
-    schedule._fire()
-    assert booked_run in schedule.status()["retrying"]
-    assert booked_run not in schedule.status()["manual_required"]
+    runner = PublicationCheckRunner(build, QUIET)
+    assert _outcome(runner, booked_run).status == "FAILED"
+    assert _unresolved(booked_run, build, monkeypatch) == {
+        "run_id": booked_run,
+        "action": "RETRY",
+        "stage": "V01",
+        "publication": "PENDING",
+        "buffer_post_id": "post",
+        "recorded_post_id": "post",
+    }
 
     buffer.result = ok
-    schedule._fire()
-    assert booked_run not in schedule.status()["retrying"]
+    assert _outcome(runner, booked_run).status == "CHECKED"
+    assert _unresolved(booked_run, build, monkeypatch) is None
     assert _status(booked_run) == "SCHEDULED"
     assert buffer.lookups == ["post"] * 3
     assert buffer.schedule_calls == 1
@@ -548,27 +586,69 @@ def test_pg_temporary_lookup_error_is_retried_next_round(booked_run: str) -> Non
 
 
 @pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
-def test_pg_mismatched_booking_goes_to_a_person_without_buffer_calls(booked_run: str) -> None:
-    """체크포인트와 게시 원장의 게시물 ID가 다르면 조회하지 않고 사람에게 넘긴다."""
+def test_pg_mismatched_booking_stays_visible_without_buffer_calls(
+    booked_run: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """게시물 ID가 원장과 다르면 조회하지 않고 사람에게 넘기고, 다시 켜도 계속 보여 준다."""
     _killed_at(booked_run, "V01")
     with connect() as conn:
         conn.execute(
             "update publications set buffer_post_id = 'other' where run_id = %s", (booked_run,)
         )
     buffer, notifier = FakeBuffer(), Recorder()
-    runner = PublicationCheckRunner(_booked_build(booked_run, buffer), notifier)
+    build = _booked_build(booked_run, buffer)
+    runner = PublicationCheckRunner(build, notifier)
 
     found = _outcome(runner, booked_run)
     assert (found.status, found.run_status) == ("CHECKED", "MANUAL_REQUIRED")
     assert _status(booked_run) == "MANUAL_REQUIRED"
     assert len(notifier.sent) == 1
-    assert booked_run not in {item.run_id for item in runner().outcomes}
+    for _ in range(2):  # 다음 회차가 지나도, 앱을 새로 만들어도 남는다
+        assert booked_run not in {item.run_id for item in runner().outcomes}
+        assert _unresolved(booked_run, build, monkeypatch) == {
+            "run_id": booked_run,
+            "action": "MANUAL",
+            "stage": None,
+            "publication": "UNKNOWN",
+            "buffer_post_id": "post",
+            "recorded_post_id": "other",
+        }
+    assert len(notifier.sent) == 1
     assert (buffer.lookups, buffer.schedule_calls) == ([], 0)
 
 
 @pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+@pytest.mark.parametrize("node", ["X01", "F01", "M02"])
+def test_pg_unresolved_separates_x01_from_confirm_and_production(
+    pg_run_ids: tuple[str, str, str], monkeypatch: pytest.MonkeyPatch, node: str
+) -> None:
+    """X01에서 멈춘 실행만 보여 준다. CONFIRM 대기는 확인 API가, 제작 실패는 다른 화면이 맡는다."""
+    run_id, _, _ = pg_run_ids
+
+    def manual(s: Any) -> Update:
+        raise ManualRequiredError("비밀문구")
+
+    nodes: dict[str, Any] = {node: manual}
+    if node == "X01":
+        nodes["V01"] = lambda s: {"publication": "UNKNOWN"}
+    build = on_db(Run(**nodes))
+    if node == "F01":
+        _schedule_run(run_id, Run(**nodes))
+    else:
+        with pytest.raises(ManualRequiredError):
+            _schedule_run(run_id, Run(**nodes))
+    assert _status(run_id) == "MANUAL_REQUIRED"
+    found = _unresolved(run_id, build, monkeypatch)
+    assert (found and (found["action"], found["stage"])) == (
+        ("MANUAL", "X01") if node == "X01" else None
+    )
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 @pytest.mark.parametrize("node", ["B01", "X01", "V01"])
-def test_pg_run_that_cannot_continue_is_shown_as_manual(booked_run: str, node: str) -> None:
+def test_pg_run_that_cannot_continue_is_shown_as_manual(
+    booked_run: str, monkeypatch: pytest.MonkeyPatch, node: str
+) -> None:
     """예약됐는지 모르거나 다시 돌려도 소용없는 실행은 건드리지 않고 드러낸다."""
     buffer = FakeBuffer()
     build = _booked_build(booked_run, buffer)
@@ -588,9 +668,10 @@ def test_pg_run_that_cannot_continue_is_shown_as_manual(booked_run: str, node: s
     calls, status = buffer.schedule_calls, _status(booked_run)
     events = run_records.read(booked_run)
 
-    schedule = PublicationCheckSchedule(PublicationCheckRunner(build, QUIET))
-    schedule._fire()
-    assert booked_run in schedule.status()["manual_required"]
-    assert booked_run not in schedule.status()["retrying"]
+    assert _outcome(PublicationCheckRunner(build, QUIET), booked_run).status == "SKIPPED"
+    found = _unresolved(booked_run, build, monkeypatch)
+    assert (found["action"], found["stage"]) == ("MANUAL", node)
+    with open_run(booked_run):  # 다른 곳에서 진행 중이면 멈춘 것이 아니다
+        assert _unresolved(booked_run, build, monkeypatch) is None
     assert buffer.schedule_calls == calls
     assert (_status(booked_run), run_records.read(booked_run)) == (status, events)
