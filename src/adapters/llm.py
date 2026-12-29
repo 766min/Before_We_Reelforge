@@ -64,11 +64,14 @@ class LangChainGenerator:
         attach_tracing(self._llm, trace, tier)
 
     def generate(self, prompt: str) -> str:
-        request = (
-            [SystemMessage(prompt.instructions), HumanMessage(prompt.data)]
-            if isinstance(prompt, SplitPrompt)
-            else prompt
-        )
+        if isinstance(prompt, SplitPrompt):
+            # 검사한 글은 str 값이고, 속성은 나중에 바뀔 수 있다. 한 번만 읽어 검사한 값을 보낸다
+            instructions, data = prompt.instructions, prompt.data
+            if instructions + data != str(prompt):
+                raise FatalError("검사한 뒤 바뀐 AI 입력은 보내지 않습니다.")
+            request: Any = [SystemMessage(instructions), HumanMessage(data)]
+        else:
+            request = prompt
         try:
             return str(self._llm.invoke(request).text)
         except Exception as error:
