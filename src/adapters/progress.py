@@ -1,11 +1,11 @@
 """올린 노트가 지금 어느 단계인지 읽는다. 아무것도 바꾸지 않고 본문이나 파일 위치도 읽지 않는다."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 
 from .db import connect
-from .run_views import LOCKED
+from .run_views import LOCKED, open_to_read
 
 LIMIT = 100  # 임시값. 이보다 오래 바뀌지 않은 실행은 보여 주지 않는다
 
@@ -46,6 +46,7 @@ class Step:
     node: str
     status: str
     created_at: datetime
+    findings: list[str] = field(default_factory=list)  # 정제본 평가에서 걸린 점
 
 
 # 본인이 올린 원문이 든 질문만 고른다. 모든 사람의 것을 읽을 때만 None을 넣는다
@@ -97,6 +98,13 @@ def steps(run_id: str, user_id: str | None) -> list[Step]:
             (run_id, user_id, user_id),
         ).fetchall()
     return [Step(*row) for row in rows]
+
+
+def review_log(run_id: str) -> list[str]:
+    """P02가 사람이 보라고 남긴 평가 기록. 번호와 판정만 있고 원문은 없다."""
+    with open_to_read() as saver:
+        saved = saver.get_tuple({"configurable": {"thread_id": run_id}})
+    return list(saved.checkpoint["channel_values"].get("review_log", [])) if saved else []
 
 
 def queued(user_id: str | None) -> list[Queued]:

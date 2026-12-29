@@ -295,6 +295,7 @@
 /* 업무 화면은 메인 위를 덮고 따로 스크롤한다 */
 html:has(.work:not([hidden])) {
   overflow: hidden;
+  scrollbar-gutter: auto; /* 스크롤바 자리는 .work가 쓴다 */
 }
 .work {
   position: fixed;

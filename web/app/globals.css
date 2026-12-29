@@ -560,6 +560,9 @@ input.wide {
   grid-template-columns: 1fr 90px 130px;
   padding-block: 7px;
 }
+.history small {
+  grid-column: 1 / -1;
+}
 
 @media (max-width: 760px) {
   header,

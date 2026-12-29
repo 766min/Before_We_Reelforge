@@ -12,12 +12,26 @@ from adapters.users import User
 from .auth import Token, current_user, logged_in
 from .schedule import next_run
 
+_REVIEWED = ("P02", "SUCCEEDED")
+
 
 @dataclass(frozen=True)
 class Overview:
     runs: list[progress.Progress]
     queued: list[progress.Queued]
     next_run_at: datetime | None  # 자동 실행을 켜지 않은 서버면 None
+
+
+def _failed_checks(log: list[str]) -> list[str]:
+    """마지막 정제본에서 걸린 점만 남긴다. 문구는 review_node.py가 정한다."""
+    revised = max((n for n, line in enumerate(log) if line.startswith("한 번 고침")), default=-1)
+    # 고칠 점의 번호(R1)는 화면에 없는 번호다
+    passed = ("· 지지됨", "· 예", "새 오류 · 아니오")
+    return [
+        line
+        for line in log[revised + 1 :]
+        if not line.endswith(passed) and not line.startswith("고칠 점")
+    ]
 
 
 def progress_router(*, scheduled: bool) -> APIRouter:
@@ -52,6 +66,10 @@ def progress_router(*, scheduled: bool) -> APIRouter:
         found = progress.steps(run_id, None if user.role == "ADMIN" else user.user_id)
         if current_user(logged_in(token)).role != user.role or not found:
             raise HTTPException(404, "볼 수 있는 실행이 없어요.")
+        reviewed = [n for n, one in enumerate(found) if (one.node, one.status) == _REVIEWED]
+        if reviewed:
+            checks = _failed_checks(progress.review_log(run_id))
+            found[reviewed[-1]] = replace(found[reviewed[-1]], findings=checks)
         response.headers["Cache-Control"] = "no-store"
         return found
 

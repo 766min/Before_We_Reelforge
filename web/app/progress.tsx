@@ -27,7 +27,7 @@ type Queued = {
   state: "READY" | "UNKNOWN" | "FORBIDDEN" | "UNSAVED";
 };
 export type Overview = { runs: Work[]; queued: Queued[]; next_run_at: string | null };
-type Step = { node: string; status: string; created_at: string };
+type Step = { node: string; status: string; created_at: string; findings?: string[] };
 export type Place = "adoptions" | "selections" | "reviews" | "confirmations" | "recovery";
 
 const STAGES = ["정제", "콘티", "영상", "예약", "게시"];
@@ -108,6 +108,8 @@ function describe(work: Work) {
   if (work.status === "PUBLISHED")
     return `${at(work.published_at ?? work.updated_at)}에 올라갔어요`;
   if (work.cancelled) return "예약을 취소해서 올라가지 않아요";
+  if (work.status === "DISCARDED" && work.node === "P02")
+    return "정제본이 평가를 통과하지 못했어요. 지나온 단계에서 이유를 보고, 노트를 고쳐 수정판으로 올려 주세요";
   if (work.status === "DISCARDED") return "폐기했어요";
   if (work.status === "COMPENSATED") return "예약을 취소하고 정리했어요";
   if (work.working) return `${doing ?? "시작"} 중 · ${at(work.since)}부터`;
@@ -294,6 +296,7 @@ function History({ work }: { work: Work }) {
             <span>{NODES[step.node]?.[1] ?? step.node}</span>
             <span>{STEP_STATUS[step.status] ?? step.status}</span>
             <time dateTime={step.created_at}>{at(step.created_at)}</time>
+            {!!step.findings?.length && <small>걸린 점: {step.findings.join(" / ")}</small>}
           </li>
         ))}
       </ol>

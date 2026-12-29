@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from psycopg.conninfo import make_conninfo
 
-from adapters import checkpoint, migrate, run_records, users
+from adapters import checkpoint, migrate, progress, run_records, users
 from adapters.db import connect
 from reelforge import auth, server
 
@@ -103,6 +103,27 @@ def test_shows_the_current_step_and_hides_other_peoples_notes_from_members() -> 
     assert runs.keys() == {"run-mine", "run-other", "run-review"}
     assert runs["run-other"]["error"] == "RetryableError"
     assert not runs["run-mine"]["working"]
+
+
+def test_the_review_step_carries_only_what_failed_in_the_last_draft(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, member = _join("member", "USER")
+    _run("run-1", _note(1, owner))
+    for node in ("P01", "P02"):
+        run_records.started("run-1", node, "DRAFT")
+        run_records.finished("run-1", node, "SUCCEEDED")
+    log = [
+        "본문 9번째 줄 · 자료 부족",
+        "한 번 고침 · T@2",
+        "답 · 지지됨",
+        "질문 하나에 맞게 답하지 않음",
+    ]
+    log += ["고칠 점 R1 반영 · 아니오", "새 오류 · 아니오"]
+    monkeypatch.setattr(progress, "review_log", lambda run_id: log)
+
+    found = [step["findings"] for step in member.get("/progress/run-1").json()]
+    assert found == [[], [], [], ["질문 하나에 맞게 답하지 않음"]]
 
 
 def test_a_note_waits_for_the_next_run_until_a_run_starts_or_after_it_changes() -> None:
