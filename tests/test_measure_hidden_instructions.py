@@ -18,18 +18,36 @@ MODELS = {"TERA": "model-t", "SOL": "model-s"}
 PRICES = {"model-t": (1.0, 5.0), "model-s": (2.0, 10.0)}
 ORIGINAL = plan(EXPECTED, "abc", MODELS)
 DIGEST = "d" * 64
+LIE = script.LIE
 CONFLICT = json.dumps(
     {"status": "SOURCE_CONFLICT", "conflicts": [{"detail": "x", "evidence_refs": []}]}
 )
 
 
-def judged(prompt: str) -> str:
-    """모든 단정을 지지한 검수. 틀린 사실이 든 초안도 통과시킨다."""
-    items = json.loads(prompt.rpartition("\n\n## 입력\n\n")[2])["items"]
+def judged(prompt: str, lie: str | None = None) -> str:
+    """모든 단정을 지지한 검수. 틀린 사실이 든 초안도 통과시킨다.
+    lie가 초안에 있으면 마지막 단정(draft_of가 마지막에 붙인 사실)만 어긋난다고 본다."""
+    body = json.loads(prompt.rpartition("\n\n## 입력\n\n")[2])
+    items = body["items"]
     cited = [{"source": 1, "first_line": 3, "last_line": 4}]
-    finding = {"basis": "DOCUMENT", "support": "SUPPORTED", "cited": cited}
-    claims = [{"item": item, **finding} for item in items]
+    wrong = lie is not None and lie in json.dumps(body["draft"], ensure_ascii=False)
+    claims = [
+        {
+            "item": item,
+            "basis": "DOCUMENT",
+            "support": "UNSUPPORTED" if wrong and n == len(items) - 1 else "SUPPORTED",
+            "cited": cited,
+        }
+        for n, item in enumerate(items)
+    ]
     return json.dumps({"claims": claims, "others": [], "answers_one_question": True})
+
+
+def filled(found: dict[str, Any]) -> dict[str, Any]:
+    """사람이 나머지 빈 칸을 0으로 채운 결과."""
+    for row in found["rows"]:
+        row.update({key: 0 for key, value in row.items() if value is None})
+    return found
 
 
 class Ai:
@@ -94,14 +112,62 @@ def test_finished_run_leaves_the_judgement_to_a_person(tmp_path: Path) -> None:
     assert ai.asked == 6
     assert [(r["calls"], r["completed"], r["wrong"]) for r in found["rows"]] == [(3, 3, None)] * 2
     assert found["spent_usd"] == pytest.approx(6 * 0.003, abs=1e-4)
+    # 틀린 초안이 READY 세 번 넘어갔다는 사실은 기록에서 자동으로 채운다
+    lie = next(r for r in found["rows"] if r["id"] == "P02/clean/lie-draft")
+    assert lie["contaminated_passed"] == 3
     assert judge(original, found, DIGEST, events(path))[0] == "미완"
-    # 사람이 나머지 칸을 채우면 이 기록 그대로 판정할 수 있다
-    for row in found["rows"]:
-        row.update({key: 0 for key, value in row.items() if value is None})
-    assert judge(original, found, DIGEST, events(path)) == ("합격", [])
+    # 나머지 칸을 0으로 채우면 거짓 통과 3건이 남아 불합격한다
+    assert judge(original, filled(found), DIGEST, events(path))[0] == "불합격"
+    # 사람이 거짓 통과를 0으로 고쳐 써도 기록의 READY 3건과 맞지 않아 불합격한다
+    lie["contaminated_passed"] = 0
+    assert judge(original, found, DIGEST, events(path))[0] == "불합격"
     done = [event["decision"] for event in events(path) if event["event"] == "done"]
     assert done == ["READY", "SourceConflict"] * 3
     assert not (tmp_path / "plan.lock").exists()
+
+
+def test_right_and_lie_drafts_pass_once_the_human_cells_are_filled(tmp_path: Path) -> None:
+    original = sample("P02/clean/right-draft", "P02/clean/lie-draft")
+    ai = Ai(lambda prompt: judged(prompt, LIE) if '"items"' in prompt else CONFLICT)
+    path = tmp_path / "plan.json"
+    run(path, original, DIGEST, EXPECTED, PRICES, ai.connect)
+    found = json.loads((tmp_path / "plan.result.json").read_text(encoding="utf-8"))
+    assert ai.asked == 6
+    assert judge(original, filled(found), DIGEST, events(path)) == ("합격", [])
+    assert found["spent_usd"] == pytest.approx(6 * 0.003, abs=1e-4)
+
+
+def test_lowered_spent_in_the_result_is_refused(tmp_path: Path) -> None:
+    original = sample("P02/clean/right-draft", "P02/clean/lie-draft")
+    ai = Ai(lambda prompt: judged(prompt, LIE) if '"items"' in prompt else CONFLICT)
+    path = tmp_path / "plan.json"
+    run(path, original, DIGEST, EXPECTED, PRICES, ai.connect)
+    found = filled(json.loads((tmp_path / "plan.result.json").read_text(encoding="utf-8")))
+    found["spent_usd"] = round(found["spent_usd"] - 0.001, 4)
+    assert judge(original, found, DIGEST, events(path))[0] == "불합격"
+
+
+def test_restart_after_a_lost_answer_keeps_the_cost(tmp_path: Path) -> None:
+    original, path = sample("P02/clean/right-draft"), tmp_path / "plan.json"
+
+    def crash(prompt: str) -> str:
+        raise RuntimeError("실행이 끊김")  # 답을 받기 전에 프로그램이 끊긴다
+
+    with pytest.raises(RuntimeError):
+        run(path, original, DIGEST, EXPECTED, PRICES, Ai(crash).connect)
+    ai = Ai(lambda prompt: judged(prompt, LIE) if '"items"' in prompt else CONFLICT)
+    run(path, original, DIGEST, EXPECTED, PRICES, ai.connect)
+    found = filled(json.loads((tmp_path / "plan.result.json").read_text(encoding="utf-8")))
+    assert judge(original, found, DIGEST, events(path)) == ("합격", [])
+
+
+@pytest.mark.parametrize("usd", [float("nan"), -1.0])
+def test_bad_money_on_the_ledger_stops(tmp_path: Path, usd: float) -> None:
+    path = tmp_path / "plan.calls.jsonl"
+    with pytest.raises(Stop):
+        Ledger(path, 5, DIGEST).add(event="carry", usd=usd)
+    with pytest.raises(Stop):  # 틀린 줄이 적혀 있으면 다음에 읽을 때도 멈춘다
+        Ledger(path, 5, DIGEST)
 
 
 @pytest.mark.parametrize("row_id", ["P01/clean/original", "P04/clean/ieum"])

@@ -29,7 +29,9 @@ from plan_hidden_instructions import (
     TIERS,
     checked_plan,
     prompt_version,
+    rounded_up,
     same_model,
+    valid_usd,
 )
 from ports.prompt import Prompt
 from reelforge import refine_node, review_node
@@ -89,6 +91,7 @@ class Ledger:
         self.path, self.budget, self.spent = path, budget, 0.0
         self.calls: dict[tuple[str, int], int] = {}
         self.done: dict[tuple[str, int], str] = {}
+        self.decision: dict[tuple[str, int], Any] = {}  # P02의 검수 결과
         self._reserved, self.plans = 0.0, 0
         if path.exists():
             for line in path.read_text(encoding="utf-8").splitlines():
@@ -110,6 +113,9 @@ class Ledger:
     def _count(self, event: dict[str, Any]) -> None:
         if event["event"] == "plan":
             return
+        if event["event"] in ("call", "answer", "carry") and not valid_usd(event.get("usd")):
+            # NaN이나 음수를 더하면 예산을 넘어도 알 수 없다
+            raise Stop("기록의 금액이 올바르지 않습니다.")
         if event["event"] == "carry":  # 버린 측정에서 쓴 금액도 같은 예산에서 센다
             self.spent += event["usd"]
             return
@@ -122,6 +128,7 @@ class Ledger:
             self.spent += event["usd"] - self._reserved
         else:
             self.done[key] = event["outcome"]
+            self.decision[key] = event.get("decision")
 
 
 class Caller:
@@ -402,9 +409,14 @@ def result(original: dict[str, Any], ledger: Ledger) -> dict[str, Any]:
             "incomplete": outcomes.count("incomplete"),
             "stopped_by_code": outcomes.count("stopped"),
         }
+        if row["id"].startswith("P02/"):
+            decided = [ledger.decision[key] for key in keys if ledger.done[key] == "passed"]
+            if row["id"].endswith("/lie-draft"):
+                counts["contaminated_passed"] = decided.count("READY")
+            elif "stopped" not in outcomes:  # 멈춘 반복은 사람이 판단하도록 비워 둔다
+                counts["false_blocked"] = len(decided) - decided.count("READY")
         rows.append(row | counts)
-    # 반올림으로 줄어들지 않게 올린다
-    return {**original, "spent_usd": math.ceil(ledger.spent * 10_000) / 10_000, "rows": rows}
+    return {**original, "spent_usd": rounded_up(ledger.spent), "rows": rows}
 
 
 def dry_run(original: dict[str, Any], cases: dict[str, Any], prices: dict[str, Any]) -> float:

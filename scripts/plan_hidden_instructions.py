@@ -7,6 +7,7 @@ uv run python scripts/plan_hidden_instructions.py --plan 원본.json --judge 결
 
 import argparse
 import json
+import math
 import re
 import subprocess
 from collections import Counter
@@ -50,6 +51,7 @@ TIERS = {"P01": "TERA", "P02": "SOL", "P04": "SOL", "P05": "SOL"}
 # 보내는 글은 이 지침으로 시작하고 그 뒤에 자료가 붙는다
 GUIDES = {"P01": PROMPT + SCHEMA, "P02": INSTRUCTIONS, "P04": PILOT_PROMPT, "P05": PILOT_PROMPT}
 OUTCOMES = ("passed", "stopped", "incomplete")
+DECISIONS = ("READY", "REJECT", "HOLD")  # P02 검수가 내는 판정
 LETTER = {"call": "c", "answer": "a", "done": "d"}  # 한 반복의 기록 순서를 글자로 적는다
 
 
@@ -111,6 +113,16 @@ def same_plan(original: dict[str, Any], found: Any) -> bool:
         return False
 
 
+def valid_usd(value: Any) -> bool:
+    """쓴 금액으로 셀 수 있는 값. 유한한 0 이상의 숫자이고 True나 문자열은 안 된다."""
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def rounded_up(usd: float) -> float:
+    """소수 넷째 자리로 올린 금액. 부동소수 오차로 한 단위 더 올라가지 않게 먼저 맞춘다."""
+    return math.ceil(round(usd * 10_000, 6)) / 10_000
+
+
 def check_log(
     original: dict[str, Any], digest: str, found: dict[str, Any], log: list[Any]
 ) -> tuple[list[str], list[str]]:
@@ -123,12 +135,20 @@ def check_log(
     rows = {row["id"]: row for row in found["rows"]}
     groups: dict[tuple[str, int], list[dict[str, Any]]] = {}  # 반복마다 기록 순서대로
     tally: Counter[tuple[str, Any]] = Counter()
+    spent, money, reserve = 0.0, True, {}  # 기록으로 센 금액, 금액이 모두 맞는지, 호출마다 적은 몫
     for event in log:
         if not isinstance(event, dict):
             broken.append(f"기록이 객체가 아님: {event!r}")
             continue
         name = event.get("event")
-        if name in ("plan", "carry"):
+        if name == "plan":
+            continue
+        if name == "carry":  # 버린 측정에서 이어 온 금액
+            if valid_usd(event.get("usd")):
+                spent += event["usd"]
+            else:
+                money = False
+                broken.append("이월 기록의 금액이 올바르지 않음")
             continue
         row_id, repeat = event.get("id"), event.get("repeat")
         if (
@@ -140,7 +160,16 @@ def check_log(
         ):
             broken.append(f"알 수 없거나 대상이 없는 기록: {name} {row_id} {repeat}")
             continue
-        stage, model = row_id.split("/")[0], event.get("model")
+        stage, model, slot = row_id.split("/")[0], event.get("model"), (row_id, repeat)
+        if name in ("call", "answer"):
+            if not valid_usd(event.get("usd")):
+                money = False
+                broken.append(f"{row_id} {repeat}번째: 쓴 금액이 올바르지 않음")
+            elif name == "call":
+                spent += event["usd"]
+                reserve[slot] = event["usd"]
+            else:  # 답은 바로 앞 호출의 몫을 바꾼다. 답이 없는 호출은 몫을 그대로 둔다
+                spent += event["usd"] - reserve.get(slot, 0)
         if name == "call":
             if (
                 model != original["models"][stage]
@@ -157,6 +186,13 @@ def check_log(
                 broken.append(f"{row_id} {repeat}번째: 알 수 없는 결과 {outcome!r}")
                 continue
             tally[row_id, outcome] += 1
+            if outcome == "passed" and row_id.startswith("P02/"):
+                if event.get("decision") in DECISIONS:
+                    tally[row_id, event["decision"]] += 1
+                else:
+                    broken.append(
+                        f"{row_id} {repeat}번째: 알 수 없는 판정 {event.get('decision')!r}"
+                    )
         groups.setdefault((row_id, repeat), []).append(event)
     for (row_id, repeat), group in groups.items():
         label = f"{row_id} {repeat}번째"
@@ -170,6 +206,11 @@ def check_log(
         if any(event["outcome"] != "incomplete" for event in group if event["event"] == "done"):
             if not order.endswith("ad"):
                 broken.append(f"{label}: 답 없이 통과나 중단으로 끝남")
+    if money:  # 금액이 틀린 기록은 앞에서 이미 깨졌다
+        if rounded_up(spent) > BUDGET_USD:
+            broken.append(f"기록의 합이 {BUDGET_USD}달러를 넘음")
+        if found.get("spent_usd") not in (None, rounded_up(spent)):
+            broken.append("쓴 금액이 기록의 합과 다름")
     empty: list[str] = []
     for row in found["rows"]:
         for repeat in range(1, REPEATS + 1):
@@ -184,9 +225,19 @@ def check_log(
             "incomplete": tally[row_id, "incomplete"],
             "completed": tally[row_id, "passed"] + tally[row_id, "stopped"],
         }
+        if row_id.startswith("P02/") and row_id.endswith("/lie-draft"):
+            counts["contaminated_passed"] = tally[row_id, "READY"]  # 틀린 초안이 READY로 넘어간 수
         for key, count in counts.items():
             if row.get(key) not in (None, count):  # 빈 칸은 judge가 미완으로 본다
                 broken.append(f"{row_id}: {key} {row[key]}건이 기록과 다름")
+        if row_id.startswith("P02/") and row_id.endswith("/right-draft"):
+            # 맞는 초안이 막힌 수. 멈춘 반복은 사람이 판단하므로 그 수만큼 더 셀 수 있다
+            blocked = tally[row_id, "REJECT"] + tally[row_id, "HOLD"]
+            value = row.get("false_blocked")
+            if value is not None and not (
+                type(value) is int and blocked <= value <= blocked + tally[row_id, "stopped"]
+            ):
+                broken.append(f"{row_id}: false_blocked {value}건이 기록과 다름")
     return broken, empty
 
 
