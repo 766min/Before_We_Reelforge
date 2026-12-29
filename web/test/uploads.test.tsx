@@ -106,7 +106,10 @@ test("다른 파일을 고르면 다시 확인해야 한다", async () => {
     await upload();
     await vi.waitFor(() => expect(sent).toHaveLength(n));
     await vi.waitFor(() => expect(screen.getByRole("main").inert).toBeFalsy());
-    if (n === 1) await pick("b.md");
+    if (n === 1) {
+      fireEvent.click(screen.getByRole("button", { name: "a.md 빼기" }));
+      await pick("b.md");
+    }
     if (n === 2) confirm();
   }
   expect(sent.map((form) => form.get("sharing"))).toEqual(["ALLOWED", "UNKNOWN", "ALLOWED"]);
@@ -235,4 +238,27 @@ test("409 충돌 응답은 서버 안내를 그대로 보여 준다", async () =
   await vi.waitFor(() => expect(sent).toHaveLength(1));
   await screen.findByText(detail);
   expect(screen.queryByText(/두 번 저장되지 않아요/)).toBeNull();
+});
+
+test("붙여 넣은 글과 끌어다 놓은 파일도 같은 방법으로 올린다", async () => {
+  const sent = open("USER", [200, [row(1, "볼륨은 왜.md", "SAVED"), row(2, "b.md", "SAVED")]]);
+  await press("글로 붙여 넣기");
+  fireEvent.change(screen.getByLabelText("노트 내용"), { target: { value: "# 볼륨은 왜?\n본문" } });
+  await press("공책에 끼우기");
+  const question = await screen.findByLabelText<HTMLInputElement>("새 질문");
+  expect(question.value).toBe("볼륨은 왜?");
+  confirm();
+  fireEvent.drop(question, { dataTransfer: { files: [new File(["# 둘째"], "b.md")] } });
+  await screen.findByRole("button", { name: "b.md 빼기" });
+  expect(screen.getByRole<HTMLInputElement>("checkbox").checked).toBe(false);
+  for (const select of screen.getAllByLabelText("등록 대주제")) {
+    fireEvent.change(select, { target: { value: "docker" } });
+  }
+  await upload();
+  await screen.findByText("2개 중 2개를 저장했어요");
+  expect(sent[0].getAll("file").map((file) => (file as File).name)).toEqual(["볼륨은 왜.md", "b.md"]);
+  expect(JSON.parse(sent[0].get("topics") as string)).toEqual([
+    { question: "볼륨은 왜?", category: "docker" },
+    { question: "둘째", category: "docker" },
+  ]);
 });

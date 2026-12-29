@@ -63,9 +63,8 @@ export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> 
   return (
     <section className="panel narrow stack">
       <div className="field center">
-        <Art />
-        <h1>{joining ? "가입하기" : "영상 작업실 열기"}</h1>
-        <p>오늘 배운 내용을 짧은 영상으로 만들어 보세요.</p>
+        <h1>{joining ? "가입하기" : "로그인"}</h1>
+        <p>배운 걸 적으면 릴스가 됩니다.</p>
       </div>
       <form className="stack" onSubmit={submit}>
         <div className="field">
@@ -124,35 +123,5 @@ export function Login({ run, enter }: { run: Run; enter: () => Promise<unknown> 
         </button>
       </p>
     </section>
-  );
-}
-
-function Art() {
-  return (
-    <svg className="art" aria-hidden="true" viewBox="0 0 112 94">
-      <rect
-        x="27"
-        y="13"
-        width="72"
-        height="57"
-        rx="17"
-        transform="rotate(13 63 41)"
-        fill="url(#reel)"
-      />
-      <g transform="rotate(-10 51 54)">
-        <rect x="13" y="25" width="76" height="57" rx="17" fill="#499bff" fillOpacity=".6" />
-        <rect
-          x="13"
-          y="25"
-          width="76"
-          height="57"
-          rx="17"
-          fill="url(#glass)"
-          stroke="#fff"
-          strokeWidth="1.6"
-        />
-      </g>
-      <path d="M43 44q0-5 5-3l18 10q4 3 0 6L48 67q-5 2-5-3Z" fill="white" />
-    </svg>
   );
 }

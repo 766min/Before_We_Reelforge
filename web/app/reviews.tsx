@@ -22,7 +22,12 @@ const DECISIONS: Record<Decision, string> = {
 };
 // 0분 뒤로 보내면 영상을 저장하고 Buffer에 올리는 사이에 시각이 지나 예약하지 못한다
 // shortcut: 3분은 실제 업로드 시간을 재지 않은 추정, 자주 늦으면 늘린다
-const SOON = { "3": "바로 올리기 (약 3분 뒤)", "5": "5분 뒤", "10": "10분 뒤" };
+const SOON = [
+  ["", "직접 정하기"],
+  ["3", "바로 올리기 (약 3분 뒤)"],
+  ["5", "5분 뒤"],
+  ["10", "10분 뒤"],
+];
 const STATUS = {
   SCHEDULED: "승인했고, 게시를 예약했어요.",
   PUBLISHED: "게시까지 끝났어요.",
@@ -114,35 +119,45 @@ function Card({
             </small>
           )}
         </div>
-        {load === "error" && <p>영상을 불러오지 못해 승인할 수 없어요. 목록을 다시 불러와 주세요.</p>}
+        {load === "error" && (
+          <p>영상을 불러오지 못해 승인할 수 없어요. 목록을 다시 불러와 주세요.</p>
+        )}
         {!asked.qc && <p>품질 검사를 통과하지 못해 승인할 수 없어요.</p>}
         {choices.length > 1 && (
-          <label className="field">
-            어떻게 할까요?
-            <select
-              value={decision}
-              onChange={(event) => setDecision(event.target.value as Decision)}
-            >
+          <fieldset>
+            <legend>어떻게 할까요?</legend>
+            <div className="pills">
               {choices.map((name) => (
-                <option key={name} value={name}>
+                <label key={name}>
+                  <input
+                    type="radio"
+                    name="decision"
+                    checked={decision === name}
+                    onChange={() => setDecision(name)}
+                  />
                   {DECISIONS[name]}
-                </option>
+                </label>
               ))}
-            </select>
-          </label>
+            </div>
+          </fieldset>
         )}
         {approves && (
-          <label className="field">
-            게시 시점
-            <select value={minutes} onChange={(event) => setMinutes(event.target.value)}>
-              <option value="">직접 정하기</option>
-              {Object.entries(SOON).map(([value, name]) => (
-                <option key={value} value={value}>
+          <fieldset>
+            <legend>언제 올릴까요?</legend>
+            <div className="pills">
+              {SOON.map(([value, name]) => (
+                <label key={name}>
+                  <input
+                    type="radio"
+                    name="minutes"
+                    checked={minutes === value}
+                    onChange={() => setMinutes(value)}
+                  />
                   {name}
-                </option>
+                </label>
               ))}
-            </select>
-          </label>
+            </div>
+          </fieldset>
         )}
         {approves && !minutes && (
           <label className="field">

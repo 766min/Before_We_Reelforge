@@ -100,6 +100,6 @@ test("기준 미달이면 이유를 꼭 받고, 할 수 없는 일은 보여 주
     [200, [candidate("m@1", { score: 59 })]],
   ]);
   await screen.findByText("m@1 제목");
-  expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual(["폐기하기"]);
+  expect(screen.getAllByRole("radio")).toEqual([screen.getByLabelText("폐기하기")]);
   expect(screen.getByLabelText<HTMLTextAreaElement>("이유").required).toBe(true);
 });

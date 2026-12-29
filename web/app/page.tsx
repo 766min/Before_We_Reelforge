@@ -35,6 +35,14 @@ const TABS = {
   publications: "게시 확인",
   recovery: "실행 복구",
 };
+const MENUS: { label: string; minor: boolean; tabs: (keyof typeof TABS)[] }[] = [
+  { label: "업무", minor: false, tabs: ["uploads", "adoptions", "selections", "reviews"] },
+  {
+    label: "관리",
+    minor: true,
+    tabs: ["history", "members", "schedule", "confirmations", "publications", "recovery"],
+  },
+];
 // 권한은 서버가 확인한다
 const ADMIN_ONLY = [
   "members",
@@ -128,11 +136,7 @@ export default function Page() {
     <>
       <header>
         <div className="brand">
-          <svg viewBox="0 0 36 36" aria-hidden="true">
-            <rect width="36" height="36" rx="11" fill="url(#reel)" />
-            <path fill="white" d="M14 10q0-2 2-1l13 8q2 1 0 2l-13 8q-2 1-2-1Z" />
-            <path stroke="white" strokeWidth="3" strokeLinecap="round" d="M9 13v10" />
-          </svg>
+          <img src="/logo.svg" alt="" />
           Reelforge
         </div>
         {me && (
@@ -183,22 +187,26 @@ export default function Page() {
         )}
         {me?.role && !me.name && <AskName run={run} reopen={reopen} />}
         {me?.name && me.role && (
-          <nav className="row">
-            {(Object.keys(TABS) as (keyof typeof TABS)[])
-              .filter((name) => me.role === "ADMIN" || !ADMIN_ONLY.includes(name))
-              .map((name) => (
-                <button
-                  key={name}
-                  aria-pressed={activeTab === name}
-                  onClick={() => {
-                    setRunId("");
-                    setTab(name);
-                  }}
-                >
-                  {TABS[name]}
-                </button>
-              ))}
-          </nav>
+          <>
+            {MENUS.map(({ label, minor, tabs }) => (
+              <nav key={label} className={minor ? "row minor" : "row"} aria-label={label}>
+                {tabs
+                  .filter((name) => me.role === "ADMIN" || !ADMIN_ONLY.includes(name))
+                  .map((name) => (
+                    <button
+                      key={name}
+                      aria-pressed={activeTab === name}
+                      onClick={() => {
+                        setRunId("");
+                        setTab(name);
+                      }}
+                    >
+                      {TABS[name]}
+                    </button>
+                  ))}
+              </nav>
+            ))}
+          </>
         )}
         {me?.name && me.role === "ADMIN" && tab === "members" && (
           <Members me={me} accounts={accounts} busy={busy} run={run} refresh={refresh} />
@@ -228,12 +236,10 @@ export default function Page() {
         {me?.name && me.role === "ADMIN" && tab === "recovery" && (
           <Recovery initial={runId} busy={busy} run={run} />
         )}
-        {me?.name && (tab === "reviews" && (me.role === "USER" || me.role === "ADMIN")) && (
+        {me?.name && tab === "reviews" && (me.role === "USER" || me.role === "ADMIN") && (
           <Reviews role={me.role} busy={busy} run={run} />
         )}
-        {me?.name && me.role && activeTab === "uploads" && (
-          <Uploads run={run} />
-        )}
+        {me?.name && me.role && activeTab === "uploads" && <Uploads busy={busy} run={run} />}
         {/* 역할이 바뀌면 새로 열어 다른 사람의 기록을 남기지 않는다 */}
         {me?.name && me.role && activeTab === "history" && (
           <UploadHistory key={me.role} role={me.role} busy={busy} run={run} />
