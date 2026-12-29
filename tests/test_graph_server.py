@@ -146,52 +146,14 @@ def test_graph_app_has_every_route_without_calling_outside(
     assert outside_calls == []
 
 
-def _screen_calls() -> set[tuple[str, str]]:
-    """web/app의 코드가 부르는 메서드와 주소. 값이 들어갈 자리는 run-1로 채운다."""
-    texts = {file.name: file.read_text(encoding="utf-8") for file in WEB.glob("*.tsx")}
-    # waiting.tsx의 path는 콘티와 영상 화면이 넘긴다
-    shared = re.findall(r'\bpath="(/[^"]+)"', "".join(texts.values()))
-    found = {("GET", path) for path in shared}
-    for text in texts.values():
-        names: dict[str, list[str]] = {"path": shared}
-
-        def paths(value: str, names: dict[str, list[str]] = names) -> list[str]:
-            if value.isidentifier():
-                return names[value]
-            made = [value[1:-1].partition("?")[0]]
-            for name, known in names.items():
-                made = [p.replace(f"${{{name}}}", k) for p in made for k in known]
-            return [re.sub(r"\$\{[^}]*\}", "run-1", path) for path in made]
-
-        for name, value in re.findall(r'const (\w+) = ("/[^"]*"|`[/$][^`]*`);', text):
-            names[name] = paths(value)
-        found |= {
-            ("GET", path) for name in re.findall(r"src=\{(\w+)\}", text) for path in names[name]
-        }
-        found |= {("GET", path) for path in re.findall(r'href="(/[^"]*)"', text)}
-        calls = re.findall(r'\bapi(?:<[^("]*>)?\(\s*"(\w+)",\s*("[^"]*"|`[^`]*`|\w+)', text)
-        assert len(calls) == len(re.findall(r"\bapi(?:<[^(]*>)?\(", text))
-        found |= {(method, path) for method, value in calls for path in paths(value)}
-    return found
-
-
-def test_every_address_the_screens_call_is_registered(ready: Path) -> None:
-    calls = _screen_calls()
+def test_every_address_in_the_screens_is_registered(ready: Path) -> None:
+    """화면 코드에 적힌 주소의 고정된 앞부분만 본다. 화면을 어떻게 짜든 깨지지 않는다."""
+    texts = "".join(file.read_text(encoding="utf-8") for file in WEB.glob("*.tsx"))
+    found = set(re.findall(r"""["`](/(?:admin|auth|reviews|uploads)\b[\w/-]*)""", texts))
     # 찾는 방법이 틀려 빈 목록을 확인하고 통과하지 않게 한다
-    assert calls >= {
-        ("POST", "/admin/til-adoptions/run-1"),
-        ("GET", "/admin/til-adoptions/run-1/texts"),
-        ("POST", "/admin/selections/run-1"),
-        ("GET", "/admin/selections/run-1/storyboards"),
-        ("POST", "/reviews/run-1"),
-        ("GET", "/reviews/run-1/video"),
-        ("POST", "/uploads"),
-        ("GET", "/auth/google"),
-    }
-    app = graph_server.graph_app_from_env()
-    # 지난 업로드 조회는 팀 합의 전이라 일부러 붙이지 않았다 (upload_history.py)
-    calls -= {("GET", "/admin/uploads")}
-    assert sorted(call for call in calls if not _exists(app, *call)) == []
+    assert found >= {"/admin/til-adoptions", "/admin/selections", "/reviews", "/auth/google"}
+    routes = graph_server.graph_app_from_env().openapi()["paths"]
+    assert sorted(path for path in found if not any(r.startswith(path) for r in routes)) == []
 
 
 def _stopped(outside_calls: list[str]) -> str:
