@@ -73,7 +73,7 @@ def drive_video_sha256(file_id: str) -> str:
         if (
             not isinstance(meta, dict)
             or meta.get("id") != file_id
-            or meta.get("trashed") is True
+            or meta.get("trashed") is not False
             or meta.get("mimeType") != "video/mp4"
         ):
             raise ManualRequiredError("Drive 파일이 유효한 MP4 영상이 아닙니다.")

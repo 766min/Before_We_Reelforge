@@ -1,5 +1,6 @@
 """CONFIRM 관리자 조회·응답 API와 Drive 영상 해시 검증 테스트."""
 
+import asyncio
 import hashlib
 import os
 from collections.abc import Callable, Iterator
@@ -145,6 +146,14 @@ def test_drive_video_sha256_computes_hash_and_rejects_invalid_files(
     with pytest.raises(ManualRequiredError):
         drive_video_sha256("file-1")
 
+    for bad_trashed in ({}, {"trashed": None}, {"trashed": "true"}):
+        _mock_drive_transport(
+            monkeypatch,
+            meta_json={"id": "file-1", "mimeType": "video/mp4", **bad_trashed},
+        )
+        with pytest.raises(ManualRequiredError):
+            drive_video_sha256("file-1")
+
     _mock_drive_transport(
         monkeypatch,
         meta_json={"id": "file-1", "mimeType": "text/plain", "trashed": False},
@@ -170,6 +179,42 @@ def test_drive_video_sha256_computes_hash_and_rejects_invalid_files(
     _mock_drive_transport(monkeypatch, meta_raw=b"not-json")
     with pytest.raises(ManualRequiredError):
         drive_video_sha256("file-1")
+
+
+def test_drive_video_sha256_works_with_real_drive_api_and_inside_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[httpx.Request] = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.params.get("alt") == "media":
+            return httpx.Response(200, content=VIDEO_BYTES)
+        return httpx.Response(
+            200,
+            json={"id": "file-real-1", "mimeType": "video/mp4", "trashed": False},
+        )
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(drive, "access_token", lambda: "test-drive-token")
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: real_async_client(transport=transport, **kwargs),
+    )
+
+    async def call_from_loop() -> str:
+        return drive_video_sha256("file-real-1")
+
+    assert asyncio.run(call_from_loop()) == VIDEO_SHA256
+    assert len(seen) == 2
+    assert all(req.headers["authorization"] == "Bearer test-drive-token" for req in seen)
+    assert all(req.url.host == "www.googleapis.com" for req in seen)
+    assert seen[0].url.params["fields"] == "id,mimeType,trashed"
+    assert seen[0].url.params["supportsAllDrives"] == "true"
+    assert seen[1].url.params["alt"] == "media"
+    assert seen[1].url.params["supportsAllDrives"] == "true"
 
 
 @pytest.fixture
@@ -287,6 +332,41 @@ def test_s01_done_verifies_drive_sha256_and_advances_to_s02(
         },
     )
     assert mismatch.status_code == 409
+
+    # 잘못된 request_id, not_done, 외부 ID 오류는 Drive 해시 조회 전에 거절한다
+    drive_calls: list[str] = []
+
+    def tracking_sha(fid: str) -> str:
+        drive_calls.append(fid)
+        return str(expected_sha)
+
+    tracked_client = _client_for(build, email_addr, read_drive_sha256=tracking_sha)
+    assert (
+        tracked_client.post(
+            f"{LIST}/{run_id}",
+            json={
+                "request_id": f"{run_id}:S01:99",
+                "decision": "done",
+                "feedback": "Drive 확인",
+                "drive_file_id": "drv-123",
+            },
+        ).status_code
+        == 409
+    )
+    assert (
+        tracked_client.post(
+            f"{LIST}/{run_id}",
+            json={
+                "request_id": req_id,
+                "decision": "done",
+                "feedback": "Drive 확인",
+                "drive_file_id": "drv-123",
+                "notion_id": "n-extra",
+            },
+        ).status_code
+        == 422
+    )
+    assert drive_calls == []
 
     # 아직 같은 CONFIRM 요청에 머물러 있음
     good_client = _client_for(build, email_addr, read_drive_sha256=lambda fid: expected_sha)
@@ -478,6 +558,46 @@ def test_f01_done_without_id_and_stale_or_concurrent_race_returns_409(
         after = build(saver).get_state({"configurable": {"thread_id": run_id}})
     assert run_status(after) == "PUBLISHED"
     assert VIDEO["video_id"] == after.values["video_id"]
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+def test_c01_done_without_external_id_finishes_run(
+    pg_env: tuple[str, str],
+) -> None:
+    run_id, email_addr = pg_env
+    run = Run(
+        B01=lambda s: {"buffer_post_id": "", "publication": "FAILED"},
+        X01=lambda s: {"publication": "FAILED", "cleanup_verified": True},
+        C01=_manual_error("C01 정리 결과 불명"),
+    )
+    build = on_db(run)
+    snap = _start_to_confirm(run_id, build)
+    req = snap.interrupts[0].value
+    assert req["node"] == "C01" and req["needs"] == ""
+
+    client = _client_for(build, email_addr)
+    assert (
+        client.post(
+            f"{LIST}/{run_id}",
+            json={
+                "request_id": req["request_id"],
+                "decision": "done",
+                "feedback": "정리 확인",
+                "drive_file_id": "extra-drv",
+            },
+        ).status_code
+        == 422
+    )
+    done = client.post(
+        f"{LIST}/{run_id}",
+        json={
+            "request_id": req["request_id"],
+            "decision": "done",
+            "feedback": "Drive와 Notion 정리 완료 확인",
+        },
+    )
+    assert done.status_code == 200
+    assert done.json() == {"run_id": run_id, "run_status": "FAILED", "request": None}
 
 
 @pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
