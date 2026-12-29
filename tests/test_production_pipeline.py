@@ -519,7 +519,7 @@ def test_board_that_did_not_fit_takes_the_next_ledger_version(
     def too_long_once(*args: Any) -> Video:
         if fits and not fits.pop(0):
             raise DoesNotFitError("콘티의 글이 길어 화면에 다 들어가지 않습니다.")
-        return render(*args)
+        return cast(Video, render(*args))
 
     monkeypatch.setattr(video_node, "make_video", too_long_once)
     waiting = studio.reply(studio.start())
