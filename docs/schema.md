@@ -627,6 +627,8 @@ V1.1 3.4절처럼 네 상태를 따로 둔다. 게시는 됐지만 기록만 실
 | 동기화 | `PENDING`, `PROCESSING`, `SYNCED`, `FAILED`, `UNKNOWN` |
 | 게시 | `NOT_STARTED`, `READY_TO_SCHEDULE`, `SCHEDULED`, `PUBLISHED`, `CANCELLED`, `FAILED`, `UNKNOWN` |
 
+PostgreSQL `publications.status`는 [0020_publication_cancelled.sql](../src/adapters/migrations/0020_publication_cancelled.sql)로 `'CANCELLED'`를 추가해 `'SCHEDULED'`, `'PUBLISHED'`, `'CANCELLED'`, `'FAILED'`, `'UNKNOWN'`을 허용한다. 취소로 전환할 때 기존 `buffer_post_id`는 보존하며, `CANCELLED`에서 `SCHEDULED`, `FAILED`, `UNKNOWN`으로 되돌리는 전이는 막고 `CANCELLED` 재기록 또는 실제 게시가 확인된 `PUBLISHED` 전이만 허용한다.
+
 ### 실행
 
 V1.1의 `workflow_runs`를 바탕으로 한다. 여기서는 다른 데이터가 참조하는 항목만 정한다.

@@ -1,12 +1,12 @@
 """멈춘 실행의 읽기 전용 진단과 X01 이후 게시 확인 재개를 제공하는 관리자 API."""
 
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Path
 from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, Field, field_validator
 
-from adapters import run_records, videos
+from adapters import resources, run_records, videos
 from adapters.checkpoint import open_run
 from common.exceptions import FatalError, ManualRequiredError
 from common.notifications import notify
@@ -17,7 +17,7 @@ from . import runs
 from .auth import Token, current_admin, recheck_admin
 from .graph import run_status
 from .publication_nodes import _approved_request, _approved_video, read_booking
-from .recovery import inspect_saved_run
+from .recovery import _cancelled_sync_matches, _saved_publication_card, inspect_saved_run
 from .runs import Build
 from .state import State
 
@@ -135,15 +135,66 @@ def recovery_router(
                     post = publisher.result(post_id)
                 except ManualRequiredError as error:
                     raise HTTPException(409, str(error)) from None
-                if post.status not in ("SCHEDULED", "PUBLISHED"):
-                    raise HTTPException(409, "Buffer 게시물 상태가 예약 또는 게시 완료가 아닙니다.")
-                recheck_admin(token)
-                if entry.buffer_post_id is None:
-                    videos.save_publication(
-                        request,
-                        "PUBLISHED" if entry.status == "PUBLISHED" else "SCHEDULED",
-                        buffer_post_id=post_id,
+                if post.status not in ("SCHEDULED", "PUBLISHED", "CANCELLED"):
+                    raise HTTPException(
+                        409, "Buffer 게시물 상태가 예약, 게시 완료 또는 취소 상태가 아닙니다."
                     )
+                cancelled = entry.status == "CANCELLED" or state.get("publication") == "CANCELLED"
+                if cancelled and post.status == "SCHEDULED":
+                    raise HTTPException(409, "취소된 예약은 다시 예약 상태로 되돌릴 수 없습니다.")
+                if post.status == "CANCELLED":
+                    if entry.status == "PUBLISHED":
+                        raise HTTPException(
+                            409, "이미 게시 완료된 기록은 취소 상태로 되돌릴 수 없습니다."
+                        )
+                    if not state.get("notion_id"):
+                        raise HTTPException(
+                            409,
+                            "동기화할 Notion 게시 카드가 없어 취소 상태를 다시 실행할 수 없습니다.",
+                        )
+                    sync = resources.read(
+                        resources.operation_key(
+                            "notion",
+                            "publication_cancelled",
+                            request.video_id,
+                            request.video_version,
+                        )
+                    )
+                    if sync is not None:
+                        if sync.status == "DONE":
+                            card = _saved_publication_card(state)
+                            if _cancelled_sync_matches(state, sync, card, post_id=post_id):
+                                raise HTTPException(
+                                    409, "이미 Notion 취소 상태 동기화가 완료됐습니다."
+                                )
+                            raise HTTPException(
+                                409,
+                                "Notion 취소 상태 작업 기록이 현재 카드와 다릅니다. "
+                                "수동으로 확인해야 합니다.",
+                            )
+                        if sync.status == "UNKNOWN":
+                            raise HTTPException(
+                                409, "이전 Notion 취소 상태 반영 결과를 수동으로 확인해야 합니다."
+                            )
+                        if sync.in_progress:
+                            raise HTTPException(
+                                409, "Notion 취소 상태 동기화가 이미 진행 중입니다."
+                            )
+                recheck_admin(token)
+                if post.status == "CANCELLED":
+                    if entry.status != "CANCELLED" or entry.buffer_post_id is None:
+                        videos.save_publication(request, "CANCELLED", buffer_post_id=post_id)
+                    next_publication: Literal["PENDING", "CANCELLED"] = "CANCELLED"
+                else:
+                    if entry.buffer_post_id is None:
+                        if cancelled:
+                            next_status: videos.Status = "CANCELLED"
+                        elif entry.status == "PUBLISHED":
+                            next_status = "PUBLISHED"
+                        else:
+                            next_status = "SCHEDULED"
+                        videos.save_publication(request, next_status, buffer_post_id=post_id)
+                    next_publication = "PENDING"
                 run_records.start_verification(
                     run_id, admin_id, request.digest(), booking.operation_key, post_id
                 )
@@ -152,7 +203,7 @@ def recovery_router(
                         config,
                         {
                             "buffer_post_id": post_id,
-                            "publication": "PENDING",
+                            "publication": next_publication,
                             "publication_error": "",
                         },
                         as_node="B01",

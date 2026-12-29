@@ -18,7 +18,7 @@ from .db import connect
 from .settings import LOCK_TIMEOUT
 
 Decision = Literal["approve", "redo_video", "edit_conti", "discard"]
-Status = Literal["SCHEDULED", "PUBLISHED", "FAILED", "UNKNOWN"]
+Status = Literal["SCHEDULED", "PUBLISHED", "CANCELLED", "FAILED", "UNKNOWN"]
 
 
 @dataclass(frozen=True)
@@ -168,6 +168,8 @@ def save_publication(
             raise FatalError("이 실행은 다른 승인으로 이미 예약했습니다.")
         if old.status == "PUBLISHED" and status != "PUBLISHED":
             raise FatalError("이미 게시된 기록은 되돌리지 않습니다.")
+        if old.status == "CANCELLED" and status not in ("CANCELLED", "PUBLISHED"):
+            raise FatalError("취소된 예약은 다시 예약 상태로 되돌리지 않습니다.")
         for name in ("buffer_post_id", "published_at", "permalink"):
             before, after = getattr(old, name), getattr(new, name)
             if after is None:

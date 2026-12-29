@@ -289,3 +289,27 @@ def test_rejected_review_cannot_be_published_even_by_sql(run: str) -> None:
             " values (%s, 1, %s, 'UNKNOWN')",
             (run, "a" * 64),
         )
+
+
+def test_cancelled_publication_transitions_and_preserves_post_id(run: str) -> None:
+    video = made(run)
+    add_review(answer(video, 1))
+    request = asked(video)
+    booked = save_publication(request, "SCHEDULED", buffer_post_id=f"{run}-post")
+    cancelled = save_publication(request, "CANCELLED")
+    assert cancelled == publication(run) == replace(booked, status="CANCELLED")
+    assert save_publication(request, "CANCELLED") == cancelled
+
+    for forbidden in ("SCHEDULED", "FAILED", "UNKNOWN"):
+        with pytest.raises(FatalError, match="취소된 예약"):
+            save_publication(request, forbidden)
+    assert publication(run) == cancelled
+
+    published = save_publication(request, "PUBLISHED", published_at=SENT, permalink=REEL)
+    assert (
+        published
+        == publication(run)
+        == replace(cancelled, status="PUBLISHED", published_at=SENT, permalink=REEL)
+    )
+    with pytest.raises(FatalError, match="되돌리지"):
+        save_publication(request, "CANCELLED")

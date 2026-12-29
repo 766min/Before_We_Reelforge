@@ -2356,3 +2356,400 @@ def test_publication_scheduled_sync_real_notion_guard_blocks_stale_write(
     else:
         assert updates == [{"Buffer Post ID": "post"}]
         assert record.status == "UNKNOWN"
+
+
+def test_publication_cancelled_sync_pg_graph_end_to_end(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PG 그래프에서 V01(CANCELLED)이 Notion 반영 후 X01 -> END(MANUAL_REQUIRED)로 끝난다."""
+    from test_graph import Run
+
+    from adapters.approved_video import ApprovedVideos
+    from reelforge import runs, topic_discovery
+    from reelforge.recovery_nodes import RecoverPublicationNode
+
+    install_transport(monkeypatch)
+    path = tmp_path / "approved.mp4"
+    path.write_bytes(CONTENT)
+    cards, publisher = Cards(run_id), Publisher()
+    effects: list[str] = []
+
+    class Notifier:
+        def send(self, text: str) -> None:
+            effects.append(text)
+
+    def build(saver: Any) -> Any:
+        flow = build_publication_nodes(
+            storage=ApprovedVideos(root_folder_id="root"),
+            records=cast(RecordStore, cards),
+            publisher=publisher,
+            can_share=lambda _s: True,
+        )
+        assessed = {
+            run_id + "@1": selected_result(run_id),
+            "b@1": {**selected_result("b"), "score": 59},
+            "c@1": {**selected_result("c"), "score": 58},
+        }
+        return Run(
+            saver=saver,
+            P04=lambda _s: {"phase": "GENERAL", "expected": list(assessed)},
+            E01=lambda _s: {"results": assessed},
+            M03=lambda _s: {
+                "video_id": run_id,
+                "video_version": 1,
+                "preview_ref": str(path),
+                "preview_sha256": HASH,
+                "qc": True,
+                "caption": "문구",
+                "channel_id": "channel",
+                "publish_at": DUE,
+            },
+            **flow.as_graph_nodes(),
+            X01=RecoverPublicationNode(publisher.result, tmp_path, lambda _t: True),
+        ).app
+
+    first: Input = {
+        "run_id": run_id,
+        "dedup_key": run_id,
+        "config_rev": "1",
+        "topic_id": "topic",
+        "source_refs": ["source"],
+    }
+    notifier = Notifier()
+    waiting = runs.start(first, build, notifier)
+    reply = {
+        "request_id": waiting.interrupts[0].value["request_id"],
+        "decision": "approve",
+        "reviewer_id": run_id,
+        "role": "USER",
+    }
+    scheduled = runs.answer(run_id, reply, build, notifier)
+    assert run_status(scheduled) == "SCHEDULED"
+    assert cards.card and cards.card["Publish Status"] == "SCHEDULED"
+    # 운영자가 Notion Scheduled At을 바꿔도 CANCELLED 동기화는 실패하지 않는다
+    edited_time = "2099-12-26T03:00:00+00:00"
+    cards.card["date:Scheduled At:start"] = edited_time
+
+    publisher.post = PostResult("CANCELLED", None)
+    stopped = runs.proceed(run_id, build, notifier)
+    assert run_status(stopped) == "MANUAL_REQUIRED"
+    assert not stopped.next and not stopped.interrupts
+    assert stopped.values["publication"] == "CANCELLED"
+    assert stopped.values["cleanup_verified"] is False
+    assert "MANUAL_REQUIRED" not in topic_discovery.TERMINAL_STATUSES
+
+    assert cards.card["Publish Status"] == "CANCELLED"
+    assert cards.card["Buffer Post ID"] == "post"
+    assert cards.card["date:Scheduled At:start"] == edited_time
+    assert cards.card["Storage Status"] == "PENDING"
+    saved = videos.publication(run_id)
+    assert saved and (saved.status, saved.buffer_post_id) == ("CANCELLED", "post")
+    cancel_key = resources.operation_key("notion", "publication_cancelled", run_id, 1)
+    cancel_record = resources.read(cancel_key)
+    assert cancel_record is not None and (cancel_record.status, cancel_record.external_id) == (
+        "DONE",
+        PAGE,
+    )
+    assert any("게시가 취소됐어요" in text for text in effects)
+
+
+def test_publication_cancelled_sync_retryable_error_keeps_run_at_v01(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Notion CANCELLED 동기화 중 RetryableError면 V01에 멈춰 재시도한다."""
+    from test_graph import Run
+
+    from adapters import run_records
+    from adapters.approved_video import ApprovedVideos
+    from reelforge import runs
+    from reelforge.recovery_nodes import RecoverPublicationNode
+
+    install_transport(monkeypatch)
+    path = tmp_path / "approved.mp4"
+    path.write_bytes(CONTENT)
+    cards, publisher = Cards(run_id), Publisher()
+    effects: list[str] = []
+    fail_cancel = True
+    orig_set_status = cards.set_status
+
+    def flaky_set_status(
+        database: Any,
+        key: Any,
+        column: str,
+        value: str,
+        *,
+        page_id: str,
+        before_write: PublicationWriteGuard | None = None,
+    ) -> None:
+        nonlocal fail_cancel
+        if value == "CANCELLED" and fail_cancel:
+            fail_cancel = False
+            raise _retryable("transient cancel sync error", 600)
+        orig_set_status(database, key, column, value, page_id=page_id, before_write=before_write)
+
+    monkeypatch.setattr(cards, "set_status", flaky_set_status)
+
+    class Notifier:
+        def send(self, text: str) -> None:
+            effects.append(text)
+
+    def build(saver: Any) -> Any:
+        flow = build_publication_nodes(
+            storage=ApprovedVideos(root_folder_id="root"),
+            records=cast(RecordStore, cards),
+            publisher=publisher,
+            can_share=lambda _s: True,
+        )
+        assessed = {
+            run_id + "@1": selected_result(run_id),
+            "b@1": {**selected_result("b"), "score": 59},
+            "c@1": {**selected_result("c"), "score": 58},
+        }
+        return Run(
+            saver=saver,
+            P04=lambda _s: {"phase": "GENERAL", "expected": list(assessed)},
+            E01=lambda _s: {"results": assessed},
+            M03=lambda _s: {
+                "video_id": run_id,
+                "video_version": 1,
+                "preview_ref": str(path),
+                "preview_sha256": HASH,
+                "qc": True,
+                "caption": "문구",
+                "channel_id": "channel",
+                "publish_at": DUE,
+            },
+            **flow.as_graph_nodes(),
+            X01=RecoverPublicationNode(publisher.result, tmp_path, lambda _t: True),
+        ).app
+
+    first: Input = {
+        "run_id": run_id,
+        "dedup_key": run_id,
+        "config_rev": "1",
+        "topic_id": "topic",
+        "source_refs": ["source"],
+    }
+    notifier = Notifier()
+    waiting = runs.start(first, build, notifier)
+    reply = {
+        "request_id": waiting.interrupts[0].value["request_id"],
+        "decision": "approve",
+        "reviewer_id": run_id,
+        "role": "USER",
+    }
+    runs.answer(run_id, reply, build, notifier)
+
+    publisher.post = PostResult("CANCELLED", None)
+    with pytest.raises(RetryableError, match="transient cancel sync error"):
+        runs.proceed(run_id, build, notifier)
+    rec = run_records.get_run(run_id)
+    assert rec is not None and rec.status == "FAILED"
+    cancel_key = resources.operation_key("notion", "publication_cancelled", run_id, 1)
+    mid_record = resources.read(cancel_key)
+    assert mid_record is not None and mid_record.status == "PENDING"
+    assert cards.card and cards.card["Publish Status"] == "SCHEDULED"
+
+    done = runs.proceed(run_id, build, notifier)
+    assert run_status(done) == "MANUAL_REQUIRED"
+    assert done.values["publication"] == "CANCELLED"
+    assert cards.card["Publish Status"] == "CANCELLED"
+    done_record = resources.read(cancel_key)
+    assert done_record is not None and done_record.status == "DONE"
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("Publish Status", "PUBLISHED"),
+        ("Publish Status", "FAILED"),
+        ("Publish Status", "UNKNOWN"),
+        ("Publish Status", ""),
+        ("Publish Status", None),
+        ("Buffer Post ID", "other-post"),
+        ("Instagram URL", "https://instagram.com/p/123"),
+        ("Published At", SENT.isoformat()),
+    ],
+)
+def test_publication_cancelled_sync_refuses_invalid_card_states(
+    run_id: str, tmp_path: Path, field: str, bad_value: Any
+) -> None:
+    """CANCELLED 동기화는 PUBLISHED/충돌 Buffer Post ID/게시 근거를 0회 쓰기로 거부한다."""
+    s, _storage, cards, publisher, flow, _sched_key = _booked(run_id, tmp_path)
+    publisher.post = PostResult("CANCELLED", None)
+    assert cards.card
+    cards.card[field] = bad_value
+    writes_before = len(cards.writes)
+
+    with pytest.raises(ManualRequiredError):
+        flow["V01"](s)
+    assert len(cards.writes) == writes_before
+    cancel_key = resources.operation_key(
+        "notion", "publication_cancelled", s["video_id"], s["video_version"]
+    )
+    record = resources.read(cancel_key)
+    assert record is not None and record.status == "PENDING" and not record.in_progress
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_publication_cancelled_sync_crash_recovery_sent(
+    run_id: str, tmp_path: Path, matches: bool
+) -> None:
+    """CANCELLED 동기화 크래시 복구: SENT 저널에서 매칭 카드는 0회 쓰기로 DONE, 불일치는 UNKNOWN."""
+    s, _storage, cards, publisher, flow, _sched_key = _booked(run_id, tmp_path)
+    publisher.post = PostResult("CANCELLED", None)
+    cancel_key = resources.operation_key(
+        "notion", "publication_cancelled", s["video_id"], s["video_version"]
+    )
+    digest = sha256(json.dumps([PAGE, "post", "CANCELLED"]).encode("utf-8")).hexdigest()
+    claim = resources.claim(
+        "notion",
+        "publication_cancelled",
+        s["video_id"],
+        s["video_version"],
+        content_hash=digest,
+        run_id=s["run_id"],
+        parent_id=cards.source_id("Publications"),
+    )
+    resources.mark_sent(claim)
+    with connect() as conn:
+        conn.execute(
+            "update external_resources set claim_expires_at = clock_timestamp()"
+            " - interval '1 minute' where operation_key = %s",
+            (cancel_key,),
+        )
+
+    assert cards.card
+    if matches:
+        cards.card["Buffer Post ID"] = "post"
+        cards.card["Publish Status"] = "CANCELLED"
+        cards.card["date:Scheduled At:start"] = "2099-12-26T04:00:00+00:00"
+    else:
+        cards.card["Buffer Post ID"] = "post"
+        cards.card["Publish Status"] = "SCHEDULED"
+    writes_before = len(cards.writes)
+
+    if matches:
+        assert flow["V01"](s) == {"publication": "CANCELLED"}
+        assert len(cards.writes) == writes_before
+        record = resources.read(cancel_key)
+        assert record is not None and (record.status, record.external_id) == ("DONE", PAGE)
+    else:
+        with pytest.raises(ManualRequiredError):
+            flow["V01"](s)
+        assert len(cards.writes) == writes_before
+        record = resources.read(cancel_key)
+        assert record is not None and record.status == "UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("Publish Status", "PUBLISHED"),
+        ("Buffer Post ID", "other-post"),
+        ("Drive File ID", "other-drive-file"),
+        ("Instagram URL", REEL),
+    ],
+)
+def test_publication_cancelled_sync_real_notion_guard_blocks_stale_write2(
+    run_id: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    column: str,
+    value: Any,
+) -> None:
+    """CANCELLED 동기화에서 write1 이후 write2 최종 조회 행이 달라지면 상태 쓰기를 막는다."""
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+
+    from fastmcp import Client
+
+    from adapters import notion
+
+    s = approved(run_id, tmp_path)
+    storage, publisher = Storage(), Publisher()
+    source = "notion_publications_data_source_id"
+    board = storyboard_row(run_id)
+    board["Drive File ID"] = BOARD_FILE.replace("_", r"\_")
+    card: dict[str, Any] | None = None
+    updates: list[dict[str, Any]] = []
+    mutate_on_fetch = False
+    for name in notion.DATA_SOURCES:
+        monkeypatch.setenv(name, name.lower())
+
+    @asynccontextmanager
+    async def connection() -> AsyncIterator[Client[Any]]:
+        yield cast(Client[Any], object())
+
+    async def notion_call(client: Any, tool: str, arguments: dict[str, Any], **kw: Any) -> Any:
+        nonlocal card, mutate_on_fetch
+        if tool == "notion-query-data-sources":
+            query = arguments["data"]
+            is_board = query["data_source_url"] == "collection://" + BOARD_SOURCE
+            row = board if is_board else card
+            expected = {f["property"]: f["value"]["value"] for f in query["filter"]["filters"]}
+            matched = row is not None and all(row.get(k) == v for k, v in expected.items())
+            return {"results": [row] if matched else [], "has_more": False}
+        if tool == "notion-fetch":
+            is_board = arguments["id"].endswith(BOARD)
+            row = board if is_board else card
+            assert row is not None
+            if not is_board and mutate_on_fetch:
+                mutate_on_fetch = False
+                row[column] = value
+            owner = BOARD_SOURCE if is_board else source
+            return {
+                "metadata": {"type": "page"},
+                "url": row["url"],
+                "text": (
+                    f'<page url="{row["url"]}"><ancestor-path>'
+                    f'<parent-data-source url="collection://{owner}"></parent-data-source>'
+                    "</ancestor-path><properties>" + json.dumps(row) + "</properties></page>"
+                ),
+            }
+        if tool == "notion-create-pages":
+            card = dict(arguments["pages"][0]["properties"])
+            card["Storyboard"] = json.dumps(["https://www.notion.so/Chosen-storyboard-" + BOARD])
+            card["Previous Version"] = "[]"
+            card["url"] = "https://www.notion.so/" + PAGE
+            return {"pages": [{"id": PAGE}]}
+        if tool == "notion-update-page":
+            assert card is not None
+            updates.append(dict(arguments["properties"]))
+            card.update(arguments["properties"])
+            return {}
+        pytest.fail("unexpected Notion tool " + tool)
+
+    monkeypatch.setattr(notion, "connect", connection)
+    monkeypatch.setattr(notion, "call", notion_call)
+    records = notion.NotionRecords()
+    orig_set_status = records.set_status
+
+    def hooked_set_status(*args: Any, **kwargs: Any) -> None:
+        nonlocal mutate_on_fetch
+        mutate_on_fetch = True
+        orig_set_status(*args, **kwargs)
+
+    flow = build_publication_nodes(
+        storage=storage,
+        records=cast(RecordStore, records),
+        publisher=publisher,
+        can_share=lambda _s: True,
+    ).as_graph_nodes()
+    s["drive_file_id"] = flow["S01"](s)["drive_file_id"]
+    s["notion_id"] = flow["S02"](s)["notion_id"]
+    booked = flow["B01"](s)
+    s["buffer_post_id"] = booked["buffer_post_id"]
+    s["publication"] = booked["publication"]
+    assert card is not None
+    updates.clear()
+    publisher.post = PostResult("CANCELLED", None)
+    monkeypatch.setattr(records, "set_status", hooked_set_status)
+
+    with pytest.raises(ManualRequiredError):
+        flow["V01"](s)
+
+    cancel_key = resources.operation_key("notion", "publication_cancelled", s["video_id"], 1)
+    record = resources.read(cancel_key)
+    assert record is not None and record.status == "UNKNOWN"
+    assert updates == [{"Buffer Post ID": "post"}]
