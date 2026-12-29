@@ -234,7 +234,7 @@ def test_screen_gets_only_what_viewers_see(tools: Tools, audio: list[Path], tmp_
     assert (tools.props["speaker"], tools.props["background"]) == ("doldori", "cafe")
     assert [scene["visual"] for scene in tools.props["scenes"]] == [s["visual"] for s in SCENES]
     assert tools.props["scenes"][0].keys() == {
-        *("subtitle", "visual", "frames", "captions", "audio_sha256")
+        *("subtitle", "visual", "frames", "captions", "audio_sha256", "direction")
     }
 
 

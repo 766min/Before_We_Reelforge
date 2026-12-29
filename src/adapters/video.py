@@ -22,6 +22,7 @@ from pydantic import BaseModel, FiniteFloat
 from common.exceptions import DoesNotFitError, FatalError, ManualRequiredError, RetryableError
 from common.private_folder import make_private_folder
 from ports.speech import Word, words_match
+from storyboard.direction import direct
 from storyboard.pilot import validate_saved
 
 # 임시값. 영상 규격은 팀에서 아직 정하지 않았다 (BEF-5)
@@ -93,6 +94,7 @@ def make_timeline(
     """장면마다 무엇을 몇 프레임 동안 보여 줄지 정한다. 그대로 make_video와 Remotion에 넘긴다.
 
     timings는 M01이 만든 timings.json의 내용, timings_sha256은 M01이 State로 넘긴 해시다.
+    background는 장면의 글에 어울리는 장소가 없을 때 쓴다.
     """
     if background not in BACKGROUNDS:
         raise FatalError(f"없는 배경입니다. 고를 수 있는 배경: {', '.join(BACKGROUNDS)}")
@@ -114,6 +116,7 @@ def make_timeline(
         raise FatalError("음성 시간표가 이 콘티로 만든 것이 아닙니다.")
 
     scenes = []
+    said = []
     before = 0.0
     for n, (scene, spoken) in enumerate(zip(board.scenes, voice.scenes, strict=True), start=1):
         if abs(spoken.start - before) > 0.001:  # M01은 소수 셋째 자리에서 반올림한다
@@ -131,15 +134,19 @@ def make_timeline(
             raise FatalError(
                 f"{n}번째 장면이 짧아 {steps}단계를 다 보여 줄 수 없습니다. 콘티를 고쳐야 합니다."
             )
+        captions = _captions(spoken, round(seconds * FPS))
+        said.append([caption["text"] for caption in captions])
         scenes.append(
             {
                 "subtitle": scene.subtitle,
                 "visual": visual,
                 "frames": frames,
-                "captions": _captions(spoken, round(seconds * FPS)),
+                "captions": captions,
                 "audio_sha256": spoken.audio_sha256,
             }
         )
+    for made, plan in zip(scenes, direct(board.scenes, said, background), strict=True):
+        made["direction"] = plan
     return {
         # 화면에는 쓰지 않는다. M03이 지금 고른 콘티와 음성의 것인지 확인한다
         "candidate_id": board.candidate_id,

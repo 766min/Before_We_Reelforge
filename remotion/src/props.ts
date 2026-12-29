@@ -1,3 +1,5 @@
+import type { Direction } from "./direction";
+
 // src/adapters/video.py가 넘기는 값. 화면 칸은 src/storyboard/pilot.py와 같다
 export type Visual =
   | { kind: "flow"; steps: string[]; highlight_steps: number[] }
@@ -21,6 +23,7 @@ export type Scene = {
   subtitle: string;
   visual: Visual;
   frames: number;
+  direction?: Direction; // 이 값이 없는 예전 시간표는 background 한 곳에서 말한다
   captions: Caption[];
 };
 

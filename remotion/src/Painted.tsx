@@ -4,8 +4,8 @@ import * as THREE from "three";
 import { Woolly } from "./craft";
 import type { Spot } from "./parts";
 
-/** 지금 컷에서 카메라가 있는 곳과 뒤쪽의 선명한 정도(0~1). 컷이 바뀔 때만 달라져야 한다. */
-export const Eye = createContext<{ at: Spot; sharp: number }>({ at: [0, 1.3, 6], sharp: 1 });
+/** 지금 컷에서 카메라가 있는 곳과 뒤쪽의 선명한 정도(0~1). 컷이 바뀔 때만 달라져야 한다. 카메라가 계속 움직이면 null이다. */
+export const Eye = createContext<{ at: Spot; sharp: number } | null>({ at: [0, 1.3, 6], sharp: 1 });
 
 const MAX = 4096; // 그림의 가로세로 최대 크기
 const FINE = (1.3 * 1920) / (2 * Math.tan(THREE.MathUtils.degToRad(21))); // 거리 1에서 길이 1을 나누는 점의 수. 화면보다 조금 촘촘하다
@@ -27,9 +27,22 @@ type Props = {
  * 뒤쪽에 서는 펠트 소품. 컷마다 한 번만 그려 두고 그 그림을 세워 놓는다.
  * 털을 매번 다시 그리면 영상 만드는 시간이 두 배가 넘는다.
  */
-export const Painted = ({ shape, at, turn = [0, 0, 0], size = 1, fur = 0.03, dense = 5000, wide = 0.007, light, shadow, sway = 0 }: Props) => {
-  const gl = useThree((state) => state.gl);
+export const Painted = (props: Props) => {
   const eye = useContext(Eye);
+  return eye ? <Card {...props} eye={eye} /> : <Solid {...props} />;
+};
+
+/** 카메라가 돌아도 납작해 보이지 않게 모양 그대로 세운다. 대신 털을 성기게 심는다. */
+const Solid = ({ shape, at, turn = [0, 0, 0], size = 1, fur = 0.03, dense = 5000, light, sway = 0 }: Props) => (
+  <group position={at} rotation={[0, 0, sway]}>
+    <group rotation={turn} scale={size}>
+      <Woolly shape={shape} fur={fur} dense={dense * 0.25} wide={0.012} far={!light} />
+    </group>
+  </group>
+);
+
+const Card = ({ shape, at, turn = [0, 0, 0], size = 1, fur = 0.03, dense = 5000, wide = 0.007, light, shadow, sway = 0, eye }: Props & { eye: { at: Spot; sharp: number } }) => {
+  const gl = useThree((state) => state.gl);
   const scene = useMemo(() => new THREE.Scene(), []);
   const { target, material, camera, middle, wideAll, highAll } = useMemo(() => {
     const from = new THREE.Vector3(...eye.at);
