@@ -15,7 +15,7 @@ from adapters.checkpoint import open_run
 from adapters.users import Role, User
 from common.exception_handlers import register_exception_handlers
 from common.exceptions import RetryableError
-from reelforge import waiting
+from reelforge import runs, waiting
 from reelforge.auth import COOKIE
 from reelforge.runs import start
 from reelforge.selection_api import selection_router
@@ -268,7 +268,7 @@ def test_revoke_inside_run_lock(run_id: str, monkeypatch: pytest.MonkeyPatch, st
 
     site = Site(run_id, Run((80, 80, 59)))
     request = site.request()["request_id"]
-    original = waiting.runs.open_run
+    original = runs.open_run
     entered = []
 
     @contextmanager
@@ -281,7 +281,7 @@ def test_revoke_inside_run_lock(run_id: str, monkeypatch: pytest.MonkeyPatch, st
                 site.login("USER")
             yield saver
 
-    monkeypatch.setattr(waiting.runs, "open_run", locked)
+    monkeypatch.setattr(runs, "open_run", locked)
     assert site.send("select", selected_id="a@1").status_code == status
     assert entered == [run_id]
     site.login("ADMIN")

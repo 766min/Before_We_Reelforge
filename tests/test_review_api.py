@@ -19,7 +19,7 @@ from adapters.checkpoint import open_run
 from adapters.users import Role, User
 from common.exception_handlers import register_exception_handlers
 from common.exceptions import FatalError
-from reelforge import waiting
+from reelforge import runs, waiting
 from reelforge.auth import COOKIE
 from reelforge.review_api import review_router
 from reelforge.runs import start
@@ -401,7 +401,7 @@ def test_revoke_inside_run_lock(
 
     site = Site(run_id, tmp_path / "v.mp4")
     request = site.request()["request_id"]
-    original = waiting.runs.open_run
+    original = runs.open_run
     entered = []
 
     @contextmanager
@@ -414,7 +414,7 @@ def test_revoke_inside_run_lock(
                 site.login(None)
             yield saver
 
-    monkeypatch.setattr(waiting.runs, "open_run", locked)
+    monkeypatch.setattr(runs, "open_run", locked)
     assert site.send("approve").status_code == status
     assert entered == [run_id]
     site.login("USER")
