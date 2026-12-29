@@ -17,7 +17,7 @@ from common.exceptions import FatalError, ManualRequiredError
 from ports.notifier import Notifier
 
 from . import runs
-from .auth import current_admin
+from .auth import Token, current_admin, current_user, logged_in
 from .graph import run_status
 from .runs import Build
 
@@ -125,8 +125,12 @@ def confirm_router(
     """CONFIRM 단계에 멈춘 실행 목록, 단건 상태, 관리자 확인 응답 라우터를 만든다."""
     router = APIRouter(prefix="/admin/confirmations", dependencies=[Depends(current_admin)])
 
+    def recheck_admin(token: str | None) -> None:
+        """읽거나 해시를 구하는 사이에 로그아웃했거나 권한이 바뀌었으면 막는다."""
+        current_admin(current_user(logged_in(token)))
+
     @router.get("")
-    def list_confirmations() -> list[dict[str, Any]]:
+    def list_confirmations(token: Token = None) -> list[dict[str, Any]]:
         views: list[dict[str, Any]] = []
         run_ids = run_views.with_status("MANUAL_REQUIRED")
         with run_views.open_to_read() as saver:
@@ -144,13 +148,15 @@ def confirm_router(
                         "request": request,
                     }
                 )
+        recheck_admin(token)
         return views
 
     @router.get("/{run_id}")
-    def get_confirmation(run_id: RunId) -> dict[str, Any]:
+    def get_confirmation(run_id: RunId, token: Token = None) -> dict[str, Any]:
         working = run_views.is_working(run_id)
         with run_views.open_to_read() as saver:
             snapshot = _read_committed(build, saver, run_id)
+        recheck_admin(token)
         if snapshot.values.get("run_id") != run_id:
             raise HTTPException(404, "실행을 찾을 수 없습니다.")
         return {
@@ -165,6 +171,7 @@ def confirm_router(
         run_id: RunId,
         body: ConfirmReply,
         admin_id: Annotated[str, Depends(current_admin)],
+        token: Token = None,
     ) -> dict[str, Any]:
         with run_views.open_to_read() as saver:
             snapshot = _read_committed(build, saver, run_id)
@@ -207,6 +214,7 @@ def confirm_router(
                 build,
                 notifier,
                 expected_stage="CONFIRM",
+                check=lambda: recheck_admin(token),
             )
         except runs.StaleAnswerError:
             raise HTTPException(409, "지금 기다리는 확인 요청이 아닙니다.") from None

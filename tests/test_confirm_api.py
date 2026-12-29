@@ -15,8 +15,9 @@ from test_graph import VIDEO, Run  # type: ignore[import-not-found]
 from test_login import PASSWORD, _join, email  # type: ignore[import-not-found]  # noqa: F401
 from test_runs import QUIET, first, on_db, reviewable  # type: ignore[import-not-found]
 
-from adapters import drive, migrate, users
+from adapters import drive, migrate, run_records, users
 from adapters.checkpoint import open_run
+from adapters.db import connect
 from common.exception_handlers import register_exception_handlers
 from common.exceptions import FatalError, ManualRequiredError
 from reelforge import server
@@ -621,3 +622,84 @@ def test_config_rev_mismatch_propagates_500_fatal(
     )
     assert res.status_code == 500
     assert res.json()["code"] == "FATAL"
+
+
+def _log_out(email_addr: str, token: str) -> None:
+    users.logout(token)
+
+
+def _demote(email_addr: str, token: str) -> None:
+    with connect() as conn:
+        conn.execute("update users set role = 'USER' where email = %s", (email_addr,))
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+@pytest.mark.parametrize(("revoke", "expected"), [(_log_out, 401), (_demote, 403)])
+@pytest.mark.parametrize("when", ["hashing", "opening"])
+def test_admin_revoked_while_confirming_cannot_answer(
+    pg_env: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    revoke: Callable[[str, str], None],
+    expected: int,
+    when: str,
+) -> None:
+    """해시를 읽는 동안이나 실행을 여는 사이에 권한을 잃으면 답도 다음 노드도 남지 않는다."""
+    run_id, email_addr = pg_env
+    run = Run(S01=_manual_error("S01 결과 모름"))
+    build = on_db(run)
+    snap = _start_to_confirm(run_id, build)
+    run.calls.clear()
+    before, events = run_records.get_run(run_id), run_records.read(run_id)
+    hashed: list[str] = []
+
+    def read_hash(file_id: str) -> str:
+        hashed.append(file_id)
+        if when == "hashing":
+            revoke(email_addr, token)
+        return str(snap.values["preview_sha256"])
+
+    client = _client_for(build, email_addr, read_drive_sha256=read_hash)
+    token = client.cookies[COOKIE]
+    if when == "opening":
+        real = open_run
+
+        def revoked_open(run_id: str) -> Any:
+            revoke(email_addr, token)
+            return real(run_id)
+
+        monkeypatch.setattr("reelforge.runs.open_run", revoked_open)
+    response = client.post(
+        f"{LIST}/{run_id}",
+        json={
+            "request_id": snap.interrupts[0].value["request_id"],
+            "decision": "done",
+            "feedback": "Drive에서 확인",
+            "drive_file_id": "drv-1",
+        },
+    )
+    assert response.status_code == expected
+    assert hashed == ["drv-1"]
+    assert run.calls == []
+    assert run_records.get_run(run_id) == before
+    assert run_records.read(run_id) == events
+    with open_run(run_id) as saver:
+        after = build(saver).get_state({"configurable": {"thread_id": run_id}})
+    assert after.values["answers"] == snap.values["answers"]
+    assert after.interrupts[0].value == snap.interrupts[0].value
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+@pytest.mark.parametrize("detail", [False, True])
+def test_admin_revoked_while_reading_sees_nothing(pg_env: tuple[str, str], detail: bool) -> None:
+    run_id, email_addr = pg_env
+    build = on_db(Run(S01=_manual_error("S01 결과 모름")))
+    _start_to_confirm(run_id, build)
+
+    def revoking_build(saver: Any) -> Any:
+        _demote(email_addr, "")
+        return build(saver)
+
+    client = _client_for(revoking_build, email_addr)
+    response = client.get(f"{LIST}/{run_id}" if detail else LIST)
+    assert response.status_code == 403
+    assert "S01" not in response.text
