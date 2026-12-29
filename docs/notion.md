@@ -256,3 +256,17 @@ row = create_row(
   - 같은 값으로 다시 부르거나, 작업 기록이 결과를 모르는 `SENT`이거나, 작업 기록 없이 행만 있을 때 모두 새로 만들지 않고 그 행을 돌려줬습니다. `SENT`는 임시 DB의 기록을 바꿔 만들었습니다.
   - 해시가 다르면 작업 기록이 있을 때는 `FatalError`, `create`로 Notion의 행과 직접 비교할 때는 `ManualRequiredError`로 멈췄습니다.
   - 두 번째 판본과 `Previous Version`, 같은 키의 행이 여러 개인 경우는 실제 Notion에서 해 보지 않았습니다. 가짜 응답 테스트로만 확인했습니다.
+
+현재 저장소의 4화자(`doldori`, `ieum`, `suseong`, `master` `@1`)를 Drive에 올리고 `Personas`에 일괄 등록하거나 이미 등록된 행을 확인하려면 [`scripts/register_personas.py`](../scripts/register_personas.py)를 씁니다.
+
+```bash
+# Notion Personas DB에 현재 판본과 해시가 등록돼 있는지 확인 (외부 쓰기 없음)
+uv run python scripts/register_personas.py --check
+
+# Drive 01_personas 폴더에 올리고 Notion Personas에 등록 (external_resources 기록 포함)
+uv run python scripts/register_personas.py
+```
+
+- `--folder-id`를 주지 않으면 `DRIVE_PERSONAS_FOLDER_ID` 또는 `DRIVE_ROOT_FOLDER_ID` 아래의 `01_personas` 폴더를 찾습니다. `01_personas/{speaker_id}` 하위 폴더가 미리 있으면 `vNNN.md`로, 없으면 `01_personas` 아래에 `{speaker_id}-vNNN.md`로 저장합니다.
+- `--include-voice-ids`를 함께 넘기면 `.env`의 `TTS_VOICE_ID_*` 값을 `Voice ID` 컬럼에 적습니다.
+- 실제 `register_personas.py` 4화자 일괄 실행은 가짜 Drive·Notion과 임시 DB로만 확인했고, 운영 Drive·Notion에서의 일괄 실행은 확인 전입니다.
