@@ -3,9 +3,14 @@
 import hashlib
 import json
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from typing import Any
 
+import psycopg
+
 from adapters import adoptions, documents, resources
+from adapters.checkpoint import open_locked
 from adapters.db import connect
 from adapters.notion import _DRIVE_LINK, _fixed, _page_id, _same_content
 from adapters.save_once import create_row
@@ -33,77 +38,153 @@ def register(
         raise ManualRequiredError(f"채택한 정제본의 파일이 다릅니다: {ref.key}")
     question = adopted[1].question  # 앞 판본의 질문은 공유가 막힌 내용일 수 있어 쓰지 않는다
 
-    older: list[DocumentRef] = []
-    while found := documents.previous_stored(ref.document_id, (older or [ref])[-1].version):
-        older.append(DocumentRef(document_id=ref.document_id, version=found.version))
+    with _document_lock(ref.document_id):
+        older: list[DocumentRef] = []
+        while found := documents.previous_stored(ref.document_id, (older or [ref])[-1].version):
+            older.append(DocumentRef(document_id=ref.document_id, version=found.version))
 
-    previous = None
-    verified_older: list[tuple[DocumentRef, str, dict[str, Any]]] = []
-    for old in reversed(older):
-        old_page_id, old_row = _save_til(
-            reader, records, old, _read(reader, old), question, previous, "DRAFT", run_id
+        previous = None
+        verified_older: list[tuple[DocumentRef, str, dict[str, Any]]] = []
+        for old in reversed(older):
+            old_page_id, old_row = _save_til(
+                reader, records, old, _read(reader, old), question, previous, "DRAFT", run_id
+            )
+            verified_older.append((old, old_page_id, old_row))
+            previous = old_page_id
+
+        desired_status = "SUPERSEDED" if _has_active_higher_approved(records, ref) else "ACTIVE"
+
+        page_id, row = _save_til(
+            reader, records, ref, adopted, question, previous, desired_status, run_id
         )
-        verified_older.append((old, old_page_id, old_row))
-        previous = old_page_id
+        if (
+            desired_status == "ACTIVE"
+            and row.get("Version Status") != "ACTIVE"
+            and _has_active_higher_approved(records, ref)
+        ):
+            desired_status = "SUPERSEDED"
+        if row.get("Version Status") != desired_status:
+            records.set_status(
+                "Documents",
+                {"Document ID": ref.document_id, "Version": ref.version},
+                "Version Status",
+                desired_status,
+                page_id=page_id,
+            )
+        # 지연된 ACTIVE 쓰기가 끝난 직후에도 더 높은 승인 판본이 ACTIVE면 하나로 수렴시킨다
+        if desired_status == "ACTIVE" and _has_active_higher_approved(records, ref):
+            desired_status = "SUPERSEDED"
+            records.set_status(
+                "Documents",
+                {"Document ID": ref.document_id, "Version": ref.version},
+                "Version Status",
+                desired_status,
+                page_id=page_id,
+            )
+        evaluation = reader.read_evaluation(ref)
+        if evaluation and row.get("Review Status") != evaluation.decision:
+            records.set_status(
+                "Documents",
+                {"Document ID": ref.document_id, "Version": ref.version},
+                "Review Status",
+                evaluation.decision,
+                page_id=page_id,
+            )
 
+        if desired_status == "ACTIVE" and verified_older:
+            with connect() as conn:
+                approved_versions = {
+                    old.version
+                    for old, _, _ in verified_older
+                    if any(record.decision == "APPROVED" for record in adoptions.history(conn, old))
+                }
+            for old, old_page_id, old_row in verified_older:
+                if old_row.get("Version Status") != "SUPERSEDED" and (
+                    old.version in approved_versions or old_row.get("Version Status") == "ACTIVE"
+                ):
+                    records.set_status(
+                        "Documents",
+                        {"Document ID": old.document_id, "Version": old.version},
+                        "Version Status",
+                        "SUPERSEDED",
+                        page_id=old_page_id,
+                    )
+        return page_id
+
+
+@contextmanager
+def _document_lock(document_id: str) -> Iterator[None]:
+    """문서 ID 단위로 Notion 등록과 상태 동기화를 직렬화한다.
+
+    Notion I/O 동안 DB 트랜잭션을 열어 두지 않도록 autocommit 세션 잠금을 사용한다.
+    """
+    lock_name = f"til_documents:{document_id}"
+    with open_locked(lock_name, f"같은 문서의 Notion 등록이 진행 중입니다: {document_id}") as conn:
+        try:
+            yield
+        finally:
+            with suppress(psycopg.Error):
+                conn.execute(
+                    "select pg_advisory_unlock(hashtextextended(%s, 0))", (lock_name,)
+                ).fetchone()
+
+
+def _approved_higher_versions(ref: DocumentRef) -> list[tuple[DocumentRef, str, str]]:
+    """더 높은 저장 판본 중 최신 채택 결정이 APPROVED인 항목의 (참조, 파일 ID, 해시)."""
     with connect() as conn:
-        higher_versions = [
-            int(row[0])
-            for row in conn.execute(
-                "select version from document_versions"
-                " where document_id = %s and version > %s and status = 'STORED'"
-                " order by version",
-                (ref.document_id, ref.version),
-            ).fetchall()
-        ]
-        newer_approved = any(
-            (latest := adoptions.latest(conn, DocumentRef(document_id=ref.document_id, version=v)))
-            is not None
-            and latest.decision == "APPROVED"
-            for v in higher_versions
-        )
-    desired_status = "SUPERSEDED" if newer_approved else "ACTIVE"
+        rows = conn.execute(
+            "select version, drive_file_id from document_versions"
+            " where document_id = %s and version > %s and status = 'STORED'"
+            " order by version desc",
+            (ref.document_id, ref.version),
+        ).fetchall()
+        approved: list[tuple[DocumentRef, str, str]] = []
+        for version, drive_file_id in rows:
+            higher_ref = DocumentRef(document_id=ref.document_id, version=int(version))
+            latest = adoptions.latest(conn, higher_ref)
+            if latest is not None and latest.decision == "APPROVED" and drive_file_id:
+                approved.append((higher_ref, str(drive_file_id), latest.sha256))
+        return approved
 
-    page_id, row = _save_til(
-        reader, records, ref, adopted, question, previous, desired_status, run_id
+
+def _has_active_higher_approved(records: RecordStore, ref: DocumentRef) -> bool:
+    """더 높은 승인 판본의 실제 Notion 행이 존재하고 ACTIVE로 검증됐는지 확인한다."""
+    approved = _approved_higher_versions(ref)
+    if not approved:
+        return False
+    source_id = records.source_id("Documents")
+    for higher_ref, drive_file_id, approved_sha256 in approved:
+        work = resources.read(
+            resources.operation_key(
+                "notion", "documents", higher_ref.document_id, higher_ref.version
+            )
+        )
+        if work is None or work.parent_id != source_id:
+            continue
+        key: dict[str, str | int] = {
+            "Document ID": higher_ref.document_id,
+            "Version": higher_ref.version,
+        }
+        row: dict[str, Any] | None
+        if work.status == "DONE" and work.external_id:
+            row = records.read("Documents", key, work.external_id)
+        elif work.status == "SENT":
+            row = records.find("Documents", key, source_id=source_id)
+        else:
+            continue
+        if row is not None and _is_verified_active_row(row, drive_file_id, approved_sha256):
+            return True
+    return False
+
+
+def _is_verified_active_row(row: dict[str, Any], drive_file_id: str, expected_sha256: str) -> bool:
+    return (
+        row.get("Type") == "NORMALIZED"
+        and row.get("Version Status") == "ACTIVE"
+        and row.get("Drive File ID") == drive_file_id
+        and row.get("Content Hash") == expected_sha256
+        and _has_valid_drive_url(row, drive_file_id)
     )
-    if row.get("Version Status") != desired_status:
-        records.set_status(
-            "Documents",
-            {"Document ID": ref.document_id, "Version": ref.version},
-            "Version Status",
-            desired_status,
-            page_id=page_id,
-        )
-    evaluation = reader.read_evaluation(ref)
-    if evaluation and row.get("Review Status") != evaluation.decision:
-        records.set_status(
-            "Documents",
-            {"Document ID": ref.document_id, "Version": ref.version},
-            "Review Status",
-            evaluation.decision,
-            page_id=page_id,
-        )
-
-    if not newer_approved and verified_older:
-        with connect() as conn:
-            approved_versions = {
-                old.version
-                for old, _, _ in verified_older
-                if any(record.decision == "APPROVED" for record in adoptions.history(conn, old))
-            }
-        for old, old_page_id, old_row in verified_older:
-            if old_row.get("Version Status") != "SUPERSEDED" and (
-                old.version in approved_versions or old_row.get("Version Status") == "ACTIVE"
-            ):
-                records.set_status(
-                    "Documents",
-                    {"Document ID": old.document_id, "Version": old.version},
-                    "Version Status",
-                    "SUPERSEDED",
-                    page_id=old_page_id,
-                )
-    return page_id
 
 
 def _read(reader: AdoptionEvidenceReader, ref: DocumentRef) -> tuple[StoredTil, _ParsedMarkdown]:
@@ -252,10 +333,14 @@ def _verify_saved_page(
     return None
 
 
-def _check_drive_url(row: dict[str, Any], file_id: str) -> None:
+def _has_valid_drive_url(row: dict[str, Any], file_id: str) -> bool:
     shown = row.get("Drive URL")
     link = _DRIVE_LINK.fullmatch(shown) if isinstance(shown, str) else None
-    if link is None or link[1] != file_id:
+    return link is not None and link[1] == file_id
+
+
+def _check_drive_url(row: dict[str, Any], file_id: str) -> None:
+    if not _has_valid_drive_url(row, file_id):
         raise ManualRequiredError("Documents의 Drive URL이 저장한 파일과 다릅니다. 확인하세요.")
 
 

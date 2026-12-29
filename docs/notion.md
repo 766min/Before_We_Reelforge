@@ -267,7 +267,8 @@ row = create_row(
 | 정제본 | 정제본의 `document_id` | 정제본의 `version` | 채택한 판의 질문. 앞 판본도 같음 | 저장을 마친 바로 앞 판 |
 
 - 업로드한 파일 이름과 올린 사람은 보내지 않습니다.
-- `Version Status`는 더 높은 저장 판본 중 최신 채택 결정이 `APPROVED`인 판이 있으면 `SUPERSEDED`, 없으면 `ACTIVE`이며, 앞 판본은 `DRAFT`로 만듭니다. 대상 판본의 행을 만들거나 검증한 뒤 `Version Status`와 `Review Status`(최근 평가가 있을 때)를 DB 기준으로 동기화합니다. 앞 판본 중 승인 기록이 있거나 현재 `ACTIVE`인 행은 대상 판본이 `ACTIVE`로 확인된 뒤에만 `SUPERSEDED`로 바꿉니다.
+- 같은 `document_id`의 등록과 상태 동기화는 PostgreSQL 세션 advisory lock(`open_locked`, 키 `til_documents:{document_id}`)으로 직렬화해 Notion I/O 중 DB 트랜잭션을 열어 두지 않습니다. 같은 문서를 다른 곳에서 등록 중이면 기다리지 않고 `RetryableError`를 냅니다.
+- `Version Status`는 더 높은 저장 판본 중 최신 채택 결정이 `APPROVED`이면서 실제 Notion 행 존재(`DONE`은 직접 읽기, `SENT`는 조회)와 `ACTIVE` 상태(형식·Drive 파일 ID·해시·`Drive URL` 포함)가 검증된 경우에만 `SUPERSEDED`, 아직 행이 없거나 `ACTIVE`가 아니면 `ACTIVE`로 두며, 앞 판본은 `DRAFT`로 만듭니다. 대상 판본의 행을 만들거나 검증한 뒤 쓰기 직전·직후에 더 높은 승인 판본의 `ACTIVE` 여부를 다시 확인해 지연된 쓰기가 있어도 최종 `ACTIVE`가 하나로 수렴하게 하고, `Review Status`(최근 평가가 있을 때)를 DB 기준으로 동기화합니다. 앞 판본 중 승인 기록이 있거나 현재 `ACTIVE`인 행은 대상 판본이 `ACTIVE`로 검증된 뒤에만 `SUPERSEDED`로 바꿉니다.
 - 이미 끝난(`DONE`) 원문·앞 판본·대상 행은 작업 기록의 해시와 데이터 소스가 같으면 다시 쓰기 전에 `RecordStore.read`로 페이지를 직접 읽어 데이터 소스, ID·버전, 고정 컬럼, `Drive URL`이 맞고 휴지통에 없는지 확인합니다. 다르거나 휴지통에 있으면 작업을 `UNKNOWN`으로 남기고 `ManualRequiredError`를 냅니다. 작업 기록의 해시나 데이터 소스가 다르면 행을 건드리지 않고 `FatalError`로 멈춥니다. 모두 만든 뒤에 다시 부르면 `rows` 조회 없이 직접 읽기만 씁니다(`rows` 0번).
 - 채택한 파일의 해시가 다르거나, 원문을 저장하지 않았거나, revision이 `rN` 모양이 아니면 `ManualRequiredError`를 냅니다. 나머지 오류의 뜻은 `create_row`와 같습니다.
 - 가짜 Notion으로만 시험했습니다. 실제 Notion에서는 확인하지 않았습니다.

@@ -2,7 +2,9 @@
 
 import json
 import os
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from typing import Any, cast
 
@@ -713,3 +715,215 @@ def test_set_status_error_propagates_and_retry_converges(world: World, applied: 
     world.register(second)
     assert world.row(first.document_id, 1)["Version Status"] == "SUPERSEDED"
     assert world.row(second.document_id, 2)["Version Status"] == "ACTIVE"
+
+
+def _active_versions(world: World, document_id: str) -> list[int]:
+    return sorted(
+        row["Version"]
+        for row in world.rows("NORMALIZED")
+        if row["Document ID"] == document_id and row.get("Version Status") == "ACTIVE"
+    )
+
+
+def _create_active_v2_row(
+    world: World,
+    source: uploads.Source,
+    v2: DocumentRef,
+    *,
+    previous_page_id: str | None = None,
+) -> dict[str, Any]:
+    issued = documents.read(v2.document_id, v2.version)
+    assert issued is not None and issued.drive_file_id is not None
+    values: dict[str, str | int | float | list[str]] = {
+        "Title": "무엇이 남을까?",
+        "Document ID": v2.document_id,
+        "Version": v2.version,
+        "Type": "NORMALIZED",
+        "Source Documents": [page(world.raw(source))],
+        "Version Status": "ACTIVE",
+        "Drive File ID": issued.drive_file_id,
+        "Drive URL": f"https://drive.google.com/file/d/{issued.drive_file_id}/view",
+        "Content Hash": world.hashes[v2],
+    }
+    if previous_page_id is not None:
+        values["Previous Version"] = [previous_page_id]
+    return save_once.create_row(world.notion, "Documents", values, run_id=world.run_id)
+
+
+@pytest.mark.parametrize(
+    "error", [None, RetryableError("한도"), ManualRequiredError("모름"), Killed()]
+)
+def test_v1_stays_active_on_reregister_when_approved_v2_creation_fails(
+    world: World, error: BaseException | None
+) -> None:
+    source = world.source()
+    first = world.document(source)
+    world.decide(first, APPROVE)
+    world.register(first)
+    second = world.document(source)
+    world.decide(second, APPROVE)
+
+    if error is not None:
+        world.notion.fail_at = world.notion.sent + 1
+        world.notion.after_making = False
+        world.notion.error = error
+        with pytest.raises(type(error)):
+            world.register(second)
+
+    world.register(first)
+    assert world.row(first.document_id, 1)["Version Status"] == "ACTIVE"
+    assert len(world.rows("NORMALIZED")) == 1
+    assert _active_versions(world, first.document_id) == [1]
+
+    if isinstance(error, (ManualRequiredError, Killed)):
+        if isinstance(error, Killed):
+            world.expire()
+        with pytest.raises(ManualRequiredError):
+            world.register(second)
+        assert world.row(first.document_id, 1)["Version Status"] == "ACTIVE"
+        assert _active_versions(world, first.document_id) == [1]
+    else:
+        world.register(second)
+        assert world.row(first.document_id, 1)["Version Status"] == "SUPERSEDED"
+        assert world.row(second.document_id, 2)["Version Status"] == "ACTIVE"
+        assert _active_versions(world, first.document_id) == [2]
+
+
+def test_v1_stays_active_on_reregister_when_approved_v2_is_still_draft(world: World) -> None:
+    source = world.source()
+    first = world.document(source)
+    second = world.document(source)
+    third = world.document(source)
+    world.register(third)
+    assert world.row(first.document_id, 1)["Version Status"] == "DRAFT"
+    assert world.row(second.document_id, 2)["Version Status"] == "DRAFT"
+
+    world.decide(first, APPROVE)
+    world.register(first)
+    assert world.row(first.document_id, 1)["Version Status"] == "ACTIVE"
+    assert world.row(second.document_id, 2)["Version Status"] == "DRAFT"
+
+    world.decide(second, APPROVE)
+    world.notion.status_errors.append((RetryableError("한도"), False))
+    with pytest.raises(RetryableError):
+        world.register(second)
+    assert world.row(second.document_id, 2)["Version Status"] == "DRAFT"
+
+    world.register(first)
+    assert world.row(first.document_id, 1)["Version Status"] == "ACTIVE"
+    assert world.row(second.document_id, 2)["Version Status"] == "DRAFT"
+
+    world.register(second)
+    assert world.row(first.document_id, 1)["Version Status"] == "SUPERSEDED"
+    assert world.row(second.document_id, 2)["Version Status"] == "ACTIVE"
+
+
+def test_concurrent_v1_and_v2_registration_is_serialized_and_converges_to_v2_active(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = world.source()
+    first = world.document(source)
+    world.decide(first, APPROVE)
+    second = world.document(source)
+    other = world.document(source, topic="b")
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_create = world.notion.create
+
+    def blocking_create(database: str, values: dict[str, Any], **options: Any) -> Any:
+        if (
+            values.get("Type") == "NORMALIZED"
+            and values.get("Document ID") == first.document_id
+            and values.get("Version") == 1
+        ):
+            entered.set()
+            assert release.wait(timeout=5)
+        return real_create(database, values, **options)
+
+    monkeypatch.setattr(world.notion, "create", blocking_create)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(world.register, first)
+        try:
+            assert entered.wait(timeout=5)
+            world.decide(second, APPROVE)
+            with pytest.raises(RetryableError, match="진행 중"):
+                world.register(second)
+            world.register(other)
+        finally:
+            release.set()
+        future.result(timeout=5)
+
+    world.register(second)
+    assert world.row(first.document_id, 1)["Version Status"] == "SUPERSEDED"
+    assert world.row(second.document_id, 2)["Version Status"] == "ACTIVE"
+    assert _active_versions(world, first.document_id) == [2]
+
+
+@pytest.mark.parametrize("delay_point", ["before_lock", "during_create", "during_set_status"])
+def test_delayed_v1_write_after_v2_active_converges_to_single_v2_active(
+    world: World, monkeypatch: pytest.MonkeyPatch, delay_point: str
+) -> None:
+    source = world.source()
+    first = world.document(source)
+    world.decide(first, APPROVE)
+    second = world.document(source)
+    triggered = False
+
+    if delay_point == "before_lock":
+        real_read = world.drive.read_document
+
+        def delayed_read(**values: Any) -> bytes:
+            nonlocal triggered
+            data = real_read(**values)
+            if not triggered:
+                triggered = True
+                world.decide(second, APPROVE)
+                world.register(second)
+            return data
+
+        monkeypatch.setattr(world.drive, "read_document", delayed_read)
+    elif delay_point == "during_create":
+        real_create = world.notion.create
+
+        def delayed_create(database: str, values: dict[str, Any], **options: Any) -> Any:
+            nonlocal triggered
+            if (
+                not triggered
+                and values.get("Type") == "NORMALIZED"
+                and values.get("Document ID") == first.document_id
+                and values.get("Version") == 1
+            ):
+                triggered = True
+                world.decide(second, APPROVE)
+                _create_active_v2_row(world, source, second)
+            return real_create(database, values, **options)
+
+        monkeypatch.setattr(world.notion, "create", delayed_create)
+    else:
+        v1_page_id = world.register(first)
+        world.row(first.document_id, 1)["Version Status"] = "DRAFT"
+        real_set_status = world.notion.set_status
+
+        def delayed_set_status(
+            database: str, key: Any, column: str, value: str, *, page_id: str | None = None
+        ) -> None:
+            nonlocal triggered
+            if (
+                not triggered
+                and key == {"Document ID": first.document_id, "Version": 1}
+                and column == "Version Status"
+                and value == "ACTIVE"
+            ):
+                triggered = True
+                world.decide(second, APPROVE)
+                _create_active_v2_row(world, source, second, previous_page_id=v1_page_id)
+            real_set_status(database, key, column, value, page_id=page_id)
+
+        monkeypatch.setattr(world.notion, "set_status", delayed_set_status)
+
+    world.register(first)
+    assert triggered
+    assert world.row(first.document_id, 1)["Version Status"] == "SUPERSEDED"
+    assert world.row(second.document_id, 2)["Version Status"] == "ACTIVE"
+    assert _active_versions(world, first.document_id) == [2]
