@@ -82,6 +82,7 @@ def recovery_router(
         run_id: RunId,
         body: VerifyPublicationReply,
         token: Token = None,
+        admin_id: Annotated[str, Depends(current_admin)] = "",
     ) -> dict[str, Any]:
         if publisher is None:
             raise HTTPException(503, "게시 결과를 확인할 수 없습니다.")
@@ -143,7 +144,9 @@ def recovery_router(
                         "PUBLISHED" if entry.status == "PUBLISHED" else "SCHEDULED",
                         buffer_post_id=post_id,
                     )
-                run_records.started(run_id, _VERIFY_NODE, run_status(snapshot))
+                run_records.start_verification(
+                    run_id, admin_id, request.digest(), booking.operation_key, post_id
+                )
                 try:
                     graph.update_state(
                         config,

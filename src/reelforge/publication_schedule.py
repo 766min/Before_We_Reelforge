@@ -6,21 +6,23 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import APIRouter, Depends, FastAPI
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.types import StateSnapshot
 
-from adapters import run_views, videos
-from common.exceptions import FatalError
+from adapters import run_records, run_views, videos
+from common.exceptions import FatalError, ManualRequiredError
 from ports.notifier import Notifier
 
 from . import runs
 from .auth import Token, current_admin, recheck_admin
 from .graph import RunStatus, run_status
+from .publication_nodes import read_booking
 from .runs import Build
+from .state import State
 
 logger = logging.getLogger(__name__)
 JOB_ID = "publication-check"
@@ -129,6 +131,26 @@ def _require_check(current: datetime) -> Callable[[StateSnapshot], None]:
     def check(snapshot: StateSnapshot) -> None:
         if _next_step(snapshot, current) != "CHECK":
             raise _SkipPublicationCheck()
+        intent = run_records.pending_verification(snapshot.values["run_id"])
+        if intent is not None:
+            try:
+                booking = read_booking(cast(State, snapshot.values))
+            except (FatalError, ManualRequiredError):
+                raise _SkipPublicationCheck() from None
+            if (
+                snapshot.next != ("V01",)
+                or booking is None
+                or booking.status != "DONE"
+                or booking.in_progress
+                or (
+                    snapshot.values.get("approval_digest"),
+                    booking.operation_key,
+                    snapshot.values.get("buffer_post_id"),
+                )
+                != intent
+                or booking.external_id != intent[2]
+            ):
+                raise _SkipPublicationCheck()
 
     return check
 

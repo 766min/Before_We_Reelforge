@@ -425,3 +425,61 @@ def test_verify_publication_resumes_published_post_to_f01(
     events = run_records.read(studio.run_id)
     assert any(e.node == "RECOVERY:VERIFY_POST" and e.status == "SUCCEEDED" for e in events)
     assert all("실제 게시 확인" not in repr(e) for e in events)
+
+
+@needs_db
+def test_verify_restart_resumes_only_v01_and_records_admin(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reelforge.publication_schedule import PublicationCheckRunner, _list_candidates
+
+    waiting = studio.made()
+    _private_video(studio)
+    req = waiting.interrupts[0].value
+    build = _build_with_cleanup(studio)
+    with monkeypatch.context() as patch:
+        _lose_booking_after_done(studio, patch)
+        reply = studio.world.reply(req, "approve") | {
+            "reviewer_id": studio.run_id,
+            "publish_at": _soon(),
+        }
+        answer(studio.run_id, reply, build, Silent())
+    booked = len(studio.outside.booked)
+    studio.outside.post = PostResult("SCHEDULED", None)
+    admin = _admin_client(studio, monkeypatch, build)
+    with monkeypatch.context() as patch:
+
+        def crash(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("server stopped before V01")
+
+        patch.setattr(runs, "_run", crash)
+        patch.setattr(runs, "_stopped", lambda *args: None)
+        response = admin.post(
+            f"/admin/recovery/{studio.run_id}/verify-publication",
+            json={"feedback": "비공개 확인 내용"},
+        )
+        assert response.status_code == 500
+    with connect() as conn:
+        row = conn.execute(
+            "select v.actor, v.approval_digest, v.booking_key, v.post_id, e.created_at"
+            " from recovery_verifications v join execution_events e using (event_log_id)"
+            " where e.run_id = %s",
+            (studio.run_id,),
+        ).fetchone()
+    assert row is not None
+    assert row[0] == studio.run_id and row[1] and row[2].startswith("buffer:")
+    assert row[3] == f"post-{studio.run_id}" and row[4] is not None
+    assert "비공개 확인 내용" not in repr(row)
+    assert studio.run_id in _list_candidates()
+    runner = PublicationCheckRunner(build, Silent(), list_candidates=lambda: [studio.run_id])
+    with monkeypatch.context() as patch:
+        patch.setattr(run_records, "pending_verification", lambda run_id: ("wrong", row[2], row[3]))
+        assert runner().outcomes[0].status == "SKIPPED"
+    assert len(studio.outside.booked) == booked
+    result = runner()
+    assert result.checked_count == 1
+    assert result.outcomes[0].run_status == "SCHEDULED"
+    assert len(studio.outside.booked) == booked
+    assert (
+        sum(e.node == "V01" and e.status == "STARTED" for e in run_records.read(studio.run_id)) == 1
+    )

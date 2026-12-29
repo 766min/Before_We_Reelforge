@@ -89,6 +89,40 @@ def started(run_id: str, node: str, status: str) -> None:
         )
 
 
+def start_verification(
+    run_id: str, actor: str, approval_digest: str, booking_key: str, post_id: str
+) -> None:
+    """재개 의도와 감사 근거를 함께 저장해 중단 후 게시 확인을 찾게 한다."""
+    with connect() as conn:
+        _set_status(conn, run_id, "PUBLISHING")
+        row = conn.execute(
+            "insert into execution_events (run_id, node, status)"
+            " values (%s, 'RECOVERY:VERIFY_POST', 'STARTED') returning event_log_id",
+            (run_id,),
+        ).fetchone()
+        assert row is not None
+        conn.execute(
+            "insert into recovery_verifications"
+            " (event_log_id, actor, approval_digest, booking_key, post_id)"
+            " values (%s, %s, %s, %s, %s)",
+            (row[0], actor, approval_digest, booking_key, post_id),
+        )
+
+
+def pending_verification(run_id: str) -> tuple[str, str, str] | None:
+    """V01이 아직 시작하지 않은 마지막 확인 의도만 돌려준다."""
+    with connect() as conn:
+        row = conn.execute(
+            "select v.approval_digest, v.booking_key, v.post_id"
+            " from execution_events e left join recovery_verifications v using (event_log_id)"
+            " where e.run_id = %s and e.status = 'STARTED'"
+            " and e.node in ('RECOVERY:VERIFY_POST', 'V01')"
+            " order by e.event_log_id desc limit 1",
+            (run_id,),
+        ).fetchone()
+    return tuple(row) if row and row[0] is not None else None
+
+
 def finished(
     run_id: str,
     node: str,
