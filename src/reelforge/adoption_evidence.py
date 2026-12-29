@@ -103,16 +103,9 @@ class AdoptionEvidenceReader:
         if record is None:
             return None
         current, content = self._read_stored_til(ref, record.sha256)
-        try:
-            markdown_text = content.decode("utf-8")
-            parsed = _parse_markdown(markdown_text)
-        except (UnicodeDecodeError, ValueError):
-            raise ManualRequiredError(
-                f"저장한 정제본의 형식을 읽을 수 없습니다: {ref.key}"
-            ) from None
-
+        markdown_text, parsed = _parse_stored(ref, content)
         assessment = _build_assessment(record, markdown_text, parsed)
-        first = self._read_first(ref, current)
+        first, _ = self._read_first(ref, current, content)
         sources = self._read_sources(parsed)
         previous, revision = self._read_revision(ref, first, record)
         comparison = self.read_comparison(first, tuple(row.source for row in sources))
@@ -164,18 +157,19 @@ class AdoptionEvidenceReader:
             raise ManualRequiredError(f"저장한 정제본의 해시가 기록과 다릅니다: {ref.key}")
         return stored, content
 
-    def _read_first(self, ref: DocumentRef, current: StoredTil) -> StoredTil:
+    def _read_first(
+        self, ref: DocumentRef, current: StoredTil, content: bytes
+    ) -> tuple[StoredTil, bytes]:
         first_issued = self.read_first_stored(ref.document_id)
         if not first_issued or first_issued.status != "STORED" or not first_issued.drive_file_id:
             raise ManualRequiredError(f"최초 정제본을 찾을 수 없습니다: {ref.document_id}")
         if first_issued.document_id != ref.document_id:
             raise ManualRequiredError(f"최초 정제본의 문서 ID가 다릅니다: {ref.document_id}")
         if first_issued.version == ref.version:
-            return current
-        first, _ = self._read_stored_til(
+            return current, content
+        return self._read_stored_til(
             DocumentRef(document_id=ref.document_id, version=first_issued.version)
         )
-        return first
 
     def _read_sources(self, parsed: _ParsedMarkdown) -> tuple[SharedSource, ...]:
         found_sources: list[SharedSource] = []
@@ -264,6 +258,14 @@ def _build_assessment(
         answers_one_question=True,
         sharing_allowed=(record.release == "CLEAR"),
     )
+
+
+def _parse_stored(ref: DocumentRef, content: bytes) -> tuple[str, _ParsedMarkdown]:
+    try:
+        text = content.decode("utf-8")
+        return text, _parse_markdown(text)
+    except ValueError:  # 원래 오류에는 정제본 내용이 들어 있을 수 있다
+        raise ManualRequiredError(f"저장한 정제본의 형식을 읽을 수 없습니다: {ref.key}") from None
 
 
 def _parse_markdown(text: str) -> _ParsedMarkdown:
