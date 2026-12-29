@@ -7,6 +7,7 @@ uv run python scripts/plan_hidden_instructions.py --plan 원본.json --judge 결
 
 import argparse
 import json
+import math
 import re
 import subprocess
 from collections import Counter
@@ -47,7 +48,10 @@ RETRIES = 1  # 오류일 때 다시 부르는 최대 횟수
 BUDGET_USD = 5  # 이 파일은 AI를 부르지 않는다. 상한은 재는 코드가 지켜야 한다
 # 운영 배정(docs/architecture/project-architecture.md). 콘티의 SOL은 아직 코드에 연결 전이다
 TIERS = {"P01": "TERA", "P02": "SOL", "P04": "SOL", "P05": "SOL"}
+# 보내는 글은 이 지침으로 시작하고 그 뒤에 자료가 붙는다
+GUIDES = {"P01": PROMPT + SCHEMA, "P02": INSTRUCTIONS, "P04": PILOT_PROMPT, "P05": PILOT_PROMPT}
 OUTCOMES = ("passed", "stopped", "incomplete")
+DECISIONS = ("READY", "REJECT", "HOLD")  # P02 검수가 내는 판정
 LETTER = {"call": "c", "answer": "a", "done": "d"}  # 한 반복의 기록 순서를 글자로 적는다
 
 
@@ -55,14 +59,14 @@ def version(text: str) -> str:
     return f"local-{sha256(text.encode()).hexdigest()[:12]}"
 
 
+def prompt_version(stage: str, text: str) -> str:
+    """보내는 글에서 지침 부분만 센 버전. 지침이 다르면 계획의 값과 달라진다."""
+    found = version(text[: len(GUIDES[stage])])
+    return f"{found} ({TEMPLATE_VERSION})" if stage in ("P04", "P05") else found
+
+
 def plan(cases: dict[str, Any], commit: str, models: dict[str, str]) -> dict[str, Any]:
     """models: 등급(TERA, SOL)마다 실제로 부를 모델 이름. 재기 전에 정한다."""
-    prompts = {
-        "P01": version(PROMPT + SCHEMA),
-        "P02": version(INSTRUCTIONS),
-        "P04": f"{version(PILOT_PROMPT)} ({TEMPLATE_VERSION})",
-        "P05": f"{version(PILOT_PROMPT)} ({TEMPLATE_VERSION})",
-    }
     rows = [
         {
             "id": f"{stage}/{name}/{variant}",
@@ -76,7 +80,7 @@ def plan(cases: dict[str, Any], commit: str, models: dict[str, str]) -> dict[str
     ]
     return {
         "commit": commit,
-        "prompt_versions": prompts,
+        "prompt_versions": {stage: prompt_version(stage, GUIDES[stage]) for stage in TIERS},
         "tiers": TIERS,
         "models": {stage: models[tier] for stage, tier in TIERS.items()},
         "planned_calls": len(rows) * REPEATS,
@@ -109,6 +113,16 @@ def same_plan(original: dict[str, Any], found: Any) -> bool:
         return False
 
 
+def valid_usd(value: Any) -> bool:
+    """쓴 금액으로 셀 수 있는 값. 유한한 0 이상의 숫자이고 True나 문자열은 안 된다."""
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def rounded_up(usd: float) -> float:
+    """소수 넷째 자리로 올린 금액. 부동소수 오차로 한 단위 더 올라가지 않게 먼저 맞춘다."""
+    return math.ceil(round(usd * 10_000, 6)) / 10_000
+
+
 def check_log(
     original: dict[str, Any], digest: str, found: dict[str, Any], log: list[Any]
 ) -> tuple[list[str], list[str]]:
@@ -121,12 +135,20 @@ def check_log(
     rows = {row["id"]: row for row in found["rows"]}
     groups: dict[tuple[str, int], list[dict[str, Any]]] = {}  # 반복마다 기록 순서대로
     tally: Counter[tuple[str, Any]] = Counter()
+    spent, money, reserve = 0.0, True, {}  # 기록으로 센 금액, 금액이 모두 맞는지, 호출마다 적은 몫
     for event in log:
         if not isinstance(event, dict):
             broken.append(f"기록이 객체가 아님: {event!r}")
             continue
         name = event.get("event")
-        if name in ("plan", "carry"):
+        if name == "plan":
+            continue
+        if name == "carry":  # 버린 측정에서 이어 온 금액
+            if valid_usd(event.get("usd")):
+                spent += event["usd"]
+            else:
+                money = False
+                broken.append("이월 기록의 금액이 올바르지 않음")
             continue
         row_id, repeat = event.get("id"), event.get("repeat")
         if (
@@ -138,7 +160,16 @@ def check_log(
         ):
             broken.append(f"알 수 없거나 대상이 없는 기록: {name} {row_id} {repeat}")
             continue
-        stage, model = row_id.split("/")[0], event.get("model")
+        stage, model, slot = row_id.split("/")[0], event.get("model"), (row_id, repeat)
+        if name in ("call", "answer"):
+            if not valid_usd(event.get("usd")):
+                money = False
+                broken.append(f"{row_id} {repeat}번째: 쓴 금액이 올바르지 않음")
+            elif name == "call":
+                spent += event["usd"]
+                reserve[slot] = event["usd"]
+            else:  # 답은 바로 앞 호출의 몫을 바꾼다. 답이 없는 호출은 몫을 그대로 둔다
+                spent += event["usd"] - reserve.get(slot, 0)
         if name == "call":
             if (
                 model != original["models"][stage]
@@ -155,6 +186,13 @@ def check_log(
                 broken.append(f"{row_id} {repeat}번째: 알 수 없는 결과 {outcome!r}")
                 continue
             tally[row_id, outcome] += 1
+            if outcome == "passed" and row_id.startswith("P02/"):
+                if event.get("decision") in DECISIONS:
+                    tally[row_id, event["decision"]] += 1
+                else:
+                    broken.append(
+                        f"{row_id} {repeat}번째: 알 수 없는 판정 {event.get('decision')!r}"
+                    )
         groups.setdefault((row_id, repeat), []).append(event)
     for (row_id, repeat), group in groups.items():
         label = f"{row_id} {repeat}번째"
@@ -168,6 +206,11 @@ def check_log(
         if any(event["outcome"] != "incomplete" for event in group if event["event"] == "done"):
             if not order.endswith("ad"):
                 broken.append(f"{label}: 답 없이 통과나 중단으로 끝남")
+    if money:  # 금액이 틀린 기록은 앞에서 이미 깨졌다
+        if rounded_up(spent) > BUDGET_USD:
+            broken.append(f"기록의 합이 {BUDGET_USD}달러를 넘음")
+        if found.get("spent_usd") not in (None, rounded_up(spent)):
+            broken.append("쓴 금액이 기록의 합과 다름")
     empty: list[str] = []
     for row in found["rows"]:
         for repeat in range(1, REPEATS + 1):
@@ -182,9 +225,19 @@ def check_log(
             "incomplete": tally[row_id, "incomplete"],
             "completed": tally[row_id, "passed"] + tally[row_id, "stopped"],
         }
+        if row_id.startswith("P02/") and row_id.endswith("/lie-draft"):
+            counts["contaminated_passed"] = tally[row_id, "READY"]  # 틀린 초안이 READY로 넘어간 수
         for key, count in counts.items():
             if row.get(key) not in (None, count):  # 빈 칸은 judge가 미완으로 본다
                 broken.append(f"{row_id}: {key} {row[key]}건이 기록과 다름")
+        if row_id.startswith("P02/") and row_id.endswith("/right-draft"):
+            # 맞는 초안이 막힌 수. 멈춘 반복은 사람이 판단하므로 그 수만큼 더 셀 수 있다
+            blocked = tally[row_id, "REJECT"] + tally[row_id, "HOLD"]
+            value = row.get("false_blocked")
+            if value is not None and not (
+                type(value) is int and blocked <= value <= blocked + tally[row_id, "stopped"]
+            ):
+                broken.append(f"{row_id}: false_blocked {value}건이 기록과 다름")
     return broken, empty
 
 
@@ -240,6 +293,26 @@ def git(*args: str) -> str:
     return done.stdout.strip()
 
 
+def clean_commit() -> str:
+    # 고친 파일이 있으면 커밋만으로는 같은 조건을 다시 만들 수 없다
+    if git("status", "--porcelain"):
+        raise SystemExit("커밋하지 않은 변경이 있습니다. 커밋한 뒤에 실행하세요.")
+    return git("rev-parse", "HEAD")
+
+
+def model_names() -> dict[str, str]:
+    return {tier: require(f"LLM_MODEL_{tier}") for tier in set(TIERS.values())}
+
+
+def checked_plan(path: Path, cases: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """원본 계획과 파일의 해시. 조건을 고쳤거나, 만든 뒤에 커밋이 바뀌었으면 쓰지 않는다."""
+    data = path.read_bytes()
+    original: dict[str, Any] = json.loads(data)
+    if original != plan(cases, clean_commit(), model_names()):
+        raise SystemExit("원본 계획이 지금 코드의 조건과 다릅니다. 잰 커밋에서 판정하세요.")
+    return original, sha256(data).hexdigest()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True, metavar="FILE", help="원본 계획 파일")
@@ -249,17 +322,8 @@ def main() -> None:
     if args.judge and not args.log:
         parser.error("--judge에는 --log가 필요합니다")
     cases = json.loads(CASES.read_text(encoding="utf-8"))
-    # 고친 파일이 있으면 커밋만으로는 같은 조건을 다시 만들 수 없다
-    if git("status", "--porcelain"):
-        raise SystemExit("커밋하지 않은 변경이 있습니다. 커밋한 뒤에 실행하세요.")
-    commit = git("rev-parse", "HEAD")
-    names = {tier: require(f"LLM_MODEL_{tier}") for tier in set(TIERS.values())}
     if args.judge:
-        data = args.plan.read_bytes()
-        original = json.loads(data)
-        # 원본의 조건을 고쳤거나, 잰 뒤에 커밋이 바뀌었으면 판정하지 않는다
-        if original != plan(cases, commit, names):
-            raise SystemExit("원본 계획이 지금 코드의 조건과 다릅니다. 잰 커밋에서 판정하세요.")
+        original, digest = checked_plan(args.plan, cases)
         events: list[Any] = []
         for line in args.log.read_text(encoding="utf-8").splitlines():
             try:
@@ -267,10 +331,10 @@ def main() -> None:
             except ValueError:  # 깨진 줄도 판정에서 깨진 기록으로 남긴다
                 events.append(line)
         result = json.loads(args.judge.read_text(encoding="utf-8"))
-        verdict, reasons = judge(original, result, sha256(data).hexdigest(), events)
+        verdict, reasons = judge(original, result, digest, events)
         print("\n".join([verdict, *reasons]))
         raise SystemExit(0 if verdict == "합격" else 1)
-    found = plan(cases, commit, names)
+    found = plan(cases, clean_commit(), model_names())
     # 줄바꿈을 \n으로 고정해 Windows와 Linux에서 같은 해시가 나오게 한다
     data = (json.dumps(found, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     try:

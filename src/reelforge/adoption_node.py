@@ -59,6 +59,7 @@ class Evidence:
     comparison: OriginalComparison | None  # 원문과 first를 비교한 기록
     previous: PreviousTil | None  # first보다 뒤의 판이면 비교한 이전 판
     revision: RevisionComparison | None  # previous와 비교한 기록
+    earlier_clear: bool = True  # 직전 판보다 앞선 저장 판본의 최신 공유 판정
 
 
 @dataclass(frozen=True)
@@ -209,6 +210,8 @@ def _blocked(run_id: str, ref: DocumentRef, evidence: Evidence) -> str:
         return "비교한 뒤 이 판이나 이전 판을 다시 평가했습니다."
     elif evidence.previous.release != "CLEAR":
         return "이전 판의 공유가 금지됐습니다."
+    if not evidence.earlier_clear:
+        return "최초본 또는 이전 판의 공유 허용을 확인할 수 없습니다."
     if comparison and (
         (comparison.key, comparison.sha256) != (first.key, first.sha256)
         or sorted(comparison.sources, key=_order)

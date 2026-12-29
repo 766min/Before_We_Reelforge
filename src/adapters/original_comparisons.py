@@ -86,6 +86,9 @@ def save(
         " join external_resources r on r.external_id = v.drive_file_id"
         " where v.document_id = %s and v.version = %s and v.status = 'STORED'"
         " and v.drive_file_id is not null"
+        " and not exists (select 1 from document_versions earlier"
+        " where earlier.document_id = v.document_id and earlier.version < v.version"
+        " and earlier.status = 'STORED')"
         " and r.operation_key = %s and r.status = 'DONE' and r.content_hash = %s for share",
         (
             comparison.document_id,
@@ -99,11 +102,20 @@ def save(
             f"Drive에 저장을 마친 파일의 원문 비교가 아닙니다: {comparison.key}"
         )
     # 원문 순서가 달라도 같은 잠금 순서로 잡아 교착을 피한다. 저장할 때는 원래 쌍 순서를 유지한다
-    for source in sorted(comparison.sources, key=lambda item: (item.upload_id, item.file_number)):
+    pairs = zip(comparison.sources, refs, strict=True)
+    for source, ref in sorted(pairs, key=lambda item: (item[0].upload_id, item[0].file_number)):
         found = conn.execute(
             "select 1 from uploaded_files"
-            " where upload_id = %s and file_number = %s and sha256 = %s for share",
-            (source.upload_id, source.file_number, source.sha256),
+            " where upload_id = %s and file_number = %s and sha256 = %s"
+            " and source_namespace = %s and source_id = %s and revision = %s for share",
+            (
+                source.upload_id,
+                source.file_number,
+                source.sha256,
+                ref.source_namespace,
+                ref.source_id,
+                ref.revision,
+            ),
         ).fetchone()
         if found is None:
             raise ManualRequiredError(

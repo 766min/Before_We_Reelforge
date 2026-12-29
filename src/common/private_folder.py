@@ -26,9 +26,13 @@ if sys.platform == "win32":
 
     def others_allowed(path: Path) -> bool:
         """본인과 관리자 말고도 접근할 수 있는지 본다. 0600이 통하지 않아 ACL을 읽는다."""
-        acl = win32security.GetNamedSecurityInfo(
-            str(path), win32security.SE_FILE_OBJECT, win32security.DACL_SECURITY_INFORMATION
-        ).GetSecurityDescriptorDacl()
+        try:
+            acl = win32security.GetNamedSecurityInfo(
+                str(path), win32security.SE_FILE_OBJECT, win32security.DACL_SECURITY_INFORMATION
+            ).GetSecurityDescriptorDacl()
+        except win32security.error as error:
+            # POSIX의 stat과 같은 방식으로 실패를 알려 파일을 읽기 전에 멈춘다.
+            raise OSError("파일 접근 권한을 확인할 수 없습니다.") from error
         if acl is None:  # ACL이 없으면 누구나 열 수 있다
             return True
         process = win32security.OpenProcessToken(

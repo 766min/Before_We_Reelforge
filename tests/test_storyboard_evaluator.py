@@ -347,6 +347,16 @@ def test_preexisting_graph_row_cannot_hide_a_pending_latest_request(case: Case) 
     assert len(judge.calls) == 1
 
 
+def test_reevaluation_counts_cannot_hide_a_changed_score(case: Case) -> None:
+    node, state, judge, _ = case
+    row = node(state)["results"]["run-ieum@1"]
+    row["scored_evaluation_counts"] = {1: 2}
+    row["score"] = 91
+    with pytest.raises(ManualRequiredError):
+        node(state | {"results": {"run-ieum@1": row}})
+    assert len(judge.calls) == 1
+
+
 def test_duplicate_score_fields_are_a_retryable_reply_error(case: Case) -> None:
     node, state, judge, ledger = case
     judge.answer = json.dumps(judge.answer).replace('"facts": 35', '"facts": 10, "facts": 35')

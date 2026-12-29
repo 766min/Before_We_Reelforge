@@ -1,0 +1,57 @@
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      timezone: Asia/Seoul
+      time: "09:00"
+    open-pull-requests-limit: 1
+    groups:
+      uv-weekly:
+        patterns: ["*"]
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      timezone: Asia/Seoul
+      time: "09:00"
+    open-pull-requests-limit: 1
+    groups:
+      github-actions-weekly:
+        patterns: ["*"]
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      timezone: Asia/Seoul
+      time: "09:00"
+    open-pull-requests-limit: 1
+    groups:
+      docker-weekly:
+        patterns: ["*"]
+  - package-ecosystem: "npm"
+    directory: "/web"
+    schedule:
+      interval: weekly
+      day: monday
+      timezone: Asia/Seoul
+      time: "09:00"
+    open-pull-requests-limit: 1
+    groups:
+      web-weekly:
+        patterns: ["*"]
+  - package-ecosystem: "npm"
+    directory: "/remotion"
+    schedule:
+      interval: weekly
+      day: monday
+      timezone: Asia/Seoul
+      time: "09:00"
+    open-pull-requests-limit: 1
+    groups:
+      remotion-weekly:
+        patterns: ["*"]

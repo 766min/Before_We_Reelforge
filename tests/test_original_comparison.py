@@ -1,3 +1,4 @@
+import json
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import replace
@@ -7,7 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from reelforge.contracts.adoption import AdoptionSource
+from common.exceptions import RetryableError
+from reelforge.contracts.adoption import AdoptionSource, TilAdoption
 from reelforge.contracts.documents import SourceRef, StoredTil
 from reelforge.original_comparison import (
     Clearance,
@@ -15,9 +17,11 @@ from reelforge.original_comparison import (
     InputSet,
     Original,
     Request,
+    Result,
     Verdict,
     compare_originals,
 )
+from reelforge.state import State
 
 FACT = "The probe returned 200."
 CONDITION = "Only on port 80."
@@ -117,6 +121,121 @@ def test_comparison(text: str, finding: str, passed: bool | None, line: int) -> 
     assert result.verdict.source_lines == (1, 1)
     assert result.verdict.first_line == line
     assert FACT not in repr(result) + repr(data)
+    row = result.to_row()
+    assert row == {
+        "comparison_id": result.comparison.comparison_id,
+        "rule_version": "original-v1",
+        "document_id": data.first.document_id,
+        "version": data.first.version,
+        "sha256": data.first.sha256,
+        "sources": [o.source.model_dump() for o in data.originals],
+        "comparison_passed": passed,
+        "finding": finding,
+        "source_refs": [o.ref.model_dump() for o in data.originals],
+        "source_lines": [1, 1],
+        "first_line": line,
+    }
+    serialized = json.dumps(row)
+    assert all(o.body not in serialized for o in data.originals)
+    assert Result.from_row(json.loads(serialized)) == result
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("comparison_passed", False),
+        ("comparison_passed", 1),
+        ("comparison_id", "invalid id"),
+        ("rule_version", "unrecognized"),
+        ("document_id", "S01"),
+        ("version", True),
+        ("sha256", "short"),
+        ("sources", []),
+        ("source_refs", []),
+        ("source_refs", [{}, {}]),
+        ("source_lines", [1]),
+        ("source_lines", [True, 1]),
+        ("first_line", 0),
+        ("finding", "mystery"),
+        ("first", FACT),
+    ],
+)
+def test_rejects_invalid_comparison_row(field: str, value: object) -> None:
+    result = compare_originals(sample(), shared_now, approve, fake)
+    assert result is not None
+    row = result.to_row()
+    row[field] = value
+    with pytest.raises(ValueError, match="^Invalid original comparison row$"):
+        Result.from_row(row)
+
+
+def test_rejects_missing_pass_flag_and_duplicate_sources() -> None:
+    result = compare_originals(sample(), shared_now, approve, fake)
+    assert result is not None
+    row = result.to_row()
+    del row["comparison_passed"]
+    with pytest.raises(ValueError, match="^Invalid original comparison row$"):
+        Result.from_row(row)
+    for field in ("sources", "source_refs"):
+        row = result.to_row()
+        items = row[field]
+        assert isinstance(items, list)
+        row[field] = [items[0], items[0]]
+        with pytest.raises(ValueError, match="^Invalid original comparison row$"):
+            Result.from_row(row)
+
+
+@pytest.mark.parametrize("value", [None, 42, True])
+def test_rejects_scalar_comparison_row(value: object) -> None:
+    with pytest.raises(ValueError, match="^Invalid original comparison row$"):
+        Result.from_row(value)
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_rejects_array_of_storage_key_value_pairs(duplicate: bool) -> None:
+    result = compare_originals(sample(), shared_now, approve, fake)
+    assert result is not None
+    items = list(result.to_row().items())
+    if duplicate:
+        items.insert(0, ("comparison_passed", False))
+    with pytest.raises(ValueError, match="^Invalid original comparison row$"):
+        Result.from_row(json.loads(json.dumps(items)))
+
+
+def test_citation_order_survives_storage_row_roundtrip() -> None:
+    data = sample()
+    a, b = data.originals
+    a_body = "Probe details\n" + a.body
+    a = replace(a, body=a_body, source=a.source.model_copy(update={"sha256": digest(a_body)}))
+    data = replace(data, originals=(a, b), manifest=((a.ref, a.source), (b.ref, b.source)))
+
+    def cite(request: Request) -> Verdict:
+        return Verdict(request.comparison_id, request.rule_version, "preserved", (2, 1), 1)
+
+    result = compare_originals(data, shared_now, approve, cite)
+    assert result is not None
+    row = result.to_row()
+    assert row["source_lines"] == [2, 1]
+    restored = Result.from_row(json.loads(json.dumps(row)))
+    assert list(
+        zip(restored.comparison.sources, restored.refs, restored.verdict.source_lines, strict=True)
+    ) == [
+        (a.source, a.ref, 2),
+        (b.source, b.ref, 1),
+    ]
+
+
+@pytest.mark.parametrize("change_id", [True, False], ids=["comparison-id", "rule-version"])
+def test_rejects_write_with_mismatched_verdict_identity(change_id: bool) -> None:
+    result = compare_originals(sample(), shared_now, approve, fake)
+    assert result is not None
+    verdict = (
+        replace(result.verdict, comparison_id="other")
+        if change_id
+        else replace(result.verdict, rule_version="other")
+    )
+    with pytest.raises(ValueError, match="^Invalid original comparison row$"):
+        replace(result, verdict=verdict).to_row()
 
 
 def test_no_send() -> None:
@@ -209,22 +328,34 @@ def test_replay_and_failure() -> None:
 
 
 @pytest.mark.parametrize(
-    ("text", "version"),
-    [(GOOD, 1), (GOOD, 2), (FACT, 1), (INVENTED, 1), ("?", 1), (None, 1)],
+    ("text", "version", "compare"),
+    [
+        (GOOD, 1, "judge"),
+        (GOOD, 2, "judge"),
+        (FACT, 1, "judge"),
+        (INVENTED, 1, "judge"),
+        ("?", 1, "judge"),
+        (GOOD, 1, "timeout"),
+        (GOOD, 1, "absent"),
+    ],
 )
-def test_adoption_branch(text: str | None, version: int, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_adoption_branch(
+    text: str, version: int, compare: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from test_adoption_node import assess, normal  # type: ignore[import-not-found]
 
     from adapters import adoptions
     from reelforge import adoption_node as node
 
-    data = sample(GOOD if text is None else text)
+    data = sample(text)
     # A lower version can still be RESERVED when this one is first STORED.
     data = replace(data, first=data.first.model_copy(update={"version": version}))
-    judge = Mock(side_effect=TimeoutError(FACT)) if text is None else fake
-    result = compare_originals(data, shared_now, approve, judge)
-    assert (result is None) == (text is None)
-    comparison = result.comparison if result else None
+    judge = Mock(side_effect=TimeoutError(FACT) if compare == "timeout" else fake)
+    result = None if compare == "absent" else compare_originals(data, shared_now, approve, judge)
+    assert (result is None) == (compare != "judge")
+    assert judge.call_count == (0 if compare == "absent" else 1)
+    serialized = json.dumps(result.to_row()) if result else None
+    comparison = Result.from_row(json.loads(serialized)).comparison if serialized else None
     ref = data.first
     evidence = replace(
         normal(ref.document_id),
@@ -239,20 +370,52 @@ def test_adoption_branch(text: str | None, version: int, monkeypatch: pytest.Mon
         comparison=comparison,
     )
     monkeypatch.setattr(node, "_db", lambda: nullcontext(None))
-    monkeypatch.setattr(adoptions, "history", lambda conn, ref: [])
+    saved: list[TilAdoption] = []
+    monkeypatch.setattr(adoptions, "history", lambda conn, ref: saved)
+    save = Mock(side_effect=lambda conn, record: record)
+    monkeypatch.setattr(adoptions, "save", save)
     assert not node._blocked("run-1", ref, evidence)
     target = node._target("run-1", ref, evidence)
-    assert bool(node._question(target, ref, evidence)) == (text != GOOD)
-    if text == GOOD:
-        record = node._record(target, ref)
-        assert record.actor == "SYSTEM"
+    auto = text == GOOD and compare == "judge"
+    assert bool(node._question(target, ref, evidence)) == (not auto)
+    state: State = {
+        "run_id": "run-1",
+        "dedup_key": "dedup-1",
+        "config_rev": "config-1",
+        "topic_id": "topic-1",
+        "source_refs": ["lesson/S01@r1", "lesson/S02@r1"],
+        "normalized_ref": ref.key,
+    }
+    assert node.AdoptionNode(lambda run, current: evidence).check(state)["result"] == (
+        "ADOPTED" if auto else "ASK"
+    )
+    if auto:
+        assert serialized is not None
+        # The new node independently loads the same stored proof before saving.
+        restored = Result.from_row(json.loads(serialized)).comparison
+        resumed = node.AdoptionNode(lambda run, current: replace(evidence, comparison=restored))
+        assert resumed.check(state)["basis_sha256"] == target["basis_sha256"]
+        resumed.save(target)
+        save.assert_called_once()
+        record = save.call_args.args[1]
+        assert (record.actor, record.decision) == ("SYSTEM", "APPROVED")
         assert record.matches(
             evidence.assessment,
             ref,
             evaluated_sha256=ref.sha256,
             first=ref,
-            comparison=comparison,
+            comparison=restored,
         )
+        different = restored.model_copy(update={"comparison_id": "different"})
+        changed = node.AdoptionNode(lambda run, current: replace(evidence, comparison=different))
+        save.reset_mock()
+        with pytest.raises(RetryableError):
+            changed.save(target)
+        save.assert_not_called()
+        saved.append(record)
+        assert changed.check(state)["result"] == "ASK"
+    else:
+        save.assert_not_called()
     if comparison is not None:
         wrong = comparison.model_copy(update={"sha256": "0" * 64})
         assert node._blocked("run-1", ref, replace(evidence, comparison=wrong))
@@ -284,7 +447,7 @@ def test_later_til_cannot_replace_first_stored_comparison() -> None:
         sources=tuple(
             node.SharedSource(source=o.source, sharing="ALLOWED") for o in data.originals
         ),
-        comparison=first_result.comparison,
+        comparison=Result.from_row(first_result.to_row()).comparison,
         previous=node.PreviousTil(evaluation_id="ev-first", release="CLEAR"),
         revision=node.RevisionComparison(
             evaluation_id="ev-1", compared_evaluation_id="ev-first", adopted=True
@@ -292,8 +455,27 @@ def test_later_til_cannot_replace_first_stored_comparison() -> None:
     )
     assert not node._blocked("run-1", current, evidence)
     assert (
-        node._blocked("run-1", current, replace(evidence, comparison=later_result.comparison))
+        node._blocked(
+            "run-1",
+            current,
+            replace(evidence, comparison=Result.from_row(later_result.to_row()).comparison),
+        )
         == "원문 비교 기록이 다른 원문이나 정제본의 것입니다."
+    )
+    a, b = evidence.sources
+    added = b.model_copy(update={"source": b.source.model_copy(update={"file_number": 3})})
+    changed = b.model_copy(update={"source": b.source.model_copy(update={"sha256": digest("new")})})
+    for sources in ((a, b, added), (a,), (a, changed)):
+        assert (
+            node._blocked("run-1", current, replace(evidence, sources=sources))
+            == "원문 비교 기록이 다른 원문이나 정제본의 것입니다."
+        )
+    revoked = b.model_copy(update={"sharing": "FORBIDDEN"})
+    assert node._blocked("run-1", current, replace(evidence, sources=(a, revoked)))
+    assert node._blocked(
+        "run-1",
+        current,
+        replace(evidence, previous=node.PreviousTil(evaluation_id="ev-first", release="BLOCK")),
     )
 
 

@@ -99,6 +99,7 @@ TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에
 - `0018_original_comparisons.sql`은 원문 전체와 최초 정제본의 비교 결과를 저장하는 `original_comparisons` 표와 조회 인덱스 `original_comparisons_lookup (document_id, version, sha256, rule_version, created_at)`를 추가합니다.
 - 읽고 쓰는 코드는 [`original_comparisons.py`](../src/adapters/original_comparisons.py)에 있습니다. 저장한 기록은 고치거나 지우지 않으며, 본문 대신 원문 목록(`sources`), 참조(`source_refs`), 판정(`finding`), 통과 여부(`comparison_passed`), 근거 줄 번호(`source_lines`, `first_line`), 평가자(`evaluator`)만 남깁니다.
 - `finding`과 `comparison_passed`의 짝(`preserved`→`true`, `omission`/`error`→`false`, `unknown`→`null`)과 비어 있지 않은 같은 길이의 JSON 배열(`sources`, `source_refs`, `source_lines`)을 DB 제약과 Python 코드에서 함께 검사합니다.
+- 저장할 때 가장 낮은 저장 판본인지 확인하고, 원문마다 업로드 ID·파일 번호·해시와 참조의 네임스페이스·원문 ID·revision을 같은 업로드 행에서 대조합니다.
 - 되돌려야 할 때는 앱 코드를 내린 뒤 `original_comparisons` 표를 제거합니다. 이미 쌓인 원문 비교 기록이 사라지므로 필요하면 먼저 [백업](#백업)합니다.
 
 ## 업로드 기록 보기

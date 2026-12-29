@@ -251,9 +251,7 @@ def test_all_valid_finding_and_passed_pairs(
         {"source_lines": (2, 1)},
         {"first_line": 4},
         {"sources": "reversed"},
-        {"refs": "reversed"},
         {"rule_version": "original-v2"},
-        {"first": "v2"},
     ],
 )
 def test_conflicting_comparison_id_raises_fatal(env: Fixture, change: dict[str, Any]) -> None:
@@ -266,10 +264,7 @@ def test_conflicting_comparison_id_raises_fatal(env: Fixture, change: dict[str, 
     kwargs: dict[str, Any] = {}
     if change.get("sources") == "reversed":
         kwargs["sources"] = tuple(reversed(env.sources))
-    if change.get("refs") == "reversed":
         kwargs["refs"] = tuple(reversed(env.refs))
-    if change.get("first") == "v2":
-        kwargs["first"] = env.first_v2
     for key in ("finding", "passed", "source_lines", "first_line", "rule_version"):
         if key in change:
             kwargs[key] = change[key]
@@ -403,6 +398,11 @@ def test_save_requires_stored_document_and_matching_uploads(env: Fixture) -> Non
     missing_source = AdoptionSource(upload_id="no-such-upload", file_number=1, sha256="d" * 64)
 
     for case in (
+        _result(env, "c-later", first=env.first_v2),
+        _result(env, "c-crossed", refs=tuple(reversed(env.refs))),
+        _result(
+            env, "c-revision", refs=(env.refs[0].model_copy(update={"revision": "r2"}), env.refs[1])
+        ),
         _result(env, f"c-res-{os.urandom(4).hex()}", first=reserved),
         _result(env, f"c-sha-{os.urandom(4).hex()}", first=wrong_sha),
         _result(env, f"c-src-{os.urandom(4).hex()}", sources=(bad_source, env.sources[1])),
@@ -417,7 +417,6 @@ def test_latest_matches_order_independently_and_checks_version_and_rule(env: Fix
     c2 = f"c-2-{os.urandom(4).hex()}"
     c_single = f"c-s-{os.urandom(4).hex()}"
     c_rule = f"c-r-{os.urandom(4).hex()}"
-    c_v2 = f"c-v2-{os.urandom(4).hex()}"
     reversed_sources = (env.sources[1], env.sources[0])
     reversed_refs = (env.refs[1], env.refs[0])
 
@@ -454,12 +453,6 @@ def test_latest_matches_order_independently_and_checks_version_and_rule(env: Fix
             result=_result(env, c_rule, rule_version="original-v2"),
             evaluator="sol",
         )
-        original_comparisons.save(
-            conn,
-            run_id=env.run_id,
-            result=_result(env, c_v2, first=env.first_v2, finding="error", passed=False),
-            evaluator="sol",
-        )
 
     with connect() as conn:
         got_v1 = original_comparisons.latest(conn, env.first_v1, env.sources)
@@ -483,7 +476,7 @@ def test_latest_matches_order_independently_and_checks_version_and_rule(env: Fix
 
     assert got_v1 is not None and got_v1.comparison_id == c2
     assert got_v1_rev == got_v1
-    assert got_v2 is not None and got_v2.comparison_id == c_v2
+    assert got_v2 is None
     assert got_rule is not None and got_rule.comparison_id == c_rule
     assert got_none_single is None
     assert got_none_empty is None

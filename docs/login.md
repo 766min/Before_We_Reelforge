@@ -31,7 +31,7 @@ uv run python -m adapters.users 이메일 --fix-name "새 이름"
 - 이름을 고쳐도 이미 멈춘 실행은 이어지지 않습니다. 같은 입력으로 다시 시작해도 멈춘 상태만 돌려주므로 새 실행 ID로 시작해야 합니다. 이 일을 하는 명령이나 화면은 아직 없습니다.
 
 ## 서버 켜기
-[화면](screens.md)과 로그인, 가입 승인 API를 [server.py](../src/reelforge/server.py)로 켭니다. 화면을 만들 때는 [Node.js](https://nodejs.org/) 20.9 이상이 필요합니다. 끌 때는 Ctrl+C를 누릅니다.
+[화면](screens.md)과 로그인, 가입 승인 API를 [server.py](../src/reelforge/server.py)로 켭니다. 화면을 만들고 시험할 때는 [Node.js](https://nodejs.org/) 24.15 이상의 24를 권합니다. 쓸 수 있는 다른 버전은 [package.json](../web/package.json)의 `engines`에 있습니다. 끌 때는 Ctrl+C를 누릅니다.
 
 먼저 서버용 환경 파일에 다음 값을 지정합니다. 실제 값은 커밋하지 않습니다.
 

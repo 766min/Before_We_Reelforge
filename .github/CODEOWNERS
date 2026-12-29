@@ -1,0 +1,6 @@
+# 검사 정책 파일만 지정한다. PR 작성자가 아닌 소유자 한 명이 승인하면 된다.
+/.github/workflows/ @766min @kssk3 @bsis09872-ux
+/.github/CODEOWNERS @766min @kssk3 @bsis09872-ux
+/scripts/check_pr.py @766min @kssk3 @bsis09872-ux
+/.gitleaks.toml @766min @kssk3 @bsis09872-ux
+/.gitleaksignore @766min @kssk3 @bsis09872-ux
