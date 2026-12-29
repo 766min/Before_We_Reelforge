@@ -212,11 +212,11 @@ const duck = (eye: "calm" | "asking"): Lump[] => [
     Array.from({ length: 24 }, (_, n): Lump => {
       const t = n / 23; // 0은 안쪽, 1은 바깥쪽 끝
       const y = (eye === "asking" ? 1.155 : 1.13) - 0.02 * t - 0.055 * t * t;
-      return { at: [s * (0.065 + 0.19 * t), y, 0.445 - 0.07 * t * t], r: [0.027, 0.027, 0.022], color: "#0d0a0a", fur: 0.006 };
+      return { at: [s * (0.065 + 0.19 * t), y, 0.445 - 0.07 * t * t], r: [0.038, 0.038, 0.026], color: "#0d0a0a", fur: 0.006 };
     }),
   ),
   // 두툼하고 넓은 부리. 위아래 사이에 좁고 어두운 선이 보인다
-  { part: "mouth", at: [0, 0.868, 0.45], r: [0.125, 0.014, 0.075], color: "#2a0d0a" },
+  { part: "mouth", at: [0, 0.868, 0.45], r: [0.11, 0.014, 0.05], color: "#2a0d0a" },
   { part: "jaw", at: [0, 0.832, 0.45], r: [0.125, 0.043, 0.09], color: "#e8722c", fur: 0.007 },
   { at: [0, 0.912, 0.465], r: [0.15, 0.052, 0.105], color: ORANGE, fur: 0.007 },
   // 새싹
@@ -311,7 +311,7 @@ export const ACTORS: Record<string, Actor | undefined> = {
         arm1: { turn: [0, 0, flap] },
         "arm-1": { turn: [0, 0, -flap] },
         jaw: { turn: [0.45 * open, 0, 0], move: [0, -0.015 * open, 0] },
-        mouth: { size: [1, 1 + 3 * open, 1] },
+        mouth: { size: [1, 1 + 1.8 * open, 1] },
       };
     },
   },
