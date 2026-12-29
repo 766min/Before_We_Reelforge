@@ -57,6 +57,12 @@ that file instead of uploading it again. It records the verified ID through
 checked again.
 
 S02 finds the selected Storyboards row by candidate ID/version and checks its run.
+After reading the approved video from Drive, it compares the row's `Content Hash`
+and `Drive File ID` with the exact stored storyboard version in PostgreSQL.
+`Drive File ID` identifies the canonical JSON. The row's `Drive URL` points to
+the Markdown copy. The completed Notion registration must match the page ID
+and data source. Missing, duplicate, unconfirmed or inconsistent Storyboards
+records stop S02 before creating a Publications row.
 It creates a Publications row through `save_once.create_row`, with video ID/version,
 Drive ID/hash, the storyboard relation and an existing previous-version relation
 when available. Its initial review is `APPROVED`, physical storage is `PENDING`,
@@ -95,6 +101,12 @@ Before a fresh booking and every F01 card lookup, the flow checks the row's page
 run, video/version, Drive ID/hash, storyboard and previous-version relations.
 The caption, Buffer channel and `Review Decision=APPROVED` must also agree with
 the persisted approval, including in the Buffer after-upload callback.
+For a new booking, B01 rechecks sharing and the stored storyboard hash, JSON
+file ID and Notion registration before sending to Buffer and again after the
+asset upload, before creating the post. These reads can detect changes that
+have already reached Notion. A concurrent change between the final read and
+the remote write can still occur. F01 continues recording an already confirmed
+post when only those storyboard properties have subsequently been edited.
 The completed Notion resource journal must name that same page and current data
 source. Relation arrays and the JSON-string relation format returned by the real
 Notion adapter are supported. Inconsistent or unresolved ownership stops the flow.

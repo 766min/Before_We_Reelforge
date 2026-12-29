@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Protocol, cast
 
-from adapters import resources, save_once, videos
+from adapters import resources, save_once, storyboards, videos
 from adapters.mcp_call import read_approved
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.publisher import Publisher
@@ -59,6 +59,13 @@ def _reviewed(s: State) -> videos.Video:
         raise FatalError("현재 승인·선택한 콘티 판본과 저장 이력이 다릅니다.")
     if s.get("drive_file_id") not in (None, "", video.drive_file_id):
         raise ManualRequiredError("현재 Drive ID와 영상 저장 기록이 다릅니다.")
+    return video
+
+
+def _stored_video(s: State) -> videos.Video:
+    video = _reviewed(s)
+    if not video.drive_file_id or s.get("drive_file_id") != video.drive_file_id:
+        raise FatalError("S01에서 확인한 영상의 Drive ID가 필요합니다.")
     return video
 
 
@@ -155,15 +162,40 @@ class PublicationCardNode:
     stored: StoreApprovedVideoNode
     records: RecordStore
 
-    def values(self, s: State) -> Values:
-        video = _reviewed(s)
-        if not video.drive_file_id or s.get("drive_file_id") != video.drive_file_id:
-            raise FatalError("S01에서 확인한 영상의 Drive ID가 필요합니다.")
+    def _check_storyboard(self, video: videos.Video, board: dict[str, Any], page_id: str) -> None:
+        saved = storyboards.read(video.candidate_id, video.candidate_version)
+        if saved is None or saved.status != "STORED" or not saved.drive_file_id:
+            raise ManualRequiredError("선택한 콘티의 저장 기록을 확인할 수 없습니다.")
+        if (board.get("Content Hash"), board.get("Drive File ID")) != (
+            saved.content_sha256,
+            saved.drive_file_id,
+        ):
+            raise ManualRequiredError(
+                "Notion 콘티의 내용 해시 또는 Drive 파일이 저장 기록과 다릅니다."
+            )
+        registration = resources.read(
+            resources.operation_key(
+                "notion", "storyboards", video.candidate_id, video.candidate_version
+            )
+        )
+        if (
+            registration is None
+            or registration.status != "DONE"
+            or registration.external_id != page_id
+            or registration.parent_id != self.records.source_id("Storyboards")
+        ):
+            raise ManualRequiredError("Notion 콘티가 등록한 페이지 또는 데이터 소스와 다릅니다.")
+
+    def values(self, s: State, *, verify_storyboard: bool = True) -> Values:
+        video = _stored_video(s)
         board = self.records.find(
             "Storyboards", {"Candidate ID": video.candidate_id, "Version": video.candidate_version}
         )
         if board is None or board.get("Run ID") != video.run_id:
             raise ManualRequiredError("선택한 콘티의 Notion 카드가 실행과 다릅니다.")
+        storyboard_page = _page(board.get("url"))
+        if verify_storyboard:
+            self._check_storyboard(video, board, storyboard_page)
         values: dict[str, Any] = {
             "Title": f"{video.video_id} v{video.version}",
             "Run ID": video.run_id,
@@ -172,7 +204,7 @@ class PublicationCardNode:
             "Drive File ID": video.drive_file_id,
             "Video Hash": video.sha256,
             "Video URL": f"https://drive.google.com/file/d/{video.drive_file_id}/view",
-            "Storyboard": [_page(board.get("url"))],
+            "Storyboard": [storyboard_page],
             "Review Decision": "APPROVED",
             "Storage Status": "PENDING",
             "Sync Status": "SYNCED",
@@ -198,8 +230,8 @@ class PublicationCardNode:
 
     def __call__(self, s: State) -> Update:
         self.stored.guard(s)
+        self.stored.verify(_ref(_stored_video(s)))
         values = self.values(s)
-        self.stored.verify(_ref(_reviewed(s)))
         if s.get("notion_id"):
             self.check(s)
         guarded = cast(RecordStore, _CardWriter(self.records, lambda: self.stored.guard(s)))
@@ -316,8 +348,8 @@ class PublicationCardNode:
             return None
         return datetime.fromisoformat(previous.request.publish_at)
 
-    def check(self, s: State) -> dict[str, Any]:
-        values = self.values(s)
+    def check(self, s: State, *, verify_storyboard: bool = True) -> dict[str, Any]:
+        values = self.values(s, verify_storyboard=verify_storyboard)
         key: Key = {"Video ID": s["video_id"], "Video Version": s["video_version"]}
         row = self.records.find("Publications", key)
         work = resources.read(
@@ -411,7 +443,8 @@ class _ResultCards:
             "Video Version": self.state["video_version"],
         }:
             raise ManualRequiredError("결과를 기록할 카드가 현재 영상과 다릅니다.")
-        return self.card.check(self.state)
+        # 이미 확인한 게시 결과는 게시 뒤에 수정된 콘티 속성 때문에 잃지 않는다.
+        return self.card.check(self.state, verify_storyboard=False)
 
     def set_publish_info(self, key: Key, values: Any, *, page_id: str | None = None) -> None:
         self.card.records.set_publish_info(key, values, page_id=page_id)
