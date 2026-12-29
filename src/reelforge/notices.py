@@ -1,8 +1,9 @@
 """그래프가 멈춘 뒤 어떤 알림을 보낼지 정한다. 규칙은 docs/slack.md의 "그래프가 멈췄을 때"에 있다.
 
-공유해도 되는 자료인지 여기서는 알 수 없어 제목과 본문, 링크, 오류 문구는 넣지 않는다.
+제목과 본문, 오류 문구는 제외하고 게시 링크는 승인한 영상의 게시 완료 알림에만 넣는다.
 """
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -66,6 +67,17 @@ def notice_for(snapshot: StateSnapshot) -> Notice | None:
         # 게시를 다시 조회할 때마다 체크포인트가 바뀌어 처음 한 번만 보내려면 key가 고정이어야 한다
         return Notice(Alert.SCHEDULED, "SCHEDULED", {"예약": _korean_time(s["publish_at"])})
     if status == "PUBLISHED":
+        url = s.get("permalink")
+        if (
+            publication == "PUBLISHED"
+            and isinstance(url, str)
+            and s.get("approval_digest")
+            and s.get("buffer_post_id")
+            and s.get("production") == "PRODUCE"
+            and s.get("til_adoption") in (None, "ADOPTED")
+            and re.fullmatch(r"https://(?:www\.)?instagram\.com/reel/[A-Za-z0-9_-]{1,64}/?", url)
+        ):
+            return notice(Alert.PUBLISHED, 릴스=url)
         return notice(Alert.PUBLISHED, **_reel(s))
     if status == "HELD":
         if s.get("production") == "BLOCK":
@@ -107,7 +119,7 @@ def _failed(task: PregelTask, s: Mapping[str, Any], where: str) -> Notice:
 
 
 def _reel(s: Mapping[str, Any]) -> dict[str, str]:
-    """링크는 공유해도 되는지 알 수 없어 보내지 않는다. 받지 못했을 때만 확인하라고 알린다."""
+    """링크를 받지 못했을 때만 확인하라고 알린다."""
     return {} if s.get("permalink") else {"릴스": "링크 확인 필요"}
 
 

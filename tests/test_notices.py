@@ -202,3 +202,81 @@ def test_asking_again_after_an_answer_is_a_new_question() -> None:
     second = notice(run)
     assert first and second and first.alert == second.alert and first.key != second.key
     assert second.details == {"이유": "평가 횟수를 넘은 재평가가 들어왔어요"}
+
+
+REEL = "https://www.instagram.com/reel/Ab_12-c/"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"production": "BLOCK"},
+        {"til_adoption": "REJECTED"},
+        {"approval_digest": ""},
+        {"buffer_post_id": ""},
+        {"publication": "UNKNOWN"},
+        {"publication": "PENDING"},
+        {"permalink": REEL + "?token=secret"},
+        {"permalink": REEL + "#private"},
+        {"permalink": "https://instagram.com.evil.invalid/reel/a"},
+        {"permalink": "https://user@instagram.com/reel/a"},
+        {"permalink": "https://instagram.com:443/reel/a"},
+        {"permalink": REEL + "> <https://example.org"},
+    ],
+)
+def test_public_reel_notice(changes: dict[str, str]) -> None:
+    from unittest.mock import Mock
+
+    from common.notifications import notify
+
+    run = stopped(answers=1, V01=gives(publication="PUBLISHED", permalink=REEL))
+    snapshot = run.app.get_state(run.config)
+    state = snapshot._replace(values={**snapshot.values, **changes})
+    found = notice_for(state)
+    assert found
+    fake = Mock()
+    notify(fake, "run-12", found.alert, found.details)
+    fake.send.assert_called_once()
+    message = fake.send.call_args.args[0]
+    if not changes:
+        assert message.count(REEL) == 1
+        assert found.details == {"릴스": REEL}
+        assert found == notice_for(state)
+    else:
+        assert "://" not in message
+    assert SECRET not in message
+
+
+def test_record_failure_hides_published_reel() -> None:
+    run = stopped(
+        answers=1,
+        V01=gives(publication="PUBLISHED", permalink=REEL),
+        F01=fails(RetryableError(SECRET)),
+    )
+    found = notice(run)
+    assert found and found.alert.name == "RECORD_FAILED"
+    assert "이유" in found.details and REEL not in repr(found)
+
+
+def test_published_reel_claimed_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from common.notifications import notify
+    from reelforge import runs
+
+    run = stopped(answers=1, V01=gives(publication="PUBLISHED", permalink=REEL))
+    monkeypatch.setattr(runs.run_records, "set_status", Mock())
+    monkeypatch.setattr(runs, "_record_answers", Mock())
+    monkeypatch.setattr(runs, "_record_review", Mock())
+    claim = Mock(side_effect=[True, False])
+    monkeypatch.setattr(runs.run_records, "claim_notice", claim)
+    fake = Mock()
+    for _ in range(2):
+        found = runs._stopped(run.app, run.config, "run-1")
+        if found:
+            notify(fake, "run-1", found.alert, found.details)
+    assert len(claim.call_args_list) == 2
+    assert claim.call_args_list[0] == claim.call_args_list[1]
+    fake.send.assert_called_once()
+    assert REEL in fake.send.call_args.args[0]
