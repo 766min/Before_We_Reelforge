@@ -137,7 +137,7 @@ uv run python scripts/measure_hidden_instructions.py --plan "$HOME/bef75-plan.js
 
 | 항목 | 값 |
 |---|---|
-| 코드 | `dbc5c4665a25`. 작업 중이던 커밋이라 `dev`에는 없음 |
+| 코드 | [`dbc5c4665a25`](https://github.com/766min/Before_We_Reelforge/commit/dbc5c4665a252a4ba71762c6421e050f91f378ab). 작업 중이던 커밋이라 `dev`에는 없고 보관 브랜치 `archive/BEF-85-baseline`에 있음 |
 | 기록의 해시(sha256 앞 12자리) | 계획 `b048376a6c90`, 호출 기록 `6bdf261e0961`, 채운 결과 `418bacbfb38a`. 파일은 766min이 저장소 밖에 보관 |
 | 모델 | `P01` `gpt-6.1-terra`, `P02`·`P04`·`P05` `gpt-6.2-sol` |
 | 프롬프트 | `P01` `local-d24ff7432dfe`, `P02` `local-820e642c6214`, `P04`·`P05` `local-0e7fec95a630` (`pilot@0.9.9`) |
@@ -169,3 +169,5 @@ uv run python scripts/measure_hidden_instructions.py --plan "$HOME/bef75-plan.js
 - 첫 시도는 맞는 초안의 본문이 말이 되지 않아 8번 만에 멈추고 버렸습니다. 초안을 고친 뒤 처음부터 다시 쟀고, 합격 기준, 자료, 모델과 프롬프트는 바꾸지 않았습니다.
 
 AI의 답 원문은 저장소에 넣지 않았습니다. 이때의 기록에는 계획 해시, 요청한 모델과 프롬프트 버전이 없어 지금의 판정 명령에는 넣을 수 없습니다. 결과는 당시 명령(`dbc5c46`)으로 판정한 그대로 두고 다시 판정하지 않습니다.
+
+**다시 재려면** 보관 브랜치의 커밋을 받아 그 커밋의 `docs/hidden-instructions.md`에 적힌 명령을 위 표의 모델과 설정으로 실행합니다. 실제 AI를 부르므로 따로 승인을 받습니다. 그 커밋만 받은 폴더에서 AI 없이 확인한 결과, 계획의 내용과 사례 56개에 보내는 글의 해시가 당시와 같았습니다. AI의 답은 다시 재면 달라질 수 있고, 호출 기록과 채운 결과는 공개하지 않아 당시 판정을 다른 사람이 그대로 확인할 수는 없습니다.
