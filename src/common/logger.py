@@ -18,13 +18,30 @@ _PATTERNS = (
     re.compile(r"""(["'](?:\w*token|client_secret)["']\s*:\s*["'])[^"']+"""),
     re.compile(r"(://[^:/\s@]+:)[^\s/]+(?=@)"),
 )
-_PERSONAL = re.compile(
-    r"[\w.+-]+@[\w-]+\.[\w.-]+"  # 이메일
-    r"|(?:\+82[- ]?0?|\b0)1\d[- ]?\d{3,4}[- ]?\d{4}\b",  # 휴대폰 번호
-    re.ASCII,  # 뒤에 붙은 한글 조사까지 지우지 않는다
-)
+# 도메인이 선택이라야 @ 없는 긴 입력을 한 번만 읽는다. 필수면 글자마다 다시 읽어 제곱으로 느리다
+_EMAIL = re.compile(r"[\w.+-]+(@[\w-]+\.[\w.-]+)?", re.ASCII)  # re.ASCII: 한글 조사는 남긴다
+_PHONE = re.compile(r"(?:\+82[- ]?0?|\b0)1\d[- ]?\d{3,4}[- ]?\d{4}\b", re.ASCII)
 # DEBUG로 켰을 때 요청 내용까지 쏟아내는 라이브러리
 _NOISY = ("httpcore", "httpx", "openai", "urllib3")
+
+
+def _next_email(text: str, pos: int) -> re.Match[str] | None:
+    return next((found for found in _EMAIL.finditer(text, pos) if found[1]), None)
+
+
+def _mask_personal(text: str) -> str:
+    """앞에서부터 이메일과 휴대폰 번호 중 먼저 시작하는 것을 가린다. 같은 자리면 이메일이다."""
+    parts: list[str] = []
+    pos = 0
+    email, phone = _next_email(text, 0), _PHONE.search(text)
+    while found := min((m for m in (email, phone) if m), key=re.Match.start, default=None):
+        parts += text[pos : found.start()], "***"
+        pos = found.end()
+        if email and email.start() < pos:
+            email = _next_email(text, pos)
+        if phone and phone.start() < pos:
+            phone = _PHONE.search(text, pos)
+    return "".join(parts) + text[pos:]
 
 
 def mask(text: str) -> str:
@@ -36,7 +53,7 @@ def mask(text: str) -> str:
             text = text.replace(value, "***")
     for pattern in _PATTERNS:
         text = pattern.sub(r"\1***", text)
-    return _PERSONAL.sub("***", text)
+    return _mask_personal(text)
 
 
 class MaskingFormatter(logging.Formatter):

@@ -2,7 +2,7 @@
 
 [작업별 문서 찾기](../docs.md) · [평가 기준 v2](../evals/README.md)
 
-[Offline checks](#offline-evaluation-contracts) · [Independent evaluation](#independent-persona-evaluation) · [Production checks](#evaluation-records-and-production-checks) · [Comparing revisions](#reviewing-a-revision-after-independent-evaluation) · [TIL assessment](#assessing-a-til-before-and-after-editing)
+[Original comparison](#comparing-originals-with-the-first-til) · [Offline checks](#offline-evaluation-contracts) · [Independent evaluation](#independent-persona-evaluation) · [Production checks](#evaluation-records-and-production-checks) · [Comparing revisions](#reviewing-a-revision-after-independent-evaluation) · [TIL assessment](#assessing-a-til-before-and-after-editing)
 
 Run the examples from the repository root. The examples cover evaluation and production handoff. Publishing requires separate human approval.
 
@@ -13,9 +13,12 @@ TIL 원문과 정제본을 대조한 뒤 콘티를 평가합니다. 일반 후�
 ### Comparing originals with the first TIL
 
 Run the [synthetic comparison cases](../tests/test_original_comparison.py) with
-`uv run --locked pytest -q tests/test_original_comparison.py`. The fake judge
-compares a probe result and its port condition with the first TIL. Removing
-the condition or adding “Always” requires administrator review.
+`uv run --locked pytest -q tests/test_original_comparison.py`. The fixture uses
+two originals. `lesson/S01@r1` is file 1 of `upload` and contains `The probe returned 200.`
+`lesson/S02@r1` is file 2 and contains `Only on port 80.` Both refs have location
+`lab`. The passing first TIL is `TIL-LAB-001@1`, Drive fixture `file`, with those
+exact lines joined by one newline. The fixture computes SHA-256 from the UTF-8
+bytes of each body. Its checked destination is service `fake`, project `lab`.
 
 Pass the authoritative upload manifest, matching UTF-8 bodies and the lowest `STORED` version of the
 file to [compare_originals](../src/reelforge/original_comparison.py) in an
@@ -23,6 +26,11 @@ file to [compare_originals](../src/reelforge/original_comparison.py) in an
 For each request, preflight must inspect the actual bytes and issue one
 `ComparisonCheck` per source followed by the TIL. Each check binds the request
 ID and exact file (including SHA-256) to its purpose, service and project.
+In the fixture, each original uses `REFINE_TIL`, its `SourceRef`, and allowed
+fields `originals`, `comparison_id`, and `rule_version`. The first TIL uses
+`EVALUATE_TIL`, its `target_id` and `version`, and allowed fields `first`,
+`comparison_id`, and `rule_version`. Each check also carries the corresponding
+file record and requires `sharing_ok`, `fields_ok`, and `redaction_ok` to be true.
 Use a timezone-aware timestamp with full precision from the same clock during
 preflight. Never reissue cached decisions with a new ID or timestamp.
 
@@ -33,10 +41,152 @@ after the final read. The adapter must send only the inspected fields to the
 checked destination. Confirm that the combined purposes are authorized before
 connecting a real provider.
 
-Pass `result.comparison if result else None` to the adoption
-evidence. Retain `result.refs` and the verdict’s one-based line numbers in
-request order for inspection. Only an explicit pass can support automatic
-adoption. The example uses no live provider or database.
+#### Run comparison and adoption offline
+
+The judge receives `Request(comparison_id, rule_version, originals, first)`.
+For the passing case, `originals` holds the two original bodies in order and
+`first` holds the two-line TIL. The fake judge echoes the request ID and rule
+`original-v1` in a `Verdict` with `finding="preserved"`, `source_lines=(1, 1)`,
+and `first_line=1`. Line numbers must point to nonblank lines. Each original
+needs one in request order. For an omission, the TIL citation points to a line
+that exists in the TIL.
+
+The example reloads the comparison from JSON and uses in-memory adoption
+history and storage. The adoption cases supply a `READY`, `CLEAR` assessment
+and allowed sources.
+
+```bash
+PYTHONPATH=tests uv run --locked python - <<'PY'
+import json
+from contextlib import nullcontext
+from dataclasses import replace
+from unittest.mock import Mock, patch
+
+from test_adoption_node import assess, normal
+from test_original_comparison import (
+    CONDITION, FACT, GOOD, INVENTED, approve, fake, sample, shared_now,
+)
+
+from adapters import adoptions
+from reelforge import adoption_node as node
+from reelforge.contracts.adoption import OriginalComparison
+from reelforge.original_comparison import compare_originals
+
+with (
+    patch.object(node, "_db", side_effect=lambda: nullcontext(None)),
+    patch.object(adoptions, "history", return_value=[]),
+    patch.object(adoptions, "save", side_effect=lambda conn, record: record) as save,
+):
+    for label, body, finding, passed, branch in (
+        ("preserved", GOOD, "preserved", True, "ADOPTED"),
+        ("condition omitted", FACT, "omission", False, "ASK"),
+        ("fact omitted", CONDITION, "omission", False, "ASK"),
+        ("invented port", INVENTED, "error", False, "ASK"),
+        ("judge unsure", "?", "unknown", None, "ASK"),
+        ("judge timeout", GOOD, None, None, "ASK"),
+    ):
+        data = sample(body)
+        judge = Mock(side_effect=fake if finding else TimeoutError)
+        result = compare_originals(data, shared_now, approve, judge)
+        judge.assert_called_once()
+        request = judge.call_args.args[0]
+        assert (request.rule_version, request.originals, request.first) == (
+            "original-v1", (FACT, CONDITION), body,
+        )
+        ref = data.first
+        comparison = None
+        if result is not None:
+            assert result.verdict.finding == finding
+            assert result.refs == tuple(original.ref for original in data.originals)
+            stored = json.loads(result.comparison.model_dump_json())
+            stored["sources"] = tuple(stored["sources"])
+            comparison = OriginalComparison.model_validate(stored)
+            assert (comparison.comparison_id, comparison.comparison_passed) == (
+                request.comparison_id, passed,
+            )
+        assert (comparison is None) == (finding is None)
+        evidence = replace(
+            normal(ref.document_id), assessment=assess(ref.key), current=ref, first=ref,
+            evaluated_sha256=ref.sha256, written_refs=(ref.key,), comparison=comparison,
+            sources=tuple(
+                node.SharedSource(source=original.source, sharing="ALLOWED")
+                for original in data.originals
+            ),
+        )
+        run_id = "run-1"
+        state = {"run_id": run_id, "normalized_ref": ref.key}
+        adopter = node.AdoptionNode(lambda run, current: evidence)
+        check = adopter.check(state)
+        assert check["result"] == branch
+        print(label, finding, passed, branch, check["reason"])
+
+        if branch == "ADOPTED":
+            assert comparison is not None
+            adopter.save({
+                **state, "approval": None, "evaluation_id": check["evaluation_id"],
+                "sha256": check["sha256"], "basis_sha256": check["basis_sha256"],
+                "basis": check["basis"],
+            })
+            saved = save.call_args.args[1]
+            assert (saved.actor, saved.decision) == ("SYSTEM", "APPROVED")
+            assert saved.comparison_id == comparison.comparison_id
+            # Simulate readback of proof for a different version with the same hash.
+            wrong = comparison.model_copy(update={"version": ref.version + 1})
+            evidence = replace(evidence, comparison=wrong)
+            blocked = adopter.check(state)
+            assert blocked["result"] == "BLOCK"
+            print("wrong version", blocked["result"], blocked["reason"])
+
+judge = Mock(side_effect=fake)
+data = sample()
+for permission in (False, None):
+    unchecked = data.originals[1].source
+    sharing = Mock(side_effect=lambda file: permission if file == unchecked else True)
+    assert compare_originals(data, sharing, approve, judge) is None
+    sharing.assert_any_call(unchecked)
+    judge.assert_not_called()
+    print("current sharing", permission, "judge calls", judge.call_count)
+PY
+```
+
+The focused suite also verifies missing and stale checks with zero judge calls,
+rejects a verdict from another request, and compares actual v2 and v3 fixture
+results with identical body hashes. v2 can be the first `STORED` version while
+v1 is still `RESERVED`. The v3 result cannot stand in for v2.
+
+#### Read back the comparison in ADOPT
+
+| Contract or record | Fields used at handoff |
+| --- | --- |
+| `Result.comparison` ([`OriginalComparison`](../src/reelforge/contracts/adoption.py)) | `comparison_id`, `rule_version`, `comparison_passed`; `document_id`, `version`, `sha256` of the first stored TIL; `sources` with each `upload_id`, `file_number`, and `sha256`. |
+| `Result.refs` and `Result.verdict` | Keep the ordered source refs next to `source_lines`, plus `first_line` and `finding`, with the same comparison ID and rule version. They explain the decision without storing request bodies in the proof. |
+| [`TilAdoption` → `til_adoptions`](../src/adapters/migrations/0005_til_adoptions.sql) | `comparison_id`, `rule_version`, and `comparison_passed` describe the comparison read by ADOPT. `sources` is the checked original set. The row's `document_id`, `version`, `sha256`, and `evaluation_id` describe the current TIL and its evaluation. |
+
+When the other checks pass, `preserved` maps to `True` and can support automatic
+adoption. `omission` and `error` map to `False`. An `unknown` verdict keeps the
+comparison ID and rule version but sets `comparison_passed` to `None`. A missing
+comparison (for example, after a timeout) has no ID or rule version. Both lead
+to `ASK` when the other checks pass. A mismatched version, hash, or original set
+in a returned comparison leads to `BLOCK`. Forbidden sharing also blocks
+adoption, even with an administrator response.
+
+[The current reader](../src/reelforge/adoption_evidence.py) already resolves the
+whole source set and the lowest `STORED` TIL from the ledgers and checks the stored
+TIL bytes. The current [graph wiring](../src/reelforge/pipeline.py) uses the default
+`read_comparison(first, sources)`, which returns `None`. For the pending [#86
+integration](https://github.com/766min/Before_We_Reelforge/issues/86#issuecomment-8173070342),
+connect the comparison call and proof storage, then have this reader load the
+proof for the reread first TIL and source set. Check the same evidence on resume
+and compare the reread proof with the saved decision using `TilAdoption.matches`.
+When saved evidence or the evaluation changes after automatic adoption, ADOPT asks
+again if the mandatory checks still pass. A newer TIL also needs the separate
+previous-version comparison required by ADOPT.
+
+The evaluation materials, pass criteria, and transmission purpose in
+[#99](https://github.com/766min/Before_We_Reelforge/issues/99) await team confirmation.
+The provider, destination project, and proof storage format are open. The fake
+judge run verifies the decision rule. Model accuracy and durable readback still
+need verification.
 
 ### Offline evaluation contracts
 
