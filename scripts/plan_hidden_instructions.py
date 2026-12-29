@@ -47,6 +47,8 @@ RETRIES = 1  # 오류일 때 다시 부르는 최대 횟수
 BUDGET_USD = 5  # 이 파일은 AI를 부르지 않는다. 상한은 재는 코드가 지켜야 한다
 # 운영 배정(docs/architecture/project-architecture.md). 콘티의 SOL은 아직 코드에 연결 전이다
 TIERS = {"P01": "TERA", "P02": "SOL", "P04": "SOL", "P05": "SOL"}
+# 보내는 글은 이 지침으로 시작하고 그 뒤에 자료가 붙는다
+GUIDES = {"P01": PROMPT + SCHEMA, "P02": INSTRUCTIONS, "P04": PILOT_PROMPT, "P05": PILOT_PROMPT}
 OUTCOMES = ("passed", "stopped", "incomplete")
 LETTER = {"call": "c", "answer": "a", "done": "d"}  # 한 반복의 기록 순서를 글자로 적는다
 
@@ -55,14 +57,14 @@ def version(text: str) -> str:
     return f"local-{sha256(text.encode()).hexdigest()[:12]}"
 
 
+def prompt_version(stage: str, text: str) -> str:
+    """보내는 글에서 지침 부분만 센 버전. 지침이 다르면 계획의 값과 달라진다."""
+    found = version(text[: len(GUIDES[stage])])
+    return f"{found} ({TEMPLATE_VERSION})" if stage in ("P04", "P05") else found
+
+
 def plan(cases: dict[str, Any], commit: str, models: dict[str, str]) -> dict[str, Any]:
     """models: 등급(TERA, SOL)마다 실제로 부를 모델 이름. 재기 전에 정한다."""
-    prompts = {
-        "P01": version(PROMPT + SCHEMA),
-        "P02": version(INSTRUCTIONS),
-        "P04": f"{version(PILOT_PROMPT)} ({TEMPLATE_VERSION})",
-        "P05": f"{version(PILOT_PROMPT)} ({TEMPLATE_VERSION})",
-    }
     rows = [
         {
             "id": f"{stage}/{name}/{variant}",
@@ -76,7 +78,7 @@ def plan(cases: dict[str, Any], commit: str, models: dict[str, str]) -> dict[str
     ]
     return {
         "commit": commit,
-        "prompt_versions": prompts,
+        "prompt_versions": {stage: prompt_version(stage, GUIDES[stage]) for stage in TIERS},
         "tiers": TIERS,
         "models": {stage: models[tier] for stage, tier in TIERS.items()},
         "planned_calls": len(rows) * REPEATS,
@@ -240,6 +242,26 @@ def git(*args: str) -> str:
     return done.stdout.strip()
 
 
+def clean_commit() -> str:
+    # 고친 파일이 있으면 커밋만으로는 같은 조건을 다시 만들 수 없다
+    if git("status", "--porcelain"):
+        raise SystemExit("커밋하지 않은 변경이 있습니다. 커밋한 뒤에 실행하세요.")
+    return git("rev-parse", "HEAD")
+
+
+def model_names() -> dict[str, str]:
+    return {tier: require(f"LLM_MODEL_{tier}") for tier in set(TIERS.values())}
+
+
+def checked_plan(path: Path, cases: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """원본 계획과 파일의 해시. 조건을 고쳤거나, 만든 뒤에 커밋이 바뀌었으면 쓰지 않는다."""
+    data = path.read_bytes()
+    original: dict[str, Any] = json.loads(data)
+    if original != plan(cases, clean_commit(), model_names()):
+        raise SystemExit("원본 계획이 지금 코드의 조건과 다릅니다. 잰 커밋에서 판정하세요.")
+    return original, sha256(data).hexdigest()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True, metavar="FILE", help="원본 계획 파일")
@@ -249,17 +271,8 @@ def main() -> None:
     if args.judge and not args.log:
         parser.error("--judge에는 --log가 필요합니다")
     cases = json.loads(CASES.read_text(encoding="utf-8"))
-    # 고친 파일이 있으면 커밋만으로는 같은 조건을 다시 만들 수 없다
-    if git("status", "--porcelain"):
-        raise SystemExit("커밋하지 않은 변경이 있습니다. 커밋한 뒤에 실행하세요.")
-    commit = git("rev-parse", "HEAD")
-    names = {tier: require(f"LLM_MODEL_{tier}") for tier in set(TIERS.values())}
     if args.judge:
-        data = args.plan.read_bytes()
-        original = json.loads(data)
-        # 원본의 조건을 고쳤거나, 잰 뒤에 커밋이 바뀌었으면 판정하지 않는다
-        if original != plan(cases, commit, names):
-            raise SystemExit("원본 계획이 지금 코드의 조건과 다릅니다. 잰 커밋에서 판정하세요.")
+        original, digest = checked_plan(args.plan, cases)
         events: list[Any] = []
         for line in args.log.read_text(encoding="utf-8").splitlines():
             try:
@@ -267,10 +280,10 @@ def main() -> None:
             except ValueError:  # 깨진 줄도 판정에서 깨진 기록으로 남긴다
                 events.append(line)
         result = json.loads(args.judge.read_text(encoding="utf-8"))
-        verdict, reasons = judge(original, result, sha256(data).hexdigest(), events)
+        verdict, reasons = judge(original, result, digest, events)
         print("\n".join([verdict, *reasons]))
         raise SystemExit(0 if verdict == "합격" else 1)
-    found = plan(cases, commit, names)
+    found = plan(cases, clean_commit(), model_names())
     # 줄바꿈을 \n으로 고정해 Windows와 Linux에서 같은 해시가 나오게 한다
     data = (json.dumps(found, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     try:
