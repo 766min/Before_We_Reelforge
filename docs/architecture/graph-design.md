@@ -59,6 +59,10 @@ flowchart TD
 
 E02는 일반과 마스터 단계를 구별한다. 일반 후보를 모두 평가한 뒤에만 0편 분기를 적용한다. 마스터 최종 미달은 관리자 선택으로 끝나며 P05로 무한 회귀하지 않는다. 기존 W01·W02 팟캐스트와 직접 게시 경로는 V1에서 제외한다.
 
+H01과 CHECK에서 같은 콘티 판본의 새 평가를 발견하면 DB 원장의 판본별 유효 평가 수를 다시 읽어 상한을 확인한다. 보류는 세지 않는다. 체크포인트에 없던 여러 유효 평가가 이어서 저장돼도 한 건만 본 것으로 처리하지 않는다. 상한을 넘으면 `OVER_LIMIT`로 H01에서 기다리며 추가 평가나 콘티 생성을 시작하지 않는다.
+E02는 집계하기 전에 후보마다 최신 평가를 원장과 대조한다. E01 뒤에 끝난 새 평가가 있으면 그 결과로 집계하고, 유효 평가 상한을 넘었으면 `OVER_LIMIT`로 H01에서 기다린다. 최신 평가는 그대로인데 원장에만 유효 평가가 더 있으면 기록이 어긋난 것이라 사람이 확인하게 멈춘다(`ManualRequiredError`).
+집계 결과가 콘티를 새로 쓰는 것(`FINISH_ORDINARY`, `REVISE_MASTER`, `NEW_MASTER`)이면 P04·P05로 가기 전에 끝나지 않은 평가 요청이 있는지 다시 본다. 있으면 `RetryableError`로 멈추고, `runs.proceed`로 이어 가면 E02부터 다시 집계한다. 평가가 끝나기 전에 이어 가도 새로 만드는 것 없이 다시 멈춘다.
+
 ## 판정 예시
 
 > **원문** · `2026-12-24-meeting.md` 1절 「콘티 선정과 사람 검토」. 회의록 3절에 남았던 경계값은 12/24 서인의 후속 답변 “80점 포함이야”로 확정했다. 표의 점수 조합은 분기 확인용으로 새로 구성했다.
@@ -131,6 +135,8 @@ E02는 일반과 마스터 단계를 구별한다. 일반 후보를 모두 평�
 
 **미합의** — 마스터 미달 후 관리자 지정과 제작 허용의 관계는 미결정이다. 기존 인계 검증을 통과하지 못하면 M01로 진행하지 않는다.
 
+점수만 미달한 콘티는 평가·판본·원문/TIL·필수 조건을 대조한 뒤 `release`가 `CLEAR` 또는 `UNKNOWN`이면 관리자 예외 선택 후보에 넣는다. H01은 후보 식별자만 전달하고 관리자 권한과 선택 사유를 확인한다. 답을 받은 직후 후보 자격을 다시 확인하므로 대기 중 `BLOCK`이 된 콘티는 고를 수 없다. 대기 중 새 평가가 저장됐다면 이전 답을 선택 기록에 넣지 않고 E02에서 새 평가로 재집계한다. 제작 전 검사는 계속 `CLEAR`와 `PASS`를 요구하므로 예외 선택 후에도 M01로 진행하지 않는다.
+
 ## graph.py
 
 코드는 [`src/reelforge/graph.py`](../../src/reelforge/graph.py), 경로별 테스트는 [`tests/test_graph.py`](../../tests/test_graph.py)에 있다. START는 회차별 진입점이다. P04 내부에서 화자별 생성을 병렬 처리하고 E01 내부에서 후보별 평가를 병렬 실행한다. E02는 해당 회차가 끝나면 한 번 호출한다.
@@ -158,7 +164,7 @@ P02의 READY는 자료 판정이고 채택이 아니다. P04로 가기 직전에
 - request_id는 실행 ID, 문서 ID와 버전, 평가 ID, 파일 해시, 근거 해시, review_round를 합친 값이다. 늦게 온 답, 두 번 보낸 답, 이전 평가나 근거를 보고 한 답은 받지 않는다.
 - 관리자의 답은 answers에 남는다. `save_adoption`은 그 답의 target을 채택 ID로, answered_at을 결정 시각으로 쓴다. 기록한 직후 오류가 나 다시 불려도 같은 기록이 된다.
 - `save_adoption`은 저장하기 직전에 근거를 다시 읽는다. 지금 조건을 통과하는지뿐 아니라 평가 ID, 파일 해시, 근거 해시가 확인했던 값과 같은지도 대조한다. 하나라도 다르면 저장하지 않고 RetryableError를 낸다. 실행 상태는 FAILED이고, 이어서 실행하면 ADOPT의 확인부터 다시 돌아 바뀐 내용으로 판단한다.
-- 채택 결정 테이블은 [SQL 파일](../../src/adapters/migrations/0005_til_adoptions.sql)로 만들고, 저장·조회는 [채택 기록 코드](../../src/adapters/adoptions.py)가 맡는다. `check_adoption`과 `save_adoption`은 [채택 노드](../../src/reelforge/adoption_node.py)의 `check`와 `save`다. 근거를 읽는 `read`는 [근거 조회 코드](../../src/reelforge/adoption_evidence.py)이고, [조립 코드](../../src/reelforge/pipeline.py)가 A01·P01·P02와 함께 그래프에 잇는다. P04부터는 아직 잇지 않아 채택한 뒤 멈춘다. TIL 평가는 [평가 기록 코드](../../src/adapters/til_evaluations.py)로 저장하고 읽는다. 원문 비교([#99](https://github.com/766min/Before_We_Reelforge/issues/99)) 기록을 저장하는 테이블이 아직 없어 비교 결과는 언제나 없음으로 읽는다. 비교 기록이 없으면 언제나 관리자에게 묻는다.
+- 채택 결정 테이블은 [SQL 파일](../../src/adapters/migrations/0005_til_adoptions.sql)로 만들고, 저장·조회는 [채택 기록 코드](../../src/adapters/adoptions.py)가 맡는다. `check_adoption`과 `save_adoption`은 [채택 노드](../../src/reelforge/adoption_node.py)의 `check`와 `save`다. 근거를 읽는 `read`는 [근거 조회 코드](../../src/reelforge/adoption_evidence.py)이고, [조립 코드](../../src/reelforge/pipeline.py)가 A01·P01·P02와 함께 그래프에 잇는다. P04부터는 아직 잇지 않아 채택한 뒤 멈춘다. TIL 평가는 [평가 기록 코드](../../src/adapters/til_evaluations.py)로 저장하고 읽는다. 원문 비교([#99](https://github.com/766min/Before_We_Reelforge/issues/99))는 [비교 실행 코드](../../src/reelforge/original_judge.py)가 원문과 최초 정제본을 읽어 AI 판정까지 받지만, 그래프에 아직 잇지 않았고 결과를 저장하는 테이블도 없어 비교 결과는 언제나 없음으로 읽는다. 이 코드는 부를 때마다 AI를 새로 부르므로 `read_comparison`에 바로 넣지 않는다. 채택 전에 한 번 실행해 저장한 결과를 `read_comparison`이 읽어야 한다. 최초본과 지금 판의 원문이 다르거나(추가, 제거, revision 변경. 순서는 보지 않는다) 최초본의 가장 최근 평가가 없거나 `CLEAR`가 아니면 AI를 부르지 않고 관리자에게 맡긴다. 비교 기록이 없으면 언제나 관리자에게 묻는다.
 
 **basis_sha256에 넣는 값** — 확인할 때 읽은 근거가 그대로인지 가리는 값이다. `check_adoption`과 `save_adoption`이 같은 방법으로 계산한다. 이름은 `OriginalComparison`과 `schema.md`를 따른다.
 

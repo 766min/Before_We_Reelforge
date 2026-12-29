@@ -251,11 +251,14 @@ class StoryboardEvaluator:
                 continue
             candidate = _candidate_ref(key)
             current = self.store.latest_evaluation(*candidate)
+            # E02가 집계한 횟수는 평가 원장의 단일 결과에 포함되지 않는다.
+            evaluated = row.copy()
+            evaluated.pop("scored_evaluation_counts", None)
             if (
                 current is None
                 or (current.run_id, current.til_version)
                 != (state["run_id"], state.get("normalized_ref"))
-                or _graph_result(current) != row
+                or _graph_result(current) != evaluated
             ):
                 raise ManualRequiredError("콘티의 최신 평가 요청이 바뀌었습니다.")
 

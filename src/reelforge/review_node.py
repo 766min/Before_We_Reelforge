@@ -243,6 +243,14 @@ INSTRUCTIONS = _instructions(PROMPT, _Verdict)
 COMPARE_INSTRUCTIONS = _instructions(COMPARE, _Compared)
 
 
+def check_models(author: str, evaluator: str) -> None:
+    """글을 쓴 모델이 자기 글을 판정하지 못하게 한다."""
+    if not all(re.fullmatch(r"\S+", name) for name in (author, evaluator)):
+        raise FatalError("작성한 모델과 평가할 모델의 이름을 확인하세요.")
+    if author.casefold() == evaluator.casefold():
+        raise FatalError("초안을 쓴 모델로 평가할 수 없습니다.")
+
+
 @dataclass(frozen=True)
 class _Judgement:
     """판 하나의 판정과 그때 본 초안."""
@@ -280,11 +288,7 @@ class ReviewNode:
     evaluator: str
 
     def __call__(self, s: State) -> Update:
-        names = (self.author, self.evaluator)
-        if not all(re.fullmatch(r"\S+", name) for name in names):
-            raise FatalError("작성한 모델과 평가할 모델의 이름을 확인하세요.")
-        if self.author.casefold() == self.evaluator.casefold():
-            raise FatalError("초안을 쓴 모델로 평가할 수 없습니다.")
+        check_models(self.author, self.evaluator)
         open_folder(self.refine.folder, s["run_id"])
         first = self._judge(s, _ref(s["draft_ref"]))
         # 고치더라도 처음 판정은 그대로 남긴다
