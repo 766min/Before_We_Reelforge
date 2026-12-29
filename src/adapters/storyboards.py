@@ -227,6 +227,17 @@ def last_version(candidate_id: str) -> int:
         return _last(conn, candidate_id)
 
 
+def has_run_history(run_id: str) -> bool:
+    if not isinstance(run_id, str) or not re.fullmatch(r"\S+", run_id):
+        raise FatalError("실행 ID를 확인하세요.")
+    with connect() as conn:
+        row = conn.execute(
+            "select 1 from storyboard_candidates where run_id = %s limit 1",
+            (run_id,),
+        ).fetchone()
+    return row is not None
+
+
 def request_evaluation(packet: IndependentInput) -> None:
     target, request = packet.target, packet.request
     key = f"{target.candidate_id}@{target.version}"

@@ -6,20 +6,21 @@
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
 from adapters import storyboards
 from ports.storyboards import StoredStoryboard
-from storyboard.pilot import PilotInput
+from storyboard.pilot import CHANNEL, PilotInput, Source, validate_saved
 
 from .contracts.documents import DocumentRef
 from .contracts.preflight import TransmissionCheck
 from .preflight import _leaks, is_safe_text
+from .storyboard_node import FoundBody
 
 _PAYLOAD_MARKER = "\n\n## 입력\n\n"
 _ALLOWED_KEYS = frozenset(PilotInput.model_fields)
@@ -34,6 +35,15 @@ def _reject_constant(_value: str) -> object:
     raise ValueError("Invalid JSON constant")
 
 
+def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
 def _extract_payload(text: object) -> dict[str, object] | None:
     if not isinstance(text, str):
         return None
@@ -41,39 +51,54 @@ def _extract_payload(text: object) -> dict[str, object] | None:
     if len(parts) != 2:
         return None
     try:
-        parsed: object = json.loads(parts[1], parse_constant=_reject_constant)
+        parsed: object = json.loads(
+            parts[1],
+            object_pairs_hook=_unique_object_pairs,
+            parse_constant=_reject_constant,
+        )
     except (json.JSONDecodeError, ValueError):
         return None
     return parsed if isinstance(parsed, dict) else None
 
 
-def _sources_match_til(sources: object, til_version: str) -> bool:
+def _load_allowed_facts(
+    til_version: str,
+    read_til_facts: Callable[[str], Sequence[Source] | None] | None,
+) -> tuple[Source, ...] | None:
+    if read_til_facts is None:
+        return None
+    facts = read_til_facts(til_version)
+    if not isinstance(facts, Sequence) or isinstance(facts, str | bytes) or not facts:
+        return None
     prefix = f"{til_version}#"
-    return (
-        isinstance(sources, list)
-        and bool(sources)
-        and all(
-            isinstance(item, dict)
-            and isinstance(item.get("ref"), str)
-            and item["ref"].startswith(prefix)
-            for item in sources
-        )
-    )
+    seen: set[str] = set()
+    normalized: list[Source] = []
+    for item in facts:
+        if not isinstance(item, Source) or not item.ref.startswith(prefix) or item.ref in seen:
+            return None
+        seen.add(item.ref)
+        normalized.append(item)
+    return tuple(normalized)
 
 
-def _revision_matches_target(revision: object, target_id: str, version: int) -> bool:
-    if not isinstance(revision, dict):
-        return False
-    prev = revision.get("previous_storyboard")
-    return (
-        revision.get("candidate_id") == target_id
-        and type(revision.get("previous_version")) is int
-        and revision.get("previous_version") == version
-        and isinstance(prev, dict)
-        and prev.get("candidate_id") == target_id
-        and type(prev.get("version")) is int
-        and prev.get("version") == version
-    )
+def _load_stored_body(
+    board: StoredStoryboard,
+    find_body: Callable[[StoredStoryboard], FoundBody | None],
+) -> dict[str, Any] | None:
+    found = find_body(board)
+    if found is None or found.file_id != board.drive_file_id:
+        return None
+    try:
+        stored = validate_saved(found.storyboard)
+    except ValueError:
+        return None
+    if (stored.candidate_id, stored.version, stored.content_sha256) != (
+        board.candidate_id,
+        board.version,
+        board.content_sha256,
+    ):
+        return None
+    return stored.model_dump()
 
 
 def _allowed_fields(
@@ -82,24 +107,47 @@ def _allowed_fields(
     *,
     target_id: str,
     version: int,
-    til_version: str | None,
+    board: StoredStoryboard | None,
+    allowed_facts: tuple[Source, ...] | None,
+    stored_body: dict[str, Any] | None,
+    body_ok: bool,
 ) -> tuple[str, ...]:
-    if payload is None:
+    if payload is None or allowed_facts is None or not body_ok:
         return ()
     keys = payload.keys()
     if not keys <= _ALLOWED_KEYS or not _REQUIRED_KEYS <= keys:
         return ()
     if any(payload[key] is None for key in _REQUIRED_KEYS):
         return ()
-    revision = payload.get("revision")
-    if (revision is not None) != (purpose == "REVISE_STORYBOARD"):
+    try:
+        validated = PilotInput.model_validate(payload, strict=True)
+    except ValidationError:
         return ()
-    if purpose == "REVISE_STORYBOARD" and not _revision_matches_target(
-        revision, target_id, version
+    if validated.missing() or validated.channel != CHANNEL:
+        return ()
+    if (validated.revision is not None) != (purpose == "REVISE_STORYBOARD"):
+        return ()
+    if tuple((src.ref, src.text) for src in validated.sources) != tuple(
+        (fact.ref, fact.text) for fact in allowed_facts
     ):
         return ()
-    if til_version is not None and not _sources_match_til(payload.get("sources"), til_version):
-        return ()
+    if purpose == "REVISE_STORYBOARD":
+        if board is None or validated.revision is None:
+            return ()
+        try:
+            previous = validate_saved(validated.revision.previous_storyboard)
+        except ValueError:
+            return ()
+        if (
+            validated.revision.candidate_id != target_id
+            or validated.revision.previous_version != version
+            or previous.candidate_id != target_id
+            or previous.version != version
+            or previous.content_sha256 != board.content_sha256
+        ):
+            return ()
+        if stored_body is not None and previous.model_dump() != stored_body:
+            return ()
     return tuple(
         field
         for field in PilotInput.model_fields
@@ -143,35 +191,44 @@ def _read_revisable_board(
     return board
 
 
-def _checked_til_version(
+def _board_unchanged(
+    target_id: str,
+    version: int,
+    board: StoredStoryboard,
+    read_board: Callable[[str, int], StoredStoryboard | None],
+) -> bool:
+    refreshed = _read_revisable_board(target_id, version, read_board)
+    return refreshed is not None and (
+        refreshed.content_sha256,
+        refreshed.drive_file_id,
+        refreshed.til_version,
+    ) == (
+        board.content_sha256,
+        board.drive_file_id,
+        board.til_version,
+    )
+
+
+def _checked_context(
     purpose: Literal["GENERATE_STORYBOARD", "REVISE_STORYBOARD"],
     target_id: str,
     version: int,
     read_board: Callable[[str, int], StoredStoryboard | None],
     check_til: Callable[[str], bool | None] | None,
-) -> str | None:
+) -> tuple[str, StoredStoryboard | None] | None:
     if check_til is None:
         return None
     if purpose == "GENERATE_STORYBOARD":
         til_version = f"{target_id}@{version}"
-        return til_version if check_til(til_version) is True else None
+        return (til_version, None) if check_til(til_version) is True else None
     board = _read_revisable_board(target_id, version, read_board)
     if board is None:
         return None
     if check_til(board.til_version) is not True:
         return None
-    refreshed = _read_revisable_board(target_id, version, read_board)
-    if refreshed is None or (
-        refreshed.content_sha256,
-        refreshed.drive_file_id,
-        refreshed.til_version,
-    ) != (
-        board.content_sha256,
-        board.drive_file_id,
-        board.til_version,
-    ):
+    if not _board_unchanged(target_id, version, board, read_board):
         return None
-    return board.til_version
+    return board.til_version, board
 
 
 @dataclass(frozen=True)
@@ -181,6 +238,8 @@ class StoryboardPreflight:
     destinations: frozenset[tuple[str, str]]
     read_board: Callable[[str, int], StoredStoryboard | None] = storyboards.read
     check_til: Callable[[str], bool | None] | None = None
+    read_til_facts: Callable[[str], Sequence[Source] | None] | None = None
+    find_body: Callable[[StoredStoryboard], FoundBody | None] | None = None
     service: str = "openai"
     project: str = "default"
 
@@ -204,19 +263,40 @@ class StoryboardPreflight:
         destination_ok = (
             valid_destination and (resolved_service, resolved_project) in self.destinations
         )
-        checked_til = (
-            _checked_til_version(purpose, target_id, version, self.read_board, self.check_til)
+        checked = (
+            _checked_context(purpose, target_id, version, self.read_board, self.check_til)
             if destination_ok and valid_target
             else None
         )
-        sharing_ok = checked_til is not None
+        allowed_facts: tuple[Source, ...] | None = None
+        stored_body: dict[str, Any] | None = None
+        body_ok = True
+        sharing_ok = checked is not None
+        checked_board: StoredStoryboard | None = None
+        if checked is not None:
+            til_version, checked_board = checked
+            allowed_facts = _load_allowed_facts(til_version, self.read_til_facts)
+            if checked_board is not None and self.find_body is not None:
+                stored_body = _load_stored_body(checked_board, self.find_body)
+                body_ok = stored_body is not None
+            if checked_board is not None and not _board_unchanged(
+                target_id, version, checked_board, self.read_board
+            ):
+                sharing_ok = False
         payload = _extract_payload(text)
-        allowed_fields = _allowed_fields(
-            payload,
-            purpose,
-            target_id=target_id,
-            version=version,
-            til_version=checked_til,
+        allowed_fields = (
+            _allowed_fields(
+                payload,
+                purpose,
+                target_id=target_id,
+                version=version,
+                board=checked_board,
+                allowed_facts=allowed_facts,
+                stored_body=stored_body,
+                body_ok=body_ok,
+            )
+            if sharing_ok
+            else ()
         )
         fields_ok = bool(allowed_fields)
         redaction_ok = is_safe_text(text) and not _leaks(payload)

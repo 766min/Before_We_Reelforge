@@ -10,10 +10,11 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from langfuse.api import LangfuseAPI
 
+from adapters import storyboards
 from adapters.prompts import BundledPrompts, LangfusePrompts
 from common.config import langfuse_base_url, optional, require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError
@@ -69,6 +70,52 @@ def resume_pilot_prompt(
 
 
 _PIN_LOCK = threading.Lock()
+_PIN_KEYS = frozenset({"ref", "template_version", "started_in_production"})
+_HISTORY_KEYS = (
+    "phase",
+    "expected",
+    "candidates",
+    "results",
+    "to_revise",
+    "revision_counts",
+    "master_revision_count",
+    "reselect_count",
+    "selected_id",
+    "closed_selections",
+)
+
+
+def _reject_constant(_value: str) -> object:
+    raise ValueError("Invalid JSON constant")
+
+
+def _state_has_storyboard_history(s: State) -> bool:
+    return any(s.get(key) for key in _HISTORY_KEYS)
+
+
+def _extract_record(data: object) -> dict[str, Any]:
+    if not isinstance(data, dict) or data.keys() != _PIN_KEYS:
+        raise ManualRequiredError("저장한 프롬프트 파일을 읽을 수 없습니다.")
+    return {
+        "ref": data["ref"],
+        "template_version": data["template_version"],
+        "started_in_production": data["started_in_production"],
+    }
+
+
+def _canonical_record(record: dict[str, Any]) -> str:
+    try:
+        return json.dumps(record, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        raise ManualRequiredError("저장한 프롬프트 파일을 읽을 수 없습니다.") from None
+
+
+def _parse_pin_bytes(raw: bytes) -> dict[str, Any]:
+    try:
+        data = json.loads(raw, parse_constant=_reject_constant)
+    except (ValueError, TypeError):
+        raise ManualRequiredError("저장한 프롬프트 파일을 읽을 수 없습니다.") from None
+    return _extract_record(data)
 
 
 class _ResumePrompt(Protocol):
@@ -83,11 +130,18 @@ class _ResumePrompt(Protocol):
 
 @dataclass(frozen=True)
 class PinnedPilotPrompt:
-    """실행 ID별로 파일럿 프롬프트 참조와 템플릿·운영 여부를 파일에 고정한다."""
+    """실행 ID별로 파일럿 프롬프트 참조와 템플릿·운영 여부를 고정한다."""
 
     folder: Path
     start_prompt: Callable[[], tuple[Prompt, str, bool]] = start_pilot_prompt
     resume_prompt: _ResumePrompt = resume_pilot_prompt
+    has_history: Callable[[str], bool] | None = storyboards.has_run_history
+    read_pin: Callable[[str], dict[str, Any] | None] | None = None
+    save_pin: Callable[[str, dict[str, Any]], None] | None = None
+
+    def __post_init__(self) -> None:
+        if (self.read_pin is None) != (self.save_pin is None):
+            raise FatalError("프롬프트 영속 저장소에는 read_pin과 save_pin을 함께 지정해야 합니다.")
 
     def __call__(self, s: State) -> Prompt:
         run_id = s["run_id"]
@@ -99,18 +153,73 @@ class PinnedPilotPrompt:
         path = self.folder / f"{run_id}.prompt.json"
         with _PIN_LOCK:
             existing = self._read_if_present(path)
-        if existing is not None:
-            return self._resume(existing)
+        local_record = _parse_pin_bytes(existing) if existing is not None else None
+
+        if self.read_pin is not None:
+            persisted = self.read_pin(run_id)
+            if persisted is not None:
+                persisted_record = _extract_record(persisted)
+                canonical_persisted = _canonical_record(persisted_record)
+                if local_record is not None and _canonical_record(local_record) != (
+                    canonical_persisted
+                ):
+                    raise ManualRequiredError("저장한 프롬프트 파일이 실행 원장과 다릅니다.")
+                prompt = self._resume_record(persisted_record)
+                if local_record is None:
+                    raced = self._write_atomic_if_absent(path, persisted_record)
+                    if raced is not None and _canonical_record(raced) != canonical_persisted:
+                        raise ManualRequiredError("저장한 프롬프트 파일이 실행 원장과 다릅니다.")
+                return prompt
+            if local_record is not None:
+                raise ManualRequiredError("실행 원장에 프롬프트 고정 정보가 없습니다.")
+        elif local_record is not None:
+            return self._resume_record(local_record)
+
+        if (
+            _state_has_storyboard_history(s)
+            or self.has_history is None
+            or self.has_history(run_id) is not False
+        ):
+            raise ManualRequiredError(
+                "이미 콘티 생성 이력이 있는 실행의 프롬프트 고정 정보를 찾을 수 없습니다."
+            )
 
         prompt, template_version, started_in_production = self.start_prompt()
-        payload = json.dumps(
-            {
-                "ref": asdict(prompt.ref),
-                "template_version": template_version,
-                "started_in_production": started_in_production,
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
+        record = {
+            "ref": asdict(prompt.ref),
+            "template_version": template_version,
+            "started_in_production": started_in_production,
+        }
+        canonical_new = _canonical_record(record)
+        if self.save_pin is not None:
+            assert self.read_pin is not None
+            self.save_pin(run_id, record)
+            confirmed = self.read_pin(run_id)
+            if confirmed is None:
+                raise ManualRequiredError("프롬프트 고정 정보를 실행 원장에 저장하지 못했습니다.")
+            confirmed_record = _extract_record(confirmed)
+            canonical_confirmed = _canonical_record(confirmed_record)
+            if canonical_confirmed != canonical_new:
+                resumed = self._resume_record(confirmed_record)
+                raced = self._write_atomic_if_absent(path, confirmed_record)
+                if raced is not None and _canonical_record(raced) != canonical_confirmed:
+                    raise ManualRequiredError("저장한 프롬프트 파일이 실행 원장과 다릅니다.")
+                return resumed
+            expected_record = confirmed_record
+            expected_canonical = canonical_confirmed
+        else:
+            expected_record = record
+            expected_canonical = canonical_new
+
+        raced = self._write_atomic_if_absent(path, expected_record)
+        if raced is None:
+            return prompt
+        if self.read_pin is not None and _canonical_record(raced) != expected_canonical:
+            raise ManualRequiredError("저장한 프롬프트 파일이 실행 원장과 다릅니다.")
+        return self._resume_record(raced)
+
+    def _write_atomic_if_absent(self, path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
+        payload = _canonical_record(record).encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(dir=self.folder)
         tmp_path = Path(tmp_name)
         try:
@@ -129,12 +238,12 @@ class PinnedPilotPrompt:
                 except FileExistsError:
                     existing = self._read_if_present(path)
                 else:
-                    return prompt
+                    return None
         finally:
             tmp_path.unlink(missing_ok=True)
         if existing is None:
             raise ManualRequiredError("저장한 프롬프트 파일을 읽을 수 없습니다.")
-        return self._resume(existing)
+        return _parse_pin_bytes(existing)
 
     def _read_if_present(self, path: Path) -> bytes | None:
         try:
@@ -145,20 +254,11 @@ class PinnedPilotPrompt:
             raise ManualRequiredError("다른 사용자도 열 수 있던 프롬프트 파일입니다.")
         return raw
 
-    def _resume(self, raw: bytes) -> Prompt:
-        try:
-            data = json.loads(raw)
-            if not isinstance(data, dict):
-                raise ValueError("프롬프트 파일 형식이 잘못됐습니다.")
-            ref = data["ref"]
-            template_version = data["template_version"]
-            started_in_production = data["started_in_production"]
-        except (ValueError, KeyError, TypeError):
-            raise ManualRequiredError("저장한 프롬프트 파일을 읽을 수 없습니다.") from None
+    def _resume_record(self, record: dict[str, Any]) -> Prompt:
         return self.resume_prompt(
-            ref,
-            template_version,
-            started_in_production=started_in_production,
+            record["ref"],
+            record["template_version"],
+            started_in_production=record["started_in_production"],
         )
 
 
