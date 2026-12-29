@@ -457,3 +457,230 @@ def test_x01_first_cancelled_or_checkpoint_cancelled_rejects_verify_scheduled(
         snap = build(saver).get_state(config)
     assert snap.values["publication"] == "CANCELLED"
     assert publisher.schedule_calls == 1
+
+
+def test_x01_first_cancelled_notion_unsynced_and_verify_syncs(
+    recovery_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """X01 최초 취소는 미동기화를 명시하고 verify-publication이 재예약 없이 Notion을 맞춘다."""
+    from typing import Any
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from test_publication_flow import (  # type: ignore[import-not-found]
+        BOARD,
+        BOARD_FILE,
+        BOARD_SOURCE,
+        Cards,
+        Storage,
+        storyboard_row,
+    )
+    from test_publication_nodes import (  # type: ignore[import-not-found]
+        CONTENT,
+        DUE,
+        HASH,
+        Publisher,
+    )
+    from test_publish_record_node import PAGE  # type: ignore[import-not-found]
+
+    from adapters import storyboards, users
+    from common.exception_handlers import register_exception_handlers
+    from ports.records import RecordStore
+    from reelforge import runs
+    from reelforge.auth import COOKIE
+    from reelforge.graph import run_status
+    from reelforge.publication_flow import build_publication_nodes
+    from reelforge.recovery_api import recovery_router
+    from reelforge.recovery_nodes import RecoverPublicationNode
+
+    storyboards.mark_stored("a", 1, BOARD_FILE)
+    sb_claim = resources.claim(
+        "notion",
+        "storyboards",
+        "a",
+        1,
+        content_hash="a" * 64,
+        run_id=recovery_id,
+        parent_id=BOARD_SOURCE,
+    )
+    resources.mark_sent(sb_claim)
+    resources.done(sb_claim, BOARD)
+
+    class CandidateCards:
+        def __init__(self, target_run_id: str) -> None:
+            self._inner = Cards(target_run_id)
+            self._inner.board = {**storyboard_row(target_run_id), "Candidate ID": "a"}
+
+        @property
+        def card(self) -> dict[str, Any] | None:
+            return cast(dict[str, Any] | None, self._inner.card)
+
+        @property
+        def writes(self) -> list[Any]:
+            return cast(list[Any], self._inner.writes)
+
+        def source_id(self, database: str) -> str:
+            return cast(str, self._inner.source_id(database))
+
+        def find(self, database: str, key: object, *, source_id: str | None = None) -> Any:
+            self._inner.finds += 1
+            if database == "Storyboards":
+                assert key == {"Candidate ID": "a", "Version": 1}
+                assert source_id in (None, BOARD_SOURCE)
+                return self._inner.board
+            assert database == "Publications"
+            return self._inner.card
+
+        def create(
+            self,
+            database: str,
+            values: Any,
+            *,
+            source_id: str | None = None,
+            before_write: Any = None,
+        ) -> Any:
+            return self._inner.create(
+                database, values, source_id=source_id, before_write=before_write
+            )
+
+        def set_publish_info(
+            self,
+            key: object,
+            values: object,
+            *,
+            page_id: str,
+            expected_scheduled_at: Any = None,
+        ) -> None:
+            self._inner.set_publish_info(
+                key, values, page_id=page_id, expected_scheduled_at=expected_scheduled_at
+            )
+
+        def set_status(
+            self, database: str, key: object, column: str, value: str, *, page_id: str
+        ) -> None:
+            self._inner.set_status(database, key, column, value, page_id=page_id)
+
+    path = tmp_path / "approved.mp4"
+    path.write_bytes(CONTENT)
+    cards, storage, publisher = CandidateCards(recovery_id), Storage(), Publisher()
+
+    flow = build_publication_nodes(
+        storage=storage,
+        records=cast(RecordStore, cards),
+        publisher=publisher,
+        can_share=lambda _s: True,
+    )
+    run_obj = Run(
+        M03=lambda _s: {
+            "video_id": recovery_id,
+            "video_version": 1,
+            "preview_ref": str(path),
+            "preview_sha256": HASH,
+            "qc": True,
+            "caption": "문구",
+            "channel_id": "channel",
+            "publish_at": DUE,
+        },
+        **flow.as_graph_nodes(),
+        X01=RecoverPublicationNode(publisher.result, tmp_path, lambda _t: True),
+    )
+    # 1. S01 -> S02 -> B01 -> V01(PENDING): Notion과 DB 모두 SCHEDULED, 취소 저널 없음
+    review = Reviewing(recovery_id, run_obj)
+    scheduled = review.answer("approve")
+    assert run_status(scheduled) == "SCHEDULED"
+    assert cards.card is not None and cards.card["Publish Status"] == "SCHEDULED"
+    saved = videos.publication(recovery_id)
+    assert saved is not None and saved.status == "SCHEDULED"
+    cancel_key = resources.operation_key("notion", "publication_cancelled", recovery_id, 1)
+    assert resources.read(cancel_key) is None
+
+    # 2. X01 최초 취소 확인: DB·체크포인트는 CANCELLED, Notion은 아직 SCHEDULED
+    build = on_db(run_obj)
+    config: dict[str, Any] = {"configurable": {"thread_id": recovery_id}}
+    publisher.post = PostResult("CANCELLED", None)
+    with open_run(recovery_id) as saver:
+        build(saver).update_state(config, {"publication": "UNKNOWN"}, as_node="V01")
+    stopped = runs.proceed(recovery_id, build, review.slack)
+    assert run_status(stopped) == "MANUAL_REQUIRED"
+    assert stopped.values["publication"] == "CANCELLED"
+    assert stopped.values["cleanup_verified"] is False
+    after_x01 = videos.publication(recovery_id)
+    assert after_x01 is not None and (after_x01.status, after_x01.buffer_post_id) == (
+        "CANCELLED",
+        "post",
+    )
+    assert cards.card["Publish Status"] == "SCHEDULED"
+    assert resources.read(cancel_key) is None
+
+    admin = users.User(recovery_id, f"{recovery_id}@example.org", "ADMIN", None, "관리자")
+    monkeypatch.setattr(users, "find", {"tok": admin}.get)
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(recovery_router(build, review.slack, publisher=publisher))
+    client = TestClient(app, cookies={COOKIE: "tok"})
+
+    # 3. 복구 조회는 Notion 미동기화 상태를 명시한다
+    inspected = client.get(f"/admin/recovery/{recovery_id}")
+    assert inspected.status_code == 200
+    assert inspected.json()["reason"] == "POST_CANCELLED_NOTION_UNSYNCED"
+    assert inspected.json()["post"]["status"] == "CANCELLED"
+
+    # 4. verify-publication은 재예약 없이 V01 -> X01 -> END로 Notion 취소를 맞춘다
+    writes_before_sync = len(cards.writes)
+    synced = client.post(
+        f"/admin/recovery/{recovery_id}/verify-publication",
+        json={"feedback": "취소된 Notion 카드 동기화"},
+    )
+    assert synced.status_code == 200
+    assert synced.json() == {
+        "run_id": recovery_id,
+        "run_status": "MANUAL_REQUIRED",
+        "publication": "CANCELLED",
+        "buffer_post_id": "post",
+    }
+    assert cards.card["Publish Status"] == "CANCELLED"
+    assert len(cards.writes) > writes_before_sync
+    cancel_record = resources.read(cancel_key)
+    assert cancel_record is not None and (cancel_record.status, cancel_record.external_id) == (
+        "DONE",
+        PAGE,
+    )
+    after_sync = videos.publication(recovery_id)
+    assert after_sync is not None and after_sync.status == "CANCELLED"
+    with open_run(recovery_id) as saver:
+        after_snap = build(saver).get_state(config)
+    assert after_snap.values["cleanup_verified"] is False
+    assert publisher.schedule_calls == 1
+
+    # 5. 동기화 완료 후 재조회와 중복 실행 차단
+    done_inspected = client.get(f"/admin/recovery/{recovery_id}")
+    assert done_inspected.status_code == 200
+    assert done_inspected.json()["reason"] == "POST_CANCELLED"
+    writes_after_sync = len(cards.writes)
+    dup = client.post(
+        f"/admin/recovery/{recovery_id}/verify-publication",
+        json={"feedback": "중복 취소 동기화 시도"},
+    )
+    assert dup.status_code == 409
+    assert "이미 Notion 취소 상태 동기화가 완료됐습니다." in dup.text
+    assert len(cards.writes) == writes_after_sync
+
+    # 6. 저널이 UNKNOWN이면 미확인 사유를 노출하고 재실행을 막는다
+    with connect() as conn:
+        conn.execute(
+            "update external_resources set status = 'UNKNOWN' where operation_key = %s",
+            (cancel_key,),
+        )
+    unknown_inspected = client.get(f"/admin/recovery/{recovery_id}")
+    assert unknown_inspected.status_code == 200
+    assert unknown_inspected.json()["reason"] == "POST_CANCELLED_NOTION_UNKNOWN"
+    unknown_retry = client.post(
+        f"/admin/recovery/{recovery_id}/verify-publication",
+        json={"feedback": "UNKNOWN 상태 재실행 시도"},
+    )
+    assert unknown_retry.status_code == 409
+    assert "수동으로 확인해야 합니다." in unknown_retry.text
+    assert len(cards.writes) == writes_after_sync
+    assert publisher.schedule_calls == 1

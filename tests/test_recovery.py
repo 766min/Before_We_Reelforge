@@ -14,7 +14,7 @@ from langgraph.types import Interrupt, PregelTask, StateSnapshot
 from test_graph import Run, unknown  # type: ignore[import-not-found]  # tests is not a package
 from test_runs import QUIET, first, on_db, reply, reviewable  # type: ignore[import-not-found]
 
-from adapters import migrate, run_records
+from adapters import migrate, resources, run_records
 from adapters.checkpoint import open_run
 from adapters.resources import Record
 from adapters.run_records import Event
@@ -127,6 +127,7 @@ def test_saved_run_inspection_binds_read_only_production_evidence(locked_run: Mo
         read_booking=read_booking,
         publisher=publisher,
         review_recorded=recovery._saved_review_recorded,
+        read_cancelled_sync=recovery._saved_cancelled_sync,
     )
     assert plan == inspect.return_value
     assert not publisher.mock_calls
@@ -403,4 +404,75 @@ def test_cancelled_publication_requires_review_and_inspects_post(locked_run: Moc
         "MANUAL",
         "BOOKING_CANCELLED_REQUIRES_REVIEW",
         PostResult("PUBLISHED", None),
+    )
+
+
+@pytest.mark.parametrize(
+    "sync_status, expected_checked, expected_unchecked",
+    [
+        (None, "POST_CANCELLED_NOTION_UNSYNCED", "BOOKING_CANCELLED_NOTION_UNSYNCED"),
+        ("PENDING", "POST_CANCELLED_NOTION_UNSYNCED", "BOOKING_CANCELLED_NOTION_UNSYNCED"),
+        ("SENT", "POST_CANCELLED_NOTION_UNSYNCED", "BOOKING_CANCELLED_NOTION_UNSYNCED"),
+        ("DONE", "POST_CANCELLED", "BOOKING_CANCELLED_REQUIRES_REVIEW"),
+        ("UNKNOWN", "POST_CANCELLED_NOTION_UNKNOWN", "BOOKING_CANCELLED_NOTION_UNKNOWN"),
+    ],
+)
+def test_cancelled_publication_reports_notion_sync_status(
+    locked_run: Mock,
+    sync_status: resources.Status | None,
+    expected_checked: str,
+    expected_unchecked: str,
+) -> None:
+    snapshot = SAVED._replace(
+        values={
+            "run_id": "run-1",
+            "approval_digest": "1" * 64,
+            "buffer_post_id": "post-1",
+            "notion_id": "page-1",
+            "video_id": "video-1",
+            "video_version": 1,
+            "publication": "CANCELLED",
+        },
+        next=(),
+    )
+    locked_run.return_value.get_state.return_value = snapshot
+    record = (
+        None
+        if sync_status is None
+        else resources.Record(
+            "notion:publication_cancelled:video-1:v1",
+            sync_status,
+            "page-1",
+            None,
+            "source-1",
+            "2" * 64,
+            False,
+        )
+    )
+    publisher = Mock()
+    publisher.result.return_value = PostResult("CANCELLED", None)
+    checked = inspect_recovery(
+        "run-1",
+        locked_run,
+        read_booking=lambda _: BOOKING,
+        publisher=publisher,
+        read_cancelled_sync=lambda _: record,
+    )
+    assert (checked.action, checked.reason, checked.post) == (
+        "MANUAL",
+        expected_checked,
+        PostResult("CANCELLED", None),
+    )
+
+    unchecked = inspect_recovery(
+        "run-1",
+        locked_run,
+        read_booking=lambda _: BOOKING,
+        publisher=None,
+        read_cancelled_sync=lambda _: record,
+    )
+    assert (unchecked.action, unchecked.reason, unchecked.post) == (
+        "MANUAL",
+        expected_unchecked,
+        None,
     )

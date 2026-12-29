@@ -62,6 +62,38 @@ def _saved_review_recorded(state: State) -> bool:
     return recorded
 
 
+def _saved_cancelled_sync(state: State) -> resources.Record | None:
+    if not state.get("notion_id") or not state.get("video_id") or not state.get("video_version"):
+        return None
+    return resources.read(
+        resources.operation_key(
+            "notion", "publication_cancelled", state["video_id"], state["video_version"]
+        )
+    )
+
+
+def _cancelled_notion_reason(
+    state: State, read_cancelled_sync: BookingLookup | None, *, checked_post: bool
+) -> str:
+    base = "POST_CANCELLED" if checked_post else "BOOKING_CANCELLED_REQUIRES_REVIEW"
+    if read_cancelled_sync is None or not state.get("notion_id"):
+        return base
+    try:
+        sync = read_cancelled_sync(state)
+    except (ReelforgeError, OSError):
+        return "POST_LOOKUP_FAILED" if checked_post else "BOOKING_CANCELLED_NOTION_UNSYNCED"
+    if sync is not None:
+        if sync.status == "DONE":
+            return base
+        if sync.status == "UNKNOWN":
+            return (
+                "POST_CANCELLED_NOTION_UNKNOWN"
+                if checked_post
+                else "BOOKING_CANCELLED_NOTION_UNKNOWN"
+            )
+    return "POST_CANCELLED_NOTION_UNSYNCED" if checked_post else "BOOKING_CANCELLED_NOTION_UNSYNCED"
+
+
 def inspect_saved_run(
     run_id: str, build: Build, *, publisher: Publisher | None = None
 ) -> RecoveryPlan:
@@ -77,6 +109,7 @@ def inspect_saved_run(
         read_booking=publication_nodes.read_booking,
         publisher=publisher,
         review_recorded=_saved_review_recorded,
+        read_cancelled_sync=_saved_cancelled_sync,
     )
 
 
@@ -176,6 +209,7 @@ def inspect_recovery(
     read_booking: BookingLookup | None = None,
     publisher: Publisher | None = None,
     review_recorded: ReviewRecorded | None = None,
+    read_cancelled_sync: BookingLookup | None = None,
 ) -> RecoveryPlan:
     """Read the checkpoint, execution log and optionally the confirmed Buffer operation.
 
@@ -183,6 +217,8 @@ def inspect_recovery(
     approval digest. A caller opens the saved request separately after inspection.
     review_recorded must be a trusted, read-only comparison of the saved H02
     answers and the review ledger for this run and its video revisions.
+    read_cancelled_sync reads the notion:publication_cancelled journal entry when
+    a Notion card exists so unsynced or unknown cancellations are explicit.
     """
     if not run_id.strip():
         raise FatalError("실행 ID가 필요합니다.")
@@ -202,6 +238,11 @@ def inspect_recovery(
             "APPROVED_RUN_WITHOUT_PROVEN_PUBLICATION",
         )
         if not needs_lookup or not read_booking or not publisher:
+            if plan.reason == "BOOKING_CANCELLED_REQUIRES_REVIEW":
+                return replace(
+                    plan,
+                    reason=_cancelled_notion_reason(state, read_cancelled_sync, checked_post=False),
+                )
             return plan
         try:
             booking = read_booking(state)
@@ -227,5 +268,11 @@ def inspect_recovery(
         if post.status == "UNKNOWN":
             return RecoveryPlan("MANUAL", plan.stage, "POST_STATUS_UNKNOWN", plan.last_event, post)
         if post.status == "CANCELLED":
-            return RecoveryPlan("MANUAL", plan.stage, "POST_CANCELLED", plan.last_event, post)
+            return RecoveryPlan(
+                "MANUAL",
+                plan.stage,
+                _cancelled_notion_reason(state, read_cancelled_sync, checked_post=True),
+                plan.last_event,
+                post,
+            )
         return RecoveryPlan(plan.action, plan.stage, plan.reason, plan.last_event, post)
