@@ -29,12 +29,13 @@ from test_voice_node import sound  # type: ignore[import-not-found]
 
 from adapters import resources, run_records, storyboards, videos
 from adapters.db import connect
+from adapters.notion import _PAGE, _check_page, _page_id, _same_id
 from adapters.video import Video
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.prompt import Prompt
 from ports.publisher import PostResult
 from ports.speech import Speech
-from reelforge import video_node
+from reelforge import prompts, video_node
 from reelforge.contracts.publication import VideoRef
 from reelforge.evaluation.domain import EvaluationFindings, StoryboardIdentity
 from reelforge.evaluation.persona import IndependentInput, PersonaEvent, evaluate
@@ -91,7 +92,19 @@ class Notion:
 
     def __init__(self, run_id: str) -> None:
         self.run_id = run_id
-        self.rows: dict[str, list[dict[str, Any]]] = {"Storyboards": [], "Publications": []}
+        self.rows: dict[str, list[dict[str, Any]]] = {
+            "Documents": [],
+            "Personas": [
+                {
+                    "Persona ID": name,
+                    "Version": version,
+                    "url": _url(f"persona {name} {version}"),
+                }
+                for name, version in PERSONAS.items()
+            ],
+            "Storyboards": [],
+            "Publications": [],
+        }
         self.fails: list[str] = []
         self.lock = Lock()
 
@@ -99,24 +112,48 @@ class Notion:
         return f"source-{database}"
 
     def find(self, database: str, key: Any, *, source_id: str | None = None) -> Any:
-        if database == "Documents":
-            return dict(key) | {"Type": "NORMALIZED", "url": _url(f"til {key['Version']}")}
-        if database == "Personas":
-            return dict(key) | {"url": _url(key["Persona ID"])}
+        if source_id is not None and source_id != self.source_id(database):
+            raise FatalError(f"{database}의 데이터 소스가 바뀌었습니다.")
         with self.lock:
-            found = [row for row in self.rows[database] if key.items() <= row.items()]
-            if found and database == "Storyboards" and "find" in self.fails:
-                self.fails.remove("find")
-                return None
+            found = [
+                row
+                for row in self.rows[database]
+                if not row.get("deleted") and key.items() <= row.items()
+            ]
+            if len(found) > 1:
+                raise ManualRequiredError(f"Notion에 조건이 같은 행이 여러 개 있습니다: {database}")
         return dict(found[0]) if found else None
+
+    def read(self, database: str, key: Any, page_id: str) -> dict[str, Any]:
+        matched = _PAGE.fullmatch(page_id)
+        if matched is None:
+            raise ManualRequiredError("Notion에서 찾는 행과 다른 페이지가 왔습니다. 확인하세요.")
+        wanted = _same_id(matched[2])
+        with self.lock:
+            found = next(
+                (row for row in self.rows[database] if _page_id(row, database) == wanted),
+                None,
+            )
+            if found is None or any(str(found.get(k)) != str(v) for k, v in key.items()):
+                raise ManualRequiredError(
+                    "Notion에서 찾는 행과 다른 페이지가 왔습니다. 확인하세요."
+                )
+            if found.get("deleted"):
+                raise ManualRequiredError("Notion에서 찾는 행이 휴지통에 있습니다. 확인하세요.")
+            if database == "Storyboards" and "read" in self.fails:
+                self.fails.remove("read")
+                raise RetryableError("읽다가 끊김")
+            return dict(found)
 
     def create(
         self, database: str, values: Any, *, source_id: str | None = None, before_write: Any = None
     ) -> Any:
+        if source_id is not None and source_id != self.source_id(database):
+            raise FatalError(f"{database}의 데이터 소스가 바뀌었습니다.")
         if before_write:
             before_write()
         with self.lock:
-            if "create" in self.fails:
+            if database == "Storyboards" and "create" in self.fails:
                 self.fails.remove("create")
                 raise RetryableError("만들지 않고 거절함")
             rows = self.rows[database]
@@ -124,14 +161,28 @@ class Notion:
             rows.append(row)
         return dict(row)
 
-    def set_publish_info(self, key: Any, values: Any, *, page_id: str) -> None:
-        (row,) = self.rows["Publications"]
-        for name, value in values.items():
-            row[name] = value.isoformat() if isinstance(value, datetime) else value
+    def _row_for_update(self, database: str, key: Any, page_id: str | None) -> dict[str, Any]:
+        found = [row for row in self.rows[database] if key.items() <= row.items()]
+        if len(found) != 1:
+            raise ManualRequiredError(f"{database}에서 갱신할 행을 하나로 확인할 수 없습니다.")
+        row = found[0]
+        if row.get("deleted"):
+            raise ManualRequiredError("Notion에서 찾는 행이 휴지통에 있습니다. 확인하세요.")
+        _check_page(row, page_id)
+        return row
 
-    def set_status(self, database: str, key: Any, column: str, value: str, *, page_id: str) -> None:
-        (row,) = self.rows[database]
-        row[column] = value
+    def set_publish_info(self, key: Any, values: Any, *, page_id: str | None = None) -> None:
+        with self.lock:
+            row = self._row_for_update("Publications", key, page_id)
+            for name, value in values.items():
+                row[name] = value.isoformat() if isinstance(value, datetime) else value
+
+    def set_status(
+        self, database: str, key: Any, column: str, value: str, *, page_id: str | None = None
+    ) -> None:
+        with self.lock:
+            row = self._row_for_update(database, key, page_id)
+            row[column] = value
 
 
 def _url(name: str) -> str:
@@ -222,12 +273,6 @@ class Outside:
                     fact_reversal=False,
                 )
             )
-            # CLEAR로 바꾸는 코드가 아직 없다
-            with connect() as conn:
-                conn.execute(
-                    "update storyboard_versions set release = 'CLEAR' where candidate_id = %s",
-                    (candidate_id,),
-                )
             found[key] = {
                 "candidate_id": candidate_id,
                 "revision": int(version),
@@ -283,13 +328,13 @@ class Outside:
 
     @property
     def calls(self) -> tuple[int, int, int, int, int]:
-        rows = sum(map(len, self.notion.rows.values()))
+        rows = len(self.notion.rows["Storyboards"]) + len(self.notion.rows["Publications"])
         return self.written, len(self.spoken), len(self.uploads), rows, len(self.booked)
 
 
 def _services(outside: Outside, **change: Any) -> Services:
     made = Services(
-        records=outside.notion,  # type: ignore[arg-type]
+        records=outside.notion,
         storage=outside,
         publisher=outside,  # type: ignore[arg-type]
         speech=outside,
@@ -303,8 +348,6 @@ def _build(til: TilNodes, outside: Outside, folder: Path, **change: Any) -> Buil
     values: dict[str, Any] = {
         "services": _services(outside),
         "writer": ModelBinding(outside, "writer", *WRITER_DEST),
-        "may_send": lambda text, **target: True,
-        "load_prompt": lambda s: Prompt("storyboard-pilot", "local-test", "지침", "bundled"),
         "evaluate": outside.evaluate,
         "storyboard_folder": folder / "storyboards",
         "video_folder": folder / "videos",
@@ -414,12 +457,24 @@ def test_one_run_goes_from_the_uploaded_til_to_the_publication_record(studio: St
     waiting = studio.start()
     assert waiting.interrupts[0].value["stage"] == "H00"
     assert outside.calls == (0, 0, 0, 0, 0)
+    assert outside.notion.rows["Documents"] == []
 
     waiting = studio.reply(waiting)
     assert waiting.interrupts[0].value["stage"] == "H02"
     assert waiting.values["selected_id"] == f"{studio.run_id}-ieum@1"
+    # til_documents.register가 RAW와 ACTIVE NORMALIZED 행을 먼저 만든다
+    docs = outside.notion.rows["Documents"]
+    raw_docs = [row for row in docs if row["Type"] == "RAW"]
+    norm_docs = [row for row in docs if row["Type"] == "NORMALIZED"]
+    assert len(raw_docs) == len(norm_docs) == 1
+    assert (norm_docs[0]["Version Status"], norm_docs[0]["Review Status"]) == ("ACTIVE", "READY")
+    norm_page_id = _page_id(norm_docs[0], "Documents")
+    # wrap_evaluator가 안전한 통과 콘티를 자동으로 CLEAR로 바꿨다
+    winner = storyboards.read(f"{studio.run_id}-ieum", 1)
+    assert winner is not None and winner.release == "CLEAR"
     # 승인하기 전에는 콘티 세 편만 저장하고 영상, 발행 카드, 예약은 만들지 않는다
     assert outside.written == len(outside.notion.rows["Storyboards"]) == 3
+    assert all(row["Source TIL"] == [norm_page_id] for row in outside.notion.rows["Storyboards"])
     assert (outside.uploads, outside.notion.rows["Publications"], outside.booked) == ([], [], [])
     spoken = len(outside.spoken)
 
@@ -442,7 +497,7 @@ def test_one_run_goes_from_the_uploaded_til_to_the_publication_record(studio: St
 
 
 @needs_db
-@pytest.mark.parametrize("lost", ["application/json", "text/markdown", "create", "find"])
+@pytest.mark.parametrize("lost", ["application/json", "text/markdown", "create", "read"])
 def test_interrupted_storyboard_save_is_completed_before_evaluation(
     studio: Studio, lost: str
 ) -> None:
@@ -478,6 +533,7 @@ def test_interrupted_storyboard_save_is_completed_before_evaluation(
     assert (outcome.status, outcome.run_status) == ("RESUMED", "PENDING_APPROVAL")
     assert outside.written == 3  # AI를 다시 부르지 않는다
     assert [files.boards(kind) for kind in ("application/json", "text/markdown")] == [3, 3]
+    assert len(outside.notion.rows["Documents"]) == 2
     assert len(outside.notion.rows["Storyboards"]) == 3
     for name in outside.asked:
         for provider, kind in (
@@ -513,6 +569,118 @@ def test_master_is_written_when_no_general_storyboard_passes(studio: Studio) -> 
     waiting = studio.made()
     assert waiting.values["selected_id"] == f"{studio.run_id}-master@1"
     assert studio.outside.written == len(studio.outside.notion.rows["Storyboards"]) == 4
+    assert len(studio.outside.notion.rows["Documents"]) == 2
+
+
+@needs_db
+def test_default_pinned_prompt_stays_the_same_across_p04_p05_and_restart(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+    original_generate = studio.outside.generate
+
+    def record_generate(prompt: str) -> str:
+        seen.append(prompt.partition("\n\n## 입력\n\n")[0])
+        return original_generate(prompt)
+
+    monkeypatch.setattr(studio.outside, "generate", record_generate)
+    studio.outside.winner = "master"
+    waiting = studio.made()
+    assert waiting.values["selected_id"] == f"{studio.run_id}-master@1"
+    # P04(3편)와 P05(마스터 1편) 모두 같은 기본 번들 프롬프트를 썼다
+    assert len(seen) == 4
+    assert seen == [prompts.BUNDLED[prompts.PILOT]] * 4
+    pin_path = studio.folder / "storyboards" / f"{studio.run_id}.prompt.json"
+    assert pin_path.is_file()
+    saved_pin = json.loads(pin_path.read_text(encoding="utf-8"))
+    assert saved_pin["started_in_production"] is False
+
+    # 재시작 후 새 인스턴스도 저장된 참조를 다시 읽어 새로 시작하지 않고 복원한다
+    def fail_start() -> tuple[Prompt, str, bool]:
+        raise AssertionError("고정한 프롬프트 파일이 있는데 새로 읽었습니다")
+
+    pinned = prompts.PinnedPilotPrompt(studio.folder / "storyboards", start_prompt=fail_start)
+    reloaded = pinned({"run_id": studio.run_id})  # type: ignore[typeddict-item]
+    assert reloaded.ref.version == saved_pin["ref"]["version"]
+    assert reloaded.ref.content_sha256 == saved_pin["ref"]["content_sha256"]
+
+
+@needs_db
+def test_default_storyboard_preflight_blocks_unsafe_til_before_ai(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reelforge.storyboard_node import AdoptedTil
+    from reelforge.til_reader import TilReader
+
+    original = TilReader.__call__
+
+    def leaky_til(self: TilReader, s: State) -> AdoptedTil:
+        found = original(self, s)
+        return replace(found, answer="이 내용은 공유 금지입니다.")
+
+    monkeypatch.setattr(TilReader, "__call__", leaky_til)
+    with pytest.raises(FatalError, match="외부 AI에 보낼 수 없습니다"):
+        studio.reply(studio.start())
+    assert studio.outside.written == 0
+
+
+@needs_db
+def test_sources_forbidden_before_p04_stop_before_registering_documents(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reelforge import til_documents
+    from reelforge.adoption_node import AdoptionNode
+
+    original_save = AdoptionNode.save
+    registered: list[str] = []
+
+    def save_then_forbid(self: AdoptionNode, target: Any) -> None:
+        original_save(self, target)
+        studio.forbid()
+
+    def spy_register(*args: Any, **kwargs: Any) -> str:
+        registered.append("called")
+        raise AssertionError("공유가 막힌 뒤 Documents를 등록하면 안 됩니다")
+
+    monkeypatch.setattr(AdoptionNode, "save", save_then_forbid)
+    monkeypatch.setattr(til_documents, "register", spy_register)
+    waiting = studio.start()
+    with pytest.raises(ManualRequiredError, match="채택한 뒤 결정이나 근거가 바뀐"):
+        studio.reply(waiting)
+    assert registered == []
+    assert studio.outside.notion.rows["Documents"] == []
+    assert studio.outside.written == 0
+
+
+@needs_db
+def test_explicit_may_send_and_load_prompt_overrides_still_work(studio: Studio) -> None:
+    seen_send: list[tuple[str, str, int]] = []
+    seen_prompt: list[str] = []
+
+    def custom_may_send(text: str, *, purpose: Any, target_id: str, version: int) -> bool:
+        seen_send.append((purpose, target_id, version))
+        return True
+
+    def custom_prompt(s: State) -> Prompt:
+        seen_prompt.append(s["run_id"])
+        return Prompt("storyboard-pilot", "local-override", "직접 넣은 프롬프트", "bundled")
+
+    w = studio.world
+    build = _build(
+        _til(w.files, w.author, w.evaluator, studio.folder),
+        studio.outside,
+        studio.folder,
+        may_send=custom_may_send,
+        load_prompt=custom_prompt,
+    )
+    waiting = start(w.first, build, Silent())
+    reply = w.reply(waiting.interrupts[0].value, "approve") | {"reviewer_id": studio.run_id}
+    waiting = answer(studio.run_id, reply, build, Silent())
+    assert waiting.interrupts[0].value["stage"] == "H02"
+    assert seen_prompt == [studio.run_id]
+    assert len(seen_send) == 3
+    assert all(purpose == "GENERATE_STORYBOARD" for purpose, _, _ in seen_send)
+    assert not (studio.folder / "storyboards" / f"{studio.run_id}.prompt.json").exists()
 
 
 @needs_db
@@ -545,10 +713,21 @@ def test_storyboard_blocked_during_the_last_production_check_is_not_spoken(
 
 
 @needs_db
-def test_private_text_in_a_storyboard_is_not_spoken(studio: Studio) -> None:
-    studio.outside.narration = "문의는 someone@example.com 앞으로 보내세요."
-    with pytest.raises(ManualRequiredError, match="음성 서비스에 보낼 수 없는"):
-        studio.reply(studio.start())
+@pytest.mark.parametrize(
+    "narration",
+    [
+        "문의는 someone@example.com 앞으로 보내세요.",
+        "이 내용은 공유 금지입니다.",
+    ],
+)
+def test_unsafe_generated_storyboard_is_blocked_before_voice_service(
+    studio: Studio, narration: str
+) -> None:
+    studio.outside.narration = narration
+    ended = studio.reply(studio.start())
+    assert (ended.values["production"], run_status(ended)) == ("BLOCK", "HELD")
+    winner = storyboards.read(f"{studio.run_id}-ieum", 1)
+    assert winner is not None and winner.release == "BLOCK"
     assert studio.outside.spoken == []
 
 

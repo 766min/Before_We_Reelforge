@@ -24,14 +24,18 @@ from ports.speech import SpeechMaker
 from ports.storyboards import StoredStoryboard
 from storyboard.generate import PERSONAS
 
+from . import til_documents
 from .adoption_evidence import AdoptionEvidenceReader
 from .adoption_node import AdoptionNode
 from .graph import NODES, Node, Update, build_graph
 from .intake_node import IntakeNode
+from .prompts import PinnedPilotPrompt
 from .publication_flow import ApprovedVideoStore, build_publication_nodes
 from .runs import Build, Graph
 from .state import State
 from .storyboard_node import MASTER, FoundBody, MaySend, StoryboardNode
+from .storyboard_preflight import StoryboardPreflight
+from .storyboard_release import wrap_evaluator
 from .storyboard_selection import StoryboardSelection
 from .til_pipeline import ModelBinding, TilNodes, _require_token
 from .til_reader import TilReader
@@ -92,8 +96,8 @@ def production_build(
     config_rev: str,
     services: Services,
     writer: ModelBinding,
-    may_send: MaySend,
-    load_prompt: Callable[[State], Prompt],
+    may_send: MaySend | None = None,
+    load_prompt: Callable[[State], Prompt] | None = None,
     evaluate: Node,
     expected_rubric: str,
     expected_policy: str,
@@ -101,17 +105,25 @@ def production_build(
     storyboard_folder: Path,
     video_folder: Path,
 ) -> Build:
-    """til_build에 콘티, 제작, 게시(P04부터 F01까지)를 더 잇는다. X01과 C01은 아직 잇지 않았다.
+    """til_build에 콘티, 제작, 게시(P04부터 F01까지)를 더 잇는다.
+
+    E01(실제 AI 콘티 평가), X01, C01, server.py 연결(H01·H02·CONFIRM API, V01 스케줄),
+    Personas 행 사전 등록은 아직 밖에서 채워야 한다.
 
     빠지거나 허용되지 않은 설정은 여기서 막아 외부를 한 번도 부르지 않는다.
 
-    config_rev: til_build와 같다. 아래 설정을 바꿀 때도 함께 바꾼다.
+    config_rev: til_build와 같다. 아래 설정이나 프롬프트 라벨을 바꿀 때도 함께 바꾼다.
     writer: P04와 P05의 AI. 보낼 곳이 P01·P02와 같은 허용 목록에 있어야 한다.
-    may_send, load_prompt: StoryboardNode에 넣는 것과 같다.
-    evaluate: 콘티를 평가하는 E01.
+    may_send: 생략하면 허용 목록·TIL 공유·입력 필드·민감 정보를 매번 검사하는
+        StoryboardPreflight를 쓴다.
+    load_prompt: 생략하면 실행 ID별로 프롬프트 참조를 storyboard_folder에 고정하는
+        PinnedPilotPrompt를 쓴다.
+    evaluate: 콘티를 평가하는 E01. 반환한 채점 결과를 wrap_evaluator로 감싸
+        안전한 통과·예외 대상 콘티만 CLEAR로 바꾸고 위험한 콘티는 BLOCK으로 막는다.
     expected_rubric, expected_policy: evaluate가 쓰는 평가 기준과 선정 정책의 버전.
     storyboards_folder_id: 콘티 JSON과 Markdown을 모으는 Drive 폴더.
-    storyboard_folder: AI가 쓴 콘티를 먼저 남기는 서버 폴더. 본인만 열 수 있어야 한다.
+    storyboard_folder: AI가 쓴 콘티와 고정한 프롬프트 참조를 남기는 서버 폴더.
+        본인만 열 수 있어야 한다.
     video_folder: 음성과 승인 전 영상을 두는 서버 폴더(/app/videos).
     """
     for label, value in (
@@ -150,6 +162,15 @@ def production_build(
             records.save(found.storyboard, stored=row)
         return found
 
+    board_preflight: StoryboardPreflight | None = None
+    if may_send is None:
+        board_preflight = StoryboardPreflight(
+            destinations, service=writer.service, project=writer.project
+        )
+        initial_may_send: MaySend = board_preflight
+    else:
+        initial_may_send = may_send
+    prompt_loader = PinnedPilotPrompt(storyboard_folder) if load_prompt is None else load_prompt
     p04 = StoryboardNode(
         speakers=tuple(name for name in PERSONAS if name not in MASTER),
         load_til=load_til,
@@ -157,10 +178,27 @@ def production_build(
         folder=storyboard_folder,
         save_body=lambda storyboard: records.save(storyboard).json_file_id,
         find_body=find_recorded,
-        load_prompt=load_prompt,
+        load_prompt=prompt_loader,
         llm=writer.llm,
-        may_send=may_send,
+        may_send=initial_may_send,
     )
+    p05 = replace(p04, speakers=MASTER)
+
+    def run_board(node: StoryboardNode, s: State) -> Update:
+        # 채택·공유 검증이 실패하면 Documents를 등록하거나 AI를 부르기 전에 멈춘다
+        found = load_til(s)
+        til_documents.register(
+            til.load.files,
+            services.records,
+            found.ref,
+            found.sha256,
+            run_id=s["run_id"],
+        )
+        if board_preflight is not None:
+            # 콘티 전송 검사는 State를 받지 않아, 이 실행이 채택한 TIL을 보게 여기서 묶는다
+            node = replace(node, may_send=replace(board_preflight, check_til=partial(til_ok, s)))
+        return node(s)
+
     service, project = services.voice_destination
     preflight = VoicePreflight(destinations, service=service, project=project)
     voice = VoiceNode(
@@ -195,9 +233,9 @@ def production_build(
         evidence,
         selection,
         {
-            "P04": p04,
-            "P05": replace(p04, speakers=MASTER),
-            "E01": evaluate,
+            "P04": partial(run_board, p04),
+            "P05": partial(run_board, p05),
+            "E01": wrap_evaluator(evaluate, find_body=bodies.settle_body, check_til=til_ok),
             **video_nodes(voice, load_til=load_til),
             "M01": speak,
             **publication.as_graph_nodes(),
