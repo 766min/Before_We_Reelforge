@@ -19,7 +19,12 @@ from adapters import drive, resources, storyboards, videos
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.publisher import PostResult
-from ports.records import PublicationWriteGuard, RecordStore, ScheduleExpectation
+from ports.records import (
+    GuardedPublicationWrites,
+    PublicationWriteGuard,
+    RecordStore,
+    ScheduleExpectation,
+)
 from reelforge.contracts.publication import PublicationRequest, VideoRef
 from reelforge.graph import approval_digest
 from reelforge.publication_flow import build_publication_nodes
@@ -1130,6 +1135,9 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
         httpx, "AsyncClient", lambda **kw: original_client(transport=httpx.MockTransport(put), **kw)
     )
     records = notion.NotionRecords()
+    assert (
+        isinstance(records, GuardedPublicationWrites) and records.supports_publication_write_guard
+    )
     set_publish_info = records.set_publish_info
     set_status = records.set_status
     edited_time = {

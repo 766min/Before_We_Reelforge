@@ -2,13 +2,13 @@
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Protocol, TypedDict, cast
+from typing import Any, Protocol, cast
 
 from adapters import resources, save_once, storyboards, videos
 from adapters.mcp_call import read_approved
@@ -17,6 +17,7 @@ from ports.publisher import Publisher
 from ports.records import (
     CreatePreconditionFailed,
     Database,
+    GuardedPublicationWrites,
     Key,
     PublicationWriteGuard,
     PublicationWritePreconditionFailed,
@@ -114,22 +115,41 @@ def _page(value: object) -> str:
     return value
 
 
-class _WriteGuardOptions(TypedDict, total=False):
-    before_write: PublicationWriteGuard
-
-
-def _write_guard_options(
+def _guarded_writer(
     records: RecordStore, key: Key, guard: PublicationWriteGuard
-) -> _WriteGuardOptions:
-    if getattr(records, "supports_publication_write_guard", False) is True:
-        return {"before_write": guard}
+) -> GuardedPublicationWrites | None:
+    if isinstance(records, GuardedPublicationWrites) and records.supports_publication_write_guard:
+        return records
     # 기존 저장소는 호출 형태를 유지하고, 갱신 직전에 읽을 수 있는 행을 대조한다.
     latest = records.find("Publications", key)
     if latest is None:
         raise ManualRequiredError("쓰기 전에 Notion 게시 카드를 찾지 못했습니다.")
     # 저장소의 시각·예약 검사 전이므로 최초 쓰기를 재시도 가능으로 판정하지 않는다.
     guard.validate(latest)
-    return {}
+    return None
+
+
+def _write_publication_info(
+    records: RecordStore,
+    key: Key,
+    values: Mapping[str, str | datetime | None],
+    *,
+    page_id: str | None,
+    guard: PublicationWriteGuard,
+    expected_scheduled_at: ScheduleExpectation | None = None,
+) -> None:
+    if (writer := _guarded_writer(records, key, guard)) is not None:
+        writer.set_publish_info(
+            key,
+            values,
+            page_id=page_id,
+            expected_scheduled_at=expected_scheduled_at,
+            before_write=guard,
+        )
+        return
+    records.set_publish_info(
+        key, values, page_id=page_id, expected_scheduled_at=expected_scheduled_at
+    )
 
 
 @dataclass(frozen=True)
@@ -355,12 +375,13 @@ class PublicationCardNode:
         self, s: State, page_id: str, expected: ScheduleExpectation, guard: PublicationWriteGuard
     ) -> None:
         key: Key = {"Video ID": s["video_id"], "Video Version": s["video_version"]}
-        self.records.set_publish_info(
+        _write_publication_info(
+            self.records,
             key,
             {"Scheduled At": datetime.fromisoformat(s["publish_at"])},
             page_id=page_id,
             expected_scheduled_at=expected,
-            **_write_guard_options(self.records, key, guard),
+            guard=guard,
         )
 
     def _never_scheduled(self, s: State) -> bool:
@@ -616,11 +637,12 @@ class _ResultCards:
         self.before_write = self.card.write_guard(row)
         return row
 
-    def set_publish_info(self, key: Key, values: Any, *, page_id: str | None = None) -> None:
+    def set_publish_info(
+        self, key: Key, values: Mapping[str, str | datetime | None], *, page_id: str | None = None
+    ) -> None:
         assert self.before_write is not None
-        records = self.card.records
-        records.set_publish_info(
-            key, values, page_id=page_id, **_write_guard_options(records, key, self.before_write)
+        _write_publication_info(
+            self.card.records, key, values, page_id=page_id, guard=self.before_write
         )
 
     def set_status(
@@ -634,14 +656,12 @@ class _ResultCards:
     ) -> None:
         assert self.before_write is not None
         records = self.card.records
-        records.set_status(
-            database,
-            key,
-            column,
-            value,
-            page_id=page_id,
-            **_write_guard_options(records, key, self.before_write),
-        )
+        if (writer := _guarded_writer(records, key, self.before_write)) is not None:
+            writer.set_status(
+                database, key, column, value, page_id=page_id, before_write=self.before_write
+            )
+            return
+        records.set_status(database, key, column, value, page_id=page_id)
 
 
 @dataclass(frozen=True)
