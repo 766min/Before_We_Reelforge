@@ -82,6 +82,8 @@ def notice_for(snapshot: StateSnapshot) -> Notice | None:
             return notice(Alert.CHECK_RESULT, **{"확인할 것": CHECKS[waiting["node"]]})
         if publication == "UNKNOWN" or (s.get("approval_digest") and not publication):
             return notice(Alert.CHECK_POST)
+        if publication == "CANCELLED":
+            return notice(Alert.PUBLISH_CANCELLED)
         if publication == "FAILED":
             return notice(Alert.PUBLISH_FAILED)
     if status in ("MANUAL_REQUIRED", "FAILED"):

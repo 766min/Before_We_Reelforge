@@ -35,6 +35,11 @@ class Alert(StrEnum):
     STORYBOARD_SELECTED = "📝 *콘티가 정해졌어요*"
     SCHEDULED = "📅 *게시가 예약됐어요*"
     PUBLISHED = "🎉 *인스타그램에 올라갔어요*"
+    PUBLISH_CANCELLED = (
+        "🚫 *게시가 취소됐어요*\n"
+        "Buffer와 인스타그램을 확인하세요. "
+        "다시 올릴 때는 중복 게시를 확인한 뒤 새 실행으로 진행하세요."
+    )
     PUBLISH_FAILED = "🚨 *인스타그램에 올리지 못했어요*"
     FAILED = "🚨 *작업이 중간에 멈췄어요*"
 

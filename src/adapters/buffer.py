@@ -105,6 +105,7 @@ class BufferPublisher:
                 )
             case "error":
                 return PostResult("FAILED", None)
+        # #33: 취소/삭제된 게시물의 status 매핑은 실제 Buffer 응답을 검증한 뒤 추가한다
         return PostResult("UNKNOWN", None)
 
 
