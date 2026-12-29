@@ -170,6 +170,8 @@ class Cards:
         self.board = storyboard_row(run_id)
         self.card: dict[str, Any] | None = None
         self.creates = 0
+        self.lose_create_reply = False
+        self.hide_created = False
         self.finds = 0
         self.writes: list[Any] = []
 
@@ -186,7 +188,7 @@ class Cards:
             assert source_id in (None, BOARD_SOURCE)
             return self.board
         assert database == "Publications"
-        return self.card
+        return None if self.hide_created else self.card
 
     def create(
         self, database: str, values: Any, *, source_id: str | None = None, before_write: Any = None
@@ -196,6 +198,8 @@ class Cards:
             before_write()
         self.creates += 1
         self.card = dict(values) | {"url": "https://www.notion.so/" + PAGE}
+        if self.lose_create_reply:
+            raise ManualRequiredError("synthetic lost card creation reply")
         return self.card
 
     def set_publish_info(
@@ -432,6 +436,9 @@ def test_publication_card_rechecks_storyboard_before_create(
         "unknown-booking",
         "record-retry",
         "stored-retry",
+        "lost-drive-reply",
+        "lost-card-reply-hidden",
+        "lost-card-reply-visible",
         "s02-time-same",
         "s02-time-equivalent",
         "s02-time-changed",
@@ -466,7 +473,7 @@ def test_publication_production_nodes_reopen_postgres_graph_without_repeating_ef
     if reapproval:
         monkeypatch.setattr("reelforge.graph.datetime", Clock)
         monkeypatch.setattr(Clock, "current", datetime.fromisoformat(DUE) - timedelta(minutes=30))
-    lose_card_checkpoint = scenario.startswith("s02-time-")
+    lose_card_checkpoint = scenario.startswith("s02-time-") or scenario == "lost-card-reply-visible"
     fail_initial_time = scenario == "s02-initial-time-retry"
     set_initial_time = cards.set_publish_info
 
@@ -561,6 +568,51 @@ def test_publication_production_nodes_reopen_postgres_graph_without_repeating_ef
         "reviewer_id": run_id,
         "role": "USER",
     }
+    if scenario.startswith("lost-"):
+        fake.lose_response = scenario == "lost-drive-reply"
+        cards.lose_create_reply = scenario.startswith("lost-card-reply-")
+        cards.hide_created = scenario == "lost-card-reply-hidden"
+        if scenario == "lost-card-reply-visible":
+            # 카드를 다시 찾은 뒤 S02 체크포인트 직전에서 멈춰 예약과 구분한다.
+            with pytest.raises(RetryableError, match="lost S02 checkpoint"):
+                runs.answer(run_id, reply, build, notifier)
+            pending = runs.start(first, build, notifier)
+            assert pending.next == ("S02",) and not pending.values.get("notion_id")
+            lose_card_checkpoint = True
+            with pytest.raises(RetryableError, match="lost S02 checkpoint"):
+                runs.proceed(run_id, build, notifier)
+            receipt = resources.read(resources.operation_key("notion", "publications", run_id, 1))
+            assert receipt and receipt.status == "DONE" and receipt.external_id == PAGE
+            assert cards.writes == [{"Scheduled At": datetime.fromisoformat(DUE)}]
+        else:
+            pending = runs.answer(run_id, reply, build, notifier)
+            waiting = pending.interrupts[0].value
+            assert waiting["stage"] == "CONFIRM"
+            assert waiting["node"] == ("S01" if fake.lose_response else "S02")
+            before = list(fake.uploads)
+            assert runs.proceed(run_id, build, notifier).interrupts == pending.interrupts
+            assert fake.uploads == before and not cards.writes
+
+        assert fake.bodies == {"video-file": path.read_bytes()}
+        assert sha256(fake.bodies["video-file"]).hexdigest() == pending.values["preview_sha256"]
+        upload_ids = [row["id"] for row in fake.uploads]
+        assert upload_ids == ["run-folder", "video-file"] + (
+            ["video-file"] if fake.lose_response else []
+        )
+        assert publisher.schedule_calls == 0 and not publisher.lookups
+        assert videos.publication(run_id) is None
+        if fake.lose_response:
+            assert cards.creates == 0 and cards.card is None
+        else:
+            video = videos.videos(run_id)[-1]
+            assert cards.creates == 1 and cards.card
+            assert cards.card["Drive File ID"] == video.drive_file_id == "video-file"
+            assert cards.card["Video Hash"] == video.sha256 == HASH
+            assert cards.card["Video Version"] == video.version == 1
+            assert (video.candidate_id, video.candidate_version) == (run_id, 1)
+            assert cards.card["Storyboard"] == [BOARD]
+            assert cards.card["Publish Status"] == "READY_TO_SCHEDULE"
+        return
     if reapproval:
         pending = runs.answer(run_id, reply, build, notifier)
         assert pending.interrupts[0].value["stage"] == "H02"
