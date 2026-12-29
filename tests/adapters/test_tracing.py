@@ -15,11 +15,14 @@ from fastmcp import Client, FastMCP
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
+from langfuse import propagate_attributes
 from langfuse._client.resource_manager import LangfuseResourceManager
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
 
 from adapters.llm import LangChainGenerator
 from adapters.mcp_call import call, run
@@ -28,6 +31,7 @@ from common.exceptions import FatalError
 PROVIDER_MESSAGE = "provider-echoed-request-detail"
 ANSWER = "가짜 답"
 SETTINGS = ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_BASE_URL")
+OTLP_HEADERS = ("OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS")
 
 
 @dataclass
@@ -36,6 +40,7 @@ class Server:
     answer_status: int = 200
     spans: list[dict[str, str]] = field(default_factory=list)
     raw: list[bytes] = field(default_factory=list)
+    ambient_headers: list[str] = field(default_factory=list)
 
     def received(self) -> list[dict[str, str]]:
         """쌓아 둔 기록을 마저 보낸 뒤 돌려준다."""
@@ -60,6 +65,8 @@ def _serve() -> Iterator[Server]:
             if self.path.endswith("/chat/completions"):
                 self._answer_model()
                 return
+            if ambient := self.headers.get("x-ambient-key"):
+                state.ambient_headers.append(ambient)
             state.raw.append(body)
             request = ExportTraceServiceRequest.FromString(body)
             for resource in request.resource_spans:
@@ -130,6 +137,13 @@ def server(monkeypatch: pytest.MonkeyPatch) -> Iterator[Server]:
 @pytest.fixture
 def langfuse(server: Server, monkeypatch: pytest.MonkeyPatch) -> Server:
     # SDK는 public key마다 클라이언트를 하나만 만들어, 테스트마다 다른 값을 쓴다
+    for name in (
+        *OTLP_HEADERS,
+        "LANGFUSE_TRACING_ENVIRONMENT",
+        "LANGFUSE_SAMPLE_RATE",
+        "OTEL_TRACES_SAMPLER",
+    ):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("LANGFUSE_TRACING_ENABLED", "true")
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", uuid4().hex)
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "fake-secret-value")
@@ -152,6 +166,11 @@ def test_records_model_tokens_and_tier(langfuse: Server) -> None:
     assert span["langfuse.observation.type"] == "generation"
     assert span["langfuse.observation.model.name"] == "fake-luna-2026-12-01"
     assert span["langfuse.observation.metadata.tier"].strip('"') == "LUNA"
+    [body] = langfuse.raw
+    [resource] = ExportTraceServiceRequest.FromString(body).resource_spans
+    [scope] = resource.scope_spans
+    [observation] = scope.spans
+    assert 0 < observation.start_time_unix_nano < observation.end_time_unix_nano
     # 할인되는 토큰을 두 번 세면 비용이 틀린다
     assert json.loads(span["langfuse.observation.usage_details"]) == {
         "input": 7,
@@ -176,6 +195,109 @@ def test_sends_only_the_listed_fields(langfuse: Server) -> None:
     }
     sent = _sent(langfuse)
     assert [word for word in (*prompt.split(), ANSWER) if word in sent] == []
+
+
+def test_does_not_export_process_resource_attributes(
+    langfuse: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "user.email=fake-user@example.invalid")
+    monkeypatch.setenv("OTEL_SERVICE_NAME", "private-service-marker")
+    monkeypatch.setenv("APP_ENV", "PILOT")
+    ambient = TracerProvider(resource=Resource.create(), shutdown_on_exit=False)
+    monkeypatch.setattr("opentelemetry.trace.get_tracer_provider", lambda: ambient)
+
+    assert LangChainGenerator(trace="generate-storyboard").generate("질문") == ANSWER
+
+    [span] = langfuse.received()
+    assert span["name"] == "generate-storyboard"
+    assert span["langfuse.environment"] == "pilot"
+    sent = _sent(langfuse)
+    assert "fake-user@example.invalid" not in sent
+    assert "private-service-marker" not in sent
+
+
+def test_does_not_export_inherited_trace_attributes(langfuse: Server) -> None:
+    generator = LangChainGenerator(trace="generate-storyboard")
+    with propagate_attributes(
+        user_id="ambient-user-marker", metadata={"state": "ambient-state-marker"}
+    ):
+        assert generator.generate("질문") == ANSWER
+
+    assert [span["name"] for span in langfuse.received()] == ["generate-storyboard"]
+    sent = _sent(langfuse)
+    assert "ambient-user-marker" not in sent
+    assert "ambient-state-marker" not in sent
+
+
+@pytest.mark.parametrize("setting", OTLP_HEADERS)
+def test_does_not_forward_ambient_export_headers(
+    langfuse: Server, monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    monkeypatch.setenv(setting, "x-ambient-key=fake-collector-credential")
+
+    assert LangChainGenerator(trace="generate-storyboard").generate("질문") == ANSWER
+
+    received = langfuse.received()
+    assert langfuse.ambient_headers == []
+    assert received == []
+
+
+@pytest.mark.parametrize(
+    "sdk_environment",
+    [None, "", "unapproved-environment-marker"],
+    ids=["unset", "empty", "nonempty"],
+)
+def test_sdk_environment_cannot_replace_app_env(
+    langfuse: Server, monkeypatch: pytest.MonkeyPatch, sdk_environment: str | None
+) -> None:
+    monkeypatch.delenv("APP_ENV", raising=False)
+    if sdk_environment is not None:
+        monkeypatch.setenv("LANGFUSE_TRACING_ENVIRONMENT", sdk_environment)
+
+    assert LangChainGenerator(trace="generate-storyboard").generate("질문") == ANSWER
+
+    spans = langfuse.received()
+    assert all("langfuse.environment" not in span for span in spans)
+    assert len(spans) == (1 if sdk_environment is None else 0)
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [("LANGFUSE_SAMPLE_RATE", ""), ("OTEL_TRACES_SAMPLER", "always_off")],
+)
+def test_recording_respects_blank_sample_rate_and_otel_off_switch(
+    langfuse: Server, monkeypatch: pytest.MonkeyPatch, setting: str, value: str
+) -> None:
+    monkeypatch.setenv(setting, value)
+
+    assert LangChainGenerator(trace="generate-storyboard").generate("질문") == ANSWER
+
+    assert langfuse.received() == []
+
+
+def test_failed_client_initialization_releases_each_provider(
+    langfuse: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created: set[TracerProvider] = set()
+    stopped: set[TracerProvider] = set()
+
+    class Provider(TracerProvider):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            created.add(self)
+
+        def shutdown(self) -> None:
+            super().shutdown()
+            stopped.add(self)
+
+    monkeypatch.setattr("adapters.tracing.TracerProvider", Provider)
+    monkeypatch.setenv("LANGFUSE_TIMEOUT", "5s")
+
+    for _ in range(2):
+        assert LangChainGenerator(trace="generate-storyboard").generate("질문") == ANSWER
+
+    assert stopped == created
+    assert langfuse.received() == []
 
 
 def test_only_runs_allowed_by_the_caller_are_recorded(langfuse: Server) -> None:
