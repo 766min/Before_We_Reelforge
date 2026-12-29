@@ -137,6 +137,7 @@ def select(admin_id: Annotated[str, Depends(current_admin)]) -> ...:  # 관리�
 ## 아직 없는 것
 - 규칙에 맞는 이름을 다른 이름으로 바꾸는 기능.
 - 실행 시각 API와 자동 실행. 시작할 TIL 정제 작업이 생기면 `server.py`에 `app.include_router(schedule_router(정제 함수))`로 붙입니다. 먼저 붙이면 작업 없이도 그 회차를 실행한 것으로 기록해, 나중에 다시 실행되지 않습니다.
+- 콘티 고르기와 영상 확인 API. 만들었지만 실제 그래프가 생겨야 서버에 붙입니다([설명](screens.md#답을-받는-api)).
 - `docker compose`로 서버 켜기. 지금은 위 명령으로 내 컴퓨터에서 켭니다. Docker 이미지에는 화면 파일도 아직 없습니다.
 
 ## 가입 인증과 시도 제한

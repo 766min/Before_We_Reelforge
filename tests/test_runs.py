@@ -13,11 +13,11 @@ import pytest
 from fastapi.testclient import TestClient
 from test_graph import Run, checked  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 
-from adapters import migrate, run_records, videos
+from adapters import migrate, run_records, users, videos
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
-from reelforge.auth import current_admin
+from reelforge.auth import COOKIE, current_admin
 from reelforge.graph import run_status
 from reelforge.runs import Build, StaleAnswerError, answer, proceed, start
 from reelforge.server import ORIGIN, create_app
@@ -323,7 +323,9 @@ def test_adoption_http_on_discarded_run_skips_review_and_notice_cleanup(
 @pytest.mark.parametrize(
     ("decision", "expected"), [("approve", "PENDING_APPROVAL"), ("reject", "DISCARDED")]
 )
-def test_adoption_http_answer_resumes_saved_run(run_id: str, decision: str, expected: str) -> None:
+def test_adoption_http_answer_resumes_saved_run(
+    run_id: str, monkeypatch: pytest.MonkeyPatch, decision: str, expected: str
+) -> None:
     """HTTP부터 체크포인트 재개까지. 근거 검증과 채택 저장은 test_adoption_node가 확인한다."""
     saved: list[object] = []
 
@@ -336,9 +338,10 @@ def test_adoption_http_answer_resumes_saved_run(run_id: str, decision: str, expe
     waiting = start(first(run_id), on_db(run), QUIET)
     assert waiting.interrupts[0].value["stage"] == "H00"
     run.calls.clear()
+    admin = users.User("u1", "u1@x.y", "ADMIN", None, None)
+    monkeypatch.setattr(users, "find", {"admin-token": admin}.get)
     app = create_app(adoption=(on_db(run), QUIET))
-    app.dependency_overrides[current_admin] = lambda: "u1"
-    client = TestClient(app, base_url=ORIGIN)
+    client = TestClient(app, base_url=ORIGIN, cookies={COOKIE: "admin-token"})
     path = f"/admin/til-adoptions/{run_id}"
     body = {"request_id": waiting.interrupts[0].value["request_id"], "decision": decision}
     if decision == "reject":
@@ -353,6 +356,43 @@ def test_adoption_http_answer_resumes_saved_run(run_id: str, decision: str, expe
         assert "P04" in run.calls
     assert client.post(path, json=body).status_code == 409
     assert client.post(path, json={**body, "request_id": "wrong"}).status_code == 409
+
+
+@pytest.mark.parametrize(("role", "expected"), [(None, 401), ("USER", 403)])
+def test_admin_revoked_while_adopting_cannot_answer(
+    run_id: str, monkeypatch: pytest.MonkeyPatch, role: Any, expected: int
+) -> None:
+    """실행을 여는 사이에 로그아웃하거나 역할이 바뀌면 채택도 다음 단계도 없다."""
+    saved: list[object] = []
+    run = Run(
+        check_adoption=lambda s: checked("ADOPTED" if s.get("answers") else "ASK", "확인 필요"),
+        save_adoption=saved.append,
+    )
+    waiting = start(first(run_id), on_db(run), QUIET)
+    run.calls.clear()
+    row, events = _workflow_row(run_id), run_records.read(run_id)
+    before = _saved_state(run_id, run)
+    accounts = {"admin-token": users.User("u1", "u1@x.y", "ADMIN", None, None)}
+    monkeypatch.setattr(users, "find", accounts.get)
+
+    def revoked_open(run_id: str) -> Any:
+        accounts.clear()
+        if role:
+            accounts["admin-token"] = users.User("u1", "u1@x.y", role, None, None)
+        return open_run(run_id)
+
+    app = create_app(adoption=(on_db(run), QUIET))
+    client = TestClient(app, base_url=ORIGIN, cookies={COOKIE: "admin-token"})
+    with monkeypatch.context() as patch:
+        patch.setattr("reelforge.runs.open_run", revoked_open)
+        response = client.post(
+            f"/admin/til-adoptions/{run_id}",
+            json={"request_id": waiting.interrupts[0].value["request_id"], "decision": "approve"},
+        )
+    assert response.status_code == expected
+    assert (saved, run.calls) == ([], [])
+    assert _saved_state(run_id, run) == before
+    assert (_workflow_row(run_id), run_records.read(run_id)) == (row, events)
 
 
 def test_repeated_answers_book_once(run_id: str) -> None:
