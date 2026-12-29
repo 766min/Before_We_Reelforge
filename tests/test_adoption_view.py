@@ -21,16 +21,19 @@ from test_til_pipeline import (  # type: ignore[import-not-found]
     DRAFTS_FOLDER,
     EVAL_DEST,
     ScriptedLLM,
+    _default_evaluator,
     _draft_payload,
+    _judge_payload,
 )
 
-from adapters import run_views, uploads, users
+from adapters import run_views, til_evaluations, uploads, users
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from adapters.uploads import NewFile
 from common.exceptions import RetryableError
-from reelforge import server
+from reelforge import refine_node, review_node, server
 from reelforge.adoption_evidence import AdoptionEvidenceReader
+from reelforge.adoption_node import _ref
 from reelforge.adoption_view import adoption_view_router
 from reelforge.auth import COOKIE
 from reelforge.intake_node import make_dedup_key
@@ -377,12 +380,25 @@ def _reject(opened: Opened) -> None:
     answer(opened.run_id, reply, opened.build, Silent())
 
 
+def _block(opened: Opened, version: int | None = None) -> None:
+    """물은 판(version을 주면 그 판)에 공유 금지 평가를 새로 쌓는다."""
+    ref = _ref(opened.request["normalized_ref"])
+    with connect() as conn:
+        latest = til_evaluations.latest(
+            conn, ref.model_copy(update={"version": version or ref.version})
+        )
+        assert latest
+        update = {"evaluation_id": f"{latest.evaluation_id}-block", "release": "BLOCK"}
+        til_evaluations.save(conn, latest.model_copy(update=update))
+
+
 LATE: dict[str, Callable[[Opened], None] | None] = {
     "바꾸지 않음": None,
     "공유 금지": CHANGES["공유 금지"],
     "다른 관리자의 반려": _reject,
     "새 판본": _revise,
     "질문 이동": _move,
+    "새 BLOCK 평가": _block,
 }
 
 
@@ -396,6 +412,32 @@ def test_change_during_the_last_evidence_read(
     assert hook.calls() == 2  # type: ignore[attr-defined]
     expected = (409, False) if change else (200, True)
     assert (got.status_code, "named volume" in got.text) == expected
+
+
+def test_previous_version_blocked_during_the_last_evidence_read(
+    email: str,  # noqa: F811
+    world: World,  # noqa: F811
+) -> None:
+    """2판을 물었을 때는 1판의 평가도 채택 근거다."""
+    first, second = _draft_payload()["facts"]
+
+    def author(prompt: str) -> str:
+        facts = [second] if refine_node.REVISE in prompt else [first, second]
+        return json.dumps(_draft_payload(facts=facts))
+
+    def evaluator(prompt: str) -> str:
+        if prompt.startswith(review_node.COMPARE) or first["text"] not in prompt:
+            return str(_default_evaluator(prompt))
+        return json.dumps(_judge_payload(prompt, f1={"support": "MISSING"}))
+
+    scripted = replace(world, author=ScriptedLLM(author), evaluator=ScriptedLLM(evaluator))
+    opened = Opened(scripted, email)
+    assert opened.request["normalized_ref"].endswith("@2")
+    assert "named volume" in opened.client.get(opened.path).text
+    hook = _on_call(2, lambda: _block(opened, 1), opened.read.read_comparison)
+    got = _client(opened, read_comparison=hook).get(opened.path)
+    assert hook.calls() == 2  # type: ignore[attr-defined]
+    assert (got.status_code, "named volume" in got.text) == (409, False)
 
 
 def test_sharing_withdrawn_during_the_last_login_lookup(
