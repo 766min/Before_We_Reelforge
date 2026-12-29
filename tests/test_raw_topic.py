@@ -3,6 +3,7 @@
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
 
@@ -98,6 +99,7 @@ def test_reads_every_requested_source(world: World) -> None:
         {"sharing": "UNKNOWN"},
         {"status": "PENDING", "drive_file_id": None},
         {"status": "FAILED", "drive_file_id": None},
+        {"deleted_at": datetime(2026, 12, 28, tzinfo=UTC)},
     ],
 )
 def test_one_bad_source_stops_before_reading_any(world: World, change: dict[str, Any]) -> None:
@@ -118,7 +120,14 @@ def test_malformed_reference_is_refused(world: World, ref: str) -> None:
         world.load(state(ref))
 
 
-@pytest.mark.parametrize("change", [{"sharing": "FORBIDDEN"}, {"drive_file_id": "file-9"}])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"sharing": "FORBIDDEN"},
+        {"drive_file_id": "file-9"},
+        {"deleted_at": datetime(2026, 12, 28, tzinfo=UTC)},
+    ],
+)
 def test_change_while_reading_stops(world: World, change: dict[str, Any]) -> None:
     world.while_reading = lambda: world.rows.update({"upload/S01@r1": source(1, **change)})
     with pytest.raises(ManualRequiredError):

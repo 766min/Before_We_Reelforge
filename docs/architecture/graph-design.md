@@ -249,6 +249,7 @@ P02의 READY는 자료 판정이고 채택이 아니다. P04로 가기 직전에
 - 실제 `check_adoption`과 `save_adoption`을 연결할 때 세 경우를 다시 시험한다. 정상인 최초 정제본은 사람을 기다리지 않고 채택 기록을 남긴 뒤 P04로 간다. 원문의 사실이 빠진 최초 정제본은 관리자를 기다린다. 공유 금지이거나 해시가 다른 판본은 관리자가 승인해도 P04로 가지 않는다.
 - P02가 READY가 아니면 지금처럼 END로 마친다. 자료 부족(HOLD)은 관리자 확인 대상이 아니다.
 - P02의 READY, normalized_ref, til_sha256은 ADOPT의 진입 전제다. P04·P05 호출 전 state-design.md의 승인 판본과 입력 대조를 완료한다.
+- 자동 탐지 연결은 [`topic_discovery.py`](../../src/reelforge/topic_discovery.py)가 맡는다. `learning_topic_changes`에서 `completed_change_id` 이후 변경된 질문만 골라 원문별 최신 판본 중 삭제·공유 금지·저장 실패/대기·Drive ID 누락과 올린 사람이 직접 허용하지 않은 원문을 뺀 유효 원문으로 `TopicBatch`를 만들고, 빈 주제는 배치를 생략하며 조회 오류는 그대로 전파한다. `TopicDiscoveryRunner`는 이 배치를 `TilBatchRunner`로 실행한다. `topic_run_id`로 같은 원문 구성의 중복 실행을 막되 마지막으로 끝난 실행과 구성이 다르면 새로 실행하고, 일시 오류로 멈춘 실행은 다음 회차에 잇는다. 종료 상태(`PUBLISHED`, `DISCARDED`, `COMPENSATED`)에서만 `completed_change_id`를 단조 증가시킨다.
 
 - nodes는 노드 ID를 키로 받고 State에서 변경 필드만 반환하는 함수 사전이다. 노드별 입력과 출력은 state-design.md를 따른다. checkpointer는 [`src/adapters/checkpoint.py`](../../src/adapters/checkpoint.py)의 `open_run(run_id)`으로 연다. 표는 공식 PostgreSQL 체크포인터가 관리하며 배포할 때 `python -m adapters.migrate`를 한 번 실행해 만든다.
 - 응답에는 요청에 담긴 request_id를 그대로 돌려보낸다. reviewer_id와 role은 화면이 보낸 값을 믿지 말고 서버가 로그인 정보로 채운다. 채우는 방법은 [로그인 문서](../login.md#다른-api에-붙이기)에 있다.

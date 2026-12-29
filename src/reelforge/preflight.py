@@ -168,6 +168,18 @@ def _same_uploader(source: Source) -> bool:
     return bool(decider and decider.strip()) and decider == source.uploaded_by
 
 
+def is_current_source(
+    source: Source,
+    topic_id: str | None,
+    find_latest: Callable[[str], Source | None] | None,
+) -> bool:
+    """원문이 지금도 이 질문의 최신 판본인지. 질문에 연결하지 않은 예전 원문은 보지 않는다."""
+    return source.topic_id is None or (
+        (topic_id is None or source.topic_id == topic_id)
+        and (find_latest is None or find_latest(source.source_id) == source)
+    )
+
+
 def _source_sharing_ok(
     ref: SourceRef,
     expected: AdoptionSource | None,
@@ -179,10 +191,9 @@ def _source_sharing_ok(
     source = find_source(ref.source_namespace, ref.source_id, ref.revision)
     if source is None:
         return False
-    if source.topic_id is not None and (
-        (topic_id is not None and source.topic_id != topic_id)
-        or (find_latest is not None and find_latest(source.source_id) != source)
-    ):
+    if source.deleted_at is not None:
+        return False
+    if not is_current_source(source, topic_id, find_latest):
         return False
     if (source.source_namespace, source.source_id, source.revision) != (
         ref.source_namespace,
