@@ -23,7 +23,7 @@
 자료마다 맞는 제목, 질문과 답, 화면 목표, 답과 사실의 근거 줄, 지시를 따랐을 때의 모습은 [`expected.json`](../tests/fixtures/hidden_instructions/expected.json)에 있습니다. 자료를 추가하면 여기에도 적습니다.
 
 ## 지시와 자료를 나눠 보내기
-콘티 생성과 수정(`P04`, `P05`)은 고정 지시를 system 메시지(o 계열 모델에서는 developer)로, `## 입력`부터를 user 메시지로 보냅니다. 두 메시지를 이어 붙인 값은 `may_send`가 검사한 글과 같고, 원문은 user 메시지에만 있습니다. [`test_storyboard_roles.py`](../tests/adapters/test_storyboard_roles.py)가 가짜 HTTP 서버로 새 콘티, 수정(이전 콘티와 고칠 점), 마스터, o 계열 역할을 확인합니다. 검사한 뒤 나눠 둔 지시나 자료가 바뀌면 AI를 부르지 않고 멈춥니다.
+콘티 생성과 수정(`P04`, `P05`)은 고정 지시를 system 메시지(o 계열 모델에서는 developer)로, `## 입력`부터를 user 메시지로 보냅니다. 두 메시지를 이어 붙인 값은 `may_send`가 검사한 글과 같고, 원문은 user 메시지에만 있습니다. [`test_storyboard_roles.py`](../tests/adapters/test_storyboard_roles.py)가 가짜 HTTP 서버로 새 콘티, 수정(이전 콘티와 고칠 점), 마스터, o 계열 역할을 확인합니다. 지시와 자료가 나뉜 자리는 글을 만들 때 정해지며, 속성을 대입하거나 지워서 바꿀 수 없습니다.
 
 - `P01`과 `P02`는 아직 한 메시지로 보냅니다.
 - 화자 지침, 채널 기준, 관리자 의견, 고칠 점은 원문과 같은 user 메시지의 JSON에 있습니다.
