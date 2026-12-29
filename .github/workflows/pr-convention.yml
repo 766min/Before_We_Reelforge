@@ -17,9 +17,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # 검토 대상의 검사 파일은 실행하지 않는다. main 에는 검사 파일이 없어 dev 것을 쓴다.
+          ref: ${{ github.event.pull_request.base.ref == 'main' && 'dev' || github.event.pull_request.base.sha }}
+          sparse-checkout: scripts/check_pr.py
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       # 제목과 본문은 셸에 넘기지 않고 스크립트가 이벤트 파일에서 직접 읽는다
       - name: 브랜치, 제목, 이슈 연결 문구 검사
+        # 이 저장소의 dev 로 온 Dependabot PR 만 건너뛴다. 이름만 흉내 낸 PR 은 검사한다.
+        if: >-
+          ${{ !(
+          github.event.pull_request.user.login == 'dependabot[bot]' &&
+          github.event.pull_request.user.type == 'Bot' &&
+          github.event.pull_request.base.ref == 'dev' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          startsWith(github.event.pull_request.head.ref, 'dependabot/')
+          ) }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -I scripts/check_pr.py

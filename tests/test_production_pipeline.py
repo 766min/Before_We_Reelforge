@@ -43,6 +43,7 @@ from reelforge.runs import Build, answer, proceed, start
 from reelforge.server import ORIGIN, create_app
 from reelforge.state import State
 from reelforge.storyboard_evaluator import StoryboardEvaluator
+from reelforge.storyboard_release import wrap_evaluator
 from reelforge.storyboard_selection import StoryboardSelection
 from reelforge.til_pipeline import ModelBinding, TilNodes, build_til_nodes
 from reelforge.til_reader import TilReader
@@ -483,6 +484,59 @@ def test_one_run_goes_from_the_uploaded_til_to_the_publication_record(studio: St
         *("A01", "P01", "P02", "P04", "E01", "M01", "M02", "M03"),
         *("S01", "S02", "B01", "F01"),
     }
+
+
+@needs_db
+def test_reevaluated_winner_is_kept_when_only_another_board_needs_revision(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    judge = Judge.generate
+    evaluate = StoryboardEvaluator.__call__
+    winner = f"{studio.run_id}-ieum@1"
+
+    def revise_once(self: Judge, prompt: str) -> str:
+        answer = json.loads(judge(self, prompt))
+        board = json.loads(prompt.partition("## 입력\n\n")[2])["storyboard"]
+        if board["speaker_id"] == "doldori" and board["version"] == 1:
+            answer["areas"]["visual"] = 20
+            answer["evidence"] = [{"ref": "board:s1.screen", "text": board["scenes"][0]["screen"]}]
+            answer["findings"] = [
+                {
+                    "scene_id": "s1",
+                    "field": "screen",
+                    "error_type": "VISUAL_CAUSE",
+                    "severity": "high",
+                    "description": "The screen omits the cause.",
+                    "suggestion": "Show the retained volume.",
+                    "evidence_refs": ["board:s1.screen"],
+                }
+            ]
+        return json.dumps(answer)
+
+    def reevaluate_before_aggregation(self: StoryboardEvaluator, state: State) -> Update:
+        update = evaluate(self, state)
+        if winner in update["results"]:
+            key = f"{winner}#second"
+            candidates = state["candidates"]
+            recheck = wrap_evaluator(
+                self,
+                find_body=self.find_body,
+                check_til=lambda s, ref: self.load_til(s).ref.key == ref,
+            )
+            recheck({**state, "expected": [key], "candidates": {key: candidates[winner]}})
+        return update
+
+    monkeypatch.setattr(Judge, "generate", revise_once)
+    monkeypatch.setattr(StoryboardEvaluator, "__call__", reevaluate_before_aggregation)
+    waiting = studio.made()
+    selected = waiting.values["selected_id"]
+    assert selected.startswith(f"{winner}#")
+    assert waiting.values["results"][selected]["scored_evaluation_counts"] == {1: 2}
+    assert studio.outside.written == 4
+    assert [item["storyboard"]["speaker_id"] for item in studio.outside.judged[3:]] == [
+        "ieum",
+        "doldori",
+    ]
 
 
 @needs_db
