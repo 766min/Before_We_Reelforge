@@ -100,26 +100,26 @@ flowchart TD
 
 # 노드 정리
 
-이름과 순서는 `graph.py`를 따른다. 노드별로 읽고 쓰는 값은 [상태 설계](../architecture/state-design.md#노드별-읽기와-쓰기-제안)에 있다. 지금은 테스트에서만 그래프를 돌린다. `P04`, `P05`, `ADOPT`는 실제 코드와 시험용 DB로 시험했고(AI, Drive, 채택 근거는 가짜), `M01`, `M02`, `M03`은 실제 코드에 가짜 음성으로 시험했다. `F01`은 실제 코드에 가짜 Buffer와 노션으로 시험했다. 밖에서 넣는 나머지 노드는 가짜다. 처음부터 끝까지 실제로 돌린 적은 없다.
+이름과 순서는 `graph.py`를 따른다. 노드별로 읽고 쓰는 값은 [상태 설계](../architecture/state-design.md#노드별-읽기와-쓰기-제안)에 있다. 아래 상태는 `dev`의 `f01f84f` 기준이다. [`til_build`](../../src/reelforge/pipeline.py)는 `A01`부터 TIL 채택(`ADOPT`, `H00`)까지 실제 단계를 연결하며, 채택한 실행은 `P04`에서 멈춘다. 콘티 생성부터 게시 기록까지 한 그래프로 잇는 [#236](https://github.com/766min/Before_We_Reelforge/pull/236)은 아직 초안이다. [오프라인 파일럿](../../tests/pilot/test_offline_pilot.py)은 시험용 DB와 가짜 외부 서비스로 게시 기록까지 확인했다. 실제 계정으로 처음부터 끝까지 실행한 결과는 아직 확인하지 않았다.
 
 | 노드 | 하는 일 | 지금 상태 |
 |---|---|---|
-| `A01` | 처리한 글 제외 | 아직 없음 |
-| `P01`, `P02` | 주제별 정제, 근거 확인 | [`refine_node.py`](../../src/reelforge/refine_node.py)와 [`review_node.py`](../../src/reelforge/review_node.py)에 있음. 실제 그래프에는 아직 연결하지 않음 |
-| `ADOPT`, `H00` | 정제한 TIL을 써도 되는지 확인. 문제가 있을 때만 관리자가 승인하거나 반려 | 분기는 그래프에, 검사와 저장은 [`adoption_node.py`](../../src/reelforge/adoption_node.py)에 있음. 테스트에서만 연결. 검사할 근거를 읽어 오는 코드는 아직 없음 |
-| `P04` | 세 화자의 콘티 생성, 고치기, 다시 생성 | [`storyboard_node.py`](../../src/reelforge/storyboard_node.py)에 있음. 테스트에서만 그래프에 연결. 채택한 정제본을 읽는 코드([`til_reader.py`](../../src/reelforge/til_reader.py))는 따로 시험했고 아직 이 노드에 연결하지 않음 |
-| `P05` | 마스터 콘티 생성, 고치기 | 위와 같음 |
-| `E01` | 콘티마다 평가 | 채점 코드는 있음. AI를 부르는 노드는 아직 없음 |
-| `E02` | 평가를 모아 다음 할 일을 정함 | 그래프에 있음 |
-| `H01` (HITL 1) | 관리자가 선택, 다시 생성, 다시 평가, 폐기 중에 고름. 상황마다 고를 수 있는 것이 다름 | 그래프에 있음. 화면은 아직 없음 |
-| `CHECK` | 영상을 만들어도 되는지 마지막으로 확인 | 분기는 그래프에 있음. 실제 확인은 연결 전 |
-| `M01` | 음성 만들기 | [`voice_node.py`](../../src/reelforge/voice_node.py)에 있음([설명](../voice.md)). 테스트에서만 그래프에 연결 |
-| `M02`, `M03` | 화면과 자막, 영상 만들기 | [`video_node.py`](../../src/reelforge/video_node.py)에 있음([설명](../video.md)). 테스트에서만 그래프에 연결 |
-| `H02` (HITL 2) | 승인은 팀원과 관리자, 영상만 다시·콘티 수정·폐기는 관리자만 | 그래프에 있음. 화면은 아직 없음 |
-| `S01`, `S02` | 승인한 영상을 Drive에 저장, 노션에 발행 카드 등록 | 저장과 등록 기능은 있음. 노드는 아직 없음 |
-| `B01`, `V01`, `LATER` | Buffer 예약, 게시됐는지 확인, 다음 확인까지 기다림 | 기다리기는 그래프에 있음. 예약과 조회 기능은 있고 노드는 아직 없음 |
-| `F01` | 노션 발행 카드에 Buffer 게시물 ID, 링크, 실제 게시 시각을 적고 상태를 `PUBLISHED`로 바꿈. 링크와 시각은 Buffer에 다시 조회하고, 받지 못한 값은 채우지 않음. 승인한 영상의 카드가 아니거나 인스타그램 게시물 주소가 아닌 링크를 받으면 적지 않고 `CONFIRM`으로 보냄. 쓰는 사이에 다른 카드로 바뀌어도 그 카드에는 쓰지 않음. 다시 조회했을 때 게시된 것이 분명하지 않거나, Buffer가 다른 게시물을 돌려주거나, `V01`이 본 링크와 다른 게시물이면 적지 않고 `publication`을 `UNKNOWN`으로 바꿔 끝냄 | [`publish_record_node.py`](../../src/reelforge/publish_record_node.py)에 있음. 테스트에서만 그래프에 연결했고 실제 노션과 Buffer로는 돌리지 않음. 실제 노션에 연결하기 전에 [필수 조건](../notion.md#아직-확인하지-않은-것)을 확인해야 함. Slack 알림은 노드가 아니라 [`runs.py`](../../src/reelforge/runs.py)가 그래프가 멈춘 뒤 보냄 |
-| `X01`, `C01`, `CONFIRM` | 결과를 모를 때 사람이 확인, 게시되지 않은 것을 확인한 뒤 정리 | `CONFIRM`은 그래프에 있음. 나머지는 아직 없음 |
+| `A01` | 처리한 글 제외 | [`intake_node.py`](../../src/reelforge/intake_node.py)가 실행을 등록하고 중복을 확인한다. `til_build`에 연결됐다. |
+| `P01`, `P02` | 주제별 정제, 근거 확인 | [`refine_node.py`](../../src/reelforge/refine_node.py)와 [`review_node.py`](../../src/reelforge/review_node.py)를 `til_build`에 연결했다. |
+| `ADOPT`, `H00` | 정제한 TIL을 써도 되는지 확인. 문제가 있을 때만 관리자가 승인하거나 반려 | [`adoption_evidence.py`](../../src/reelforge/adoption_evidence.py)가 저장한 정제본과 평가·원문 근거를 읽고, [`adoption_node.py`](../../src/reelforge/adoption_node.py)가 검사와 저장을 맡는다. `til_build`에서 관리자 응답 후 다시 검사한다. H00 조회·응답 API는 서버 조립 시 넣을 수 있다. |
+| `P04` | 세 화자의 콘티 생성, 고치기, 다시 생성 | [`storyboard_node.py`](../../src/reelforge/storyboard_node.py)에 구현했다. 채택한 정제본 읽기([`til_reader.py`](../../src/reelforge/til_reader.py))와 콘티 인계를 테스트에서 확인했다. `til_build`에는 콘티 생성이 아직 연결되지 않았다. |
+| `P05` | 마스터 콘티 생성, 고치기 | `P04`와 같은 코드에 구현했다. `til_build`에는 아직 연결되지 않았다. |
+| `E01` | 콘티마다 평가 | 채점 코드는 있다. 저장된 콘티를 AI가 독립 평가하는 노드는 [#253](https://github.com/766min/Before_We_Reelforge/pull/253)에서 검토 중이다. |
+| `E02` | 평가를 모아 다음 할 일을 정함 | 집계와 분기는 그래프에 있다. [`storyboard_selection.py`](../../src/reelforge/storyboard_selection.py)에 DB의 콘티·평가 기록을 대조하는 판정 코드가 있다. |
+| `H01` (HITL 1) | 관리자가 선택, 다시 생성, 다시 평가, 폐기 중에 고름. 상황마다 고를 수 있는 것이 다름 | 그래프에 있다. [#215](https://github.com/766min/Before_We_Reelforge/pull/215)에서 관리자용 ‘콘티 고르기’ 탭과 `/admin/selections` 라우터를 추가했다. 현재 서버 조립에서는 이 라우터를 등록하지 않는다. |
+| `CHECK` | 영상을 만들어도 되는지 마지막으로 확인 | 분기는 그래프에 있다. `StoryboardSelection.can_produce`가 최신 통과 평가와 공유 허용을 대조한다. 점수 미달 콘티는 관리자가 골라도 그래프가 제작을 막는다. |
+| `M01` | 음성 만들기 | [`voice_node.py`](../../src/reelforge/voice_node.py)에 구현했다([설명](../voice.md)). 테스트에서는 가짜 음성으로 영상 제작 단계와 함께 확인했다. |
+| `M02`, `M03` | 화면과 자막, 영상 만들기 | [`video_node.py`](../../src/reelforge/video_node.py)에 구현했다([설명](../video.md)). `video_nodes`로 `M01`과 함께 조립할 수 있다. |
+| `H02` (HITL 2) | 승인은 팀원과 관리자, 영상만 다시·콘티 수정·폐기는 관리자만 | 그래프에 있다. [#215](https://github.com/766min/Before_We_Reelforge/pull/215)에서 팀원·관리자용 ‘영상 확인’ 탭과 `/reviews` 라우터를 추가했다. 현재 서버 조립에서는 이 라우터를 등록하지 않는다. |
+| `S01`, `S02` | 승인한 영상을 Drive에 저장, 노션에 발행 카드 등록 | [`publication_flow.py`](../../src/reelforge/publication_flow.py)에 노드를 구현했다. 시험용 DB와 가짜 외부 서비스로 게시 경로를 확인했다. |
+| `B01`, `V01`, `LATER` | Buffer 예약, 게시됐는지 확인, 다음 확인까지 기다림 | [`publication_nodes.py`](../../src/reelforge/publication_nodes.py)에 예약·조회 노드가 있다. `LATER`는 그래프에 있고, 게시 확인 스케줄러는 서버 조립 코드에 있다. |
+| `F01` | 노션 발행 카드에 Buffer 게시물 ID, 링크, 실제 게시 시각을 적고 상태를 `PUBLISHED`로 바꿈. 링크와 시각은 Buffer에 다시 조회하고, 받지 못한 값은 채우지 않음. 승인한 영상의 카드가 아니거나 인스타그램 게시물 주소가 아닌 링크를 받으면 적지 않고 `CONFIRM`으로 보냄. 쓰는 사이에 다른 카드로 바뀌어도 그 카드에는 쓰지 않음. 다시 조회했을 때 게시된 것이 분명하지 않거나, Buffer가 다른 게시물을 돌려주거나, `V01`이 본 링크와 다른 게시물이면 적지 않고 `publication`을 `UNKNOWN`으로 바꿔 끝냄 | [`publish_record_node.py`](../../src/reelforge/publish_record_node.py)에 구현했고 `build_publication_nodes`에 포함돼 있다. 가짜 Buffer와 노션으로 시험했다. 실제 노션에 연결하기 전에 [필수 조건](../notion.md#아직-확인하지-않은-것)을 확인해야 한다. Slack 알림은 [`runs.py`](../../src/reelforge/runs.py)가 그래프가 멈춘 뒤 보낸다. |
+| `X01`, `C01`, `CONFIRM` | 결과를 모를 때 사람이 확인, 게시되지 않은 것을 확인한 뒤 정리 | `CONFIRM` 분기와 [관리자 응답 API](../../src/reelforge/confirm_api.py)가 있다. 복구 진단과 정리 조건은 구현됐고, 예약 복구와 영상 정리 노드 `X01`, `C01`은 [#254](https://github.com/766min/Before_We_Reelforge/pull/254)에서 검토 중이다. |
 
 `P04`와 `P05`가 저장하고 이어서 하는 방법은 [콘티 템플릿](파일럿_콘티_템플릿.md#그래프에서-부를-때-p04-p05)에 있다.
 
