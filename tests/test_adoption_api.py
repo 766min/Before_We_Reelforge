@@ -49,7 +49,7 @@ def test_adoption_reply_uses_session_admin_and_rejects_invalid_requests(monkeypa
         "reviewer_id": "admin-1",
         "role": "ADMIN",
     }
-    assert kwargs == {"expected_stage": "H00"}
+    assert kwargs.pop("check") and kwargs == {"expected_stage": "H00"}
     assert not calls
     monkeypatch.setattr(adoption_api, "answer", Mock(side_effect=StaleAnswerError("private")))
     conflict = client.post(path, json=body)

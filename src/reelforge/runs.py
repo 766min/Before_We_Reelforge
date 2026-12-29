@@ -64,11 +64,13 @@ def answer(
     notifier: Notifier,
     *,
     expected_stage: str | None = None,
+    check: Callable[[], object] | None = None,
 ) -> StateSnapshot:
     """기다리는 요청에 사람의 답을 넣어 재개한다. 이미 처리했거나 다른 요청의 답은 넣지 않는다.
 
     재개 전에 거절한 답(단계·요청 불일치 등)은 상태·검수 원장·알림 정리를 실행하지 않는다.
     reviewer_id와 role은 부르는 쪽이 로그인 정보로 채운다.
+    check는 실행을 잠근 채 답을 넣기 직전에 불러, 그사이 권한이 바뀌었으면 예외를 낸다.
     """
     notice = None
     try:
@@ -87,6 +89,8 @@ def answer(
                 if expected_stage is not None:
                     raise StaleAnswerError(error)
                 raise FatalError(error)
+            if check:
+                check()
             try:
                 return _run(graph, config, Command(resume=dict(reply)), notifier)
             finally:
