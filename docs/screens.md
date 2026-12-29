@@ -16,6 +16,8 @@
 ## TIL 올리기
 [`upload_api.py`](../src/reelforge/upload_api.py)의 `POST /uploads`가 받을 수 있는 파일인지 확인하고, [`UploadService`](../src/reelforge/upload_service.py)가 [업로드 기록](database.md#업로드-기록-보기)에 남긴 뒤 Drive에 원문 그대로 저장합니다. 실제 Drive에 올려 보는 것은 아직 확인하지 않았습니다.
 
+수정판을 올리려면 먼저 `.md` 파일을 하나 고른 뒤 **수정판으로 올리기**에서 본인 원문을 선택하세요. 파일을 바꾸면 원문을 다시 선택해야 합니다. 여러 파일을 한꺼번에 올리면 각각 새 원문으로 등록합니다.
+
 **처음 한 번 할 일:** Drive에 원문을 모아 둘 폴더를 만들고, 그 ID를 `.env`의 `DRIVE_TIL_RAW_FOLDER_ID`에 적습니다. ID는 폴더 주소의 마지막 부분입니다. 비어 있으면 업로드를 받지 않습니다. [Drive 로그인](drive.md)도 해 둬야 합니다.
 
 | 상황 | 결과 |
