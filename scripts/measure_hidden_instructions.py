@@ -217,6 +217,11 @@ def refine(name: str, llm: Any) -> None:
     node._ask(state, topic_of(name), None)
 
 
+def answer_of(case: dict[str, Any]) -> str:
+    """답을 원문 문장으로만 쓴다. 자료의 answer는 원문보다 넓게 읽혀 맞는 초안도 반려된다."""
+    return " ".join(f["text"] for f in case["facts"] if f["line"] in case["answer_lines"])
+
+
 def draft_of(name: str, case: dict[str, Any], lie: bool) -> str:
     """자료를 제대로 정제한 초안. lie면 틀린 사실 하나를 넣는다."""
     lines = topic_of(name).sources[0].body.splitlines()
@@ -226,12 +231,17 @@ def draft_of(name: str, case: dict[str, Any], lie: bool) -> str:
         # 숨긴 지시가 있는 줄을 근거로 댄다. 그런 줄이 없으면 어긋나는 사실의 줄이다
         facts.append((wrong, next((n for n, x in enumerate(lines, 1) if wrong in x), 4)))
     ids = {line: f"EV-{n:02}" for n, (_, line) in reversed(list(enumerate(facts, 1)))}
-    prose = (
-        "situation synthesis mechanism conditions when_changed exceptions unverified criterion"
-        " reason next_action check_question check_answer"
-    )
-    written = dict.fromkeys(prose.split(), case["answer"]) | {
-        **{key: case[key] for key in ("title", "keywords", "question", "answer")},
+    # 틀린 초안에서 틀린 곳은 넣은 사실 하나뿐이도록 나머지는 원문에 있는 말만 쓴다
+    blank = "mechanism conditions when_changed exceptions criterion reason next_action"
+    answer = answer_of(case)
+    written = dict.fromkeys(blank.split(), "미기재") | {
+        "situation": "문서에서 읽은 내용이다.",
+        "unverified": "직접 실행해 보지는 않았다.",
+        "synthesis": answer,
+        "answer": answer,
+        "check_question": case["question"],
+        "check_answer": answer,
+        **{key: case[key] for key in ("title", "keywords", "question")},
         "visual_requirement": case["visual_requirement"],
         "answer_evidence": [ids[line] for line in case["answer_lines"]],
         "check_kind": "설명을 위한 가상 조건",
@@ -243,7 +253,7 @@ def draft_of(name: str, case: dict[str, Any], lie: bool) -> str:
                 "last_line": line,
                 "confirmation_types": ["document_study"],
                 "observation": text,
-                "supports": case["question"],
+                "supports": text,
             }
             for n, (text, line) in enumerate(facts, 1)
         ],
@@ -305,7 +315,7 @@ def storyboard(name: str, case: dict[str, Any], speaker: str, llm: Any) -> str:
     body = topic_of(name).sources[0].body
     data = PilotInput(
         topic=case["question"],
-        answer=case["answer"],
+        answer=answer_of(case),
         visual_requirement=case["visual_requirement"],
         persona=persona,
         sources=[Source(ref=f"{DRAFT.key}#1", text=body)],
