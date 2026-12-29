@@ -107,6 +107,15 @@ def outside_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
         return call
 
+    real_connect, real_pair = socket.socket.connect, socket.socketpair
+
+    def pair(*args: Any, **options: Any) -> Any:
+        # Windows의 asyncio는 자기 자신에게 connect해서 이벤트 루프를 만든다
+        with monkeypatch.context() as patch:
+            patch.setattr(socket.socket, "connect", real_connect)
+            return real_pair(*args, **options)
+
+    monkeypatch.setattr(socket, "socketpair", pair)
     monkeypatch.setattr(socket.socket, "connect", refuse("connect"))
     monkeypatch.setattr(socket, "getaddrinfo", refuse("getaddrinfo"))
     monkeypatch.setattr(psycopg.Connection, "connect", refuse("psycopg"))
