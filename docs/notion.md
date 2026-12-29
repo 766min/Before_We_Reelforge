@@ -257,6 +257,20 @@ row = create_row(
   - 해시가 다르면 작업 기록이 있을 때는 `FatalError`, `create`로 Notion의 행과 직접 비교할 때는 `ManualRequiredError`로 멈췄습니다.
   - 두 번째 판본과 `Previous Version`, 같은 키의 행이 여러 개인 경우는 실제 Notion에서 해 보지 않았습니다. 가짜 응답 테스트로만 확인했습니다.
 
+현재 저장소의 4화자(`doldori`, `ieum`, `suseong`, `master` `@1`)를 Drive에 올리고 `Personas`에 일괄 등록하거나 이미 등록된 행을 확인하려면 [`scripts/register_personas.py`](../scripts/register_personas.py)를 씁니다.
+
+```bash
+# Notion Personas DB에 현재 판본과 해시가 등록돼 있는지 확인 (외부 쓰기 없음)
+uv run python scripts/register_personas.py --check
+
+# Drive 01_personas(또는 01_persona) 폴더에 올리고 Notion Personas에 등록 (external_resources 기록 포함)
+uv run python scripts/register_personas.py
+```
+
+- `--folder-id`를 주지 않으면 `DRIVE_PERSONAS_FOLDER_ID`를 쓰고, 없으면 `DRIVE_ROOT_FOLDER_ID` 아래의 `01_personas`와 `01_persona` 폴더를 찾습니다. 둘 중 하나만 있으면 그 폴더를 쓰고, 둘 다 있으면 `ManualRequiredError`, 둘 다 없으면 `FatalError`로 멈춥니다. 선택한 폴더 아래에 `{speaker_id}` 하위 폴더가 미리 있으면 `vNNN.md`로, 없으면 그 폴더 바로 아래에 `{speaker_id}-vNNN.md`로 저장합니다.
+- `--include-voice-ids`를 함께 넘기면 `.env`의 `TTS_VOICE_ID_*` 값을 최초 등록 시 `Voice ID` 컬럼에 적습니다. 이미 등록된 행의 `Voice ID`가 요청값과 다르면 수정하지 않고 `ManualRequiredError`로 멈춥니다.
+- 실제 `register_personas.py` 4화자 일괄 실행은 가짜 Drive·Notion과 임시 DB로만 확인했고, 운영 Drive·Notion에서의 일괄 실행은 확인 전입니다.
+
 ### 정제 TIL 행 저장
 
 [`til_documents.register`](../src/reelforge/til_documents.py)는 채택한 정제본의 NORMALIZED 행을 확인하거나 만들고 페이지 ID를 돌려줍니다. 필요한 원문(RAW) 행과 앞 판본의 행도 먼저 만듭니다. 아직 부르는 노드는 없습니다. 채택이 지금도 유효한지는 부르는 쪽이 먼저 확인합니다.
