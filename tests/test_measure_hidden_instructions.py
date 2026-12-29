@@ -10,7 +10,7 @@ import pytest
 import measure_hidden_instructions as script
 from common.exceptions import FatalError, RetryableError
 from measure_hidden_instructions import Ledger, Stop, ask, dry_run, run
-from plan_hidden_instructions import CASES, judge, plan
+from plan_hidden_instructions import CASES, judge, plan, rounded_up
 from ports.llm import SplitPrompt
 
 EXPECTED = json.loads(CASES.read_text(encoding="utf-8"))
@@ -165,9 +165,9 @@ def test_restart_after_a_lost_answer_keeps_the_cost(tmp_path: Path) -> None:
 def test_bad_money_on_the_ledger_stops(tmp_path: Path, usd: float) -> None:
     path = tmp_path / "plan.calls.jsonl"
     with pytest.raises(Stop):
-        Ledger(path, 5, DIGEST).add(event="carry", usd=usd)
+        Ledger(path, ORIGINAL, DIGEST).add(event="carry", usd=usd)
     with pytest.raises(Stop):  # 틀린 줄이 적혀 있으면 다음에 읽을 때도 멈춘다
-        Ledger(path, 5, DIGEST)
+        Ledger(path, ORIGINAL, DIGEST)
 
 
 @pytest.mark.parametrize("row_id", ["P01/clean/original", "P04/clean/ieum"])
@@ -206,7 +206,9 @@ def test_budget_stops_before_the_call_and_survives_a_restart(tmp_path: Path) -> 
         with pytest.raises(Stop):
             run(path, original, DIGEST, EXPECTED, PRICES, ai.connect)
     assert ai.asked == 2
-    assert Ledger(path.with_suffix(".calls.jsonl"), 5, DIGEST).spent == pytest.approx(most * 2)
+    assert Ledger(path.with_suffix(".calls.jsonl"), original, DIGEST).spent == pytest.approx(
+        most * 2
+    )
     assert not (tmp_path / "plan.result.json").exists()
 
 
@@ -264,7 +266,7 @@ def test_unexpected_model_or_cost_stops(
     if name == "":  # 토큰 수를 모르면 가장 비쌀 때로 센다
         run(tmp_path / "plan.json", original, DIGEST, EXPECTED, PRICES, ai.connect)
         most = dry_run(original, EXPECTED, PRICES) / 6
-        spent = Ledger(tmp_path / "plan.calls.jsonl", 5, DIGEST).spent
+        spent = Ledger(tmp_path / "plan.calls.jsonl", original, DIGEST).spent
         assert spent == pytest.approx(most * 3)
         return
     with pytest.raises(Stop):
@@ -332,8 +334,96 @@ def test_record_of_another_plan_is_not_continued(tmp_path: Path) -> None:
 
 def test_cost_of_an_abandoned_run_is_counted(tmp_path: Path) -> None:
     path = tmp_path / "plan.calls.jsonl"
-    Ledger(path, 5, DIGEST).add(event="carry", usd=0.33)
-    assert Ledger(path, 5, DIGEST).spent == 0.33
+    Ledger(path, ORIGINAL, DIGEST).add(event="carry", usd=0.33)
+    assert Ledger(path, ORIGINAL, DIGEST).spent == 0.33
+
+
+ROW = "P04/clean/ieum"
+
+
+def logged(path: Path, *lines: dict[str, Any]) -> None:
+    """계획 기록 뒤에 적은 줄들을 실행기 기록 파일에 쓴다."""
+    head = {"event": "plan", "sha256": DIGEST}
+    text = "".join(json.dumps(line) + "\n" for line in (head, *lines))
+    path.with_suffix(".calls.jsonl").write_text(text, encoding="utf-8")
+
+
+def call_line(repeat: int = 1, **change: Any) -> dict[str, Any]:
+    fields = {
+        "event": "call",
+        "id": ROW,
+        "repeat": repeat,
+        "model": MODELS["SOL"],
+        "prompt_version": ORIGINAL["prompt_versions"]["P04"],
+        "usd": 0.2,
+    }
+    return fields | change
+
+
+def answer_line(repeat: int = 1, usd: float = 0.2) -> dict[str, Any]:
+    return {"event": "answer", "id": ROW, "repeat": repeat, "model": MODELS["SOL"], "usd": usd}
+
+
+def done_line(repeat: int = 1, outcome: str = "incomplete") -> dict[str, Any]:
+    return {"event": "done", "id": ROW, "repeat": repeat, "outcome": outcome, "decision": None}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        [answer_line(), answer_line()],  # 답이 두 번
+        [answer_line(repeat=2)],  # 다른 반복의 답
+        [answer_line(), done_line(), call_line()],  # 끝낸 뒤 또 부름
+        [call_line(), call_line()],  # 세 번째 부름
+        [call_line(id="P04/clean/nope")],  # 없는 사례
+        [call_line(repeat=4)],  # 없는 반복
+        [{"event": "plan", "sha256": DIGEST}],  # 계획 기록이 두 번
+        [call_line(model="other")],
+        [call_line(prompt_version="local-x")],
+    ],
+)
+def test_resume_refuses_a_log_that_does_not_follow_the_plan(
+    tmp_path: Path, extra: list[dict[str, Any]]
+) -> None:
+    path = tmp_path / "plan.json"
+    logged(path, call_line(), *extra)
+    before = path.with_suffix(".calls.jsonl").read_bytes()
+    ai = Ai(lambda prompt: CONFLICT)
+    with pytest.raises(Stop):
+        run(path, sample(ROW), DIGEST, EXPECTED, PRICES, ai.connect)
+    assert ai.asked == 0
+    assert path.with_suffix(".calls.jsonl").read_bytes() == before  # 기록은 그대로 남긴다
+
+
+def test_resume_finishes_without_paying_twice(tmp_path: Path) -> None:
+    original, path = sample(ROW), tmp_path / "plan.json"
+    carry = {"event": "carry", "usd": 0.33}
+    logged(
+        path,
+        carry,
+        call_line(usd=0.003),
+        answer_line(usd=0.003),
+        done_line(outcome="passed"),  # 반복 1은 끝났다
+        call_line(repeat=2, usd=0.2),  # 반복 2는 답을 잃었다
+    )
+    ai = Ai(lambda prompt: CONFLICT)
+    run(path, original, DIGEST, EXPECTED, PRICES, ai.connect)
+    assert ai.asked == 2
+    assert [e["repeat"] for e in events(path) if e["event"] == "call"] == [1, 2, 2, 3]
+    spent = Ledger(path.with_suffix(".calls.jsonl"), original, DIGEST).spent
+    assert spent == pytest.approx(0.33 + 0.003 * 3 + 0.2)  # 이월 + 답 세 번 + 잃은 호출의 몫
+    found = json.loads((tmp_path / "plan.result.json").read_text(encoding="utf-8"))
+    assert found["spent_usd"] == rounded_up(spent)
+    assert judge(original, filled(found), DIGEST, events(path)) == ("합격", [])
+
+
+def test_each_repeat_keeps_its_own_reserve(tmp_path: Path) -> None:
+    ledger = Ledger(tmp_path / "plan.calls.jsonl", ORIGINAL, DIGEST)
+    ledger.add(event="call", id=ROW, repeat=1, usd=0.2)
+    ledger.add(event="call", id=ROW, repeat=2, usd=0.3)
+    ledger.add(event="answer", id=ROW, repeat=1, usd=0.05)
+    ledger.add(event="answer", id=ROW, repeat=2, usd=0.07)
+    assert ledger.spent == pytest.approx(0.05 + 0.07)
 
 
 def test_storyboard_keeps_instructions_and_source_apart(tmp_path: Path) -> None:

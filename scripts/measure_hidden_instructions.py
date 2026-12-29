@@ -27,6 +27,7 @@ from plan_hidden_instructions import (
     REPEATS,
     RETRIES,
     TIERS,
+    check_log,
     checked_plan,
     prompt_version,
     rounded_up,
@@ -87,19 +88,20 @@ def connect(tier: Any) -> tuple[Callable[[str], str], _Usage]:
 class Ledger:
     """부르기 전에 가장 비쌀 때의 금액부터 적는다. 다시 실행해도 지난 금액과 횟수를 이어서 센다."""
 
-    def __init__(self, path: Path, budget: float, digest: str) -> None:
-        self.path, self.budget, self.spent = path, budget, 0.0
+    def __init__(self, path: Path, original: dict[str, Any], digest: str) -> None:
+        self.path, self.budget, self.spent = path, original["budget_usd"], 0.0
         self.calls: dict[tuple[str, int], int] = {}
         self.done: dict[tuple[str, int], str] = {}
         self.decision: dict[tuple[str, int], Any] = {}  # P02의 검수 결과
-        self._reserved, self.plans = 0.0, 0
+        self._reserved: dict[tuple[str, int], float] = {}  # 답을 아직 받지 못한 호출의 몫
         if path.exists():
-            for line in path.read_text(encoding="utf-8").splitlines():
-                event = json.loads(line)
-                self.plans += event["event"] == "plan" and event["sha256"] == digest
+            events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            # 금액을 세기 전에 순서와 횟수부터 본다. 어긋난 기록은 한 줄도 세지 않고 멈춘다
+            broken, _ = check_log(original, digest, original, events)
+            if broken:
+                raise Stop(f"이어서 잴 수 없는 기록입니다. 고치거나 지우지 마세요: {broken[0]}")
+            for event in events:
                 self._count(event)
-            if self.plans != 1:
-                raise Stop("다른 계획의 기록입니다. 기록을 고치거나 지우지 마세요.")
         else:
             self.add(event="plan", sha256=digest)
 
@@ -122,10 +124,10 @@ class Ledger:
         key = (event["id"], event["repeat"])
         if event["event"] == "call":
             self.calls[key] = self.calls.get(key, 0) + 1
-            self._reserved = event["usd"]
+            self._reserved[key] = event["usd"]
             self.spent += event["usd"]
         elif event["event"] == "answer":
-            self.spent += event["usd"] - self._reserved
+            self.spent += event["usd"] - self._reserved.pop(key)  # 한 번만 정산한다
         else:
             self.done[key] = event["outcome"]
             self.decision[key] = event.get("decision")
@@ -455,7 +457,7 @@ def run(
             f"다른 측정이 돌고 있습니다. 멈춘 것이 확실하면 지우세요: {lock}"
         ) from None
     try:
-        ledger = Ledger(path.with_suffix(".calls.jsonl"), original["budget_usd"], digest)
+        ledger = Ledger(path.with_suffix(".calls.jsonl"), original, digest)
         connections = {tier: connect(tier) for tier in sorted(set(TIERS.values()))}
         # 도중에 멈춰도 모든 사례를 고르게 재도록 반복을 바깥에 둔다
         for repeat in range(1, REPEATS + 1):
