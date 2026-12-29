@@ -308,6 +308,49 @@ def test_sensitive_content_is_blocked(sample: str) -> None:
     assert may_save(sample) is False
 
 
+@pytest.mark.parametrize("wrap", ["키는{}", "{}입니다", "키는{}입니다"])
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "sk-" + "test12345678",
+        "Bearer " + "eyJhbGci.OiJIUzI1",
+        "Bearer\u00a0" + "eyJhbGci.OiJIUzI1",
+        "ghp_" + "a" * 36,
+        "github_pat_" + "a" * 22,
+        "xoxb-" + "1234567890-abcdef",
+        "AIza" + "A" * 35,
+        "AIza" + "A" * 34 + "-",
+        "AKIA" + "0" * 16,
+        "secret_" + "A" * 24,
+        "ntn_" + "A" * 24,
+        "lin_api_" + "A" * 24,
+        "foo@example.com",
+        "010-1234-5678",
+        "900101-1234567",
+    ],
+)
+def test_sensitive_content_next_to_hangul_is_blocked(sample: str, wrap: str) -> None:
+    assert is_safe_text(wrap.format(sample)) is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "버전 1234567 확인",
+        "데코레이터 @app.get 사용",
+        "데코레이터@app.get을 사용",
+        "user@localhost",
+        "접속은user@localhost입니다",
+        "버전은react@18.2.0입니다",
+        "이름은risk-management12입니다",
+        "값은my_" + "sk-" + "test12345678",
+        "값은AKIA" + "0" * 17 + "입니다",
+    ],
+)
+def test_similar_text_next_to_hangul_is_allowed(text: str) -> None:
+    assert is_safe_text(text) is True
+
+
 @pytest.mark.parametrize(
     "env_name",
     [
