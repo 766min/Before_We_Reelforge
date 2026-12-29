@@ -1,0 +1,125 @@
+// 팀장에게만 지난 업로드 결과를 보여 주고, 못 불러온 것을 빈 목록이나 옛 목록으로 보이지 않는지 확인한다
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, expect, test, vi } from "vitest";
+import { ApiError, type Notice, type Role } from "../app/api";
+import { UploadHistory } from "../app/upload-history";
+
+afterEach(cleanup);
+
+const NEW = {
+  upload_id: "a",
+  uploader: "팀원 가",
+  uploaded_at: "2026-12-28T15:05:00Z",
+  files: [
+    { file_number: 1, file_name: "docker.md", status: "SAVED", failure_reason: null },
+    { file_number: 2, file_name: "사진.png", status: "FAILED", failure_reason: ".md만 돼요" },
+    { file_number: 3, file_name: "rag.md", status: "PENDING", failure_reason: null },
+  ],
+};
+const OLD = {
+  upload_id: "b",
+  uploader: null,
+  uploaded_at: "2026-12-27T03:00:00Z",
+  files: [{ file_number: 1, file_name: "옛글.md", status: "SAVED", failure_reason: null }],
+};
+const LAST = { uploads: [NEW], next: null };
+
+/** page.tsx의 run처럼 처리하는 동안 busy를 켜고 오류를 알린다. */
+function Host({ role }: { role: Role | null }) {
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<Notice | void>();
+  async function run(work: () => Promise<Notice | void>) {
+    setBusy(true);
+    try {
+      setNotice(await work());
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      setNotice({ text: error.message, error: true });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <p role="alert">{notice?.text}</p>
+      <UploadHistory role={role} busy={busy} run={run} />
+    </>
+  );
+}
+
+/** 요청마다 차례로 답한다. 보낸 주소를 돌려준다. */
+function open(role: Role | null, ...answers: [status: number, body: object][]) {
+  const sent: string[] = [];
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    sent.push(`${init.method} ${path}`);
+    const [status, body] = answers.shift()!;
+    return Response.json(body, { status });
+  });
+  render(<Host role={role} />);
+  return sent;
+}
+
+const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+
+test("업로드마다 파일 수와 저장 결과, 실패 이유를 보이고 더 보기로 이어 붙인다", async () => {
+  const sent = open(
+    "ADMIN",
+    [200, { uploads: [NEW], next: "a" }],
+    [503, { detail: "잠시 뒤 다시 시도해 주세요." }],
+    [200, { uploads: [OLD], next: null }],
+  );
+  await screen.findByRole("heading", { name: "팀원 가 · 2026년 12월 29일 00:05" });
+  expect(screen.getByText("3개 중 1개 저장")).toBeTruthy();
+  press("더 보기");
+  await screen.findByText("잠시 뒤 다시 시도해 주세요.");
+  expect(screen.getByText("rag.md")).toBeTruthy(); // 이미 본 결과는 그대로 맞다
+  press("더 보기");
+  await screen.findByRole("heading", { name: /^이름 없음/ });
+  expect(screen.getAllByRole("listitem").map((one) => one.textContent)).toEqual([
+    "docker.md저장했어요",
+    "사진.png.md만 돼요",
+    "rag.md저장됐는지 확인하지 못했어요",
+    "옛글.md저장했어요",
+  ]);
+  expect(screen.queryByRole("button", { name: "더 보기" })).toBeNull();
+  expect(sent).toEqual([
+    "GET /admin/uploads",
+    "GET /admin/uploads?before=a",
+    "GET /admin/uploads?before=a",
+  ]);
+});
+
+test.each(["USER", null] as const)("팀장이 아니면(%s) 불러오지도 보여 주지도 않는다", (role) => {
+  expect(open(role)).toEqual([]);
+  expect(screen.queryByRole("heading")).toBeNull();
+});
+
+test("불러오는 중과 빈 목록을 구분한다", async () => {
+  open("ADMIN", [200, { uploads: [], next: null }]);
+  expect(screen.getByText("업로드 결과를 불러오고 있어요.")).toBeTruthy();
+  expect(screen.queryByText("보여 줄 업로드 결과가 없어요.")).toBeNull();
+  await screen.findByText("보여 줄 업로드 결과가 없어요.");
+});
+
+test("다시 불러오지 못하면 옛 목록을 지우고, 다시 누르면 불러온다", async () => {
+  open("ADMIN", [200, LAST], [503, { detail: "잠시 뒤 다시 시도해 주세요." }], [200, LAST]);
+  await screen.findByText("rag.md");
+  press("다시 불러오기");
+  await screen.findByText("업로드 결과를 불러오지 못했어요.");
+  expect(screen.getByRole("alert").textContent).toBe("잠시 뒤 다시 시도해 주세요.");
+  expect(screen.queryByText("rag.md")).toBeNull();
+  expect(screen.queryByText("보여 줄 업로드 결과가 없어요.")).toBeNull();
+  press("다시 불러오기");
+  await screen.findByText("rag.md");
+});
+
+// role이 ADMIN으로 남는 것은 page.tsx의 enter()가 실패한 경우다
+test.each([401, 403])("더 보기가 %i이면 역할을 다시 확인하지 못해도 목록을 지운다", async (status) => {
+  open("ADMIN", [200, { uploads: [NEW], next: "a" }], [status, { detail: "볼 수 없어요." }]);
+  await screen.findByText("rag.md");
+  press("더 보기");
+  await screen.findByText("볼 수 없어요.");
+  expect(screen.queryByText("rag.md")).toBeNull();
+  expect(screen.queryByRole("button", { name: "더 보기" })).toBeNull();
+});
