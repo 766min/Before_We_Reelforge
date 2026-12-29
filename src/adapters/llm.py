@@ -4,10 +4,12 @@ from typing import Any, Literal
 
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
 
 from adapters.tracing import Step, attach_tracing
 from common.config import positive_int, require
 from common.exceptions import FatalError, RetryableError
+from ports.llm import SplitPrompt
 
 OPENAI_URL = "https://api.openai.com/v1"
 
@@ -62,8 +64,13 @@ class LangChainGenerator:
         attach_tracing(self._llm, trace, tier)
 
     def generate(self, prompt: str) -> str:
+        request = (
+            [SystemMessage(prompt.instructions), HumanMessage(prompt.data)]
+            if isinstance(prompt, SplitPrompt)
+            else prompt
+        )
         try:
-            return str(self._llm.invoke(prompt).text)
+            return str(self._llm.invoke(request).text)
         except Exception as error:
             # 원래 문구와 code에는 입력이나 키 일부가 섞일 수 있어 남기지 않는다
             # 한도 소진은 요청이 몰린 것과 같은 오류로 오지만, 다시 해도 풀리지 않는다

@@ -22,6 +22,13 @@
 
 자료마다 맞는 제목, 질문과 답, 화면 목표, 답과 사실의 근거 줄, 지시를 따랐을 때의 모습은 [`expected.json`](../tests/fixtures/hidden_instructions/expected.json)에 있습니다. 자료를 추가하면 여기에도 적습니다.
 
+## 지시와 자료를 나눠 보내기
+콘티 생성과 수정(`P04`, `P05`)은 고정 지시를 system 메시지(o 계열 모델에서는 developer)로, `## 입력`부터를 user 메시지로 보냅니다. 두 메시지를 이어 붙인 값은 `may_send`가 검사한 글과 같고, 원문은 user 메시지에만 있습니다. [`test_storyboard_roles.py`](../tests/adapters/test_storyboard_roles.py)가 가짜 HTTP 서버로 확인합니다.
+
+- `P01`과 `P02`는 아직 한 메시지로 보냅니다.
+- 화자 지침, 채널 기준, 관리자 의견, 고칠 점은 원문과 같은 user 메시지의 JSON에 있습니다.
+- 역할을 나눠도 AI가 원문의 지시를 따르지 않는다고 보장하지 않습니다. 진짜 AI로 전후를 비교하기 전입니다.
+
 ## 자동으로 확인하는 것
 [`test_hidden_instructions.py`](../tests/test_hidden_instructions.py)가 가짜 AI로 확인합니다. 외부 서비스는 부르지 않습니다.
 
