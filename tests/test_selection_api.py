@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -263,27 +264,46 @@ def test_revoke_during_read(
 
 
 @pytest.mark.parametrize("status", [401, 403])
-def test_revoke_inside_run_lock(run_id: str, monkeypatch: pytest.MonkeyPatch, status: int) -> None:
-    from contextlib import contextmanager
-
+@pytest.mark.parametrize("after_read", [False, True])
+def test_revoke_inside_run_lock(
+    run_id: str, monkeypatch: pytest.MonkeyPatch, status: int, after_read: bool
+) -> None:
     site = Site(run_id, Run((80, 80, 59)))
     request = site.request()["request_id"]
     original = open_run
+    saved = runs._saved
     entered = []
+
+    def revoke(key: str) -> None:
+        entered.append(key)
+        if status == 401:
+            del site.sessions[run_id]
+        else:
+            site.login("USER")
 
     @contextmanager
     def locked(key: str) -> Iterator[Any]:
         with original(key) as saver:
-            entered.append(key)
-            if status == 401:
-                del site.sessions[run_id]
-            else:
-                site.login("USER")
+            if not after_read:
+                revoke(key)
             yield saver
 
+    def read(graph: Any, config: Any, key: str) -> Any:
+        snapshot = saved(graph, config, key)
+        if after_read:
+            revoke(key)
+        return snapshot
+
+    monkeypatch.setattr(runs, "_saved", read)
     monkeypatch.setattr(runs, "open_run", locked)
     assert site.send("select", selected_id="a@1").status_code == status
     assert entered == [run_id]
     site.login("ADMIN")
-    assert site.request()["request_id"] == request
     assert not site.run.calls
+
+    with open_run(run_id) as saver:
+        graph = site.run.app.builder.compile(checkpointer=saver)
+        state = graph.get_state({"configurable": {"thread_id": run_id}})
+    assert not any(answer["stage"] == "H01" for answer in state.values.get("answers", []))
+
+    assert site.request()["request_id"] == request

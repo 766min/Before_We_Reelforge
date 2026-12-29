@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Iterator
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from threading import Event, Thread
@@ -394,30 +395,47 @@ def test_revoke_during_read(
 
 @needs_db
 @pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("after_read", [False, True])
 def test_revoke_inside_run_lock(
-    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, after_read: bool
 ) -> None:
-    from contextlib import contextmanager
-
     site = Site(run_id, tmp_path / "v.mp4")
     request = site.request()["request_id"]
     original = open_run
+    saved = runs._saved
     entered = []
+
+    def revoke(key: str) -> None:
+        entered.append(key)
+        if status == 401:
+            del site.sessions[run_id]
+        else:
+            site.login(None)
 
     @contextmanager
     def locked(key: str) -> Iterator[Any]:
         with original(key) as saver:
-            entered.append(key)
-            if status == 401:
-                del site.sessions[run_id]
-            else:
-                site.login(None)
+            if not after_read:
+                revoke(key)
             yield saver
 
+    def read(graph: Any, config: Any, key: str) -> Any:
+        snapshot = saved(graph, config, key)
+        if after_read:
+            revoke(key)
+        return snapshot
+
+    monkeypatch.setattr(runs, "_saved", read)
     monkeypatch.setattr(runs, "open_run", locked)
     assert site.send("approve").status_code == status
     assert entered == [run_id]
     site.login("USER")
-    assert site.request()["request_id"] == request
     assert videos.reviews(run_id) == []
     assert not site.run.calls
+
+    with open_run(run_id) as saver:
+        graph = site.run.app.builder.compile(checkpointer=saver)
+        state = graph.get_state({"configurable": {"thread_id": run_id}})
+    assert not any(answer["stage"] == "H02" for answer in state.values.get("answers", []))
+
+    assert site.request()["request_id"] == request

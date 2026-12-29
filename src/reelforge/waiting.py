@@ -115,15 +115,13 @@ class Waiting:
         # 보내지 않은 칸은 빼야 그래프가 정해 둔 값을 쓴다
         reply = body.model_dump(exclude_none=True)
 
-        def authorized_build(saver: BaseCheckpointSaver[Any]) -> runs.Graph:
-            # runs.answer가 실행 잠금을 얻은 뒤 이 실행에서만 호출한다.
-            graph = self.build(saver)
+        def authorize() -> None:
+            # runs.answer가 잠금 안에서 단계와 요청 번호를 대조한 직후 호출한다.
             fresh = self._authorized(token)
             reply.update(reviewer_id=fresh.user_id, role=fresh.role)
-            return graph
 
         # 데몬이 아니라서 서버를 끄면 외부에 쓰던 단계가 끝날 때까지 기다린다
-        work = Thread(target=self._resume, args=(run_id, reply, authorized_build))
+        work = Thread(target=self._resume, args=(run_id, reply, authorize))
         work.start()
         work.join(WAIT_SECONDS)
         with run_views.open_to_read() as saver:
@@ -172,9 +170,11 @@ class Waiting:
             return saved["target"] == approval_digest({**before, "publish_at": normalized})
         return saved["target"] == approval_digest(before)
 
-    def _resume(self, run_id: str, reply: dict[str, object], build: runs.Build) -> None:
+    def _resume(self, run_id: str, reply: dict[str, object], authorize: Callable[[], None]) -> None:
         try:
-            runs.answer(run_id, reply, build, self.notifier)
+            runs.answer(
+                run_id, reply, self.build, self.notifier, expected_stage=self.stage, check=authorize
+            )
         except HTTPException as error:
             if error.status_code not in (401, 403):
                 raise
