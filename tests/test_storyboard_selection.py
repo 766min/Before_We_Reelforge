@@ -232,6 +232,27 @@ def test_judge_rejects_mismatched_or_tampered_records(
         sel.judge(_base_state(row), "k1", row)
 
 
+@pytest.mark.parametrize("release", ["BLOCK", "UNKNOWN"])
+def test_aggregate_stops_before_selecting_a_non_clear_candidate(release: str) -> None:
+    rows = {
+        "high": _row("ev-high", candidate_id="high", score=95),
+        "low": _row("ev-low", candidate_id="low", score=85),
+        "other": _row("ev-other", candidate_id="other", score=82),
+    }
+    boards = {
+        (name, 1): _stored_board(name, release=release if name == "high" else "CLEAR")
+        for name in rows
+    }
+    evals = {
+        f"ev-{name}": _stored_eval(f"ev-{name}", candidate_id=name, total=row["score"] or 0)
+        for name, row in rows.items()
+    }
+    selection = _selection(boards, evals)
+    state = _base_state(rows["high"], expected=list(rows), results=rows, phase="GENERAL")
+    with pytest.raises(ManualRequiredError, match="공유 허용 상태"):
+        aggregate(state, selection.judge, selection.can_override)
+
+
 def test_can_override_allows_only_score_shortfall_on_clear_latest() -> None:
     board = _stored_board()
     ev = _stored_eval(total=72, decision="REVISE")
