@@ -971,34 +971,48 @@ def test_sharing_withdrawn_while_reading_existing_rows_changes_no_status(
     assert (world.notion.made, world.notion.statuses) == (before, [])
 
 
-@pytest.mark.parametrize("withdraw", [_forbid, _delete, _block])
-def test_sharing_withdrawn_after_activation_keeps_one_active_and_stops(
-    world: World, monkeypatch: pytest.MonkeyPatch, withdraw: Withdraw
+@pytest.mark.parametrize("existing", [True, False], ids=["draft_row", "new_row"])
+@pytest.mark.parametrize("undo_fails", [False, True])
+def test_only_new_version_blocked_after_activation_keeps_the_valid_one(
+    world: World, monkeypatch: pytest.MonkeyPatch, undo_fails: bool, existing: bool
 ) -> None:
     source = world.source()
     first = world.document(source)
     world.decide(first, APPROVE)
-    world.register(first)
+    first_page = world.register(first)
     second = world.document(source)
     world.evaluate(second, "READY", evaluation_id=f"{second.key}-ev2")
     world.decide(second, APPROVE)
-    world.notion.status_errors.append((RetryableError("한도"), False))
-    with pytest.raises(RetryableError):
-        world.register(second)
-    row = world.row(second.document_id, 2)
-    row |= {"Version Status": "DRAFT", "Review Status": "HOLD"}
-    real_set = world.notion.set_status
+    if existing:
+        row = _create_active_v2_row(world, source, second, previous_page_id=first_page)
+        row |= {"Version Status": "DRAFT", "Review Status": "READY"}
+    real_set, real_create = world.notion.set_status, world.notion.create
 
     def set_status(database: str, key: Any, column: str, value: str, **options: Any) -> None:
+        if value == "DRAFT" and undo_fails:
+            raise RetryableError("한도")
         real_set(database, key, column, value, **options)
         if value == "ACTIVE":
-            withdraw(world, source, second)
+            _block(world, source, second)
+
+    def create(database: str, values: dict[str, Any], **options: Any) -> Any:
+        made = real_create(database, values, **options)
+        _block(world, source, second)
+        return made
 
     monkeypatch.setattr(world.notion, "set_status", set_status)
-    with pytest.raises(ManualRequiredError, match="공유 허용을 확인하지 못한"):
+    if not existing:
+        monkeypatch.setattr(world.notion, "create", create)
+    match = "ACTIVE로 남았을 수" if undo_fails else "공유 허용을 확인하지 못한 정제본"
+    with pytest.raises(ManualRequiredError, match=match):
         world.register(second)
-    assert _active_versions(world, first.document_id) == [2]
-    assert row["Review Status"] == "HOLD"
+    shown = world.row(second.document_id, 2)
+    assert world.row(first.document_id, 1)["Version Status"] == "ACTIVE"
+    assert shown["Version Status"] == ("ACTIVE" if undo_fails else "DRAFT")
+    assert shown["Review Status"] == "READY"
+    if not undo_fails:
+        world.register(first)  # 유효한 앞 판본은 그대로 다시 쓸 수 있다
+        assert _active_versions(world, first.document_id) == [1]
 
 
 def test_v1_stays_active_on_reregister_when_approved_v2_is_still_draft(world: World) -> None:

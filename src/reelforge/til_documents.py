@@ -15,7 +15,7 @@ from adapters.checkpoint import open_locked
 from adapters.db import connect
 from adapters.notion import _DRIVE_LINK, _fixed, _page_id, _same_content
 from adapters.save_once import create_row
-from common.exceptions import ManualRequiredError, RetryableError
+from common.exceptions import ManualRequiredError, ReelforgeError, RetryableError
 from ports.files import FileStore
 from ports.records import RecordStore, Values
 
@@ -81,16 +81,32 @@ def register(
         desired_status = (
             "SUPERSEDED" if _has_active_higher_approved(reader, records, ref) else "ACTIVE"
         )
+        status = row.get("Version Status")
+
+        def recheck() -> None:
+            """공유가 철회됐으면 멈춘다. 그때 대상 행이 ACTIVE면 채택본으로 보이지 않게 내린다."""
+            try:
+                check()
+            except ManualRequiredError:
+                if status == "ACTIVE":
+                    try:
+                        _set_status(records, ref, "Version Status", "DRAFT", page_id)
+                    except ReelforgeError as error:
+                        raise ManualRequiredError(
+                            f"공유가 철회된 정제본의 행이 ACTIVE로 남았을 수 있습니다: {ref.key}"
+                        ) from error
+                raise
+
         # 이미 있는 행은 만들기 직전의 확인을 거치지 않으므로 상태를 바꾸기 직전에 다시 본다
-        check()
-        if row.get("Version Status") != desired_status:
+        recheck()
+        if status != desired_status:
             _set_status(records, ref, "Version Status", desired_status, page_id)
+            status = desired_status
             # 지연된 ACTIVE 쓰기가 끝난 직후에도 더 높은 승인 판본이 ACTIVE면 하나로 수렴시킨다
             if desired_status == "ACTIVE" and _has_active_higher_approved(reader, records, ref):
-                desired_status = "SUPERSEDED"
+                status = desired_status = "SUPERSEDED"
                 _set_status(records, ref, "Version Status", desired_status, page_id)
 
-        # ACTIVE로 바꾼 뒤 공유가 철회돼도 ACTIVE가 둘로 남지 않게 앞 판본은 마저 내린다
         if desired_status == "ACTIVE" and verified_older:
             with connect() as conn:
                 approved_versions = {
@@ -102,13 +118,14 @@ def register(
                 if old_row.get("Version Status") != "SUPERSEDED" and (
                     old.version in approved_versions or old_row.get("Version Status") == "ACTIVE"
                 ):
+                    recheck()  # 철회됐으면 유효한 앞 판본을 내리지 않는다
                     _set_status(records, old, "Version Status", "SUPERSEDED", old_page_id)
 
-        check()
+        recheck()
         evaluation = reader.read_evaluation(ref)
         if evaluation and row.get("Review Status") != evaluation.decision:
             _set_status(records, ref, "Review Status", evaluation.decision, page_id)
-            check()
+            recheck()
         return page_id
 
 
