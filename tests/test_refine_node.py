@@ -21,8 +21,17 @@ from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge import refine_node
 from reelforge.contracts.adoption import AdoptionSource
-from reelforge.contracts.documents import SourceRef
+from reelforge.contracts.documents import DocumentRef, SourceRef
 from reelforge.contracts.preflight import RefinementBatch, TransmissionCheck
+from reelforge.evaluation.domain import (
+    EvaluationEvent,
+    EvaluationFindings,
+    Evidence,
+    Finding,
+    FindingLocation,
+    ImprovementRequest,
+    TilIdentity,
+)
 from reelforge.refine_node import CATEGORIES, RawSource, RawTopic, RefineModel, RefineNode
 from reelforge.state import State
 
@@ -107,6 +116,7 @@ class World:
 
     folder: Path
     category: str = "docker"
+    question: str | None = None
     sources: list[RawSource] = field(default_factory=lambda: [raw()])
     answer: dict[str, Any] | str = field(default_factory=written)
     asked: list[str] = field(default_factory=list)
@@ -122,7 +132,9 @@ class World:
     @property
     def node(self) -> RefineNode:
         return RefineNode(
-            load=lambda s: RawTopic(category=self.category, sources=tuple(self.sources)),
+            load=lambda s: RawTopic(
+                category=self.category, sources=tuple(self.sources), question=self.question
+            ),
             check=self.check or allow,
             model=RefineModel(self, *self.place),
             may_save=self.may_save,
@@ -938,3 +950,111 @@ def test_node_fits_the_graph(saved: World, made_runs: list[str]) -> None:
     run = Run(P01=replace(saved.node), P02=hold)
     run.app.invoke(state(saved, made_runs[0]), run.config)
     assert seen[0]["draft_ref"].endswith("@1") and seen[0]["evidence_refs"] == ["EV-01"]
+
+
+def test_registered_question_is_sent_checked_and_enforced(world: World) -> None:
+    expected_q = "컨테이너를 지우면 어떤 파일이 남을까?"
+    world.question = expected_q
+    s = state(world)
+    base_topic = RawTopic(category="docker", sources=tuple(world.sources))
+    linked_topic = RawTopic(category="docker", sources=tuple(world.sources), question=expected_q)
+    assert refine_node._basis(s, base_topic) != refine_node._basis(s, linked_topic)
+
+    # allowed_fields에 question이 없으면 외부 AI 호출 전에 막는다
+    world.check = lambda text, **to: allow(
+        text, **to, allowed_fields=tuple(refine_node.REVISE_FIELDS)
+    )
+    with pytest.raises(ManualRequiredError):
+        world.node(s)
+    assert not world.asked
+
+    # AI가 다른 질문으로 정제하면 거절한다
+    world.check = lambda text, **to: allow(
+        text, **to, allowed_fields=tuple(refine_node.QUESTION_FIELDS)
+    )
+    world.answer = written(question="다른 질문?")
+    with pytest.raises(ManualRequiredError, match="다른 질문"):
+        world.node(s)
+    assert len(world.asked) == 1
+    assert json.loads(world.asked[0].split("\n\n## 입력\n\n")[1])["question"] == expected_q
+
+
+@needs_db
+def test_registered_question_matching_answer_is_saved(saved: World, made_runs: list[str]) -> None:
+    saved.question = "컨테이너를 지우면 어떤 파일이 남을까?"
+    saved.check = lambda text, **to: allow(
+        text, **to, allowed_fields=tuple(refine_node.QUESTION_FIELDS)
+    )
+    saved.answer = written(question=saved.question)
+    saved.node(state(saved, made_runs[0]))
+    assert saved.question in saved.text
+
+
+def test_basis_keeps_legacy_hash_when_question_is_none(world: World) -> None:
+    s = state(world)
+    base_topic = RawTopic(category="docker", sources=tuple(world.sources))
+    sources = [item.model_dump(exclude={"sharing", "body"}) for item in world.sources]
+    legacy = refine_node._hash([s["run_id"], s["topic_id"], "docker", sources])
+    assert refine_node._basis(s, base_topic) == legacy
+    q1 = RawTopic(category="docker", sources=tuple(world.sources), question="Docker 질문")
+    q2 = RawTopic(category="docker", sources=tuple(world.sources), question="다른 질문")
+    assert refine_node._basis(s, q1) != legacy
+    assert refine_node._basis(s, q2) != legacy
+    assert refine_node._basis(s, q1) != refine_node._basis(s, q2)
+
+
+@needs_db
+def test_legacy_saved_draft_resumes_and_revises_without_extra_ai_calls(
+    saved: World, made_runs: list[str]
+) -> None:
+    s = state(saved, made_runs[0])
+    refine_node.open_folder(saved.folder, s["run_id"])
+    sources = [item.model_dump(exclude={"sharing", "body"}) for item in saved.sources]
+    legacy_basis = refine_node._hash([s["run_id"], s["topic_id"], saved.category, sources])
+    legacy_local = {
+        "basis": legacy_basis,
+        "created_at": "2026-12-20",
+        "written": written(),
+        "revised": None,
+    }
+    refine_node.write_private(saved.folder / f"{s['run_id']}.json", json.dumps(legacy_local))
+
+    first = saved.node(s)
+    assert len(saved.asked) == 0
+    assert len(saved.drive) == versions(made_runs[0]) == 1
+    assert saved.node(s) == first
+    assert len(saved.asked) == 0
+    assert len(saved.drive) == versions(made_runs[0]) == 1
+
+    doc_id, version_str = first["draft_ref"].split("@")
+    ref = DocumentRef(document_id=doc_id, version=int(version_str))
+    target = TilIdentity(run_id=s["run_id"], til_version=ref.key, rubric_version="r1")
+    found = EvaluationFindings(
+        event=EvaluationEvent(target=target, evaluation_id="eval-1", evaluator="judge"),
+        evidence=(Evidence(target=target, ref=f"{ref.key}#1", text="근거"),),
+        findings=(
+            Finding(
+                finding_id="f-1",
+                location=FindingLocation(field="answer"),
+                error_type="MISSING_DETAIL",
+                severity="MINOR",
+                description="설명을 보강한다.",
+                suggestion="답변에 조건을 적는다.",
+                evidence_refs=(f"{ref.key}#1",),
+            ),
+        ),
+        requests=(
+            ImprovementRequest(
+                request_id="req-1",
+                finding_id="f-1",
+                instruction="답변을 보완한다.",
+                required=True,
+            ),
+        ),
+    )
+    saved.revised = written(answer="고친 답이다.")
+    revised_ref = saved.node.revise(
+        s, ref, found, may_send=lambda text: None, unchanged=lambda: None
+    )
+    assert revised_ref.document_id == ref.document_id and revised_ref.version == 2
+    assert len(saved.asked) == 1

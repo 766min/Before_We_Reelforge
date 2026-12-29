@@ -101,6 +101,13 @@ TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에
 docker compose exec db psql -U postgres -d reelforge -c "select file_number, file_name, status, failure_reason, sharing, source_id, original_upload_id from uploaded_files where upload_id = '업로드 ID' order by file_number"
 ```
 
+팀장이 모든 사람의 지난 업로드 결과를 최신순으로 보는 `GET /admin/uploads`를 만들었지만([`upload_history.py`](../src/reelforge/upload_history.py)), 팀 합의 전이라 서버에 붙이지 않았고 지금은 `404`입니다. 아래는 붙였을 때의 동작입니다. 화면 부품([`upload-history.tsx`](../web/app/upload-history.tsx))은 있지만 메뉴에는 아직 연결하지 않았습니다.
+
+- 업로드마다 ID, 올린 사람의 이름, 올린 시각과 파일별 순번·이름·상태·실패 이유를 줍니다. 이메일, 원문 번호, 해시, Drive 파일 ID는 주지 않습니다.
+- 한 번에 업로드 20개까지 줍니다. 임시로 정한 값입니다. 더 있으면 답의 `next`를 다음 요청의 `before`에 넣습니다.
+- 로그인하지 않았으면 `401`, 팀장이 아니면 `403`입니다. 읽는 사이에 로그아웃했거나 권한을 잃어도 같습니다. 팀원이 다른 사람의 결과를 보는 API는 없습니다.
+- 지난 기록을 90일만 보관하는 기능은 없습니다. 세기 시작하는 시점과, 숨길지 지울지를 아직 정하지 않았습니다 (#101).
+
 | 함수 | 언제 부르나 |
 |---|---|
 | `add` | 파일을 받은 직후. 한 번에 올린 파일을 모두 넘깁니다. `.md`가 아니면 `FAILED`로 남깁니다 |
@@ -108,11 +115,22 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
 | `outcomes` | 저장을 마친 뒤 올린 사람에게 결과를 돌려줄 때. `results`와 같은 결과에 원문 정보를 붙여 한 번에 읽습니다. 화면에는 결과만 보냅니다 |
 | `results` | 결과만 다시 볼 때. `upload_id`와 로그인한 사용자 ID가 모두 맞는 행의 파일 순번·이름·상태·실패 사유만 돌려줍니다. 다른 사용자의 업로드는 빈 목록입니다. 지난 업로드를 보는 화면이 없어 아직 테스트에서만 부릅니다 |
 | `find` | 원문 번호로 파일과 지금의 공유 여부를 찾을 때. 공유 여부는 바뀔 수 있으므로 외부로 보내기 전에 매번 다시 부릅니다 |
-| `originals` | 고친 파일을 올릴 때 고를 본인 원문 목록을 최근 것부터 보여 줄 때. 이름과 판본은 가장 최근 판본의 값이며, 같은 시각이면 원문 번호가 큰 것부터 돌려줍니다 |
+| `originals` | 고친 파일을 올릴 때 고를 본인 원문 목록을 최근 것부터 보여 줄 때. 이름·판본과 연결된 `topic_id`는 가장 최근 판본의 값이며, 같은 시각이면 원문 번호가 큰 것부터 돌려줍니다 |
+| `latest_for_topic` | 학습 질문(`topic_id`)에 속한 원문별 최신 판본 목록을 읽을 때. 금지·실패 행도 포함하므로 호출부가 이후 조건을 확인합니다 |
+| `latest_for_source` | 원문 하나의 최신 판본을 찾을 때 |
+| `topic_changes` | `change_id` 이후에 추가·공유 변경·저장 상태 변경·연결 변경이 일어난 `topic_id`를 순서대로 읽을 때. `learning_topic_changes` 기록은 트랜잭션의 마지막 쓰기에서 표 잠금(`SHARE ROW EXCLUSIVE`)으로 직렬화하므로 높은 `change_id`가 낮은 ID보다 먼저 커밋되지 않습니다 |
+| `assign_topic` | 기존 원문의 모든 판본과 같은 바이트를 가리키는 중복 참조 행에 등록된 학습 질문을 연결하거나 다른 질문으로 옮길 때. 소유자 또는 관리자(`is_admin=True`)만 허용하며 변경 전·후 `topic_id`를 `learning_topic_changes`에 남깁니다 |
 
 - 원문 번호는 `upload`, `S01`, `r1` 모양으로 발급합니다. 내용이 같은 파일을 다시 올리면 새 번호를 만들지 않고 처음 줄을 가리킵니다.
-- 응답을 받지 못해 다시 부를 때는 같은 `upload_id`를 씁니다. 줄이 늘지 않습니다. 다른 사람이나 다른 파일, 다른 수정 대상에 쓰면 거절합니다. 이미 다른 원문으로 등록한 내용을 수정본으로 올려도 거절합니다. 두 경우 모두 `UploadConflict`이고 새 줄이 남지 않으며, `POST /uploads`는 저장 장애(500)와 구분해 409로 답합니다.
+- 응답을 받지 못해 다시 부를 때는 같은 `upload_id`를 씁니다. 줄이 늘지 않습니다. 다른 사람이나 다른 파일, 다른 수정 대상, 다른 질문에 쓰면 거절합니다. 이미 다른 원문으로 등록한 내용을 수정본으로 올리거나 같은 바이트를 다른 질문으로 올려도 거절합니다. 모두 `UploadConflict`이고 새 줄이 남지 않으며, `POST /uploads`는 저장 장애(500)와 구분해 409로 답합니다.
 - `user_id`는 로그인한 사용자의 서버 측 인증 정보에서 가져옵니다. `uploaded_by`와 `sharing_decided_by`는 `users.user_id`를 참조합니다. 공유 여부는 올린 사람이 직접 확인했을 때만 `ALLOWED`나 `FORBIDDEN`으로 넘기고, 아니면 `UNKNOWN`입니다.
+
+### 학습 질문 등록과 원문 연결 (`0015_learning_topics.sql`)
+
+- [`learning_topics.py`](../src/adapters/learning_topics.py)는 공개 학습 질문(`learning_topics`)을 조회(`list_topics`, `find`, `get`)하고 동시 호출에 안전하게 등록(`create`)합니다. 질문은 앞뒤 공백을 제거한 1~500자이며, 대주제는 `docker`, `agent-design`, `langgraph`, `rag`, `testing`, `n8n`, `cicd`, `streamlit`만 허용합니다. 같은 질문이 다른 대주제로 이미 등록돼 있으면 `TopicConflict`(409)를 냅니다.
+- `0015_learning_topics.sql`을 적용하면 기존 `uploaded_files` 행은 모두 `topic_id = NULL`로 보존됩니다. `.md`가 아닌 파일은 질문 입력 형식과 존재 여부만 확인하고 새 질문을 만들지 않으며 `topic_id = NULL`로 남깁니다.
+- API는 `GET /uploads/topics`(공개 질문 목록, `Cache-Control: no-store`), `POST /uploads/originals/{source_id}/topic`(본인·관리자 기존 원문 연결), `POST /uploads`의 `topics`(수정판이 아닐 때 파일별 기존 `topic_id` 또는 새 `question`+`category` JSON 목록)를 제공합니다.
+- 되돌려야 할 때는 앱 코드를 이전 판으로 내린 뒤 `learning_topic_changes`, `uploaded_files_topic_id`, `uploaded_files.topic_id`, `learning_topics`, `learning_topic_ids` 순서로 제거합니다. `uploaded_files`의 기존 행과 다른 컬럼은 그대로 남지만, 이미 등록된 질문 매핑과 변경 이력은 사라지므로 먼저 [백업](#백업)합니다.
 
 화면, API, Drive 저장은 [TIL 올리기](screens.md#til-올리기)에 있습니다. 고친 파일은 `NewFile.revises`에 본인이 처음 등록한 원문 ID를 넣어 올리면 같은 `source_id`의 다음 판본(`r2`, `r3`, …)으로 등록합니다. 기존 판본의 파일 ID와 해시는 바꾸지 않고, 앞선 판본 중 하나라도 `FORBIDDEN`이면 새 판본과 뒤 판본도 `FORBIDDEN`을 이어받습니다(뒤 판본을 금지해도 앞선 판본은 바꾸지 않습니다). API는 `GET /uploads/originals`로 고를 원문을 돌려주고 `POST /uploads`의 `revises`로 받습니다. 화면에서 고르는 연결은 #45에서 이어서 합니다. 등록한 뒤 공유 여부만 따로 바꾸는 기능도 없습니다. 확인하지 않은(`UNKNOWN`) 원문은 같은 파일을 다시 올린 다른 사람도 `ALLOWED`로 바꿀 수 있습니다. 그 뒤 처음 올린 사람이 직접 허용하면 확인한 사람이 그 사람으로 바뀝니다. 이 경우 P01을 연결하기 전에 확인할 전송 권한은 [공통 스키마의 공유 여부 확인](schema.md#업로드한-파일)에 정리했습니다.
 

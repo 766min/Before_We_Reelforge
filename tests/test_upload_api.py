@@ -1,8 +1,10 @@
 """TIL 올리기 API. 실제 DB에 저장하고 Drive만 가짜로 대신한다. DB는 CI에만 있다."""
 
+import json
 import os
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from typing import Any, cast
 from uuid import uuid4
 
@@ -10,7 +12,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from adapters import migrate, uploads
+from adapters import learning_topics, migrate, uploads
 from adapters.db import connect
 from adapters.uploads import NOT_MARKDOWN, NOT_SAVED
 from adapters.users import Role, User
@@ -21,6 +23,19 @@ from reelforge import auth
 from reelforge.upload_api import CONFLICT, MAX_BYTES, MAX_FILES, limit_body, upload_router
 
 pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+_DEFAULT_TOPICS = object()
+
+
+def _default_topics(name: str, files: tuple[tuple[str, str], ...]) -> str:
+    return json.dumps(
+        [
+            {
+                "question": f"{name} 질문 {sha256(body.encode()).hexdigest()[:12]}",
+                "category": "docker",
+            }
+            for _, body in files
+        ]
+    )
 
 
 class Drive:
@@ -66,6 +81,7 @@ class World:
         upload_id: str = "",
         sharing: str = "ALLOWED",
         revises: str | None = None,
+        topics: Any = _DEFAULT_TOPICS,
         client: TestClient | None = None,
     ) -> Any:
         # 시험마다 본문을 다르게 해 다른 시험의 원문과 겹치지 않게 한다
@@ -73,6 +89,11 @@ class World:
         data = {"upload_id": upload_id or str(uuid4()), "sharing": sharing}
         if revises is not None:
             data["revises"] = revises
+        if topics is _DEFAULT_TOPICS:
+            if revises is None:
+                data["topics"] = _default_topics(self.name, files)
+        elif topics is not None:
+            data["topics"] = topics
         return (client or self.client()).post("/uploads", data=data, files=parts)
 
     def rows(self, columns: str) -> list[tuple[Any, ...]]:
@@ -102,7 +123,28 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
         if source_id and revision
     ]
     with connect() as conn:
+        topic_ids = [
+            row[0]
+            for row in conn.execute(
+                "select distinct topic_id from uploaded_files"
+                " where uploaded_by like %s and topic_id is not null",
+                (f"{made.name}-%",),
+            ).fetchall()
+        ]
         conn.execute("delete from uploaded_files where uploaded_by like %s", (f"{made.name}-%",))
+        extra_ids = [
+            row[0]
+            for row in conn.execute(
+                "select topic_id from learning_topics where question like %s",
+                (f"{made.name} %",),
+            ).fetchall()
+        ]
+        all_topics = list({*topic_ids, *extra_ids})
+        if all_topics:
+            conn.execute(
+                "delete from learning_topic_changes where topic_id = any(%s)", (all_topics,)
+            )
+            conn.execute("delete from learning_topics where topic_id = any(%s)", (all_topics,))
         conn.execute("delete from users where user_id like %s", (f"{made.name}-%",))
         conn.execute("delete from external_resources where operation_key = any(%s)", (keys,))
 
@@ -297,7 +339,11 @@ def _many(world: World) -> Any:
 
 
 def _with_content(world: World, name: str, content: bytes) -> Any:
-    data = {"upload_id": str(uuid4()), "sharing": "ALLOWED"}
+    data = {
+        "upload_id": str(uuid4()),
+        "sharing": "ALLOWED",
+        "topics": _default_topics(world.name, (("먼저.md", "정상 글"), (name, "내용"))),
+    }
     parts = [("file", ("먼저.md", "정상 글".encode())), ("file", (name, content))]
     return world.client().post("/uploads", data=data, files=parts)
 
@@ -538,3 +584,217 @@ def test_revises_with_non_markdown_fails_without_allocating_r2(world: World) -> 
     ]
     assert [rev for sid, rev in world.rows("source_id, revision") if sid == source_id] == ["r1"]
     assert len(world.drive.stored) == before_drive
+
+
+def test_topics_endpoint_requires_name_and_returns_public_metadata(world: World) -> None:
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(upload_router(cast(FileStore, world.drive)))
+    assert TestClient(app).get("/uploads/topics").status_code == 401
+    assert world.client(role="USER", name=None).get("/uploads/topics").status_code == 403
+
+    question = f"{world.name} 공개 질문"
+    assert (
+        world.send(
+            ("a.md", "본문"),
+            topics=json.dumps([{"question": question, "category": "langgraph"}]),
+        ).status_code
+        == 200
+    )
+    answer = world.client().get("/uploads/topics")
+    assert answer.status_code == 200
+    assert answer.headers["cache-control"] == "no-store"
+    mine = [item for item in answer.json() if item["question"] == question]
+    assert len(mine) == 1
+    assert set(mine[0]) == {"topic_id", "question", "category"}
+    assert mine[0]["category"] == "langgraph"
+    assert world.name not in answer.text.replace(question, "")
+
+
+@pytest.mark.parametrize(
+    "topics",
+    [
+        None,
+        "not-json",
+        json.dumps([]),
+        json.dumps([{}]),
+        json.dumps([{"topic_id": ""}]),
+        json.dumps([{"topic_id": "topic-1", "question": "q", "category": "docker"}]),
+        json.dumps([{"question": "   ", "category": "docker"}]),
+        json.dumps([{"question": "q" * 501, "category": "docker"}]),
+        json.dumps([{"question": "질문", "category": "unregistered"}]),
+        json.dumps([{"question": "질문"}]),
+        json.dumps([{"topic_id": "topic-missing-999"}]),
+    ],
+)
+def test_topics_validation_rejects_invalid_choices(world: World, topics: str | None) -> None:
+    answer = world.send(("a.md", "본문"), topics=topics)
+    assert answer.status_code == 422
+    assert world.rows("file_name") == [] and world.drive.stored == {}
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [("topics", (None, "[]")), ("topics", (None, "[]"))],
+        [("topics", ("t.json", b"[]"))],
+    ],
+    ids=["repeated", "file part"],
+)
+def test_topics_rejects_repeated_or_file_part(world: World, parts: list[Any]) -> None:
+    data = {"upload_id": str(uuid4()), "sharing": "ALLOWED"}
+    files = [*parts, ("file", ("a.md", "본문".encode()))]
+    assert world.client().post("/uploads", data=data, files=files).status_code == 422
+    assert world.rows("file_name") == []
+
+
+def test_revises_rejects_topics_even_when_blank(world: World) -> None:
+    assert world.send(("v1.md", "원문")).status_code == 200
+    source_id = next(sid for (sid,) in world.rows("source_id") if sid)
+    for raw_topics in (
+        json.dumps([{"question": f"{world.name} 다른 질문", "category": "rag"}]),
+        "",
+    ):
+        answer = world.send(("v2.md", "수정"), revises=source_id, topics=raw_topics)
+        assert answer.status_code == 422
+    assert [rev for sid, rev in world.rows("source_id, revision") if sid == source_id] == ["r1"]
+
+
+def test_non_markdown_with_new_question_creates_no_orphan_topic(world: World) -> None:
+    orphan = f"{world.name} 고아 질문"
+    answer = world.send(
+        ("photo.png", "png"),
+        topics=json.dumps([{"question": orphan, "category": "rag"}]),
+    )
+    assert answer.status_code == 200
+    assert answer.json()[0]["status"] == "FAILED"
+    assert all(t.question != orphan for t in learning_topics.list_topics())
+
+
+def test_topic_conflicts_return_409_without_leaking(world: World) -> None:
+    q1 = f"{world.name} 충돌 질문 1"
+    q2 = f"{world.name} 충돌 질문 2"
+    upload_id = str(uuid4())
+    assert (
+        world.send(
+            ("secret-name.md", "공유 본문"),
+            upload_id=upload_id,
+            topics=json.dumps([{"question": q1, "category": "docker"}]),
+        ).status_code
+        == 200
+    )
+    # 같은 질문 + 다른 대주제 -> 409
+    diff_cat = world.send(
+        ("other-cat.md", "다른 본문"),
+        topics=json.dumps([{"question": q1, "category": "testing"}]),
+    )
+    assert diff_cat.status_code == 409
+
+    # 같은 upload_id + 다른 질문 -> 409, 고아 질문 없음
+    retry_diff = world.send(
+        ("secret-name.md", "공유 본문"),
+        upload_id=upload_id,
+        topics=json.dumps([{"question": q2, "category": "testing"}]),
+    )
+    _assert_conflict(world, retry_diff, "secret-name.md")
+    assert all(t.question != q2 for t in learning_topics.list_topics())
+
+    # 다른 사용자 + 같은 바이트 + 다른 질문 -> 409, 비공개 정보 노출 없음
+    cross = world.send(
+        ("other.md", "공유 본문"),
+        topics=json.dumps([{"question": q2, "category": "testing"}]),
+        client=world.client("other"),
+    )
+    _assert_conflict(world, cross, "other.md")
+    assert q1 not in cross.text and q2 not in cross.text
+    assert all(t.question != q2 for t in learning_topics.list_topics())
+
+
+def test_assign_topic_endpoint_for_owner_admin_and_non_owner(world: World) -> None:
+    with connect() as conn:
+        t1 = learning_topics.create(conn, f"{world.name} 연결 질문 1", "docker")
+        t2 = learning_topics.create(conn, f"{world.name} 연결 질문 2", "rag")
+    assert (
+        world.send(
+            ("mine.md", "본문"),
+            topics=json.dumps([{"topic_id": t1.topic_id}]),
+        ).status_code
+        == 200
+    )
+    source_id = next(sid for (sid,) in world.rows("source_id") if sid)
+    # 수정판이 질문 ID를 이어받는다
+    assert world.send(("mine-v2.md", "수정"), revises=source_id).status_code == 200
+    assert uploads.find("upload", source_id, "r2").topic_id == t1.topic_id  # type: ignore[union-attr]
+
+    assert (
+        world.client(name=None)
+        .post(f"/uploads/originals/{source_id}/topic", data={"topic_id": t2.topic_id})
+        .status_code
+        == 403
+    )
+    assert (
+        world.client()
+        .post("/uploads/originals/bad/topic", data={"topic_id": t2.topic_id})
+        .status_code
+        == 422
+    )
+    assert (
+        world.client()
+        .post(f"/uploads/originals/{source_id}/topic", data={"topic_id": "   "})
+        .status_code
+        == 422
+    )
+    assert (
+        world.client()
+        .post(f"/uploads/originals/{source_id}/topic", data={"topic_id": "topic-missing-999"})
+        .status_code
+        == 404
+    )
+
+    # 다른 사용자 vs 없는 원문은 동일한 404 응답
+    non_owner = world.client("other").post(
+        f"/uploads/originals/{source_id}/topic", data={"topic_id": t2.topic_id}
+    )
+    missing = world.client("other").post(
+        "/uploads/originals/S999/topic", data={"topic_id": t2.topic_id}
+    )
+    assert non_owner.status_code == 404 and missing.status_code == 404
+    assert non_owner.json()["detail"] == missing.json()["detail"]
+
+    # 소유자 이동 -> 200, 모든 판본 + originals 응답 갱신
+    owner_move = world.client().post(
+        f"/uploads/originals/{source_id}/topic", data={"topic_id": t2.topic_id}
+    )
+    assert owner_move.status_code == 200
+    assert owner_move.headers["cache-control"] == "no-store"
+    assert owner_move.json() == {"topic_id": t2.topic_id}
+    assert uploads.find("upload", source_id, "r1").topic_id == t2.topic_id  # type: ignore[union-attr]
+    assert uploads.find("upload", source_id, "r2").topic_id == t2.topic_id  # type: ignore[union-attr]
+    assert world.client().get("/uploads/originals").json()[0]["topic_id"] == t2.topic_id
+
+    # 관리자 이동 -> 200
+    admin_move = world.client("other", role="ADMIN").post(
+        f"/uploads/originals/{source_id}/topic", data={"topic_id": t1.topic_id}
+    )
+    assert admin_move.status_code == 200
+    assert uploads.find("upload", source_id, "r1").topic_id == t1.topic_id  # type: ignore[union-attr]
+
+
+def test_multifile_upload_mixes_existing_and_new_topics(world: World) -> None:
+    with connect() as conn:
+        existing = learning_topics.create(conn, f"{world.name} 기존 질문", "docker")
+    new_q = f"{world.name} 새 질문"
+    answer = world.send(
+        ("first.md", "첫 글"),
+        ("second.md", "둘째 글"),
+        topics=json.dumps(
+            [{"topic_id": existing.topic_id}, {"question": new_q, "category": "n8n"}]
+        ),
+    )
+    assert answer.status_code == 200
+    assert [row["status"] for row in answer.json()] == ["SAVED", "SAVED"]
+    rows = world.rows("file_name, topic_id")
+    by_name = dict(rows)
+    assert by_name["first.md"] == existing.topic_id
+    assert by_name["second.md"] and by_name["second.md"] != existing.topic_id
+    assert learning_topics.find(by_name["second.md"]).category == "n8n"
