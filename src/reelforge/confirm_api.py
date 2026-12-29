@@ -3,7 +3,7 @@
 import re
 from collections.abc import Callable, Mapping
 from hashlib import sha256
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Path
@@ -20,6 +20,7 @@ from . import runs
 from .auth import Token, current_admin, recheck_admin
 from .graph import run_status
 from .runs import Build
+from .state import State
 
 RunId = Annotated[str, Path(pattern=r"^[a-z0-9_-]+$")]
 SHOWN = ("request_id", "node", "reason", "needs", "error")
@@ -121,6 +122,7 @@ def confirm_router(
     notifier: Notifier,
     *,
     read_drive_sha256: Callable[[str], str] | None = drive_video_sha256,
+    confirm_cleanup: Callable[[State], None] | None = None,
 ) -> APIRouter:
     """CONFIRM 단계에 멈춘 실행 목록, 단건 상태, 관리자 확인 응답 라우터를 만든다."""
     router = APIRouter(prefix="/admin/confirmations", dependencies=[Depends(current_admin)])
@@ -203,6 +205,20 @@ def confirm_router(
                 raise HTTPException(409, "Drive 파일의 해시가 승인한 영상과 다릅니다.")
             reply["sha256"] = digest
 
+        if body.decision == "done" and node == "C01" and confirm_cleanup is None:
+            raise HTTPException(503, "영상 정리 결과를 확인할 수 없습니다.")
+
+        def check() -> None:
+            recheck_admin(token)
+            if body.decision == "done" and node == "C01":
+                assert confirm_cleanup is not None
+                with run_views.open_to_read() as saver:
+                    current = _read_committed(build, saver, run_id)
+                try:
+                    confirm_cleanup(cast(State, current.values))
+                except ManualRequiredError as error:
+                    raise HTTPException(409, str(error)) from None
+
         try:
             after = runs.answer(
                 run_id,
@@ -210,7 +226,7 @@ def confirm_router(
                 build,
                 notifier,
                 expected_stage="CONFIRM",
-                check=lambda: recheck_admin(token),
+                check=check,
             )
         except runs.StaleAnswerError:
             raise HTTPException(409, "지금 기다리는 확인 요청이 아닙니다.") from None

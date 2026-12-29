@@ -67,6 +67,8 @@ GRAPH_ROUTES = [
     ("POST", "/reviews/run-1"),
     ("GET", "/admin/confirmations"),
     ("POST", "/admin/confirmations/run-1"),
+    ("GET", "/admin/recovery/run-1"),
+    ("POST", "/admin/recovery/run-1/verify-publication"),
     ("GET", "/admin/publications/unresolved"),
     ("GET", "/admin/publications/schedule"),
     ("GET", "/admin/schedule"),
@@ -82,7 +84,12 @@ def ready(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
             monkeypatch.setenv(name, value)
     monkeypatch.setenv("REELFORGE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("REELFORGE_GRAPH_ENABLED", "true")
-    for name in ("REELFORGE_PROMPT_LABEL", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+    for name in (
+        "REELFORGE_PROMPT_LABEL",
+        "REELFORGE_VIDEO_CLEANUP_ENABLED",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+    ):
         monkeypatch.delenv(name, raising=False)
     return tmp_path / "data"
 
@@ -290,6 +297,32 @@ def test_config_rev_follows_the_prompt_source(
     first = rev(url, "pk-1", "sk")
     assert rev(f"{url}/", "pk-1", "rotated") == first  # 같은 저장소의 비밀 키만 바꿨다
     assert len({first, rev("https://other.example.org", "pk-1", "sk"), rev(url, "pk-2", "sk")}) == 3
+
+
+@pytest.mark.parametrize("bad_value", ["TRUE", "False", "yes", "ture", "1"])
+def test_video_cleanup_switch_rejects_unclear_values(
+    ready: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outside_calls: list[str],
+    bad_value: str,
+) -> None:
+    monkeypatch.setenv("REELFORGE_VIDEO_CLEANUP_ENABLED", bad_value)
+    assert "REELFORGE_VIDEO_CLEANUP_ENABLED" in _stopped(outside_calls)
+
+
+def test_config_rev_tracks_video_cleanup_enabled(
+    ready: Path, monkeypatch: pytest.MonkeyPatch, wired: list[GraphAppConfig]
+) -> None:
+    def rev(value: str) -> str:
+        monkeypatch.setenv("REELFORGE_VIDEO_CLEANUP_ENABLED", value)
+        graph_server.graph_app_from_env()
+        runner = wired[-1].scheduled_run
+        assert isinstance(runner, TopicDiscoveryRunner)
+        return runner.config_rev
+
+    unset_rev = rev("")
+    assert rev("false") == unset_rev
+    assert rev("true") != unset_rev
 
 
 @pytest.fixture

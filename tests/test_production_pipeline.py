@@ -820,14 +820,13 @@ def test_sources_forbidden_while_waiting_for_approval_are_not_published(studio: 
 def test_unknown_booking_is_neither_booked_again_nor_resumed_automatically(studio: Studio) -> None:
     waiting = studio.made()
     studio.outside.lose_booking = True
-    with pytest.raises(RetryableError, match="연결하지 않은"):
-        studio.reply(waiting, publish_at=_soon())
-    # shortcut: X01이 없어 문서의 MANUAL_REQUIRED가 아니라 FAILED로 남는다, X01을 이으면 고친다
-    assert studio.status() == "FAILED"
+    after = studio.reply(waiting, publish_at=_soon())
+    assert run_status(after) == "MANUAL_REQUIRED"
+    assert after.values["cleanup_verified"] is False
+    assert studio.status() == "MANUAL_REQUIRED"
     found = lookup_recorded_run(studio.run_id, studio.build())
     assert found and not found.recoverable
-    with pytest.raises(RetryableError, match="연결하지 않은"):
-        studio.proceed()
+    assert run_status(studio.proceed()) == "MANUAL_REQUIRED"
     assert len(studio.outside.booked) == 1
 
 

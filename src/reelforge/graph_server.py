@@ -16,6 +16,8 @@ from common.config import langfuse_base_url, optional, require
 from common.exceptions import FatalError
 
 from .pipeline import _evidence, production_build, services_from_env
+from .recovery_api import recovery_router
+from .recovery_wiring import PrivateVideoStorage
 from .review_api import review_router
 from .selection_api import selection_router
 from .server_wiring import GraphAppConfig, create_graph_app
@@ -23,6 +25,7 @@ from .til_pipeline import build_til_nodes_from_env, model_from_env
 from .topic_discovery import TopicDiscoveryRunner
 
 PROMPT_LABEL = "REELFORGE_PROMPT_LABEL"
+CLEANUP_ENABLED = "REELFORGE_VIDEO_CLEANUP_ENABLED"
 # 결과가 달라지는 설정. config_rev를 이 값으로 만들므로 비밀값을 넣지 않는다
 SETTINGS = (
     *("LLM_PROVIDER", "LLM_MODEL_TERA", "LLM_MODEL_SOL", "LLM_PROJECT_ID"),
@@ -45,7 +48,9 @@ def graph_app_from_env() -> FastAPI:
     if missing := [name for name in needed if not optional(name, "").strip()]:
         raise FatalError(f".env에 값이 없습니다: {', '.join(missing)}")
 
+    cleanup_enabled = _video_cleanup_enabled()
     settings = {name: optional(name, "") for name in (*SETTINGS, PROMPT_LABEL)}
+    settings[CLEANUP_ENABLED] = "true" if cleanup_enabled else "false"
     if settings[PROMPT_LABEL]:
         # 라벨이 같아도 저장소가 다르면 다른 프롬프트다. prompts.py가 출처를 가리는 두 값과 같다
         settings["LANGFUSE_BASE_URL"] = langfuse_base_url().rstrip("/")
@@ -65,16 +70,20 @@ def graph_app_from_env() -> FastAPI:
         approved_destinations=_approved_destinations(),
     )
     storyboards_folder_id = require("DRIVE_STORYBOARDS_FOLDER_ID")
+    services = services_from_env(voice_project=require("TTS_WORKSPACE"))
+    video_folder = (folder / "videos").resolve()
+    storage = PrivateVideoStorage(video_folder, cleanup_enabled=cleanup_enabled)
     build = production_build(
         til,
         config_rev=config_rev,
-        services=services_from_env(voice_project=require("TTS_WORKSPACE")),
+        services=services,
         # 배정안은 둘 다 SOL이지만 같은 모델로는 평가할 수 없다. P01처럼 쓰는 쪽을 TERA로 둔다
         writer=model_from_env("TERA", project=project),
         evaluator=model_from_env("SOL", project=project),
         storyboards_folder_id=storyboards_folder_id,
         storyboard_folder=folder / "storyboards",
-        video_folder=folder / "videos",
+        video_folder=video_folder,
+        cleanup_enabled=cleanup_enabled,
     )
     find_body = StoryboardBodies(files, storyboards_folder_id).find_body
     return create_graph_app(
@@ -84,12 +93,22 @@ def graph_app_from_env() -> FastAPI:
             notifier=notifier,
             scheduled_run=TopicDiscoveryRunner(build, notifier, config_rev),
             adoption_view=(_evidence(til), til.load),
+            confirm_cleanup=storage.confirm_cleanup,
             extra_routers=(
                 selection_router(build, notifier, find_body),
                 review_router(build, notifier),
+                recovery_router(build, notifier, publisher=services.publisher),
             ),
         )
     )
+
+
+def _video_cleanup_enabled() -> bool:
+    """REELFORGE_VIDEO_CLEANUP_ENABLED가 true일 때만 C01 서버 영상 정리를 허용한다."""
+    value = optional(CLEANUP_ENABLED, "false")
+    if value not in ("true", "false"):
+        raise FatalError("REELFORGE_VIDEO_CLEANUP_ENABLED에는 true나 false를 적으세요.")
+    return value == "true"
 
 
 def _approved_destinations() -> frozenset[tuple[str, str]]:
