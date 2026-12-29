@@ -30,8 +30,8 @@
 
 | 노드 | 읽는 값 | 남기는 값과 조건 |
 |---|---|---|
-| A01 실행 등록 | 회차, 주제, 입력 참조, 설정 | run_id(소문자 UUID. 폴더 이름으로 쓰므로 대소문자로 구별하지 않음), dedup_key. 중복 실행은 사유를 기록하고 종료 |
-| P01 수집·통합 | source_refs, topic_id | draft_ref, evidence_refs, overlap. 부분 중복은 근거를 유지해 통합. 외부 전송 전 `RefinementBatch`([`preflight.py`](../../src/reelforge/contracts/preflight.py))로 실제 입력 원문과 `TransmissionCheck`의 1:1 일치와 전원 `ALLOWED`를 확인 |
+| A01 실행 등록 | 회차, 주제, 입력 참조, 설정 | run_id(소문자 UUID. 폴더 이름으로 쓰므로 대소문자로 구별하지 않음), dedup_key. `deleted_at`·공유 제한·미저장은 `ManualRequiredError`로 막고, 중복 실행은 사유를 기록하고 종료 |
+| P01 수집·통합 | source_refs, topic_id | draft_ref, evidence_refs, overlap. 부분 중복은 근거를 유지해 통합. `LoadTopic`은 최신 판본·질문 일치·미삭제 여부를 확인하고, 외부 전송 전 `RefinementBatch`([`preflight.py`](../../src/reelforge/contracts/preflight.py))로 실제 입력 원문과 `TransmissionCheck`의 1:1 일치와 전원 `ALLOWED`를 확인 |
 | P02 원문 대조 | 초안, 근거, 중복 정보 | review_log, 판정. READY면 normalized_ref, 평가한 파일의 til_sha256, 저장한 평가의 til_evaluation_id. 부족한 입력도 한 번 개선 |
 | ADOPT 채택 확인 | normalized_ref, til_sha256, til_evaluation_id, 관리자의 답. 평가·공유·비교 기록은 `check_adoption`이 읽음 | til_adoption, til_evaluation_id, til_basis_sha256, til_basis, til_reason. `TilAdoption`([`adoption.py`](../../src/reelforge/contracts/adoption.py))이 평가 파일·채택 기록·현재 파일 3자 해시를 대조하며, 마친 대상만 `save_adoption`으로 저장한 뒤 P04로 보냄. 원문 자동 비교([#99](https://github.com/766min/Before_We_Reelforge/issues/99))는 아직 미구현이라 현재는 정상 TIL도 H00을 기다림. 반려는 저장한 뒤 끝냄 |
 | H00 TIL 확인 | normalized_ref, til_evaluation_id, til_sha256, til_basis_sha256, til_reason | answers. 승인과 반려 모두 ADOPT로 돌아가 처리함. 관리자만 허용 |

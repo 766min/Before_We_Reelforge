@@ -196,6 +196,7 @@ class TilBatchRunner:
     proceed_run=resume_recorded_run을 함께 준다. runs.proceed를 바로 주면 예약이나
     정리 단계도 다시 돈다. 생략하면 복구 대상은 SKIPPED(needs_recovery=True)로 남긴다.
     is_already_started=is_run_recorded는 기존 호환용 단순 존재 확인이다.
+    new_run_id가 None을 주면 찾은 뒤 입력이 바뀐 배치라 시작하지 않고 SKIPPED로 남긴다.
     """
 
     discover: Callable[[], Sequence[TopicBatch]]
@@ -204,7 +205,7 @@ class TilBatchRunner:
     config_rev: str
     is_already_started: Callable[[str], bool] = _never_started
     find_existing: Callable[[str, Build], ExistingRun | None] = _no_existing
-    new_run_id: Callable[[TopicBatch, str], str] = _run_id_from_key
+    new_run_id: Callable[[TopicBatch, str], str | None] = _run_id_from_key
     start_run: StartRun = runs.start
     proceed_run: ProceedRun | None = None
 
@@ -227,9 +228,11 @@ class TilBatchRunner:
             if dedup_key in seen_keys:
                 return RunOutcome(batch.topic_id, "", dedup_key, "SKIPPED")
             existing: ExistingRun | None = None
-            new_id = ""
+            new_id: str | None = ""
             if self.find_existing is not _no_existing:
                 new_id = self.new_run_id(batch, dedup_key)
+                if new_id is None:
+                    return RunOutcome(batch.topic_id, "", dedup_key, "SKIPPED")
                 if not _RUN_ID.fullmatch(new_id):
                     raise FatalError("실행 ID(run_id) 형식을 확인하세요.")
                 existing = self.find_existing(new_id, self.build)
@@ -255,6 +258,8 @@ class TilBatchRunner:
                 seen_keys.add(dedup_key)
                 if not new_id:
                     new_id = self.new_run_id(batch, dedup_key)
+                    if new_id is None:
+                        return RunOutcome(batch.topic_id, "", dedup_key, "SKIPPED")
                     if not _RUN_ID.fullmatch(new_id):
                         raise FatalError("실행 ID(run_id) 형식을 확인하세요.")
                 run_id = new_id
