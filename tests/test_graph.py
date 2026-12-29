@@ -340,6 +340,77 @@ def test_admin_cannot_choose_a_wrong_or_restricted_storyboard() -> None:
     assert run.status == "DISCARDED"
 
 
+def test_admin_override_rechecks_candidate_after_waiting() -> None:
+    allowed = True
+    run = Run(
+        (59, 55, 40),
+        master=55,
+        can_override=lambda s, key: allowed,
+        can_produce=lambda s: False,
+    ).start()
+    assert run.waiting["choices"] == ["m@1"]
+    allowed = False
+    run.resume(run.answer(decision="select", selected_id="m@1", feedback="이유"))
+    assert "고를 수 없는" in run.waiting["error"]
+    assert not run.state.get("selected_id")
+    assert "M01" not in run.calls
+
+
+def test_unknown_release_can_be_selected_but_cannot_be_produced() -> None:
+    release = "UNKNOWN"
+    run = Run(
+        (59, 55, 40),
+        master=55,
+        can_override=lambda s, key: release in ("CLEAR", "UNKNOWN"),
+        can_produce=lambda s: release == "CLEAR",
+    ).start()
+    assert run.state["override_ids"] == ["m@1"]
+    assert run.waiting["choices"] == ["m@1"]
+    run.resume(run.answer(decision="select", selected_id="m@1", feedback="점수 미달 확인"))
+    assert (run.state["basis"], run.state["production"]) == ("ADMIN_OVERRIDE", "BLOCK")
+    assert run.status == "HELD"
+    assert "M01" not in run.calls
+
+    blocked = Run(
+        (59, 55, 40),
+        master=55,
+        can_override=lambda s, key: False,
+    ).start()
+    assert blocked.state["override_ids"] == []
+    assert blocked.waiting["choices"] == []
+
+
+def test_new_evaluation_while_admin_waits_is_reaggregated_without_accepting_answer() -> None:
+    pending = True
+
+    def new_evaluation(s: State) -> dict[str, Result]:
+        nonlocal pending
+        if not pending or s.get("next_action") != "HUMAN_REVIEW_REQUIRED":
+            return {}
+        pending = False
+        return {"m@1:new": result("m@1:new", 85)}
+
+    run = Run((59, 55, 40), master=55, reevaluated=new_evaluation).start()
+    run.resume(run.answer(decision="select", selected_id="m@1", feedback="옛 평가"))
+    assert run.state["selected_id"] == "m@1:new"
+    assert run.state["basis"] == "SINGLE_PASS"
+    assert run.state["decision"] == "reaggregate"
+    assert run.state["answers"] == []
+    assert run.state.get("closed_selections", []) == []
+
+
+def test_admin_discard_does_not_reaggregate_while_waiting() -> None:
+    def unexpected_reevaluation(s: State) -> dict[str, Result]:
+        if s.get("next_action") != "HUMAN_REVIEW_REQUIRED":
+            return {}
+        raise AssertionError("discard must not read new evaluations")
+
+    run = Run((59, 55, 40), master=55, reevaluated=unexpected_reevaluation).start()
+    run.resume(run.answer(decision="discard", feedback="폐기"))
+    assert run.status == "DISCARDED"
+    assert run.state["answers"][-1]["decision"] == "discard"
+
+
 @pytest.mark.parametrize(
     ("general", "action"),
     [
@@ -427,7 +498,12 @@ def again(**scores: int | str) -> Callable[[State], dict[str, Result]]:
     for name, score in scores.items():
         row = result(f"{name}@1", score)
         found[f"{name}@1#2"] = {**row, "evaluation_id": f"ev-{name}@1#2"}
-    return lambda s: {} if found.keys() <= s["results"].keys() else found  # type: ignore[return-value]
+
+    def later(s: State) -> dict[str, Result]:
+        # E02도 부르지만 여기서는 고른 뒤 CHECK에서 처음 보이는 경우만 다룬다
+        return found if s.get("selected_id") and not found.keys() <= s["results"].keys() else {}  # type: ignore[return-value]
+
+    return later
 
 
 def test_reevaluation_before_production_selects_again() -> None:
@@ -482,7 +558,7 @@ def one_by_one(*found: tuple[str, int | str]) -> Callable[[State], dict[str, Res
 
     def later(s: State) -> dict[str, Result]:
         for turn, (key, score) in enumerate(found):
-            if f"{key}#{turn}" not in s["results"] and s["selected_id"].startswith(key):
+            if f"{key}#{turn}" not in s["results"] and s.get("selected_id", "").startswith(key):
                 row = {**result(key, score), "evaluation_id": f"ev-{turn}"}
                 return {f"{key}#{turn}": row}  # type: ignore[dict-item]
         return {}
@@ -662,7 +738,7 @@ def test_remaking_only_the_video_keeps_the_selection() -> None:
     ],
 )
 def test_wrong_reevaluation_record_stops(wrong: dict[str, Result]) -> None:
-    run = Run((95, 84, 59), reevaluated=lambda s: wrong)
+    run = Run((95, 84, 59), reevaluated=lambda s: wrong if s.get("selected_id") else {})
     with pytest.raises(ManualRequiredError, match="재평가"):
         run.start()
     assert "M01" not in run.calls and run.status == "MANUAL_REQUIRED"
@@ -1204,12 +1280,46 @@ def test_held_master_edit_waits_too() -> None:
     finish(run)
 
 
+def test_user_cannot_trigger_reevaluation_lookup_at_h01() -> None:
+    lookups = 0
+
+    def later(s: State) -> dict[str, Result]:
+        nonlocal lookups
+        lookups += 1
+        return {}
+
+    run = Run((59, 55, 40), master=(80, "HOLD"), refilled=(85,), reevaluated=later).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert run.waiting["reason"] == "EDIT_ON_HOLD"
+    before = lookups
+    run.resume(run.answer(decision="reevaluate", role="USER"))
+    assert run.waiting["stage"] == "H01"
+    assert lookups == before
+
+
+def test_hold_reevaluation_survives_checkpoint_restore() -> None:
+    saver = InMemorySaver()
+
+    def later(s: State) -> dict[str, Result]:
+        return (
+            {"b@1#1": {**result("b@1", 85), "evaluation_id": "ev-b@1#1"}}
+            if "b@1" in s["expected"]
+            else {}
+        )
+
+    run = Run((95, "HOLD", 59), reevaluated=later, saver=saver).start()
+    assert run.waiting["stage"] == "H02"
+    restored = Run((95, "HOLD", 59), reevaluated=later, saver=saver)
+    assert restored.state["expected"] == ["a@1", "b@1#1", "c@1"]
+    assert restored.state["selected_id"] == run.state["selected_id"]
+
+
 def test_held_edit_never_reuses_an_earlier_evaluation() -> None:
     # H01이 보류된 키에 :H01을 붙이면 앞서 통과한 기록의 키와 같아진다
     found = iter((("m@2:late:H01", 90), ("m@2:late", "HOLD")))
 
     def later(s: State) -> dict[str, Result]:
-        if "m@1" in s["expected"]:
+        if not any(key.startswith("m@2") for key in s["expected"]):
             return {}
         return {key: result(key, value) for key, value in [next(found, ("", 0))] if key}
 

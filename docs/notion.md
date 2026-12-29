@@ -256,3 +256,24 @@ row = create_row(
   - 같은 값으로 다시 부르거나, 작업 기록이 결과를 모르는 `SENT`이거나, 작업 기록 없이 행만 있을 때 모두 새로 만들지 않고 그 행을 돌려줬습니다. `SENT`는 임시 DB의 기록을 바꿔 만들었습니다.
   - 해시가 다르면 작업 기록이 있을 때는 `FatalError`, `create`로 Notion의 행과 직접 비교할 때는 `ManualRequiredError`로 멈췄습니다.
   - 두 번째 판본과 `Previous Version`, 같은 키의 행이 여러 개인 경우는 실제 Notion에서 해 보지 않았습니다. 가짜 응답 테스트로만 확인했습니다.
+
+### 정제 TIL 행 저장
+
+[`til_documents.register`](../src/reelforge/til_documents.py)는 채택한 정제본의 NORMALIZED 행을 확인하거나 만들고 페이지 ID를 돌려줍니다. 필요한 원문(RAW) 행과 앞 판본의 행도 먼저 만듭니다. 아직 부르는 노드는 없습니다. 채택이 지금도 유효한지는 부르는 쪽이 먼저 확인합니다.
+
+| 행 | `Document ID` | `Version` | `Title` | `Previous Version` |
+|---|---|---|---|---|
+| 원문 | `SRC::{source_namespace}::{source_id}` | 업로드할 때 발급한 `rN`의 N | `{source_id} rN` | 바로 앞 `r(N-1)`을 저장했을 때만 |
+| 정제본 | 정제본의 `document_id` | 정제본의 `version` | 채택한 판의 질문. 앞 판본도 같음 | 저장을 마친 바로 앞 판 |
+
+- 업로드한 파일 이름과 올린 사람은 보내지 않습니다.
+- 같은 `document_id`의 등록과 상태 동기화는 PostgreSQL 세션 advisory lock(`open_locked`, 키 `til_documents:{document_id}`)으로 직렬화해 Notion I/O 중 DB 트랜잭션을 열어 두지 않습니다. 같은 문서를 다른 곳에서 등록 중이면 기다리지 않고 `RetryableError`를 냅니다.
+- `Version Status`는 더 높은 저장 판본 중 최신 채택 결정이 `APPROVED`이면서 실제 Notion 행 존재(`DONE`은 직접 읽기, `SENT`는 조회), 원장·고정 컬럼(`work.content_hash`, `Type`, `Drive File ID`, `Content Hash`, `Source Documents`, `Previous Version`, `Drive URL`) 일치, `ACTIVE` 상태가 검증된 경우에만 `SUPERSEDED`, 아직 행이 없거나 `ACTIVE`가 아니면 `ACTIVE`로 두며, 앞 판본은 `DRAFT`로 만듭니다. 대상 판본의 행을 만들거나 검증한 뒤 상태 반영 직전과 `ACTIVE` 쓰기 직후에 더 높은 승인 판본의 `ACTIVE` 여부를 다시 확인해 외부 조회 중 상위 상태가 바뀌거나 지연된 쓰기가 있어도 무효한 강등 없이 최종 `ACTIVE`가 하나로 수렴하게 하고, `Review Status`(최근 평가가 있을 때)를 DB 기준으로 동기화합니다. 앞 판본 중 승인 기록이 있거나 현재 `ACTIVE`인 행은 대상 판본이 `ACTIVE`로 검증된 뒤에만 `SUPERSEDED`로 바꿉니다.
+- 더 높은 판본의 채택이 없거나 반려로 바뀌었는데 그 Notion 행이 아직 `ACTIVE`면 상태를 바꾸지 않고 `ManualRequiredError`로 멈춥니다. 사람이 그 행의 상태를 정리한 뒤 다시 부르면 이어집니다.
+- 더 높은 판본의 행을 만들었는지 모르면 없다고 보지 않습니다. 작업 기록이 `UNKNOWN`이면 페이지 ID가 없어도 `ManualRequiredError`, `SENT`인데 조회에 안 보이면 `RetryableError`로 멈추고 상태를 바꾸지 않습니다.
+- 더 높은 판본의 행은 원본과 관계를 모두 확인한 뒤 마지막에 읽습니다. 그다음 채택 결정, 저장 기록, 작업 기록을 DB에서 다시 읽어 처음과 다르면 그 결과를 쓰지 않고 `RetryableError`를 냅니다.
+- 채택한 정제본과 그 앞 판본, 거기에 쓴 원문과 원문의 앞 revision까지 모두 공유가 허용돼 있어야 행을 만듭니다. 정제본은 가장 최근 평가의 `release`가 `CLEAR`이고, 원문은 지우지 않았으며 `sharing`이 `ALLOWED`여야 합니다. 하나라도 아니면 어느 행도 만들지 않고 `ManualRequiredError`를 냅니다. [공유 제한은 뒤의 모든 판에 이어진다](schema.md#til-평가-기록)는 규칙을 따릅니다. Notion을 조회하는 사이 철회될 수 있어 행을 만들기 직전에 다시 확인하고, 그때 바뀌어 있으면 만들지 않고 `RetryableError`를 냅니다. 이미 만든 행은 지우지 않습니다.
+- 이미 있는 행도 `Version Status`와 `Review Status`를 바꾸기 직전, 페이지 ID를 돌려주기 직전에 같은 공유 조건을 다시 확인합니다. 철회됐으면 바꾸지 않고 `ManualRequiredError`로 멈춥니다. 그때 대상 행이 `ACTIVE`면(새로 만들었거나 방금 바꾼 경우 포함) 채택본으로 보이지 않게 `DRAFT`로 내리고, 앞 판본은 강등하지 않습니다. `DRAFT`로 내리지 못했으면 `ACTIVE`로 남았을 수 있다는 `ManualRequiredError`를 내고 사람이 정리합니다. `Review Status`와 DB의 평가 판정은 바꾸지 않습니다. 이미 `SUPERSEDED`로 바꾼 앞 판본은 자동으로 되돌리지 않으며, 그 판본을 다시 등록하면 `ACTIVE`가 됩니다.
+- 이미 끝난(`DONE`) 원문·앞 판본·대상 행은 작업 기록의 해시와 데이터 소스가 같으면 다시 쓰기 전에 `RecordStore.read`로 페이지를 직접 읽어 데이터 소스, ID·버전, 고정 컬럼, `Drive URL`이 맞고 휴지통에 없는지 확인합니다. 다르거나 휴지통에 있으면 작업을 `UNKNOWN`으로 남기고 `ManualRequiredError`를 냅니다. 작업 기록의 해시나 데이터 소스가 다르면 행을 건드리지 않고 `FatalError`로 멈춥니다. 모두 만든 뒤에 다시 부르면 `rows` 조회 없이 직접 읽기만 씁니다(`rows` 0번).
+- 채택한 파일의 해시가 다르거나, 원문을 저장하지 않았거나, revision이 `rN` 모양이 아니면 `ManualRequiredError`를 냅니다. 나머지 오류의 뜻은 `create_row`와 같습니다.
+- 가짜 Notion으로만 시험했습니다. 실제 Notion에서는 확인하지 않았습니다.
