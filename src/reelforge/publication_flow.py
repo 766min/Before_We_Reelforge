@@ -14,7 +14,7 @@ from adapters import resources, save_once, videos
 from adapters.mcp_call import read_approved
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.publisher import Publisher
-from ports.records import Database, Key, RecordStore, Values
+from ports.records import Database, Key, RecordStore, ScheduleExpectation, Values
 
 from .contracts.publication import VideoRef
 from .graph import Node, Update
@@ -216,8 +216,11 @@ class PublicationCardNode:
         if not s.get("notion_id") and empty and self._never_scheduled(s):
             self._write_first_time(s, page_id)
             row = self.check({**s, "notion_id": page_id})
-        elif not _scheduled_at_matches(row, s["publish_at"]) and self._reapproved_time(s, row):
-            self._write_time(s, page_id)
+        elif (
+            not _scheduled_at_matches(row, s["publish_at"])
+            and (previous_time := self._reapproved_time(s, row)) is not None
+        ):
+            self._write_time(s, page_id, previous_time)
             row = self.check({**s, "notion_id": page_id})
         if not _scheduled_at_matches(row, s["publish_at"]):
             raise ManualRequiredError(
@@ -225,11 +228,12 @@ class PublicationCardNode:
             )
         return {"notion_id": page_id}
 
-    def _write_time(self, s: State, page_id: str) -> None:
+    def _write_time(self, s: State, page_id: str, expected: ScheduleExpectation) -> None:
         self.records.set_publish_info(
             {"Video ID": s["video_id"], "Video Version": s["video_version"]},
             {"Scheduled At": datetime.fromisoformat(s["publish_at"])},
             page_id=page_id,
+            expected_scheduled_at=expected,
         )
 
     def _never_scheduled(self, s: State) -> bool:
@@ -252,7 +256,7 @@ class PublicationCardNode:
         )
         sent = resources.mark_sent(claim)
         try:
-            self._write_time(s, page_id)
+            self._write_time(s, page_id, "empty")
         except ManualRequiredError:
             resources.unknown(claim)
             raise
@@ -261,13 +265,14 @@ class PublicationCardNode:
             raise
         resources.done(claim, page_id)
 
-    def _reapproved_time(self, s: State, row: dict[str, Any]) -> bool:
+    def _reapproved_time(self, s: State, row: dict[str, Any]) -> datetime | None:
+        """재승인으로 갱신할 수 있으면 쓰기 직전에 다시 대조할 직전 승인 시각을 반환한다."""
         if not s.get("notion_id") or _page(s["notion_id"]) != _page(row.get("url")):
-            return False
+            return None
         request, approval = _approved_request(s)
         history = videos.reviews(request.run_id)
         if len(history) < 2:
-            return False
+            return None
         previous, current = history[-2:]
         if (
             previous.decision != "approve"
@@ -293,9 +298,9 @@ class PublicationCardNode:
                 )
             )
         ):
-            return False
+            return None
         # 이전 승인으로 예약을 시도했다면 새 승인으로 우회해 다시 보내지 않는다.
-        return all(
+        if any(
             resources.read(
                 resources.operation_key(
                     "buffer",
@@ -304,10 +309,12 @@ class PublicationCardNode:
                     past.request.video_version,
                 )
             )
-            is None
+            is not None
             for past in history
             if past.request is not None
-        )
+        ):
+            return None
+        return datetime.fromisoformat(previous.request.publish_at)
 
     def check(self, s: State) -> dict[str, Any]:
         values = self.values(s)

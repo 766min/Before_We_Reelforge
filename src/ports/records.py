@@ -7,6 +7,7 @@ from typing import Any, Literal, Protocol
 Database = Literal["Documents", "Personas", "Storyboards", "Publications"]
 Key = Mapping[str, str | int]
 Values = Mapping[str, str | int | float | list[str]]
+ScheduleExpectation = datetime | Literal["empty"]
 
 
 class RecordStore(Protocol):
@@ -62,6 +63,7 @@ class RecordStore(Protocol):
         values: Mapping[str, str | datetime | None],
         *,
         page_id: str | None = None,
+        expected_scheduled_at: ScheduleExpectation | None = None,
     ) -> None:
         """이미 있는 Publications 행에 예약과 게시 정보를 적고 다시 읽어 확인한다.
 
@@ -70,7 +72,9 @@ class RecordStore(Protocol):
         이미 적힌 게시 기록과 다르거나, 예약이 없는 것이 분명하지 않은데 `Scheduled At`을
         바꾸려 하면 덮어쓰지 않고 ManualRequiredError를 낸다. page_id는 set_status와 같다.
 
-        새 예약 시각이 승인받은 값인지는 여기서 알 수 없어 부르는 쪽이 확인한다. 쓰는 사이의
-        다른 변경은 다시 읽어 알아챌 뿐 막지 못한다. 부르는 쪽이 같은 행의 동시 작업을 막는다.
+        expected_scheduled_at은 예약 시각과 함께 넘긴다. "empty"면 빈 시각을, datetime이면
+        그 시각을 쓰기 직전 조회 결과와 대조한다. 다르면 쓰지 않고 ManualRequiredError를 낸다.
+        새 시각의 승인 확인과 같은 행의 동시 작업 방지는 부르는 쪽에서 담당한다.
+        마지막 조회와 갱신 요청 사이에는 Notion에서 행이 바뀔 수 있다.
         """
         ...
