@@ -312,3 +312,59 @@ test.each(["USER", "ADMIN"])("새 메뉴는 팀장에게만 보인다: %s", asyn
     expect(!!screen.queryByRole("button", { name })).toBe(role === "ADMIN");
   }
 });
+
+const base = "/admin/recovery/run-1";
+async function diagnose(stage: string, reply: Reply, changes = {}) {
+  const short = stage === "SHORTEN";
+  const made = server({
+    [DIAGNOSE]: [[200, {
+      ...PLAN, stage, action: short ? "ANSWER" : "MANUAL",
+      reason: short ? "SAVED_HUMAN_REQUEST" : "FAILED_STEP_REQUIRES_INVESTIGATION",
+    }]],
+    [`GET ${base}/resume`]: [[200, {
+      run_id: "run-1", stage, target: "a@2", shorten: null, ...changes,
+    }]],
+    [`POST ${base}/${short ? "shorten" : "resume"}`]: [reply],
+  });
+  render(<Recovery initial="run-1" busy={false} run={made.run} />);
+  await screen.findByText(/실행 ID: run-1/);
+  return made;
+}
+
+test.each(["P04", "P05", "M03"])("%s 재개 대상 고정과 중복 방지", async (stage) => {
+  const { sent, notices } = await diagnose(stage, [200, { run_id: "run-1", run_status: "PENDING_APPROVAL" }]);
+  check(/대상과 처리/);
+  type(/확인 내용/, "확인");
+  expect(button("단계 재개하기").disabled).toBe(true);
+  check(/대상과 처리/);
+  const submit = button("단계 재개하기");
+  fireEvent.click(submit);
+  fireEvent.click(submit);
+  await vi.waitFor(() => expect(notices).toHaveLength(1));
+  expect(sent).toEqual([[`POST ${base}/resume`, { stage, target: "a@2", feedback: "확인" }]]);
+  expect(notices[0].text).toMatch(/H02/);
+});
+
+test.each([{ stage: "S06" }, { stage: "P04" }, { target: " " }, { run_id: "other" }])(
+  "진단과 다른 대상 또는 단계 차단 %j", async (changes) => {
+    await diagnose("M03", [500], changes);
+    expect(screen.queryByText("단계 재개하기")).toBeNull();
+  },
+);
+
+test.each(["edit_conti", "discard"])("SHORTEN %s 선택과 충돌", async (decision) => {
+  const { sent, notices } = await diagnose("SHORTEN", [409, { detail: "지난 요청" }], {
+    stage: null, target: null,
+    shorten: { stage: "SHORTEN", selected_id: "a", request_id: "req", can_retry: decision === "edit_conti" },
+  });
+  if (decision === "discard") expect(screen.queryByText(/콘티 수정 후/)).toBeNull();
+  check(/대상과 처리/);
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: decision } });
+  expect(screen.getByRole<HTMLInputElement>("checkbox").checked).toBe(false);
+  type(/줄일까요|확인 내용/, "도입부");
+  check(/대상과 처리/);
+  fireEvent.click(button(/요청하기|폐기하기/));
+  await vi.waitFor(() => expect(notices).toHaveLength(1));
+  expect(sent).toEqual([[`POST ${base}/shorten`, { request_id: "req", decision, feedback: "도입부" }]]);
+  expect(notices[0]).toMatchObject({ error: true, text: expect.stringContaining("지난 요청") });
+});
