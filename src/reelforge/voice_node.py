@@ -14,7 +14,7 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
-from common.exceptions import FatalError, ManualRequiredError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from common.private_folder import make_private_folder
 from ports.speech import Speech, SpeechMaker, Word, words_match
 from ports.storyboards import StoredStoryboard, StoryboardStore
@@ -99,7 +99,7 @@ class VoiceNode:
             if old is None:
                 self._check(line, board)  # 앞 장면을 만드는 사이에 금지됐을 수 있다
                 self._check_production(s)
-                old = _save(folder, n, request, self.speech.speak(line, voice))
+                old = _save(folder, n, request, line, self.speech.speak(line, voice))
             scenes.append(
                 {
                     "scene_id": scene.scene_id,
@@ -186,6 +186,21 @@ def _json(value: dict[str, Any]) -> bytes:
     return json.dumps(value, ensure_ascii=False).encode()
 
 
+def _wav_duration(sound: bytes) -> float:
+    with wave.open(io.BytesIO(sound)) as wav:
+        rate = wav.getframerate()
+        if rate <= 0:
+            raise ValueError("invalid framerate")
+        return float(wav.getnframes() / rate)
+
+
+def _matches_scene(scene: _Scene, line: str, wav_duration: float) -> bool:
+    # 받을 때와 같은 기준으로 본다. 더 엄격하면 이어서 할 때마다 비용이 든다
+    return abs(scene.duration - wav_duration) < 0.001 and words_match(
+        scene.words, line, scene.duration
+    )
+
+
 def _read(folder: Path, n: int, request: str, line: str) -> _Scene | None:
     """앞서 만든 장면. 대사, 음성, 모델이 같고 소리 파일과 시각이 올바를 때만 다시 쓴다."""
     path = folder / _name(n)
@@ -194,23 +209,26 @@ def _read(folder: Path, n: int, request: str, line: str) -> _Scene | None:
         sound = path.read_bytes()
         if (saved.request, saved.wav_sha256) != (request, _hash(sound)):
             return None
-        with wave.open(io.BytesIO(sound)) as wav:
-            duration = wav.getnframes() / wav.getframerate()
+        duration = _wav_duration(sound)
     except (FileNotFoundError, ValueError, wave.Error, EOFError):
         return None
-    # 받을 때와 같은 기준으로 본다. 더 엄격하면 이어서 할 때마다 비용이 든다
-    same_length = abs(saved.duration - duration) < 0.001
-    return saved if same_length and words_match(saved.words, line, saved.duration) else None
+    return saved if _matches_scene(saved, line, duration) else None
 
 
-def _save(folder: Path, n: int, request: str, speech: Speech) -> _Scene:
+def _save(folder: Path, n: int, request: str, line: str, speech: Speech) -> _Scene:
+    try:
+        wav_duration = _wav_duration(speech.wav)
+        scene = _Scene(
+            request=request,
+            wav_sha256=_hash(speech.wav),
+            duration=speech.duration,
+            words=speech.words(),
+        )
+    except (ValueError, wave.Error, EOFError):
+        raise RetryableError("음성 합성 응답의 소리나 시각이 올바르지 않습니다.") from None
+    if not _matches_scene(scene, line, wav_duration):
+        raise RetryableError("음성 합성 응답의 소리나 시각이 올바르지 않습니다.")
     path = folder / _name(n)
-    scene = _Scene(
-        request=request,
-        wav_sha256=_hash(speech.wav),
-        duration=speech.duration,
-        words=speech.words(),
-    )
     # 소리를 먼저 쓴다. 사이에 꺼지면 해시가 맞지 않아 그 장면만 다시 만든다
     _write(path, speech.wav)
     _write(path.with_suffix(".json"), scene.model_dump_json().encode())
