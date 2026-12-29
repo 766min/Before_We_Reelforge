@@ -218,6 +218,10 @@ class NotionRecords:
         _check_source(database, query, source_id)
         return _run(lambda client: _find(client, query, key))
 
+    def read(self, database: Database, key: Key, page_id: str) -> dict[str, Any]:
+        query = _query(database, key)
+        return _run(lambda client: _read_page(client, query, key, page_id))
+
     def create(
         self,
         database: Database,
@@ -557,6 +561,14 @@ def _query(database: Database, key: Key) -> dict[str, Any]:
     }
 
 
+def _unescaped(row: dict[str, Any]) -> dict[str, Any]:
+    """Notion이 글의 특수 문자 앞에 붙인 역슬래시를 뗀다. Drive 파일 ID의 `_`에도 붙는다."""
+    return {
+        name: re.sub(r"\\([\\*~`$\[\]<>{}|^_])", r"\1", value) if isinstance(value, str) else value
+        for name, value in row.items()
+    }
+
+
 async def _find(client: Client[Any], query: dict[str, Any], key: Key) -> dict[str, Any] | None:
     data = await call(
         client, "notion-query-data-sources", {"data": query}, refusals=_QUERY_REFUSALS
@@ -568,7 +580,7 @@ async def _find(client: Client[Any], query: dict[str, Any], key: Key) -> dict[st
         raise ManualRequiredError("Notion에 조건이 같은 행이 여러 개 있습니다.")
     if not rows:
         return None
-    row = dict(rows[0])
+    row = _unescaped(rows[0])
     # 필터가 무시되면 엉뚱한 행을 고칠 수 있어 받은 값도 대조한다
     if any(str(row.get(name)) != str(value) for name, value in key.items()):
         raise FatalError("Notion이 돌려준 행이 찾는 행과 다릅니다.")
@@ -582,7 +594,8 @@ async def _read_page(
 ) -> dict[str, Any]:
     """페이지를 ID로 직접 읽은 컬럼 값. 시간당 조회 한도를 쓰지 않는다.
 
-    요청한 페이지, 조회한 데이터 소스, 찾는 행이 아니거나 모르는 형식이면 ManualRequiredError다.
+    요청한 페이지, 조회한 데이터 소스, 찾는 행이 아니거나, 휴지통에 있거나, 모르는 형식이면
+    ManualRequiredError다.
     """
     unreadable = "Notion 페이지의 응답 형식이 예상과 다릅니다. 확인하세요."
     try:
@@ -593,7 +606,7 @@ async def _read_page(
         # 본문이나 컬럼 값에 같은 태그가 있어도 속지 않게 맨 앞부터 순서대로만 읽는다
         head, _, rest = data["text"].partition("</ancestor-path>")
         found = re.match(
-            r'[^<]*<page url="([^"]+)"[^>]*>\s*'
+            r'[^<]*<page url="([^"]+)"([^>]*)>\s*'
             r'<ancestor-path>\s*<parent-data-source url="(collection://[^"]+)"',
             head,
         )
@@ -605,15 +618,19 @@ async def _read_page(
         row, end = json.JSONDecoder().raw_decode(rest, start.end())
         if not isinstance(row, dict) or not re.match(r"\s*</properties>", rest[end:]):
             raise ValueError
+        row = _unescaped(row)
         same = (
             _page_ids(data["url"]) == _page_ids(found[1]) == _page_ids(page)
-            and _same_id(found[2]) == _same_id(query["data_source_url"])
+            and _same_id(found[3]) == _same_id(query["data_source_url"])
             and all(str(row.get(name)) == str(value) for name, value in key.items())
         )
     except (KeyError, TypeError, AttributeError, ValueError):
         raise ManualRequiredError(unreadable) from None
     if not same:
         raise ManualRequiredError("Notion에서 찾는 행과 다른 페이지가 왔습니다. 확인하세요.")
+    # 휴지통에 있어도 내용이 그대로 온다. 2026-12-29에 실제 응답으로 확인했다
+    if re.search(r"\sdeleted\b", found[2]):
+        raise ManualRequiredError("Notion에서 찾는 행이 휴지통에 있습니다. 확인하세요.")
     return row | {"url": found[1]}
 
 

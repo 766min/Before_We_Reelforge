@@ -11,6 +11,7 @@ from ports.files import FileStore
 
 from .contracts.adoption import AdoptionSource
 from .contracts.documents import SourceRef
+from .preflight import is_current_source
 from .refine_node import RawSource, RawTopic
 from .state import State
 
@@ -129,10 +130,9 @@ def _shareable(
     source = find_source(*found.groups())
     if source is None:
         raise ManualRequiredError(f"등록하지 않은 원문입니다: {requested}")
-    if source.topic_id is not None and (
-        (topic_id is not None and source.topic_id != topic_id)
-        or (find_latest is not None and find_latest(source.source_id) != source)
-    ):
+    if source.deleted_at is not None:
+        raise ManualRequiredError(f"삭제된 원문입니다: {requested}")
+    if not is_current_source(source, topic_id, find_latest):
         raise ManualRequiredError(f"원문의 질문이나 최신 판본이 바뀌었습니다: {requested}")
     if source.sharing != "ALLOWED":
         raise ManualRequiredError(f"공유가 허용되지 않은 원문입니다: {requested}")

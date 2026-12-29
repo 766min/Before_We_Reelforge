@@ -329,6 +329,7 @@ def test_intake_rejects_unregistered_source() -> None:
         ({"sharing_decided_by": "user-9"}, "올린 사람이 공유를 허용한 기록이 없는"),
         ({"sharing_decided_by": None}, "올린 사람이 공유를 허용한 기록이 없는"),
         ({"sharing_decided_at": None}, "올린 사람이 공유를 허용한 기록이 없는"),
+        ({"deleted_at": datetime(2026, 12, 28, tzinfo=UTC)}, "삭제된 원문입니다"),
     ],
 )
 def test_intake_rejects_unsaved_or_unshareable_source(change: dict[str, Any], match: str) -> None:
@@ -387,6 +388,7 @@ def test_graph_ends_on_skip_without_calling_p01(
         (source(1, sharing="UNKNOWN"), "공유가 허용되지"),
         (source(1, sharing_decided_by="user-9"), "올린 사람이"),
         (source(1, sharing_decided_at=None), "올린 사람이"),
+        (source(1, deleted_at=datetime(2026, 12, 28, tzinfo=UTC)), "삭제된 원문"),
         (source(2), "요청과 다른"),
         (None, "등록하지 않은"),
     ],
