@@ -65,6 +65,31 @@ test("팀원은 본 영상을 한국 시각으로 승인한다", async () => {
   expect(screen.queryByText("어떻게 할까요?")).toBeNull();
 });
 
+test.each([
+  ["바로 올리기 (약 3분 뒤)", 3],
+  ["5분 뒤", 5],
+  ["10분 뒤", 10],
+])("%s를 고르면 승인을 누른 때부터 센 시각을 보낸다", async (name, minutes) => {
+  const sent = server({
+    "GET /auth/me": [[200, MEMBER]],
+    "GET /reviews": [[200, [review(asked("q:0"))]]],
+    "POST /reviews/r": [[200, review(null, { status: "SCHEDULED" })]],
+  });
+  render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
+  fireEvent.loadedData(await screen.findByLabelText("완성된 영상"));
+  const option = screen.getByRole<HTMLOptionElement>("option", { name });
+  fireEvent.change(screen.getByLabelText("게시 시점"), { target: { value: option.value } });
+  expect(screen.queryByLabelText(/게시 시각/)).toBeNull();
+  const clicked = Date.parse("2099-12-25T00:00:00Z");
+  const clock = vi.spyOn(Date, "now").mockReturnValue(clicked);
+  fireEvent.click(screen.getByRole("button", { name: "승인하기" }));
+  clock.mockRestore();
+  await screen.findByRole("status");
+  const publish_at = new Date(clicked + minutes * 60_000).toISOString();
+  expect(sent).toEqual([{ request_id: "q:0", decision: "approve", publish_at }]);
+});
+
 test("서버가 답을 받지 않으면 이유를 보여 주고 쓰던 값을 남긴다", async () => {
   server({
     "GET /auth/me": [[200, MEMBER]],

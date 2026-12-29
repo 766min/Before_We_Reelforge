@@ -20,6 +20,9 @@ const DECISIONS: Record<Decision, string> = {
   edit_conti: "콘티를 고쳐 다시 만들기",
   discard: "폐기하기",
 };
+// 0분 뒤로 보내면 영상을 저장하고 Buffer에 올리는 사이에 시각이 지나 예약하지 못한다
+// shortcut: 3분은 실제 업로드 시간을 재지 않은 추정, 자주 늦으면 늘린다
+const SOON = { "3": "바로 올리기 (약 3분 뒤)", "5": "5분 뒤", "10": "10분 뒤" };
 const STATUS = {
   SCHEDULED: "승인했고, 게시를 예약했어요.",
   PUBLISHED: "게시까지 끝났어요.",
@@ -58,6 +61,7 @@ function Card({
   send: (body: Answer) => void;
 }) {
   const [decision, setDecision] = useState<Decision>("approve");
+  const [minutes, setMinutes] = useState(""); // 빈 값이면 시각을 직접 정한다
   const [load, setLoad] = useState<"loading" | "ready" | "error">("loading");
   const approves = decision === "approve";
   const choices: Decision[] =
@@ -73,7 +77,11 @@ function Card({
       request_id: asked.request_id,
       decision,
       ...(approves
-        ? { publish_at: `${form.get("publish_at")}:00+09:00` }
+        ? {
+            publish_at: minutes
+              ? new Date(Date.now() + Number(minutes) * 60_000).toISOString()
+              : `${form.get("publish_at")}:00+09:00`,
+          }
         : { feedback: String(form.get("feedback")) }),
     });
   }
@@ -119,7 +127,20 @@ function Card({
             </select>
           </label>
         )}
-        {approves ? (
+        {approves && (
+          <label className="field">
+            게시 시점
+            <select value={minutes} onChange={(event) => setMinutes(event.target.value)}>
+              <option value="">직접 정하기</option>
+              {Object.entries(SOON).map(([value, name]) => (
+                <option key={value} value={value}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {approves && !minutes && (
           <label className="field">
             게시 시각 (한국 시각)
             <input
@@ -130,7 +151,8 @@ function Card({
               defaultValue={asked.publish_at_passed ? "" : toKorean(asked.publish_at)}
             />
           </label>
-        ) : (
+        )}
+        {!approves && (
           <label className="field">
             이유
             <textarea key="feedback" name="feedback" required maxLength={2000} rows={3} />
