@@ -434,7 +434,17 @@ def test_schedule_and_every_answer_use_the_same_graph(
         asked = waiting("/admin/til-adoptions")["request_id"]
         assert texts.json()["request_id"] == asked
         body = {"request_id": asked, "decision": "approve"}
-        assert client.post(adoptions, json=body).json() == {"run_status": "PENDING_SELECT"}
+        adopted = client.post(adoptions, json=body)
+        assert adopted.status_code == 200
+        result = adopted.json()
+        if result.get("run_status") == "DRAFT":
+            assert result.keys() == {"run_status", "adoption_saved", "working"}
+            assert result["adoption_saved"] is True
+            assert result["working"] is True
+            # 채택이 먼저 저장된 경우에도 같은 실행에서 콘티 선택까지 끝나야 한다.
+            assert settled("/admin/selections")["status"] == "PENDING_SELECT"
+        else:
+            assert result == {"run_status": "PENDING_SELECT"}
 
         asked = waiting("/admin/selections")["request"]["request_id"]
         boards = client.get(
