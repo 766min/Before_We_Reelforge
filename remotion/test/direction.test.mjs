@@ -48,3 +48,13 @@ test("화자와 카메라는 한 컷 안에서 순간 이동하지 않는다", (
     if (now.cut === before.cut) assert(far(now.eye, before.eye) < 0.35, `카메라 ${frame}`);
   }
 });
+
+test("처음부터 들어 있던 물건은 지울 때까지 담긴 곳에 보인다", () => {
+  const cleared = { ...plan, start: [0, 0.3], props: [box("a", 1), { id: "file", kind: "file", label: "파일", at: null, from: null, in: "a" }], cues: [{ at: ["step", 1, 0], do: "vanish", prop: "file" }] };
+  const scene = resolve(sceneOf(200), cleared);
+  const file = cleared.props[1];
+  const { start } = scene.acts.find((act) => act.do === "vanish");
+  const before = propAt(scene, file, start - 1);
+  assert.deepEqual([before.on, before.drop, before.size > 0.9], ["a", 1, true]);
+  assert.equal(propAt(scene, file, start + 20).size, 0);
+});

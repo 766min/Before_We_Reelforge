@@ -7,8 +7,8 @@ import { rack } from "./furniture";
 import { paint, wool } from "./parts";
 import { FONT } from "./theme";
 
-/** 설명하는 물건. 바닥이 0이고 폭은 1쯤이다. top은 담은 것이 놓이는 높이, tag는 이름표의 [높이, 앞]이다. */
-type Thing = { make: () => THREE.BufferGeometry; top: number; tag: [number, number] };
+/** 설명하는 물건. 바닥이 0이고 폭은 1쯤이다. top은 담은 것이 놓이는 높이, out은 그만큼 앞으로 내는 거리, tag는 이름표의 [높이, 앞]이다. */
+type Thing = { make: () => THREE.BufferGeometry; top: number; out?: number; tag: [number, number] };
 
 const box = () => {
   const [main, rib] = ["#3f86a8", "#357391"];
@@ -59,7 +59,7 @@ export const THINGS: Record<string, Thing> = {
   drum: { make: drum, top: 0.74, tag: [0.42, 0.48] },
   house: { make: house, top: 1.2, tag: [0.8, 0.5] },
   shelf: { make: () => rack(0.95, [0.1, 0.5, 0.9], 0.45, "#a9744f"), top: 0.54, tag: [0.96, 0.26] },
-  tree: { make: tree, top: 1.05, tag: [0.36, 0.2] },
+  tree: { make: tree, top: 0.92, out: 0.62, tag: [0.36, 0.2] },
   server: { make: server, top: 1.24, tag: [1.24, 0.34] },
   laptop: { make: laptop, top: 0.44, tag: [0.2, 0.36] },
   gauge: { make: gauge, top: 1.2, tag: [0.32, 0.2] },

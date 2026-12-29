@@ -6,12 +6,13 @@ import type { Scene } from "./props";
 export type At = [on: "step" | "result" | "caption", n: number, part: number];
 export type Floor = [x: number, z: number];
 export type Cue = { at: At; do: string; prop?: string; to?: string | Floor; soft?: boolean };
-export type PropPlan = { id: string; kind: string; label: string; at: Floor | null; from: At | null };
+export type PropPlan = { id: string; kind: string; label: string; at: Floor | null; from: At | null; in?: string };
 export type ShotPlan = { at: At; size: "close" | "detail" | "medium" | "wide"; on: string; with?: string; move: string; high: number; soft?: boolean };
 export type Direction = {
   place: string;
   purpose: string;
   beats: number[]; // 단계마다 시작할 자막의 번호
+  parts?: number[][]; // 단계마다 화살표 토막이 나올 때(0~1)
   mood: string;
   middle: number;
   start: Floor;
@@ -152,7 +153,7 @@ export type PropState = { size: number; tilt: number; glow: number; shake: numbe
 export const propAt = (scene: Resolved, prop: PropPlan, frame: number): PropState => {
   const born = scene.from.get(prop.id) ?? 0;
   const pop = clamp((frame - born) / 10);
-  const state: PropState = { size: pop <= 0 ? 0 : 1 - (1 - pop) ** 3 + 0.22 * Math.sin(Math.PI * pop), tilt: 0, glow: 0, shake: 0, dim: 0, fade: 1, drop: 0 };
+  const state: PropState = { size: pop <= 0 ? 0 : 1 - (1 - pop) ** 3 + 0.22 * Math.sin(Math.PI * pop), tilt: 0, glow: 0, shake: 0, dim: 0, fade: 1, drop: prop.in ? 1 : 0, on: prop.in };
   for (const act of scene.acts) {
     if (frame < act.start) break;
     const since = frame - act.start;

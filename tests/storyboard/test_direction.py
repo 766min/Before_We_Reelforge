@@ -106,6 +106,31 @@ def test_steps_start_with_the_caption_that_says_them() -> None:
     assert plan("파일 만들기", "컨테이너 삭제", captions=captions)["beats"] in ([0, 2], [0, 3])
 
 
+def test_what_is_said_matters_more_than_where_a_sentence_starts() -> None:
+    captions = ["이미 올라간 키는", "서버에서 폐기해요.", "그러면 예전 키로 온", "요청은 막혀요."]
+
+    assert plan("서버에 키 있음", "서버에서 키 폐기", captions=captions)["beats"] == [0, 1]
+
+
+def test_parts_joined_by_arrows_follow_the_words() -> None:
+    captions = ["파일을 저장해요.", "이어서 말해요.", "더 말해요.", "컨테이너를 삭제해요."]
+    made = plan("컨테이너에 파일 저장 → 컨테이너 삭제", captions=captions)
+
+    # 반씩 나누지 않고 삭제를 말할 때 넘어간다
+    assert made["parts"] == [[0.0, 0.676]]
+    assert next(cue["at"] for cue in made["cues"] if cue["do"] == "push") == ("step", 0, 0.676)
+
+
+def test_something_cleared_before_it_was_put_was_already_inside() -> None:
+    made = plan("캐시에 든 데이터 삭제")
+
+    assert {prop["id"]: prop.get("in") for prop in made["props"]} == {
+        "cache": None,
+        "data": "cache",
+    }
+    assert ("vanish", "data") in did(made)
+
+
 def test_every_name_in_the_plan_can_be_drawn() -> None:
     """이름이 어긋나면 그릴 때 멈추거나 엉뚱한 상자가 나온다."""
 

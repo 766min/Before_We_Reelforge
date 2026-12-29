@@ -42,12 +42,12 @@ const Thing = ({ scene, prop, actor, frame }: { scene: Resolved; prop: PropPlan;
     if (holder?.at && now.drop > 0) {
       const base = propAt(scene, holder, frame);
       const slot = [...scene.plan.props].filter((one) => !one.at && propAt(scene, one, frame).on === holder.id).indexOf(prop);
-      const top = (THINGS[holder.kind] ?? THINGS.block).top;
+      const { top, out = 0 } = THINGS[holder.kind] ?? THINGS.block;
       const t = ease(now.drop);
       // 여럿이면 화자의 반대쪽으로 늘어놓아 가리키는 팔에 가리지 않는다
       const laid = scene.acts.find((act) => act.do === "put" && act.prop === prop.id);
       const side = laid && actorAt(scene, laid.end).at[0] > holder.at[0] ? -1 : 1;
-      [x, y, z] = [mix(x, holder.at[0] + 0.26 * slot * side, t), mix(y, top, t) + 0.35 * Math.sin(Math.PI * t), mix(z, holder.at[1], t)];
+      [x, y, z] = [mix(x, holder.at[0] + 0.26 * slot * side, t), mix(y, top, t) + 0.35 * Math.sin(Math.PI * t), mix(z, holder.at[1] + out, t)];
       size *= base.size; // 담긴 곳이 없어지면 함께 없어진다
       tilt = base.tilt;
       if (tilt) [x, y] = [x + top * Math.sin(tilt), top * Math.cos(tilt)];

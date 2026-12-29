@@ -166,7 +166,9 @@ def direct(
     end: _Spot = (0.0, 0.9)
     for n, scene in enumerate(scenes):
         same = n > 0 and places[n] == places[n - 1]
-        ops = _ops(scene)
+        beats = _beats(_texts(scene), captions[n])
+        parts = _parts(_texts(scene), captions[n], beats)
+        ops = _ops(scene, parts)
         onward = same and places[n] not in _NARROW
         middle = round(done[-1]["middle"] + 4.6, 2) if onward else 0.0
         # 같은 곳이면 있던 자리에서 이어 걷고, 새로운 곳이면 옆에서 걸어 들어온다
@@ -192,7 +194,8 @@ def direct(
             {
                 "place": places[n],
                 "purpose": purpose,
-                "beats": _beats(_texts(scene), captions[n]),
+                "beats": beats,
+                "parts": parts,
                 "mood": _mood(ops, captions[n], purpose),
                 "middle": middle,
                 "start": start,
@@ -250,14 +253,21 @@ def _beats(texts: Sequence[str], captions: Sequence[str]) -> list[int]:
         text = "".join(re.findall(r"\w", text.lower()))
         return {text[i : i + 2] for i in range(len(text) - 1)}
 
-    def score(step: str, start: int, end: int) -> float:
-        shared = len(pairs(step) & pairs("".join(captions[start:end])))
+    steps = [pairs(text) for text in texts]
+
+    def score(step: set[str], start: int, end: int) -> float:
+        # 여러 단계에 똑같이 나오는 낱말은 어느 단계인지 덜 알려 준다
+        shared = step & pairs("".join(captions[start:end]))
+        same = sum(1 / sum(pair in one for one in steps) for pair in shared)
+        opens = bool(step & pairs(captions[start]))
         paused = start == 0 or captions[start - 1][-1] in ".?!,"
-        return shared + 2 * paused - 0.4 * abs(end - start - len(captions) / len(texts))
+        long = abs(end - start - len(captions) / len(texts))
+        # 임시 값이다. 쉼을 크게 치면 "폐기해요"를 두고 다음 문장에서 폐기한다
+        return same + opens + 1.2 * paused - 0.2 * long
 
     # 자막 end개까지 써서 앞 단계들을 다 보여 준 것 가운데 가장 잘 맞는 나눔
     best: dict[int, tuple[float, list[int]]] = {0: (0.0, [])}
-    for n, step in enumerate(texts):
+    for n, step in enumerate(steps):
         last = n == len(texts) - 1
         best = {
             end: max(
@@ -270,7 +280,24 @@ def _beats(texts: Sequence[str], captions: Sequence[str]) -> list[int]:
     return best[len(captions)][1]
 
 
-def _ops(scene: Scene) -> list[_Op]:
+def _parts(
+    texts: Sequence[str], captions: Sequence[str], beats: Sequence[int]
+) -> list[list[float]]:
+    """화살표로 이은 토막마다 나올 때. 그 단계의 시간을 1로 보고, 말의 길이로 어림한다."""
+    found: list[list[float]] = []
+    for n, text in enumerate(texts):
+        arrows = text.split(" → ")
+        said = captions[beats[n] : [*beats, len(captions)][n + 1]] if beats else []
+        starts = _beats(arrows, said)
+        total = sum(map(len, said))
+        found.append(
+            [round(sum(map(len, said[:start])) / total, 3) for start in starts]
+            or [round(k / len(arrows), 3) for k in range(len(arrows))]
+        )
+    return found
+
+
+def _ops(scene: Scene, starts: Sequence[Sequence[float]]) -> list[_Op]:
     ops: list[_Op] = []
     texts = _texts(scene)
     pair = scene.visual_type == "diagram" and scene.visual.kind == "comparison"
@@ -280,8 +307,8 @@ def _ops(scene: Scene) -> list[_Op]:
         # 화면도 화살표마다 글을 바꾸므로(Caption.tsx) 먼저 화살표로 시간을 나눈다
         arrows = text.split(" → ")
         parts = [
-            (part, (a + k / len(some)) / len(arrows))
-            for a, arrow in enumerate(arrows)
+            (part, begin + (end - begin) * k / len(some))
+            for arrow, begin, end in zip(arrows, starts[n], [*starts[n][1:], 1], strict=True)
             for some in [[part for part in re.split(cut, arrow) if part.strip()]]
             for k, part in enumerate(some)
         ]
@@ -371,8 +398,12 @@ def _lay(stage: _Stage, ops: list[_Op], middle: float, purpose: str) -> None:
         }
     for name in dict.fromkeys(name for op in ops for name in op.items):
         kind, label = known[name.partition("-")[0]]
-        first = next(op.at for op in ops if name in op.items)
-        stage.props[name] = {"id": name, "kind": kind, "label": label, "at": None, "from": first}
+        op = next(op for op in ops if name in op.items)
+        stage.props[name] = {"id": name, "kind": kind, "label": label, "at": None, "from": op.at}
+        if (
+            op.relation == "clear" and op.holders
+        ):  # 처음 나온 말이 지우는 것이면 이미 들어 있던 것이다
+            stage.inside[name] = stage.props[name]["in"] = op.holders[0]
 
 
 def _act(stage: _Stage, ops: list[_Op], purpose: str, middle: float) -> None:

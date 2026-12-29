@@ -47,13 +47,17 @@ export const Caption = ({ scene, theme, how }: { scene: Scene; theme: Theme; how
   // "파일 저장 → 컨테이너 삭제"는 한 토막씩 보여 준다. 읽을 시간이 모자라거나 낱말만 이은 글이면 나누지 않는다
   const room = (beats[now + 1] ?? scene.frames) - beats[now];
   const arrows = text.split(" → ");
-  const parts = room / arrows.length >= 1.4 * STEP && arrows.every((one) => one.length >= 8) ? arrows : [text];
-  const k = Math.min(parts.length - 1, Math.max(0, Math.floor(((frame - beats[now]) / room) * parts.length)));
+  const fits = (starts: number[]) => starts.every((start, n) => ((starts[n + 1] ?? 1) - start) * room >= 1.4 * STEP);
+  const even = arrows.map((_, n) => n / arrows.length);
+  const said = scene.direction?.parts?.[now] ?? even; // 말에 맞춘 때
+  const starts = fits(said) ? said : even;
+  const parts = fits(starts) && arrows.every((one) => one.length >= 8) ? arrows : [text];
+  const k = parts.length > 1 ? Math.max(0, starts.findLastIndex((start) => Math.round(beats[now] + start * room) <= frame)) : 0;
   const part = parts[k];
   const cut = part.lastIndexOf(": ");
   // 결과가 짧을 때만 따로 크게 쓴다
   const [name, result] = cut < 0 || part.length - cut > 16 ? [part, ""] : [part.slice(0, cut), part.slice(cut + 2)];
-  const from = now + k ? Math.round(beats[now] + (k * room) / parts.length) : -RISE;
+  const from = now + k ? Math.round(beats[now] + starts[k] * room) : -RISE;
   const color = strong ? theme.accent : theme.ink;
   const long = part.length > 34;
   return (
