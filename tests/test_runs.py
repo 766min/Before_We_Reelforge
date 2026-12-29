@@ -1,10 +1,13 @@
 """실제 제작 그래프를 DB에 저장하고 다른 프로세스에서 이어 간다. 시험용 DB는 CI에만 있다."""
 
+import hashlib
+import json
 import os
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from multiprocessing import get_context
+from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, cast
 from unittest.mock import Mock
@@ -13,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from test_graph import Run, checked  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 
-from adapters import migrate, run_records, users, videos
+from adapters import migrate, resources, run_records, save_once, users, videos
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
@@ -491,3 +494,194 @@ def test_lost_db_connection_can_be_continued(run_id: str) -> None:
     run = Run()
     assert run_status(when_free(lambda: proceed(run_id, on_db(run), QUIET))) == "PENDING_APPROVAL"
     assert run.calls == ["M02", "M03"]
+
+
+class _ExternalFileStore:
+    """프로세스 사이에서 파일 저장 횟수와 저장된 내용을 공유하는 가짜 외부 저장소."""
+
+    def __init__(self, root: Path, *, fail_after_write: bool = False) -> None:
+        self.root = root
+        self.fail_after_write = fail_after_write
+
+    def new_file_id(self) -> str:
+        return "file-" + os.urandom(4).hex()
+
+    def save_document(self, content: bytes, sha256: str, **values: Any) -> None:
+        file_id = values["file_id"]
+        data = self.root / f"{file_id}.bin"
+        meta = self.root / f"{file_id}.json"
+        if data.exists() or meta.exists():
+            self.check_document(sha256, **values)
+        else:
+            data.write_bytes(content)
+            meta.write_text(json.dumps(values), encoding="utf-8")
+        with (self.root / "writes.log").open("a", encoding="utf-8") as log:
+            log.write(f"{file_id}\n")
+        if self.fail_after_write:
+            self.fail_after_write = False
+            raise RetryableError("외부 저장 응답 유실")
+
+    def check_document(self, sha256: str, **values: Any) -> None:
+        file_id = values["file_id"]
+        data = self.root / f"{file_id}.bin"
+        meta = self.root / f"{file_id}.json"
+        if not data.exists() or not meta.exists():
+            raise ManualRequiredError("없음")
+        if hashlib.sha256(data.read_bytes()).hexdigest() != sha256:
+            raise ManualRequiredError("다른 내용")
+        if json.loads(meta.read_text(encoding="utf-8")) != values:
+            raise ManualRequiredError("다른 정보")
+
+    def write_ids(self) -> list[str]:
+        path = self.root / "writes.log"
+        if not path.exists():
+            return []
+        return path.read_text(encoding="utf-8").splitlines()
+
+
+def _save_and_drop_child(run_id: str, root: str, mode: str) -> None:
+    store = _ExternalFileStore(Path(root), fail_after_write=(mode == "SENT"))
+
+    def m02_save_and_drop(s: Any) -> Any:
+        try:
+            file_id = save_once.save_document(
+                cast(Any, store),
+                b'{"visual": "frame"}',
+                kind="application/json",
+                folder_id="folder-1",
+                name="visual.json",
+                resource_type="til_normalized",
+                target_id=run_id,
+                version=1,
+            )
+            return {"visual_refs": [file_id]}
+        finally:
+            with connect() as conn:
+                conn.execute(
+                    "select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory'"
+                    " and ((classid::bigint << 32) | objid::bigint) = hashtextextended(%s, 0)",
+                    (run_id,),
+                )
+
+    try:
+        start(first(run_id), on_db(Run(M02=m02_save_and_drop)), QUIET)
+    except RetryableError:
+        os._exit(0)
+    os._exit(9)
+
+
+@pytest.mark.parametrize("mode", ["DONE", "SENT"])
+def test_worker_replacement_after_db_disconnect_deduplicates_external_writes(
+    run_id: str, tmp_path: Path, mode: str
+) -> None:
+    op_key = resources.operation_key("drive", "til_normalized", run_id, 1)
+    child = get_context("spawn").Process(
+        target=_save_and_drop_child, args=(run_id, str(tmp_path), mode)
+    )
+    child.start()
+    child.join(30)
+    assert child.exitcode == 0
+
+    store = _ExternalFileStore(tmp_path)
+    try:
+        with connect() as conn:
+            row = conn.execute(
+                "select status, external_id from external_resources where operation_key = %s",
+                (op_key,),
+            ).fetchone()
+            assert row == (mode, store.write_ids()[0])
+            if mode == "SENT":
+                conn.execute(
+                    "update external_resources"
+                    " set claim_expires_at = now() - interval '1 second'"
+                    " where operation_key = %s",
+                    (op_key,),
+                )
+
+        def m02_resume(s: Any) -> Any:
+            file_id = save_once.save_document(
+                cast(Any, store),
+                b'{"visual": "frame"}',
+                kind="application/json",
+                folder_id="folder-1",
+                name="visual.json",
+                resource_type="til_normalized",
+                target_id=run_id,
+                version=1,
+            )
+            return {"visual_refs": [file_id]}
+
+        worker2 = Run(M02=m02_resume)
+        waiting = when_free(lambda: proceed(run_id, on_db(worker2), QUIET))
+        assert run_status(waiting) == "PENDING_APPROVAL"
+        assert worker2.calls == ["M02", "M03"]
+        file_ids = store.write_ids()
+        assert len(list(tmp_path.glob("*.bin"))) == 1
+        assert len(file_ids) == (1 if mode == "DONE" else 2)
+        assert len(set(file_ids)) == 1
+        assert waiting.values["visual_refs"] == [file_ids[0]]
+        with connect() as conn:
+            done_row = conn.execute(
+                "select status, external_id from external_resources where operation_key = %s",
+                (op_key,),
+            ).fetchone()
+        assert done_row == ("DONE", file_ids[0])
+
+        done = answer(run_id, reply(waiting, decision="approve"), on_db(worker2), QUIET)
+        assert run_status(done) == "PUBLISHED"
+    finally:
+        with connect() as conn:
+            conn.execute("delete from external_resources where operation_key = %s", (op_key,))
+
+
+def _pinned(run: Any, config_rev: str) -> Build:
+    return lambda saver: run.app.builder.compile(checkpointer=saver).with_config(
+        {"metadata": {"config_rev": config_rev}}
+    )
+
+
+def test_config_rev_mismatch_keeps_waiting_run_and_resumes_with_matching_config(
+    run_id: str,
+) -> None:
+    run = Run()
+    waiting = start(first(run_id), _pinned(run, "1"), QUIET)
+    assert run_status(waiting) == "PENDING_APPROVAL"
+    run.calls.clear()
+
+    row, events, saved = _workflow_row(run_id), run_records.read(run_id), _saved_state(run_id, run)
+    approval = reply(waiting, decision="approve")
+    mismatched = _pinned(run, "2")
+
+    with pytest.raises(FatalError, match="설정 버전"):
+        answer(run_id, approval, mismatched, QUIET)
+    assert (_workflow_row(run_id), run_records.read(run_id)) == (row, events)
+
+    calls: tuple[Callable[[], Any], ...] = (
+        lambda: start(first(run_id), mismatched, QUIET),
+        lambda: start({**first(run_id), "config_rev": "2"}, mismatched, QUIET),
+        lambda: proceed(run_id, mismatched, QUIET),
+    )
+    for call in calls:
+        with pytest.raises(FatalError, match="설정 버전"):
+            call()
+
+    assert run.calls == []
+    assert (_workflow_row(run_id)[:3], run_records.read(run_id)) == (row[:3], events)
+    assert _saved_state(run_id, run) == saved
+
+    done = answer(run_id, approval, _pinned(run, "1"), QUIET)
+    assert run_status(done) == "PUBLISHED"
+    assert run.calls == ["S01", "S02", "B01", "V01", "F01"]
+
+
+def test_config_rev_mismatch_on_new_start_records_nothing(run_id: str) -> None:
+    fresh_id = run_id + "_other"
+    run = Run()
+    with pytest.raises(FatalError, match="설정 버전"):
+        start(first(fresh_id), _pinned(run, "2"), QUIET)
+    missing_rev = cast(Input, {k: v for k, v in first(fresh_id).items() if k != "config_rev"})
+    with pytest.raises(FatalError, match="설정 버전"):
+        start(missing_rev, _pinned(run, "1"), QUIET)
+    assert run.calls == []
+    assert _workflow_row(fresh_id) is None
+    assert run_records.read(fresh_id) == []
