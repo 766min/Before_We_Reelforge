@@ -34,7 +34,8 @@ REQUIRED = {
     "0015_learning_topics.sql",
     "0016_topic_discovery.sql",
     "0017_storyboard_evaluation_dispatch.sql",
-    "0018_original_comparisons.sql",
+    "0018_recovery_verification.sql",
+    "0019_original_comparisons.sql",
 }
 
 # 지금 스키마에 있는 표의 컬럼과 제약. 저장된 데이터는 읽지 않는다

@@ -7,6 +7,7 @@
 import logging
 import re
 from collections.abc import Callable
+from os import getenv
 from threading import Lock
 from typing import Any, Literal, get_args
 from uuid import UUID, uuid4
@@ -17,6 +18,10 @@ from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 from langfuse import Langfuse, LangfuseGeneration
 from langfuse.span_filter import is_langfuse_span
+from opentelemetry.context import Context, attach, detach
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.sampling import TraceIdRatioBased
 
 from common.config import langfuse_base_url, optional, require
 from common.exceptions import FatalError
@@ -56,6 +61,8 @@ class _Recorder(BaseCallbackHandler):
         # 그래프에 붙으면 다른 모델의 호출도 온다. 두 번 세거나 허용하지 않은 호출을 남기지 않는다
         if (kwargs.get("metadata") or {}).get(_OWNER) != self.owner:
             return
+        # SDK가 상위 호출의 사용자 ID나 메타데이터를 물려받지 않게 한다
+        token = attach(Context())
         try:
             self._running[run_id] = self._client.start_observation(
                 name=self._step,
@@ -65,6 +72,8 @@ class _Recorder(BaseCallbackHandler):
             )
         except Exception as error:
             _warn(error)
+        finally:
+            detach(token)
 
     def on_llm_end(self, response: LLMResult, *, run_id: UUID, **kwargs: Any) -> None:
         self._finish(run_id, lambda: self._result(response))
@@ -101,7 +110,11 @@ class _Recorder(BaseCallbackHandler):
 
 def attach_tracing(model: BaseChatModel, step: Step | None, tier: str) -> None:
     """이 모델의 호출만 기록한다. 허용되지 않았거나 설정이 잘못되면 AI 호출만 계속된다."""
-    if step is None or optional("LANGFUSE_TRACING_ENABLED", "").lower() != "true":
+    if (
+        step is None
+        or optional("LANGFUSE_TRACING_ENABLED", "").lower() != "true"
+        or optional("OTEL_TRACES_SAMPLER", "").lower() == "always_off"
+    ):
         return
     try:
         if step not in get_args(Step):
@@ -119,21 +132,39 @@ def attach_tracing(model: BaseChatModel, step: Step | None, tier: str) -> None:
 
 
 def _client() -> Langfuse:
+    if optional("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "") or optional(
+        "OTEL_EXPORTER_OTLP_HEADERS", ""
+    ):
+        raise FatalError("공용 OTLP 헤더를 Langfuse에 보낼 수 없습니다.")
     # 하나라도 빠진 채 두면 SDK가 Langfuse Cloud로 보내려 하므로 모두 확인한다
     public_key = require("LANGFUSE_PUBLIC_KEY")
     secret_key = require("LANGFUSE_SECRET_KEY")
     environment = optional("APP_ENV", "").lower()
+    if not environment and getenv("LANGFUSE_TRACING_ENVIRONMENT") is not None:
+        raise FatalError("Langfuse에 보낼 실행 환경은 APP_ENV로 지정하세요.")
     settings = (secret_key, langfuse_base_url(), environment)
     with _lock:
         if public_key not in _clients:
-            client = Langfuse(
-                public_key=public_key,
-                secret_key=secret_key,
-                base_url=settings[1],
-                environment=environment or None,
-                # MCP처럼 다른 라이브러리가 만든 기록에는 본문이나 오류 문구가 담길 수 있다
-                should_export_span=is_langfuse_span,
+            sample_rate = float(getenv("LANGFUSE_SAMPLE_RATE", "1"))
+            # Resource.create()와 전역 공급자는 프로세스의 OTEL 속성을 함께 보낸다
+            provider = TracerProvider(
+                resource=Resource({}),
+                sampler=TraceIdRatioBased(sample_rate) if sample_rate < 1 else None,
             )
+            try:
+                client = Langfuse(
+                    public_key=public_key,
+                    secret_key=secret_key,
+                    base_url=settings[1],
+                    environment=environment or None,
+                    sample_rate=sample_rate,
+                    tracer_provider=provider,
+                    # MCP처럼 다른 라이브러리가 만든 기록에는 본문이나 오류 문구가 담길 수 있다
+                    should_export_span=is_langfuse_span,
+                )
+            except Exception:
+                provider.shutdown()
+                raise
             _clients[public_key] = (settings, client)
         first, client = _clients[public_key]
     if first != settings:

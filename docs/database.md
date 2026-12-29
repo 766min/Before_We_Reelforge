@@ -94,9 +94,9 @@ TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에
 
 `external_resources`, `storyboard_candidates`, `til_adoptions`, `til_evaluations`, `original_comparisons`에 새로 넣는 행은 `run_id`가 `workflow_runs`에 있어야 합니다. `runs.py`로 돌리면 먼저 만들어집니다. 테스트에서 직접 넣을 때는 `run_records.set_status(run_id, "DRAFT")`를 먼저 부릅니다. 테스트가 만든 평가·원문 비교 등 실행을 참조하는 행을 먼저 지우면 `made_runs` 픽스처가 등록된 실행 기록을 정리합니다.
 
-### 원문 비교 결과 (`0018_original_comparisons.sql`)
+### 원문 비교 결과 (`0019_original_comparisons.sql`)
 
-- `0018_original_comparisons.sql`은 원문 전체와 최초 정제본의 비교 결과를 저장하는 `original_comparisons` 표와 조회 인덱스 `original_comparisons_lookup (document_id, version, sha256, rule_version, created_at)`를 추가합니다.
+- `0019_original_comparisons.sql`은 원문 전체와 최초 정제본의 비교 결과를 저장하는 `original_comparisons` 표와 조회 인덱스 `original_comparisons_lookup (document_id, version, sha256, rule_version, created_at)`를 추가합니다.
 - 읽고 쓰는 코드는 [`original_comparisons.py`](../src/adapters/original_comparisons.py)에 있습니다. 저장한 기록은 고치거나 지우지 않으며, 본문 대신 원문 목록(`sources`), 참조(`source_refs`), 판정(`finding`), 통과 여부(`comparison_passed`), 근거 줄 번호(`source_lines`, `first_line`), 평가자(`evaluator`)만 남깁니다.
 - `finding`과 `comparison_passed`의 짝(`preserved`→`true`, `omission`/`error`→`false`, `unknown`→`null`)과 비어 있지 않은 같은 길이의 JSON 배열(`sources`, `source_refs`, `source_lines`)을 DB 제약과 Python 코드에서 함께 검사합니다.
 - 저장할 때 가장 낮은 저장 판본인지 확인하고, 원문마다 업로드 ID·파일 번호·해시와 참조의 네임스페이스·원문 ID·revision을 같은 업로드 행에서 대조합니다.

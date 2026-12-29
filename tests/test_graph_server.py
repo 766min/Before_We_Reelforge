@@ -7,8 +7,9 @@ import socket
 import time
 from collections.abc import Iterator
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import psycopg
 import pytest
@@ -67,6 +68,8 @@ GRAPH_ROUTES = [
     ("POST", "/reviews/run-1"),
     ("GET", "/admin/confirmations"),
     ("POST", "/admin/confirmations/run-1"),
+    ("GET", "/admin/recovery/run-1"),
+    ("POST", "/admin/recovery/run-1/verify-publication"),
     ("GET", "/admin/publications/unresolved"),
     ("GET", "/admin/publications/schedule"),
     ("GET", "/admin/schedule"),
@@ -82,7 +85,12 @@ def ready(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
             monkeypatch.setenv(name, value)
     monkeypatch.setenv("REELFORGE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("REELFORGE_GRAPH_ENABLED", "true")
-    for name in ("REELFORGE_PROMPT_LABEL", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+    for name in (
+        "REELFORGE_PROMPT_LABEL",
+        "REELFORGE_VIDEO_CLEANUP_ENABLED",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+    ):
         monkeypatch.delenv(name, raising=False)
     return tmp_path / "data"
 
@@ -290,6 +298,69 @@ def test_config_rev_follows_the_prompt_source(
     first = rev(url, "pk-1", "sk")
     assert rev(f"{url}/", "pk-1", "rotated") == first  # 같은 저장소의 비밀 키만 바꿨다
     assert len({first, rev("https://other.example.org", "pk-1", "sk"), rev(url, "pk-2", "sk")}) == 3
+
+
+@pytest.mark.parametrize("bad_value", ["TRUE", "False", "yes", "ture", "1"])
+def test_video_cleanup_switch_rejects_unclear_values(
+    ready: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outside_calls: list[str],
+    bad_value: str,
+) -> None:
+    monkeypatch.setenv("REELFORGE_VIDEO_CLEANUP_ENABLED", bad_value)
+    assert "REELFORGE_VIDEO_CLEANUP_ENABLED" in _stopped(outside_calls)
+
+
+def test_config_rev_tracks_video_cleanup_enabled(
+    ready: Path, monkeypatch: pytest.MonkeyPatch, wired: list[GraphAppConfig]
+) -> None:
+    def rev(value: str) -> str:
+        monkeypatch.setenv("REELFORGE_VIDEO_CLEANUP_ENABLED", value)
+        graph_server.graph_app_from_env()
+        runner = wired[-1].scheduled_run
+        assert isinstance(runner, TopicDiscoveryRunner)
+        return runner.config_rev
+
+    previous_settings = {
+        name: os.getenv(name) or "" for name in (*graph_server.SETTINGS, graph_server.PROMPT_LABEL)
+    }
+    previous_rev = sha256(json.dumps(previous_settings, sort_keys=True).encode()).hexdigest()[:16]
+    unset_rev = rev("")
+    assert unset_rev == previous_rev
+    assert rev("false") == unset_rev
+    enabled_rev = rev("true")
+    assert enabled_rev != unset_rev
+
+    from langchain_core.runnables import RunnableConfig
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, StateGraph
+    from typing_extensions import TypedDict
+
+    from reelforge import runs
+
+    class Saved(TypedDict):
+        run_id: str
+        config_rev: str
+        resumed: bool
+
+    builder = StateGraph(Saved)
+    builder.add_node("resume", lambda state: {"resumed": True})
+    builder.add_edge(START, "resume")
+    builder.add_edge("resume", END)
+    saver = InMemorySaver()
+    old = builder.compile(checkpointer=saver).with_config(
+        {"metadata": {"config_rev": previous_rev}}
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "old-run"}}
+    old.update_state(config, {"run_id": "old-run", "config_rev": previous_rev}, as_node=START)
+    new = builder.compile(checkpointer=saver).with_config({"metadata": {"config_rev": unset_rev}})
+    assert runs._saved(cast(runs.Graph, new), config, "old-run").next == ("resume",)
+    enabled = builder.compile(checkpointer=saver).with_config(
+        {"metadata": {"config_rev": enabled_rev}}
+    )
+    with pytest.raises(FatalError, match="설정 버전"):
+        runs._saved(cast(runs.Graph, enabled), config, "old-run")
+    assert new.invoke(None, config)["resumed"] is True
 
 
 @pytest.fixture

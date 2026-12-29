@@ -189,7 +189,7 @@ adoption, even with an administrator response.
 set and lowest `STORED` TIL and checks the stored bytes. The [pipeline at
 the pinned base](../src/reelforge/pipeline.py) uses the default
 `read_comparison(first, sources)`, which returns `None`. Open PR #273 adds
-`0018_original_comparisons.sql`, `save` and `read` by comparison ID, and a
+`0019_original_comparisons.sql`, `save` and `read` by comparison ID, and a
 `latest` lookup by first TIL and source set. Its P02 wrapper can run the judge
 and save the proof. ADOPT reads the adapter's `OriginalComparison`. A lookup
 with no row returns `None`. A malformed proof raises `ValueError` from
@@ -203,8 +203,8 @@ TIL's document ID, version, hash, and evaluation ID. On resume, resolve the
 first TIL and current source set independently and compare the loaded proof
 with the decision using `TilAdoption.matches` and ADOPT's basis check. Added,
 removed, or changed originals and a different first TIL invalidate the previous
-proof. A later TIL needs a passing revision comparison and a `CLEAR` evaluation
-for the previous version. Mandatory gates also apply after administrator
+proof. A later TIL needs a passing revision comparison and a latest `CLEAR` evaluation
+for each earlier stored version. Mandatory gates also apply after administrator
 approval. After automatic adoption, a changed basis or evaluation requires
 administrator confirmation if those gates pass.
 
