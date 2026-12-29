@@ -328,7 +328,11 @@ def check_til(s: State) -> Command[str]:
     return Command(update=update, goto="ADOPT")
 
 
-def select(s: State) -> Update:
+def select(
+    s: State,
+    can_override: Callable[[State, str], bool] | None = None,
+    reevaluated: Callable[[State], Mapping[str, Result]] | None = None,
+) -> Update:
     """H01. 답에 담긴 reviewer_id와 role은 서버가 로그인 정보로 채워야 한다."""
     override = s["next_action"] == "HUMAN_REVIEW_REQUIRED"
     choices = s["override_ids"] if override else s["eligible_ids"]
@@ -359,10 +363,31 @@ def select(s: State) -> Update:
         *(("reevaluate",) if held else ()),
     )
     error = _answer_error(answer, request_id, decisions)
+    if (
+        not error
+        and override
+        and answer.get("decision") == "select"
+        and answer.get("role") == "ADMIN"
+        and answer.get("selected_id") in choices
+        and reevaluated is not None
+    ):
+        if found := reevaluated(s):
+            return {
+                "answer_error": "",
+                "decision": "reaggregate",
+                **_select_again(s, found, close_selection=False),
+            }
     if not error:
         if answer.get("role") != "ADMIN":
             error = "콘티를 정할 권한이 없습니다."
         elif answer["decision"] == "select" and answer.get("selected_id") not in choices:
+            error = "고를 수 없는 콘티입니다."
+        elif (
+            override
+            and answer["decision"] == "select"
+            and can_override is not None
+            and can_override(s, answer["selected_id"]) is not True
+        ):
             error = "고를 수 없는 콘티입니다."
         elif override and not _filled(answer.get("feedback")):
             error = "기준 미달 콘티를 정한 이유가 필요합니다."
@@ -489,7 +514,7 @@ def _replace_keys(s: State, new: Mapping[str, str]) -> Update:
     }
 
 
-def _select_again(s: State, found: Mapping[str, Result]) -> Update:
+def _select_again(s: State, found: Mapping[str, Result], *, close_selection: bool = True) -> Update:
     """고른 뒤 나온 재평가로 바꿔 E02에서 다시 고르게 한다. 이전 평가와 선정은 남긴다."""
     old = {
         (s["results"][key]["candidate_id"], s["results"][key]["revision"]): key
@@ -505,7 +530,7 @@ def _select_again(s: State, found: Mapping[str, Result]) -> Update:
     update: Update = {
         "results": dict(found),
         **_replace_keys(s, {old[target]: key for target, key in new.items()}),
-        **_close_selection(s),
+        **(_close_selection(s) if close_selection else {}),
     }
     # 이 표시는 남아서, 관리자가 고른 뒤 재평가가 또 와도 자동으로 정하지 않고 다시 묻는다
     if _over_limit(s, found):
@@ -666,7 +691,12 @@ def _writer(s: State) -> str:
 def _after_select(s: State) -> str:
     if s["answer_error"]:
         return "H01"
-    return {"select": "CHECK", "regenerate": "P04", "reevaluate": "E01"}.get(s["decision"], END)
+    return {
+        "select": "CHECK",
+        "regenerate": "P04",
+        "reevaluate": "E01",
+        "reaggregate": "E02",
+    }.get(s["decision"], END)
 
 
 def _after_check(s: State) -> str:
@@ -735,7 +765,7 @@ def build_graph(
         "ADOPT": lambda s: adopt(s, check_adoption, save_adoption),
         "H00": check_til,
         "E02": evaluate,
-        "H01": select,
+        "H01": lambda s: select(s, can_override, reevaluated),
         "CHECK": check,
         "H02": review,
         "LATER": wait_for_check,
@@ -783,7 +813,7 @@ def build_graph(
         "VERIFY_TIL": END,
     }
     branch("E02", lambda s: after_evaluation[s["next_action"]], "P04", "P05", "CHECK", "H01", END)
-    branch("H01", _after_select, "H01", "CHECK", "P04", "E01", END)
+    branch("H01", _after_select, "H01", "CHECK", "P04", "E01", "E02", END)
     branch("CHECK", _after_check, "E02", "M01", END)
     branch("H02", _after_review, "H02", "S01", "CHECK", "P04", "P05", END)
     for name, after in (("S01", ["S02"]), ("S02", ["B01", "H02"]), ("F01", [END]), ("C01", [END])):

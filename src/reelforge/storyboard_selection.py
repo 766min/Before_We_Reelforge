@@ -123,7 +123,7 @@ class StoryboardSelection:
         latest = self.latest_evaluation(row["candidate_id"], row["revision"])
         if latest is None or latest.evaluation_id != ev.evaluation_id:
             return False
-        if not self._matches_versions(ev) or board.release != "CLEAR":
+        if not self._matches_versions(ev) or board.release not in ("CLEAR", "UNKNOWN"):
             return False
         if ev.fabricated_experience or ev.fact_reversal:
             return False

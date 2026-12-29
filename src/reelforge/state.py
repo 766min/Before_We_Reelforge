@@ -135,7 +135,7 @@ class State(Input, total=False):
         "VERIFY_TIL",
     ]
 
-    # 사람이 H01이나 H02에서 고른 것과 그때 남긴 의견
+    # H01·H02의 결정. reaggregate는 H01 대기 중 새 평가를 발견한 내부 분기이며 사람의 답이 아니다
     decision: Literal[
         "select",
         "regenerate",
@@ -144,6 +144,7 @@ class State(Input, total=False):
         "redo_video",
         "edit_conti",
         "discard",
+        "reaggregate",
     ]
     feedback: str
     # 받아들인 답을 차례로 쌓는다. 지우거나 고치지 않는다

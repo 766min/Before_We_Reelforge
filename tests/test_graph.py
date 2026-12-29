@@ -340,6 +340,75 @@ def test_admin_cannot_choose_a_wrong_or_restricted_storyboard() -> None:
     assert run.status == "DISCARDED"
 
 
+def test_admin_override_rechecks_candidate_after_waiting() -> None:
+    allowed = True
+    run = Run(
+        (59, 55, 40),
+        master=55,
+        can_override=lambda s, key: allowed,
+        can_produce=lambda s: False,
+    ).start()
+    assert run.waiting["choices"] == ["m@1"]
+    allowed = False
+    run.resume(run.answer(decision="select", selected_id="m@1", feedback="이유"))
+    assert "고를 수 없는" in run.waiting["error"]
+    assert not run.state.get("selected_id")
+    assert "M01" not in run.calls
+
+
+def test_unknown_release_can_be_selected_but_cannot_be_produced() -> None:
+    release = "UNKNOWN"
+    run = Run(
+        (59, 55, 40),
+        master=55,
+        can_override=lambda s, key: release in ("CLEAR", "UNKNOWN"),
+        can_produce=lambda s: release == "CLEAR",
+    ).start()
+    assert run.state["override_ids"] == ["m@1"]
+    assert run.waiting["choices"] == ["m@1"]
+    run.resume(run.answer(decision="select", selected_id="m@1", feedback="점수 미달 확인"))
+    assert (run.state["basis"], run.state["production"]) == ("ADMIN_OVERRIDE", "BLOCK")
+    assert run.status == "HELD"
+    assert "M01" not in run.calls
+
+    blocked = Run(
+        (59, 55, 40),
+        master=55,
+        can_override=lambda s, key: False,
+    ).start()
+    assert blocked.state["override_ids"] == []
+    assert blocked.waiting["choices"] == []
+
+
+def test_new_evaluation_while_admin_waits_is_reaggregated_without_accepting_answer() -> None:
+    pending = True
+
+    def new_evaluation(s: State) -> dict[str, Result]:
+        nonlocal pending
+        if not pending:
+            return {}
+        pending = False
+        return {"m@1:new": result("m@1:new", 85)}
+
+    run = Run((59, 55, 40), master=55, reevaluated=new_evaluation).start()
+    run.resume(run.answer(decision="select", selected_id="m@1", feedback="옛 평가"))
+    assert run.state["selected_id"] == "m@1:new"
+    assert run.state["basis"] == "SINGLE_PASS"
+    assert run.state["decision"] == "reaggregate"
+    assert run.state["answers"] == []
+    assert run.state.get("closed_selections", []) == []
+
+
+def test_admin_discard_does_not_reaggregate_while_waiting() -> None:
+    def unexpected_reevaluation(s: State) -> dict[str, Result]:
+        raise AssertionError("discard must not read new evaluations")
+
+    run = Run((59, 55, 40), master=55, reevaluated=unexpected_reevaluation).start()
+    run.resume(run.answer(decision="discard", feedback="폐기"))
+    assert run.status == "DISCARDED"
+    assert run.state["answers"][-1]["decision"] == "discard"
+
+
 @pytest.mark.parametrize(
     ("general", "action"),
     [

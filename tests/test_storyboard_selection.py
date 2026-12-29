@@ -232,7 +232,7 @@ def test_judge_rejects_mismatched_or_tampered_records(
         sel.judge(_base_state(row), "k1", row)
 
 
-def test_can_override_allows_only_score_shortfall_on_clear_latest() -> None:
+def test_can_override_allows_only_score_shortfall_on_unblocked_latest() -> None:
     board = _stored_board()
     ev = _stored_eval(total=72, decision="REVISE")
     row = _row(score=72)
@@ -245,6 +245,19 @@ def test_can_override_allows_only_score_shortfall_on_clear_latest() -> None:
         check_til=check_ok,
     )
     assert sel.can_override(_base_state(row), "k1") is True
+    unknown_sel = _selection(
+        {("cand-a", 1): _stored_board(release="UNKNOWN")},
+        {"ev-1": ev},
+        check_til=check_ok,
+    )
+    assert unknown_sel.can_override(_base_state(row), "k1") is True
+    assert unknown_sel.can_produce(_base_state(row)) is False
+    unknown_pass = _selection(
+        {("cand-a", 1): _stored_board(release="UNKNOWN")},
+        {"ev-1": _stored_eval(total=85, decision="PASS")},
+        check_til=check_ok,
+    )
+    assert unknown_pass.can_produce(_base_state(_row(score=85))) is False
 
     cases: list[
         tuple[StoredStoryboard, StoredEvaluation, dict[Any, Any] | None, dict[str, Any]]
@@ -264,7 +277,7 @@ def test_can_override_allows_only_score_shortfall_on_clear_latest() -> None:
         (board, _stored_eval(total=72, decision="EXCLUDE", fabricated_experience=True), None, {}),
         (board, _stored_eval(total=72, decision="EXCLUDE", fact_reversal=True), None, {}),
         (_stored_board(release="BLOCK"), ev, None, {}),
-        (_stored_board(release="UNKNOWN"), ev, None, {}),
+        (_stored_board(release="INVALID"), ev, None, {}),
         (board, ev, {("cand-a", 1): None}, {}),
         (board, ev, {("cand-a", 1): _stored_eval("ev-new", total=72, decision="REVISE")}, {}),
         (board, ev, None, {"check_til": None}),
