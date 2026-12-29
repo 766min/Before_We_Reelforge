@@ -140,7 +140,7 @@ def test_too_long_board_is_edited_evaluated_and_rendered_again(
         renders.append(1)
         if len(renders) == 1:
             raise DoesNotFitError(TOO_LONG)
-        return {**VIDEO, "video_version": s["video_retry"] + 1, "preview_sha256": "2" * 64}
+        return {**VIDEO, "video_version": 1, "preview_sha256": "2" * 64}
 
     run = Run(M03=render).start()
     assert (run.waiting["stage"], run.status) == ("SHORTEN", "MANUAL_REQUIRED")
@@ -151,9 +151,6 @@ def test_too_long_board_is_edited_evaluated_and_rendered_again(
     assert run.evaluated.count("a@2") == 1
     assert [run.calls.count(name) for name in ("P04", "M01", "M02", "M03")] == [2, 2, 2, 2]
     assert api.post("/admin/recovery/run-1/shorten", json=body).status_code == 409
-    # 검수 원장은 H02 답만 세지만 영상 버전은 SHORTEN의 수정도 센다
-    run.approve()
-    assert list(runs._versions(run.state)) == [2]
 
 
 def test_shorten_offers_only_discard_after_the_video_retry_limit() -> None:

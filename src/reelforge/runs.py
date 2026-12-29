@@ -297,7 +297,8 @@ def _video_answers(s: State) -> list[HumanAnswer]:
 
 
 def _same_reviews(s: State, saved: list[videos.Review], said: list[HumanAnswer]) -> bool:
-    for number, (row, each, version) in enumerate(zip(saved, said, _versions(s), strict=False), 1):
+    version = 1
+    for number, (row, each) in enumerate(zip(saved, said, strict=False), 1):
         expected = videos.Review(
             s["run_id"],
             number,
@@ -311,17 +312,8 @@ def _same_reviews(s: State, saved: list[videos.Review], said: list[HumanAnswer])
         )
         if row != expected or (row.request and row.request.digest() != each["target"]):
             return False
+        version += each["decision"] in ("redo_video", "edit_conti")  # 반려하면 새로 만든다
     return True
-
-
-def _versions(s: State) -> Iterator[int]:
-    """H02의 답마다 그때 본 영상의 버전. 반려하거나 글이 넘쳐 고치면 다음 버전을 만든다."""
-    version = 1
-    for each in s.get("answers", []):
-        if each["stage"] == "H02":
-            yield version
-        if each["stage"] in ("H02", "SHORTEN"):
-            version += each["decision"] in ("redo_video", "edit_conti")
 
 
 def _same_approval(run_id: str, saved: list[videos.Review], rounds: int) -> bool:

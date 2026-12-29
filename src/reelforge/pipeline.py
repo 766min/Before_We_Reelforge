@@ -248,7 +248,7 @@ def production_build(
         found = load_til(s)
         # 저장할 때에야 알면 콘티를 쓰는 AI 비용이 먼저 든다. 문구는 저장할 때와 같아 복구도 같다
         for persona in check_personas(services.records, node.speakers):
-            if persona.notion_page_id is None:
+            if not persona.hash_matches:  # 행이 없어도 거짓이다
                 raise FatalError(
                     "Personas에서 정확한 페르소나 판본을 찾지 못했습니다: "
                     f"{persona.speaker_id}@{persona.version}"
