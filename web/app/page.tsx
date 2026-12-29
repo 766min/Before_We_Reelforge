@@ -7,6 +7,7 @@ import { Confirmations } from "./confirmations";
 import { Login } from "./login";
 import { Members } from "./members";
 import { AskName } from "./name";
+import { ProgressBoard, useOverview } from "./progress";
 import { Publications } from "./publications";
 import { Recovery } from "./recovery";
 import { Reviews } from "./reviews";
@@ -24,6 +25,7 @@ const GOOGLE_ERRORS: Record<string, string> = {
 };
 
 const TABS = {
+  progress: "진행 상황",
   uploads: "TIL 올리기",
   members: "팀원 관리",
   adoptions: "TIL 확인",
@@ -36,7 +38,11 @@ const TABS = {
   recovery: "실행 복구",
 };
 const MENUS: { label: string; minor: boolean; tabs: (keyof typeof TABS)[] }[] = [
-  { label: "업무", minor: false, tabs: ["uploads", "adoptions", "selections", "reviews"] },
+  {
+    label: "업무",
+    minor: false,
+    tabs: ["progress", "uploads", "adoptions", "selections", "reviews"],
+  },
   {
     label: "관리",
     minor: true,
@@ -131,6 +137,9 @@ export default function Page() {
     // 처음 열 때 한 번만 한다
   }, []);
 
+  const overview = useOverview(!!(me?.name && me.role) && tab === "progress", () =>
+    run(async () => void (await enter())),
+  );
   const activeTab = me?.role === "USER" && ADMIN_ONLY.includes(tab) ? "uploads" : tab;
   return (
     <>
@@ -207,6 +216,16 @@ export default function Page() {
               </nav>
             ))}
           </>
+        )}
+        {me?.name && me.role && activeTab === "progress" && (
+          <ProgressBoard
+            overview={overview}
+            role={me.role}
+            go={(to, id) => {
+              setRunId(id);
+              setTab(to);
+            }}
+          />
         )}
         {me?.name && me.role === "ADMIN" && tab === "members" && (
           <Members me={me} accounts={accounts} busy={busy} run={run} refresh={refresh} />

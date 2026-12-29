@@ -11,6 +11,14 @@ from common.config import positive_int, require
 
 from .db import connect, failure
 
+# 실행 ID를 넣으면 checkpoint.open_locked가 잡는 잠금이 있는지 보는 SQL
+LOCKED = (
+    "exists (select 1 from pg_locks where locktype = 'advisory' and objsubid = 1"
+    " and granted and database = (select oid from pg_database"
+    " where datname = current_database())"
+    " and (classid::bigint << 32 | objid::bigint) = hashtextextended({}, 0))"
+)
+
 
 @contextmanager
 def open_to_read() -> Iterator[PostgresSaver]:
@@ -25,15 +33,9 @@ def open_to_read() -> Iterator[PostgresSaver]:
 
 
 def is_working(run_id: str) -> bool:
-    """누가 지금 실행을 돌리고 있는가. checkpoint.open_locked가 잡는 잠금이 있는지만 본다."""
+    """누가 지금 실행을 돌리고 있는가."""
     with connect() as conn:
-        row = conn.execute(
-            "select exists (select 1 from pg_locks where locktype = 'advisory' and objsubid = 1"
-            " and granted and database = (select oid from pg_database"
-            " where datname = current_database())"
-            " and (classid::bigint << 32 | objid::bigint) = hashtextextended(%s, 0))",
-            (run_id,),
-        ).fetchone()
+        row = conn.execute(f"select {LOCKED.format('%s')}", (run_id,)).fetchone()
     return bool(row and row[0])
 
 

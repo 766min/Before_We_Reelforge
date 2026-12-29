@@ -535,6 +535,41 @@ input.wide {
   clip-path: inset(50%);
 }
 
+/* 노트 하나가 지나는 다섯 단계 */
+.steps {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
+}
+.steps li {
+  padding: 8px 0 0;
+  border-top: 5px solid #eadcc4;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 600;
+}
+.steps .done {
+  border-color: #8fc7b1;
+}
+.steps .now {
+  border-color: var(--brand);
+  color: #8f3714;
+}
+.steps .stop {
+  border-color: #a3341a;
+  border-top-style: dashed;
+  color: #a3341a;
+}
+.history {
+  margin-top: 8px;
+  font-size: 15px;
+}
+.history li {
+  display: grid;
+  grid-template-columns: 1fr 90px 130px;
+  padding-block: 7px;
+}
+
 @media (max-width: 760px) {
   header,
   .row {

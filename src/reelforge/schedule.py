@@ -64,6 +64,12 @@ def _saved() -> str:
     return settings.read(KEY) or _default()
 
 
+def next_run() -> datetime | None:
+    """저장한 시각대로면 다음에 정제를 시작할 때."""
+    found: datetime | None = _trigger(_saved()).get_next_fire_time(None, datetime.now(KST))
+    return found
+
+
 class ScanSchedule:
     """DB에 저장한 시각이 기준이고, 스케줄러는 1분마다 그 값에 맞춘다."""
 
