@@ -237,10 +237,18 @@ def _client_for(
     email_addr: str,
     *,
     read_drive_sha256: Callable[[str], str] | None = lambda file_id: f"{1:064x}",
+    confirm_cleanup: Callable[[Any], None] | None = None,
 ) -> TestClient:
     app = FastAPI()
     register_exception_handlers(app)
-    app.include_router(confirm_router(build, QUIET, read_drive_sha256=read_drive_sha256))
+    app.include_router(
+        confirm_router(
+            build,
+            QUIET,
+            read_drive_sha256=read_drive_sha256,
+            confirm_cleanup=confirm_cleanup,
+        )
+    )
     token = users.login(email_addr, PASSWORD, "")
     return TestClient(app, cookies={COOKIE: token or ""})
 
@@ -576,7 +584,7 @@ def test_c01_done_without_external_id_finishes_run(
     req = snap.interrupts[0].value
     assert req["node"] == "C01" and req["needs"] == ""
 
-    client = _client_for(build, email_addr)
+    client = _client_for(build, email_addr, confirm_cleanup=lambda _: None)
     assert (
         client.post(
             f"{LIST}/{run_id}",
@@ -599,6 +607,42 @@ def test_c01_done_without_external_id_finishes_run(
     )
     assert done.status_code == 200
     assert done.json() == {"run_id": run_id, "run_status": "COMPENSATED", "request": None}
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+def test_c01_done_requires_cleanup_verifier_and_maps_manual_error_to_409(
+    pg_env: tuple[str, str],
+) -> None:
+    run_id, email_addr = pg_env
+    run = Run(
+        B01=lambda s: {"buffer_post_id": "", "publication": "FAILED"},
+        X01=lambda s: {"publication": "FAILED", "cleanup_verified": True},
+        C01=_manual_error("C01 정리 결과 불명"),
+    )
+    build = on_db(run)
+    snap = _start_to_confirm(run_id, build)
+    req_id = snap.interrupts[0].value["request_id"]
+    payload = {
+        "request_id": req_id,
+        "decision": "done",
+        "feedback": "서버 파일 삭제 확인",
+    }
+
+    missing_verifier = _client_for(build, email_addr, confirm_cleanup=None)
+    assert missing_verifier.post(f"{LIST}/{run_id}", json=payload).status_code == 503
+
+    def reject(state: Any) -> None:
+        raise ManualRequiredError("정리 대상 경로에 파일이 남아 있습니다.")
+
+    rejected_client = _client_for(build, email_addr, confirm_cleanup=reject)
+    rejected = rejected_client.post(f"{LIST}/{run_id}", json=payload)
+    assert rejected.status_code == 409
+
+    with open_run(run_id) as saver:
+        after = build(saver).get_state({"configurable": {"thread_id": run_id}})
+    assert run_status(after) == "MANUAL_REQUIRED"
+    assert after.interrupts[0].value["request_id"] == req_id
+    assert after.values["answers"] == snap.values["answers"]
 
 
 @pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")

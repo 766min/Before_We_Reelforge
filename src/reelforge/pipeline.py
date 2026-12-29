@@ -32,6 +32,8 @@ from .graph import NODES, Node, Update, build_graph
 from .intake_node import IntakeNode
 from .prompts import PinnedPilotPrompt
 from .publication_flow import ApprovedVideoStore, build_publication_nodes
+from .recovery_nodes import CleanupRunVideoNode, RecoverPublicationNode
+from .recovery_wiring import PrivateVideoStorage
 from .runs import Build, Graph
 from .state import State
 from .storyboard_evaluator import StoryboardEvaluator, confirm_current_til_sharing
@@ -104,11 +106,12 @@ def production_build(
     storyboards_folder_id: str,
     storyboard_folder: Path,
     video_folder: Path,
+    cleanup_enabled: bool = False,
 ) -> Build:
-    """til_build에 콘티, 제작, 게시(P04부터 F01까지)를 더 잇는다.
+    """til_build에 콘티, 제작, 게시·복구(P04부터 F01·X01·C01까지)를 더 잇는다.
 
-    X01, C01, server.py 연결(H01·H02·CONFIRM API, V01 스케줄),
-    Personas 행 사전 등록은 아직 밖에서 채워야 한다.
+    server.py 연결(H01·H02·CONFIRM API, V01 스케줄),
+    Personas 행 사전 등록은 밖에서 채워야 한다.
 
     빠지거나 허용되지 않은 설정은 여기서 막아 외부를 한 번도 부르지 않는다.
 
@@ -123,6 +126,7 @@ def production_build(
     storyboard_folder: AI가 쓴 콘티와 고정한 프롬프트 참조를 남기는 서버 폴더.
         본인만 열 수 있어야 한다.
     video_folder: 음성과 승인 전 영상을 두는 서버 폴더(/app/videos).
+    cleanup_enabled: True일 때만 C01의 전용 서버 영상 삭제를 허용한다. 기본값은 False다.
     """
     for label, value in (
         ("설정 버전", config_rev),
@@ -263,6 +267,7 @@ def production_build(
         publisher=services.publisher,
         can_share=can_share,
     )
+    storage = PrivateVideoStorage(video_folder.resolve(), cleanup_enabled=cleanup_enabled)
     return _build(
         til,
         evidence,
@@ -274,6 +279,12 @@ def production_build(
             **video_nodes(voice, load_til=load_til),
             "M01": speak,
             **publication.as_graph_nodes(),
+            "X01": RecoverPublicationNode(
+                services.publisher.result, storage.root, storage.can_cleanup
+            ),
+            "C01": CleanupRunVideoNode(
+                storage.root, storage.can_cleanup, storage.hold_storage, storage.remove_video
+            ),
         },
         config_rev=config_rev,
     )

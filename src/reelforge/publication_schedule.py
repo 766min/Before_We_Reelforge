@@ -6,21 +6,23 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import APIRouter, Depends, FastAPI
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.types import StateSnapshot
 
-from adapters import run_views, videos
-from common.exceptions import FatalError
+from adapters import run_records, run_views, videos
+from common.exceptions import FatalError, ManualRequiredError
 from ports.notifier import Notifier
 
 from . import runs
 from .auth import Token, current_admin, recheck_admin
 from .graph import RunStatus, run_status
+from .publication_nodes import read_booking
 from .runs import Build
+from .state import State
 
 logger = logging.getLogger(__name__)
 JOB_ID = "publication-check"
@@ -125,9 +127,32 @@ def _next_step(snapshot: StateSnapshot, current: datetime) -> Literal["CHECK", "
     return "CHECK" if all(e.startswith("RetryableError(") for e in errors) else "MANUAL"
 
 
+def _verification_matches(snapshot: StateSnapshot) -> bool:
+    intent = run_records.pending_verification(snapshot.values["run_id"])
+    if intent is None:
+        return True
+    try:
+        booking = read_booking(cast(State, snapshot.values))
+    except (FatalError, ManualRequiredError):
+        return False
+    return bool(
+        snapshot.next == ("V01",)
+        and booking is not None
+        and booking.status == "DONE"
+        and not booking.in_progress
+        and (
+            snapshot.values.get("approval_digest"),
+            booking.operation_key,
+            snapshot.values.get("buffer_post_id"),
+        )
+        == intent
+        and booking.external_id == intent[2]
+    )
+
+
 def _require_check(current: datetime) -> Callable[[StateSnapshot], None]:
     def check(snapshot: StateSnapshot) -> None:
-        if _next_step(snapshot, current) != "CHECK":
+        if _next_step(snapshot, current) != "CHECK" or not _verification_matches(snapshot):
             raise _SkipPublicationCheck()
 
     return check
@@ -155,10 +180,12 @@ def unresolved(build: Build) -> list[dict[str, Any]]:
                 continue
             stages = snapshot.next or tuple(task.name for task in snapshot.tasks)
             recorded = videos.publication(run_id)
+            mismatch = step == "CHECK" and not _verification_matches(snapshot)
             found.append(
                 {
                     "run_id": run_id,
-                    "action": "RETRY" if step == "CHECK" else "MANUAL",
+                    "action": "RETRY" if step == "CHECK" and not mismatch else "MANUAL",
+                    **({"reason": "VERIFICATION_MISMATCH"} if mismatch else {}),
                     "stage": stages[0] if stages else None,
                     "publication": snapshot.values.get("publication"),
                     # 체크포인트와 게시 원장의 게시물 ID가 다르면 둘 다 보고 판단한다

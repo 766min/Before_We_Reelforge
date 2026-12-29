@@ -36,6 +36,7 @@ class GraphAppConfig:
         | None
     ) = None
     read_drive_sha256: Callable[[str], str] | None = drive_video_sha256
+    confirm_cleanup: Callable[[State], None] | None = None
     publication_check_interval: int = 60
     extra_routers: Sequence[APIRouter] = ()
 
@@ -47,6 +48,7 @@ def build_graph_routers(config: GraphAppConfig) -> tuple[APIRouter, ...]:
             config.build,
             config.notifier,
             read_drive_sha256=config.read_drive_sha256,
+            confirm_cleanup=config.confirm_cleanup,
         ),
         publication_schedule_router(
             config.build,

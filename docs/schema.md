@@ -675,6 +675,8 @@ V1.1의 `workflow_runs`를 바탕으로 한다. 여기서는 다른 데이터가
 
 [PR #139](https://github.com/766min/Before_We_Reelforge/pull/139) 당시에는 `(run_id, answer_no, answered_at, decision, target, actor)`가 모두 같아야 중복이었다. 체크포인트 저장 직전에 중단되면 같은 순번에 폐기와 승인이 모두 남을 수 있었다.
 
+[0018](../src/adapters/migrations/0018_recovery_verification.sql)은 수동 게시 확인 시작 이벤트에 관리자 ID, 승인 해시, 예약 작업 키, 게시물 ID를 연결한다. 확인 시각은 이벤트 생성 시각이며 의견 원문은 저장하지 않는다. 체크포인트를 저장하기 전에도 실행을 `PUBLISHING`으로 기록해 중단 후 확인 대상으로 찾는다.
+
 [0008](../src/adapters/migrations/0008_saved_answers.sql)은 실행별 응답 순번에 유일성 제약을 건다. [응답 순번 중복 확인](database.md#응답-순번-중복-확인)에서 중복이 나오면 마지막 행만 남기지 말고 체크포인트와 대조한다. 중복이 남아 있으면 `UniqueViolation`으로 적용이 취소된다. [마이그레이션 테스트](../tests/adapters/test_migrate.py)에서 기존 행과 제약이 유지되고 `schema_migrations`에 `0008`이 기록되지 않는 경우와 정상 적용 후 재실행해도 변경이 없는 경우를 확인한다.
 
 **제안** · 요청 시도까지 추적해야 한다면 확정된 결정과 구분할 별도 시도 ID를 검토한다.
