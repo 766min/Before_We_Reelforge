@@ -1,17 +1,20 @@
 """채택한 정제본과 그 원문, 앞 판본의 행을 Notion Documents에 한 번만 만든다."""
 
 import re
+from typing import Any
 
 from adapters import adoptions, documents, resources
 from adapters.db import connect
-from adapters.notion import _page_id
+from adapters.notion import _page_id, _same_content
 from adapters.save_once import create_row
 from common.exceptions import ManualRequiredError
 from ports.files import FileStore
-from ports.records import RecordStore
+from ports.records import RecordStore, Values
 
 from .adoption_evidence import AdoptionEvidenceReader, _parse_markdown, _ParsedMarkdown
 from .contracts.documents import DocumentRef, StoredTil
+
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def register(
@@ -32,27 +35,73 @@ def register(
     while found := documents.previous_stored(ref.document_id, (older or [ref])[-1].version):
         older.append(DocumentRef(document_id=ref.document_id, version=found.version))
 
-    pages: dict[int, str] = {}
     previous = None
+    verified_older: list[tuple[DocumentRef, str, dict[str, Any]]] = []
     for old in reversed(older):
-        previous = _saved_page(records, old.document_id, old.version) or _save_til(
+        old_page_id, old_row = _save_til(
             reader, records, old, _read(reader, old), question, previous, "DRAFT", run_id
         )
-        pages[old.version] = previous
+        verified_older.append((old, old_page_id, old_row))
+        previous = old_page_id
 
-    if not _saved_page(records, ref.document_id, ref.version):
-        for old in reversed(older):
-            with connect() as conn:
-                history = adoptions.history(conn, old)
-            if any(record.decision == "APPROVED" for record in history):
+    with connect() as conn:
+        higher_versions = [
+            int(row[0])
+            for row in conn.execute(
+                "select version from document_versions"
+                " where document_id = %s and version > %s and status = 'STORED'"
+                " order by version",
+                (ref.document_id, ref.version),
+            ).fetchall()
+        ]
+        newer_approved = any(
+            (latest := adoptions.latest(conn, DocumentRef(document_id=ref.document_id, version=v)))
+            is not None
+            and latest.decision == "APPROVED"
+            for v in higher_versions
+        )
+    desired_status = "SUPERSEDED" if newer_approved else "ACTIVE"
+
+    page_id, row = _save_til(
+        reader, records, ref, adopted, question, previous, desired_status, run_id
+    )
+    if row.get("Version Status") != desired_status:
+        records.set_status(
+            "Documents",
+            {"Document ID": ref.document_id, "Version": ref.version},
+            "Version Status",
+            desired_status,
+            page_id=page_id,
+        )
+    evaluation = reader.read_evaluation(ref)
+    if evaluation and row.get("Review Status") != evaluation.decision:
+        records.set_status(
+            "Documents",
+            {"Document ID": ref.document_id, "Version": ref.version},
+            "Review Status",
+            evaluation.decision,
+            page_id=page_id,
+        )
+
+    if not newer_approved and verified_older:
+        with connect() as conn:
+            approved_versions = {
+                old.version
+                for old, _, _ in verified_older
+                if any(record.decision == "APPROVED" for record in adoptions.history(conn, old))
+            }
+        for old, old_page_id, old_row in verified_older:
+            if old_row.get("Version Status") != "SUPERSEDED" and (
+                old.version in approved_versions or old_row.get("Version Status") == "ACTIVE"
+            ):
                 records.set_status(
                     "Documents",
                     {"Document ID": old.document_id, "Version": old.version},
                     "Version Status",
                     "SUPERSEDED",
-                    page_id=pages[old.version],
+                    page_id=old_page_id,
                 )
-    return _save_til(reader, records, ref, adopted, question, previous, "ACTIVE", run_id)
+    return page_id
 
 
 def _read(reader: AdoptionEvidenceReader, ref: DocumentRef) -> tuple[StoredTil, _ParsedMarkdown]:
@@ -72,7 +121,7 @@ def _save_til(
     previous: str | None,
     version_status: str,
     run_id: str,
-) -> str:
+) -> tuple[str, dict[str, Any]]:
     stored, parsed = read
     sources = [
         _save_source(reader, records, parsed.source_namespace, source_id, revision, run_id)
@@ -89,7 +138,16 @@ def _save_til(
     }
     if evaluation:
         values["Review Status"] = evaluation.decision
-    return _save(records, values, stored.drive_file_id, stored.sha256, previous, run_id)
+    return _save(
+        records,
+        values,
+        ref.document_id,
+        ref.version,
+        stored.drive_file_id,
+        stored.sha256,
+        previous,
+        run_id,
+    )
 
 
 def _save_source(
@@ -105,8 +163,6 @@ def _save_source(
         raise ManualRequiredError(f"원문의 revision이 시스템이 발급한 형식이 아닙니다: {source_id}")
     version = int(revision[1:])
     document_id = f"SRC::{namespace}::{source_id}"
-    if page := _saved_page(records, document_id, version):
-        return page
     source = reader.find_source(namespace, source_id, revision)
     if source is None or source.status != "SAVED" or not source.drive_file_id:
         raise ManualRequiredError(f"저장을 마친 원문이 아닙니다: {source_id}@{revision}")
@@ -120,31 +176,82 @@ def _save_source(
         "Version": version,
         "Type": "RAW",
     }
-    return _save(records, values, source.drive_file_id, source.sha256, previous, run_id)
+    return _save(
+        records,
+        values,
+        document_id,
+        version,
+        source.drive_file_id,
+        source.sha256,
+        previous,
+        run_id,
+    )[0]
 
 
 def _save(
     records: RecordStore,
     values: dict[str, str | int | float | list[str]],
+    document_id: str,
+    version: int,
     file_id: str,
     sha256: str,
     previous: str | None,
     run_id: str,
-) -> str:
-    values |= {
+) -> tuple[str, dict[str, Any]]:
+    full_values = values | {
         "Drive File ID": file_id,
         "Drive URL": f"https://drive.google.com/file/d/{file_id}/view",
         "Content Hash": sha256,
     }
     if previous:
-        values["Previous Version"] = [previous]
-    return _page_id(create_row(records, "Documents", values, run_id=run_id), "Documents")
+        full_values["Previous Version"] = [previous]
+    if verified := _verify_saved_page(records, document_id, version, full_values):
+        return verified
+    row = create_row(records, "Documents", full_values, run_id=run_id)
+    return _page_id(row, "Documents"), row
 
 
-def _saved_page(records: RecordStore, document_id: str, version: int) -> str | None:
-    """작업 기록에 적힌 페이지 ID. Notion은 조회 횟수에 한도가 있어 부르지 않는다."""
+def _verify_saved_page(
+    records: RecordStore, document_id: str, version: int, values: Values
+) -> tuple[str, dict[str, Any]] | None:
+    """이미 끝난 작업의 페이지를 ID로 직접 읽어, 같은 데이터 소스의 같은 행인지 확인한다."""
     work = resources.read(resources.operation_key("notion", "documents", document_id, version))
-    # 설정이 다른 데이터 소스로 바뀌었으면 create_row가 멈추게 둔다
-    if work and work.status == "DONE" and work.parent_id == records.source_id("Documents"):
-        return work.external_id
+    if (
+        work
+        and work.status == "DONE"
+        and work.parent_id == records.source_id("Documents")
+        and work.external_id
+    ):
+        try:
+            row = records.read(
+                "Documents", {"Document ID": document_id, "Version": version}, work.external_id
+            )
+            _same_content("Documents", row, values)
+        except ManualRequiredError:
+            _mark_doc_unknown(document_id, version)
+            raise
+        return work.external_id, row
     return None
+
+
+def _mark_doc_unknown(document_id: str, version: int) -> None:
+    """만든 행을 확인 필요로 남긴다. 아직 만들지 않았으면 남길 기록이 없다."""
+    work = resources.read(resources.operation_key("notion", "documents", document_id, version))
+    if (
+        work is not None
+        and work.status == "DONE"
+        and work.content_hash is not None
+        and _SHA256.fullmatch(work.content_hash)
+    ):
+        claim = resources.claim(
+            "notion",
+            "documents",
+            document_id,
+            version,
+            content_hash=work.content_hash,
+            parent_id=work.parent_id,
+        )
+        if claim.status == "DONE":
+            resources.unknown(claim)
+        else:
+            resources.release(claim)

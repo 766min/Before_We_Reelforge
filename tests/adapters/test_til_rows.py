@@ -58,17 +58,55 @@ class Notion(Service):  # type: ignore[misc]
         self.error: BaseException = RetryableError("한도")
         self.after_making = False
         self.statuses: list[tuple[int, int]] = []  # 상태를 바꾼 판과 그때의 행 수
+        self.trashed: set[str] = set()
+        self.row_sources: dict[str, str] = {}
+        self.status_errors: list[tuple[BaseException, bool]] = []
+
+    def _trashed_ids(self) -> set[str]:
+        return {pid for item in self.trashed for pid in notion._page_ids(item)}
 
     def find(self, database: str, key: Any, *, source_id: str | None = None) -> Any:
         self.queries += 1
-        return super().find(database, key, source_id=source_id or self.source_id(database))
+        assert (source_id or self.source_id(database)) == self.source_id(database)
+        if self.finding:
+            raise self.finding.pop()
+        trashed = self._trashed_ids()
+        rows = [
+            row
+            for row in self.made
+            if key.items() <= row.items() and notion._page_id(row, database) not in trashed
+        ]
+        if len(rows) > 1:
+            raise ManualRequiredError("여러 개")
+        if self.checked:
+            self.checked.pop()()
+        return rows[0] if rows else None
+
+    def read(self, database: str, key: Any, page_id: str) -> dict[str, Any]:
+        if notion._PAGE.fullmatch(page_id) is None:
+            raise ManualRequiredError("Notion에서 찾는 행과 다른 페이지가 왔습니다. 확인하세요.")
+        wanted = notion._page_ids(page_id)
+        matches = [row for row in self.made if notion._page_ids(row["url"]) == wanted]
+        if len(matches) != 1:
+            raise ManualRequiredError("Notion에서 찾는 행과 다른 페이지가 왔습니다. 확인하세요.")
+        row = matches[0]
+        pid = notion._page_id(row, database)
+        if self.row_sources.get(pid, self.source_id(database)) != self.source_id(database):
+            raise ManualRequiredError("Notion에서 찾는 행과 다른 페이지가 왔습니다. 확인하세요.")
+        if any(str(row.get(name)) != str(value) for name, value in key.items()):
+            raise ManualRequiredError("Notion에서 찾는 행과 다른 페이지가 왔습니다. 확인하세요.")
+        if pid in self._trashed_ids():
+            raise ManualRequiredError("Notion에서 찾는 행이 휴지통에 있습니다. 확인하세요.")
+        return dict(row)
 
     def create(self, database: str, values: dict[str, Any], **options: Any) -> Any:
         self.queries += 1
         self.address = {"url": "https://www.notion.so/" + os.urandom(16).hex()}
         if self.sent + 1 == self.fail_at:
             (self.after if self.after_making else self.before).append(self.error)
-        return super().create(database, values, **options)
+        row = super().create(database, values, **options)
+        self.row_sources[notion._page_id(row, database)] = self.source_id(database)
+        return row
 
     def set_status(
         self, database: str, key: Any, column: str, value: str, *, page_id: str | None = None
@@ -76,6 +114,13 @@ class Notion(Service):  # type: ignore[misc]
         assert value in notion.COLUMNS["NOTION_DOCUMENTS_DATA_SOURCE_ID"][column].split()[1:]
         row = self.find(database, key)
         notion._check_page(row, page_id)
+        if self.status_errors:
+            error, applied = self.status_errors.pop(0)
+            if not applied:
+                raise error
+            row[column] = value
+            self.statuses.append((row["Version"], len(self.made)))
+            raise error
         row[column] = value
         self.statuses.append((row["Version"], len(self.made)))
 
@@ -135,10 +180,12 @@ class World:
         documents.mark_stored(ref.document_id, ref.version, file_id)
         self.hashes[ref] = sha256(text.encode()).hexdigest()
 
-    def evaluate(self, ref: DocumentRef, decision: Any) -> None:
+    def evaluate(
+        self, ref: DocumentRef, decision: Any, *, evaluation_id: str | None = None
+    ) -> None:
         record = TilEvaluation(
             **ref.model_dump(),
-            evaluation_id=f"{ref.key}-ev",
+            evaluation_id=evaluation_id or f"{ref.key}-ev",
             run_id=self.run_id,
             rubric_version="v2",
             evaluator="judge",
@@ -267,7 +314,7 @@ def test_first_version_links_its_source_and_is_found_by_storyboards(world: World
     assert all(world.me not in str(raw[name]) for name in ("Title", "Document ID"))
 
 
-def test_registering_again_asks_notion_once_and_adds_nothing(world: World) -> None:
+def test_registering_again_verifies_pages_without_querying(world: World) -> None:
     first = world.source()
     world.document(first)
     ref = world.document(world.source(first), world.source())
@@ -275,8 +322,8 @@ def test_registering_again_asks_notion_once_and_adds_nothing(world: World) -> No
     count = len(world.notion.made)
     world.notion.queries = world.drive.sent = 0
     assert world.register(ref) == made
-    assert (world.notion.queries, len(world.notion.made)) == (1, count)
-    assert world.drive.sent == 1  # 앞 판본의 파일은 다시 읽지 않는다
+    assert (world.notion.queries, len(world.notion.made)) == (0, count)
+    assert world.drive.sent == 2  # 앞 판본의 파일도 함께 확인한다
 
 
 def test_sources_are_linked_once_each_in_order(world: World) -> None:
@@ -346,7 +393,7 @@ def test_earlier_adopted_version_is_superseded_first(world: World, rejected_late
     world.register(third)
     shown = {row["Version"]: row["Version Status"] for row in world.rows("NORMALIZED")}
     assert shown == {1: "SUPERSEDED", 2: "DRAFT", 3: "ACTIVE"}
-    assert world.notion.statuses == [(1, 3)]  # 새 채택본의 행을 만들기 전이다
+    assert world.notion.statuses == [(1, 4)]  # 새 채택본의 행을 만들고 확인한 뒤다
     world.register(third)
     assert len(world.notion.statuses) == 1
 
@@ -459,3 +506,137 @@ def test_row_waiting_for_a_person_is_not_linked(world: World) -> None:
     with pytest.raises(ManualRequiredError, match="사람이 확인"):
         world.register(world.document(source, topic="b"))
     assert len(world.notion.made) == 2
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [{"Drive File ID": "other-file"}, {"Content Hash": "b" * 64}, {"Version": 99}, "trashed"],
+)
+def test_tampered_or_trashed_raw_row_is_marked_unknown_and_not_linked(
+    world: World, tamper: dict[str, Any] | str
+) -> None:
+    source = world.source()
+    world.register(world.document(source, topic="a"))
+    raw = world.raw(source)
+    if tamper == "trashed":
+        world.notion.trashed.add(page(raw))
+    else:
+        assert isinstance(tamper, dict)
+        raw |= tamper
+    with pytest.raises(ManualRequiredError):
+        world.register(world.document(source, topic="b"))
+    work = resources.read(f"notion:documents:SRC::upload::{source.source_id}:v1")
+    assert work and work.status == "UNKNOWN"
+    assert len(world.notion.made) == 2
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        {"Drive File ID": "other-file"},
+        {"Content Hash": "b" * 64},
+        {"Source Documents": [OTHER_SOURCE]},
+        {"Version": 99},
+        "trashed",
+    ],
+)
+def test_tampered_or_trashed_earlier_normalized_row_is_marked_unknown(
+    world: World, tamper: dict[str, Any] | str
+) -> None:
+    source = world.source()
+    first = world.document(source)
+    world.register(first)
+    second = world.document(source)
+    first_row = world.row(first.document_id, 1)
+    if tamper == "trashed":
+        world.notion.trashed.add(page(first_row))
+    else:
+        assert isinstance(tamper, dict)
+        first_row |= tamper
+    with pytest.raises(ManualRequiredError):
+        world.register(second)
+    work = resources.read(f"notion:documents:{first.document_id}:v1")
+    assert work and work.status == "UNKNOWN"
+    assert len(world.notion.made) == 2
+
+
+def test_existing_draft_hold_row_is_synced_to_active_and_ready(world: World) -> None:
+    source = world.source()
+    first = world.document(source)
+    world.evaluate(first, "HOLD")
+    second = world.document(source)
+    world.register(second)
+    assert world.row(first.document_id, 1)["Version Status"] == "DRAFT"
+    assert world.row(first.document_id, 1)["Review Status"] == "HOLD"
+
+    world.evaluate(first, "READY", evaluation_id=f"{first.key}-ev2")
+    world.decide(first, APPROVE)
+    made = world.register(first)
+    row = world.row(first.document_id, 1)
+    assert made == page(row)
+    assert (row["Version Status"], row["Review Status"]) == ("ACTIVE", "READY")
+    assert len(world.rows("NORMALIZED")) == 2
+
+
+def test_out_of_order_adoption_syncs_older_to_superseded_and_keeps_newer_active(
+    world: World,
+) -> None:
+    source = world.source()
+    first = world.document(source)
+    second = world.document(source)
+    world.decide(second, APPROVE)
+    world.register(second)
+    assert world.row(first.document_id, 1)["Version Status"] == "DRAFT"
+    assert world.row(second.document_id, 2)["Version Status"] == "ACTIVE"
+
+    world.decide(first, APPROVE)
+    world.register(first)
+    assert world.row(first.document_id, 1)["Version Status"] == "SUPERSEDED"
+    assert world.row(second.document_id, 2)["Version Status"] == "ACTIVE"
+    assert len(world.rows("NORMALIZED")) == 2
+
+
+@pytest.mark.parametrize("error", [RetryableError("한도"), ManualRequiredError("모름")])
+def test_older_stays_active_when_newer_creation_fails_and_recovers_on_retry(
+    world: World, error: BaseException
+) -> None:
+    source = world.source()
+    first = world.document(source)
+    world.decide(first, APPROVE)
+    world.register(first)
+    second = world.document(source)
+    world.decide(second, APPROVE)
+
+    world.notion.fail_at = world.notion.sent + 1
+    world.notion.error = error
+    with pytest.raises(type(error)):
+        world.register(second)
+    assert world.row(first.document_id, 1)["Version Status"] == "ACTIVE"
+    assert len(world.rows("NORMALIZED")) == 1
+
+    if isinstance(error, RetryableError):
+        world.register(second)
+        assert world.row(first.document_id, 1)["Version Status"] == "SUPERSEDED"
+        assert world.row(second.document_id, 2)["Version Status"] == "ACTIVE"
+
+
+@pytest.mark.parametrize("applied", [False, True])
+def test_set_status_error_propagates_and_retry_converges(world: World, applied: bool) -> None:
+    source = world.source()
+    first = world.document(source)
+    world.decide(first, APPROVE)
+    world.register(first)
+    second = world.document(source)
+    world.decide(second, APPROVE)
+
+    world.notion.status_errors.append((RetryableError("한도"), applied))
+    with pytest.raises(RetryableError):
+        world.register(second)
+    assert world.row(second.document_id, 2)["Version Status"] == "ACTIVE"
+    assert world.row(first.document_id, 1)["Version Status"] == (
+        "SUPERSEDED" if applied else "ACTIVE"
+    )
+
+    world.register(second)
+    assert world.row(first.document_id, 1)["Version Status"] == "SUPERSEDED"
+    assert world.row(second.document_id, 2)["Version Status"] == "ACTIVE"
