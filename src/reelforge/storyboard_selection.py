@@ -4,11 +4,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from adapters import storyboards
-from common.exceptions import ManualRequiredError
+from common.exceptions import ManualRequiredError, RetryableError
 from ports.storyboards import StoredEvaluation, StoredStoryboard
 
 from .evaluation.scoring import Decision, StoryboardScore, score_storyboard
-from .graph import PASS_SCORE
+from .graph import PASS_SCORE, WRITES_STORYBOARD
 from .state import Result, State
 
 _REQUIRED_GATES = frozenset(
@@ -58,6 +58,21 @@ def _unique_key(base: str, used: set[str]) -> str:
     return f"{base}:{suffix}"
 
 
+_SNAPSHOT_READS = 3  # 평가가 계속 저장될 때 실행 잠금을 오래 쥐지 않게 이만큼만 다시 읽는다
+
+
+def _missing_scores(s: State, candidate_id: str, counts: dict[int, int]) -> bool:
+    rows = [row for row in s.get("results", {}).values() if row["candidate_id"] == candidate_id]
+    return any(
+        count
+        > max(
+            sum(row["revision"] == version and row["verdict"] == "SCORED" for row in rows),
+            *(row.get("scored_evaluation_counts", {}).get(version, 0) for row in rows),
+        )
+        for version, count in counts.items()
+    )
+
+
 @dataclass(frozen=True)
 class StoryboardSelection:
     """그래프 선정·제작 단계에서 콘티와 평가 기록을 DB 원장과 대조한다.
@@ -74,6 +89,7 @@ class StoryboardSelection:
     check_til: Callable[[State, str], bool] | None = None
     expected_rubric: str | None = None
     expected_policy: str | None = None
+    scored_evaluation_counts: Callable[[str], dict[int, int]] = storyboards.scored_evaluation_counts
 
     def _matches_versions(self, ev: StoredEvaluation) -> bool:
         return (
@@ -100,6 +116,15 @@ class StoryboardSelection:
         if loaded is None:
             raise ManualRequiredError(f"평가 기록과 저장된 콘티를 확인할 수 없습니다: {key}")
         ev, board = loaded
+        if _missing_scores(s, ev.candidate_id, self.scored_evaluation_counts(ev.candidate_id)):
+            latest = self.latest_evaluation(ev.candidate_id, ev.version)
+            if latest is not None and not self._matches_versions(latest):
+                raise ManualRequiredError(
+                    f"재평가 기준·선정 정책 버전이 실행 설정과 다릅니다: {key}"
+                )
+            if latest is None or latest.evaluation_id != ev.evaluation_id:
+                raise RetryableError(f"새 평가를 반영해 다시 집계해야 합니다: {key}")
+            raise ManualRequiredError(f"체크포인트에 없는 평가가 있습니다: {key}")
         if not self._matches_versions(ev):
             raise ManualRequiredError(f"평가 기준·선정 정책 버전이 실행 설정과 다릅니다: {key}")
         recomputed = _recompute(ev)
@@ -131,7 +156,7 @@ class StoryboardSelection:
         latest = self.latest_evaluation(row["candidate_id"], row["revision"])
         if latest is None or latest.evaluation_id != ev.evaluation_id:
             return False
-        if not self._matches_versions(ev) or board.release != "CLEAR":
+        if not self._matches_versions(ev) or board.release not in ("CLEAR", "UNKNOWN"):
             return False
         if ev.fabricated_experience or ev.fact_reversal:
             return False
@@ -142,7 +167,20 @@ class StoryboardSelection:
             return False
         if ev.decision not in ("REVISE", "EXCLUDE") or ev.total >= PASS_SCORE:
             return False
-        return self.check_til is not None and self.check_til(s, board.til_version) is True
+        if self.check_til is None or self.check_til(s, board.til_version) is not True:
+            return False
+        current = self._load(s, row)
+        latest = self.latest_evaluation(row["candidate_id"], row["revision"])
+        return (
+            current is not None
+            and current[0] == ev
+            and current[1] == board
+            and board.release in ("CLEAR", "UNKNOWN")
+            and latest == ev
+            and not _missing_scores(
+                s, ev.candidate_id, self.scored_evaluation_counts(ev.candidate_id)
+            )
+        )
 
     def can_produce(self, s: State) -> bool:
         """제작 직전에 선정된 콘티가 채택 TIL의 최신 PASS·CLEAR 평가인지 다시 확인한다."""
@@ -181,19 +219,50 @@ class StoryboardSelection:
         recomputed = _recompute(ev)
         if recomputed is None or (ev.total, ev.decision) != (recomputed.total, recomputed.decision):
             return False
-        return self.check_til is not None and self.check_til(s, board.til_version) is True
+        if self.check_til is None or self.check_til(s, board.til_version) is not True:
+            return False
+        current = self._load(s, row)
+        latest = self.latest_evaluation(row["candidate_id"], row["revision"])
+        return (
+            current is not None
+            and current[0] == ev
+            and current[1] == board
+            and board.release == "CLEAR"
+            and latest == ev
+            and not _missing_scores(
+                s, ev.candidate_id, self.scored_evaluation_counts(ev.candidate_id)
+            )
+        )
 
     def reevaluated(self, s: State) -> dict[str, Result]:
-        """expected 후보마다 그 뒤에 저장된 최신 평가를 찾아 새 키의 Result로 돌려준다."""
+        """expected 후보마다 그 뒤에 저장된 최신 평가를 찾아 새 키의 Result로 돌려준다.
+
+        콘티를 새로 쓰기 직전이면 끝나지 않은 평가 요청이 하나만 있어도 RetryableError를 낸다.
+        기다리면 풀리는 경우만 RetryableError고, 기록이 서로 어긋나면 ManualRequiredError다.
+        """
         results = s.get("results", {})
         used_ids = {row["evaluation_id"] for row in results.values()}
         used_keys = set(results)
         normalized_ref = s.get("normalized_ref", "")
         found: dict[str, Result] = {}
+        pending: list[str] = []
         for key in s.get("expected", []):
             current = results[key]
-            latest = self.latest_evaluation(current["candidate_id"], current["revision"])
-            if latest is None or latest.evaluation_id == current["evaluation_id"]:
+            # 읽는 사이 평가가 저장되면 횟수와 최신 평가가 어긋나므로 앞뒤 횟수가 같을 때만 쓴다
+            for _ in range(_SNAPSHOT_READS):
+                before = self.scored_evaluation_counts(current["candidate_id"])
+                latest = self.latest_evaluation(current["candidate_id"], current["revision"])
+                counts = self.scored_evaluation_counts(current["candidate_id"])
+                if before == counts:
+                    break
+            else:
+                raise RetryableError(f"읽는 동안 새 평가가 계속 저장됩니다: {key}")
+            if latest is None:
+                pending.append(key)
+                continue
+            if latest.evaluation_id == current["evaluation_id"]:
+                if _missing_scores(s, current["candidate_id"], counts):
+                    raise ManualRequiredError(f"체크포인트에 없는 이전 평가가 있습니다: {key}")
                 continue
             if (
                 latest.run_id != s["run_id"]
@@ -219,5 +288,8 @@ class StoryboardSelection:
                 "score": None if latest.decision == "HOLD" else latest.total,
                 "verdict": "HOLD" if latest.decision == "HOLD" else "SCORED",
                 "evaluation_id": latest.evaluation_id,
+                "scored_evaluation_counts": counts,
             }
+        if pending and (found or s.get("next_action") in WRITES_STORYBOARD):
+            raise RetryableError(f"최신 평가 결과를 기다리고 있습니다: {pending[0]}")
         return found

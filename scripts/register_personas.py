@@ -43,13 +43,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--folder-id",
         help=(
             "Drive 저장 폴더 ID. 생략하면 DRIVE_PERSONAS_FOLDER_ID 또는 "
-            "루트의 01_personas를 찾습니다."
+            "루트의 01_personas(없으면 01_persona)를 찾습니다."
         ),
     )
     parser.add_argument(
         "--include-voice-ids",
         action="store_true",
-        help="환경변수 TTS_VOICE_ID_* 값을 Notion Personas의 Voice ID 컬럼에 함께 적습니다.",
+        help=(
+            "최초 등록 시 환경변수 TTS_VOICE_ID_* 값을 Notion Personas의 Voice ID 컬럼에 "
+            "함께 적습니다. 이미 등록된 행의 Voice ID가 요청값과 다르면 ManualRequiredError로 "
+            "멈춥니다."
+        ),
     )
     return parser.parse_args(argv)
 

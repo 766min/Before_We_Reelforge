@@ -10,7 +10,7 @@ from typing import Any
 from fastmcp import Client
 
 from common.config import optional, require
-from common.exceptions import FatalError
+from common.exceptions import FatalError, ManualRequiredError
 from ports.files import FileStore
 from ports.records import RecordStore, Values
 from storyboard import generate
@@ -36,6 +36,7 @@ PERSONA_ROLES: dict[str, str] = {
     "master": "COMMON",
 }
 PERSONAS_FOLDER_NAME = "01_personas"
+PERSONAS_FOLDER_FALLBACK = "01_persona"
 _FOLDER_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -89,10 +90,10 @@ def resolve_persona_targets(
     root_folder_id: str | None = None,
     personas_folder_id: str | None = None,
 ) -> dict[str, tuple[str, str]]:
-    """Drive의 01_personas 폴더를 찾아 화자별 저장 위치와 파일 이름을 정한다.
+    """Drive의 01_personas(없으면 01_persona) 폴더를 찾아 화자별 저장 위치와 파일 이름을 정한다.
 
-    01_personas/{speaker_id} 하위 폴더가 미리 만들어져 있으면 그 안에 vNNN.md로 저장하고,
-    없으면 01_personas 폴더(또는 지정한 폴더) 바로 아래에 {speaker_id}-vNNN.md로 저장한다.
+    선택한 폴더 아래에 {speaker_id} 하위 폴더가 미리 만들어져 있으면 그 안에 vNNN.md로 저장하고,
+    없으면 선택한 폴더 바로 아래에 {speaker_id}-vNNN.md로 저장한다.
     """
     selected = tuple(speakers)
     for speaker_id in selected:
@@ -112,7 +113,22 @@ def resolve_persona_targets(
             raise FatalError("Drive 루트 폴더 ID를 확인하세요.")
 
     async def work(client: Client[Any]) -> dict[str, tuple[str, str]]:
-        base_id = base_id_override or await drive._shared(client, root, PERSONAS_FOLDER_NAME)
+        if base_id_override:
+            base_id = base_id_override
+        else:
+            plural = await drive._find(client, root, PERSONAS_FOLDER_NAME, is_folder=True)
+            singular = await drive._find(client, root, PERSONAS_FOLDER_FALLBACK, is_folder=True)
+            if plural is not None and singular is not None:
+                raise ManualRequiredError(
+                    "Drive에 01_personas와 01_persona 폴더가 모두 있습니다. "
+                    "DRIVE_PERSONAS_FOLDER_ID 또는 --folder-id로 지정하세요."
+                )
+            found = plural or singular
+            if found is None:
+                raise FatalError(
+                    "Drive에 01_personas(또는 01_persona) 폴더가 없습니다. 먼저 만들어 주세요."
+                )
+            base_id = found
         targets: dict[str, tuple[str, str]] = {}
         for speaker_id in selected:
             version = PERSONAS[speaker_id]
@@ -174,6 +190,10 @@ def register_persona(
 
     values: Values = notion_values
     row = create_row(records, "Personas", values, run_id=None)
+    if voice_id is not None and voice_id.strip() and row.get("Voice ID") != voice_id.strip():
+        raise ManualRequiredError(
+            f"이미 등록된 페르소나 행의 Voice ID가 요청값과 다릅니다: {speaker_id}@{version}"
+        )
     notion_page_id = _page_id(row, "Personas")
     return RegisteredPersona(
         speaker_id=speaker_id,

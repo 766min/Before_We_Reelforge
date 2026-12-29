@@ -33,7 +33,7 @@ from adapters.persona_records import (
 from adapters.persona_records import register_personas as register_all_personas
 from adapters.storyboard_bodies import StoryboardBodies
 from adapters.storyboard_records import StoryboardRecords
-from common.exceptions import FatalError
+from common.exceptions import FatalError, ManualRequiredError
 from ports.files import DocumentKind, Sharing, VideoFolder
 from ports.records import Database, Key, ScheduleExpectation, Values
 from storyboard.generate import PERSONAS
@@ -298,7 +298,16 @@ def test_resolve_persona_targets_uses_subfolders_or_root_folder(
         resolve_persona_targets()
 
     folder_kind = "application/vnd.google-apps.folder"
+    singular_folder = drive.add("root", "01_persona", folder_kind)
+    assert resolve_persona_targets(("ieum",)) == {
+        "ieum": (singular_folder["id"], "ieum-v001.md"),
+    }
+
     personas_folder = drive.add("root", "01_personas", folder_kind)
+    with pytest.raises(ManualRequiredError, match="모두 있습니다"):
+        resolve_persona_targets(("ieum",))
+
+    drive.files.remove(singular_folder)
     ieum_folder = drive.add(personas_folder["id"], "ieum", folder_kind)
 
     targets = resolve_persona_targets(("ieum", "suseong"))
@@ -518,3 +527,54 @@ def test_register_personas_stops_on_changed_guide_without_duplicate(
     with pytest.raises(FatalError, match="다른 내용"):
         register_all_personas(DriveFiles(), NotionRecords(), targets, speakers=("ieum",))
     assert len(fake_notion.tables["Personas"]) == 1
+
+
+@needs_db
+def test_register_persona_voice_id_mismatch_and_idempotency(
+    pg_personas: tuple[FakeDrive, _FakePersonasNotion],
+) -> None:
+    _, fake_notion = pg_personas
+    (folder_id, file_name) = resolve_persona_targets(("ieum",))["ieum"]
+    files, records = DriveFiles(), NotionRecords()
+
+    # Voice ID 없이 등록한 뒤 Voice ID를 붙여 재실행하면 중복 없이 ManualRequiredError를 낸다
+    register_persona(files, records, "ieum", folder_id=folder_id, file_name=file_name)
+    assert len(fake_notion.tables["Personas"]) == 1
+    with pytest.raises(ManualRequiredError, match="Voice ID가 요청값과 다릅니다: ieum@1"):
+        register_persona(
+            files,
+            records,
+            "ieum",
+            folder_id=folder_id,
+            file_name=file_name,
+            voice_id="voiceIeum",
+        )
+    assert len(fake_notion.tables["Personas"]) == 1
+
+    # Voice ID를 넣어 등록한 뒤 같은 값 또는 생략으로 재실행하면 멱등하게 성공한다
+    (suseong_folder, suseong_file) = resolve_persona_targets(("suseong",))["suseong"]
+    first = register_persona(
+        files,
+        records,
+        "suseong",
+        folder_id=suseong_folder,
+        file_name=suseong_file,
+        voice_id="voiceSuseong",
+    )
+    same = register_persona(
+        files,
+        records,
+        "suseong",
+        folder_id=suseong_folder,
+        file_name=suseong_file,
+        voice_id="voiceSuseong",
+    )
+    omitted = register_persona(
+        files,
+        records,
+        "suseong",
+        folder_id=suseong_folder,
+        file_name=suseong_file,
+    )
+    assert first.notion_page_id == same.notion_page_id == omitted.notion_page_id
+    assert len(fake_notion.tables["Personas"]) == 2
