@@ -699,3 +699,38 @@ def test_pg_run_that_cannot_continue_is_shown_as_manual(
         assert _unresolved(booked_run, build, monkeypatch) is None
     assert buffer.schedule_calls == calls
     assert (_status(booked_run), run_records.read(booked_run)) == (status, events)
+
+
+def test_next_step_manual_on_cancelled_and_check_on_v01_retryable() -> None:
+    from typing import cast
+
+    from langgraph.types import PregelTask
+
+    from reelforge.graph import run_status
+    from reelforge.publication_schedule import _next_step
+
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    cancelled_terminal = StateSnapshot(
+        values={"run_id": "r1", "approval_digest": "d1", "publication": "CANCELLED"},
+        next=(),
+        config={"configurable": {"thread_id": "r1"}},
+        metadata=None,
+        created_at=None,
+        parent_config=None,
+        tasks=(),
+        interrupts=(),
+    )
+    assert run_status(cancelled_terminal) == "MANUAL_REQUIRED"
+    assert _next_step(cancelled_terminal, now) == "MANUAL"
+
+    v01_retryable = StateSnapshot(
+        values={"run_id": "r2", "publication": "PENDING"},
+        next=("V01",),
+        config={"configurable": {"thread_id": "r2"}},
+        metadata=None,
+        created_at=None,
+        parent_config=None,
+        tasks=(PregelTask("v01-task", "V01", (), error=cast(Any, "RetryableError('timeout')")),),
+        interrupts=(),
+    )
+    assert _next_step(v01_retryable, now) == "CHECK"

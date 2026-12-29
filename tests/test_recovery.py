@@ -1,8 +1,10 @@
+import json
 import os
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Any
 from unittest.mock import Mock
 from uuid import uuid4
@@ -14,7 +16,7 @@ from langgraph.types import Interrupt, PregelTask, StateSnapshot
 from test_graph import Run, unknown  # type: ignore[import-not-found]  # tests is not a package
 from test_runs import QUIET, first, on_db, reply, reviewable  # type: ignore[import-not-found]
 
-from adapters import migrate, run_records
+from adapters import migrate, resources, run_records
 from adapters.checkpoint import open_run
 from adapters.resources import Record
 from adapters.run_records import Event
@@ -127,6 +129,8 @@ def test_saved_run_inspection_binds_read_only_production_evidence(locked_run: Mo
         read_booking=read_booking,
         publisher=publisher,
         review_recorded=recovery._saved_review_recorded,
+        read_cancelled_sync=recovery._saved_cancelled_sync,
+        read_publication_card=recovery._saved_publication_card,
     )
     assert plan == inspect.return_value
     assert not publisher.mock_calls
@@ -365,3 +369,210 @@ def test_published_recovery_reports_unresolved_file_effect(
     booking.assert_not_called()
     publisher.result.assert_not_called()
     publisher.schedule.assert_not_called()
+
+
+def test_cancelled_publication_requires_review_and_inspects_post(locked_run: Mock) -> None:
+    snapshot = SAVED._replace(
+        values={
+            "run_id": "run-1",
+            "approval_digest": "1" * 64,
+            "buffer_post_id": "post-1",
+            "publication": "CANCELLED",
+        },
+        next=(),
+    )
+    plan = plan_recovery(snapshot, [])
+    assert (plan.action, plan.reason) == ("MANUAL", "BOOKING_CANCELLED_REQUIRES_REVIEW")
+
+    locked_run.return_value.get_state.return_value = snapshot
+    publisher = Mock()
+    publisher.result.return_value = PostResult("CANCELLED", None)
+    inspected = inspect_recovery(
+        "run-1", locked_run, read_booking=lambda _: BOOKING, publisher=publisher
+    )
+    publisher.result.assert_called_once_with("post-1")
+    publisher.schedule.assert_not_called()
+    assert (inspected.action, inspected.reason, inspected.post) == (
+        "MANUAL",
+        "POST_CANCELLED",
+        PostResult("CANCELLED", None),
+    )
+
+    publisher.result.reset_mock()
+    publisher.result.return_value = PostResult("PUBLISHED", None)
+    published_plan = inspect_recovery(
+        "run-1", locked_run, read_booking=lambda _: BOOKING, publisher=publisher
+    )
+    assert (published_plan.action, published_plan.reason, published_plan.post) == (
+        "MANUAL",
+        "BOOKING_CANCELLED_REQUIRES_REVIEW",
+        PostResult("PUBLISHED", None),
+    )
+
+
+@pytest.mark.parametrize(
+    "sync_status, expected_checked, expected_unchecked",
+    [
+        (None, "POST_CANCELLED_NOTION_UNSYNCED", "BOOKING_CANCELLED_NOTION_UNSYNCED"),
+        ("PENDING", "POST_CANCELLED_NOTION_UNSYNCED", "BOOKING_CANCELLED_NOTION_UNSYNCED"),
+        ("SENT", "POST_CANCELLED_NOTION_UNSYNCED", "BOOKING_CANCELLED_NOTION_UNSYNCED"),
+        ("DONE", "POST_CANCELLED", "BOOKING_CANCELLED_REQUIRES_REVIEW"),
+        ("UNKNOWN", "POST_CANCELLED_NOTION_UNKNOWN", "BOOKING_CANCELLED_NOTION_UNKNOWN"),
+    ],
+)
+def test_cancelled_publication_reports_notion_sync_status(
+    locked_run: Mock,
+    sync_status: resources.Status | None,
+    expected_checked: str,
+    expected_unchecked: str,
+) -> None:
+    page_id = "a" * 32
+    expected_digest = sha256(
+        json.dumps([page_id, "post-1", "CANCELLED"]).encode("utf-8")
+    ).hexdigest()
+    card_record = resources.Record(
+        "notion:publications:video-1:v1", "DONE", page_id, None, "source-1", "3" * 64, False
+    )
+    snapshot = SAVED._replace(
+        values={
+            "run_id": "run-1",
+            "approval_digest": "1" * 64,
+            "buffer_post_id": "post-1",
+            "notion_id": page_id,
+            "video_id": "video-1",
+            "video_version": 1,
+            "publication": "CANCELLED",
+        },
+        next=(),
+    )
+    locked_run.return_value.get_state.return_value = snapshot
+    record = (
+        None
+        if sync_status is None
+        else resources.Record(
+            "notion:publication_cancelled:video-1:v1",
+            sync_status,
+            page_id,
+            None,
+            "source-1",
+            expected_digest,
+            False,
+        )
+    )
+    publisher = Mock()
+    publisher.result.return_value = PostResult("CANCELLED", None)
+    checked = inspect_recovery(
+        "run-1",
+        locked_run,
+        read_booking=lambda _: BOOKING,
+        publisher=publisher,
+        read_cancelled_sync=lambda _: record,
+        read_publication_card=lambda _: card_record,
+    )
+    assert (checked.action, checked.reason, checked.post) == (
+        "MANUAL",
+        expected_checked,
+        PostResult("CANCELLED", None),
+    )
+
+    unchecked = inspect_recovery(
+        "run-1",
+        locked_run,
+        read_booking=lambda _: BOOKING,
+        publisher=None,
+        read_cancelled_sync=lambda _: record,
+        read_publication_card=lambda _: card_record,
+    )
+    assert (unchecked.action, unchecked.reason, unchecked.post) == (
+        "MANUAL",
+        expected_unchecked,
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wrong_page_id",
+        "wrong_parent_id",
+        "wrong_content_hash",
+        "missing_card",
+        "card_not_done",
+        "no_card_reader",
+    ],
+)
+def test_cancelled_publication_done_evidence_mismatch_is_unverified(
+    locked_run: Mock, case: str
+) -> None:
+    page_id = "a" * 32
+    expected_digest = sha256(
+        json.dumps([page_id, "post-1", "CANCELLED"]).encode("utf-8")
+    ).hexdigest()
+    snapshot = SAVED._replace(
+        values={
+            "run_id": "run-1",
+            "approval_digest": "1" * 64,
+            "buffer_post_id": "post-1",
+            "notion_id": page_id,
+            "video_id": "video-1",
+            "video_version": 1,
+            "publication": "CANCELLED",
+        },
+        next=(),
+    )
+    locked_run.return_value.get_state.return_value = snapshot
+    sync_record = resources.Record(
+        "notion:publication_cancelled:video-1:v1",
+        "DONE",
+        "b" * 32 if case == "wrong_page_id" else page_id,
+        None,
+        "other-source" if case == "wrong_parent_id" else "source-1",
+        "0" * 64 if case == "wrong_content_hash" else expected_digest,
+        False,
+    )
+    card_record: resources.Record | None = (
+        None
+        if case == "missing_card"
+        else resources.Record(
+            "notion:publications:video-1:v1",
+            "SENT" if case == "card_not_done" else "DONE",
+            page_id,
+            None,
+            "source-1",
+            "3" * 64,
+            False,
+        )
+    )
+    card_reader: recovery.BookingLookup | None = (
+        None if case == "no_card_reader" else (lambda _: card_record)
+    )
+    publisher = Mock()
+    publisher.result.return_value = PostResult("CANCELLED", None)
+
+    checked = inspect_recovery(
+        "run-1",
+        locked_run,
+        read_booking=lambda _: BOOKING,
+        publisher=publisher,
+        read_cancelled_sync=lambda _: sync_record,
+        read_publication_card=card_reader,
+    )
+    assert (checked.action, checked.reason, checked.post) == (
+        "MANUAL",
+        "POST_CANCELLED_NOTION_UNVERIFIED",
+        PostResult("CANCELLED", None),
+    )
+
+    unchecked = inspect_recovery(
+        "run-1",
+        locked_run,
+        read_booking=lambda _: BOOKING,
+        publisher=None,
+        read_cancelled_sync=lambda _: sync_record,
+        read_publication_card=card_reader,
+    )
+    assert (unchecked.action, unchecked.reason, unchecked.post) == (
+        "MANUAL",
+        "BOOKING_CANCELLED_NOTION_UNVERIFIED",
+        None,
+    )

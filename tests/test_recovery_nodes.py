@@ -401,3 +401,66 @@ def test_graph_confirm_not_done_rechecks_c01_without_repeating_x01_or_booking(
     assert run.calls.count("C01") == 2 and not journal
     remove.assert_not_called()
     result.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("lookup", "expected_error"),
+    [
+        (PostResult("CANCELLED", None), "예약이 취소됐습니다. Buffer와 인스타그램을 확인하세요."),
+        (PostResult("SCHEDULED", None), "예약이 취소됐습니다. Buffer와 인스타그램을 확인하세요."),
+        (PostResult("PUBLISHED", None), "게시가 확인되었습니다. 게시 기록을 확인하세요."),
+        (RetryableError("temp"), "예약이 취소됐습니다. Buffer와 인스타그램을 확인하세요."),
+        (ManualRequiredError("manual"), "예약이 취소됐습니다. Buffer와 인스타그램을 확인하세요."),
+        (OSError("net"), "예약이 취소됐습니다. Buffer와 인스타그램을 확인하세요."),
+    ],
+)
+def test_x01_preserves_cancelled_ledger_even_on_result_error(
+    state: State,
+    ledger: SetBooking,
+    tmp_path: Path,
+    lookup: PostResult | BaseException,
+    expected_error: str,
+) -> None:
+    ledger("CANCELLED", "DONE", "known-post", False)
+    result = (
+        Mock(side_effect=lookup) if isinstance(lookup, BaseException) else Mock(return_value=lookup)
+    )
+    allowed = Mock()
+
+    update = RecoverPublicationNode(result, tmp_path, allowed)(state)
+
+    assert update == {
+        "buffer_post_id": "known-post",
+        "publication": "CANCELLED",
+        "cleanup_verified": False,
+        "publication_error": expected_error,
+    }
+    result.assert_called_once_with("known-post")
+    allowed.assert_not_called()
+
+
+def test_x01_records_cancelled_from_lookup_when_ledger_not_cancelled(
+    state: State,
+    ledger: SetBooking,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    ledger("SCHEDULED", "DONE", "known-post", False)
+    saved: list[tuple[str, str | None]] = []
+
+    def record_cancel(
+        request: object, status: str, *, buffer_post_id: str | None = None, **kw: object
+    ) -> object:
+        saved.append((status, buffer_post_id))
+        return object()
+
+    monkeypatch.setattr("reelforge.recovery_nodes.videos.save_publication", record_cancel)
+    result = Mock(return_value=PostResult("CANCELLED", None))
+    update = RecoverPublicationNode(result, tmp_path, Mock())(state)
+    assert update == {
+        "buffer_post_id": "known-post",
+        "publication": "CANCELLED",
+        "cleanup_verified": False,
+        "publication_error": "예약이 취소됐습니다. Buffer와 인스타그램을 확인하세요.",
+    }
+    assert saved == [("CANCELLED", "known-post")]

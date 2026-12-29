@@ -430,3 +430,65 @@ def test_0016_keeps_existing_uploads_and_creates_discoveries(
     assert rows("select topic_id, completed_change_id from learning_topic_discoveries") == [
         ("topic-1", 0)
     ]
+
+
+@needs_db
+def test_0020_allows_cancelled_status_and_preserves_rows(
+    empty_db: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new = "0020_publication_cancelled.sql"
+    run_before(new, tmp_path, monkeypatch)
+    digest = "0" * 64
+    with connect() as conn:
+        conn.execute("insert into workflow_runs values ('run-1', 'run-1', 'PUBLISHING')")
+        conn.execute(
+            "insert into users (user_id, email, google_sub) values ('u1', 'u@a.test', 's')"
+        )
+        conn.execute(
+            "insert into storyboard_candidates (candidate_id, run_id, speaker_id)"
+            " values ('c1', 'run-1', 'minji')"
+        )
+        conn.execute(
+            "insert into storyboard_versions (candidate_id, version, content_sha256, status,"
+            " til_version) values ('c1', 1, %s, 'RESERVED', 'til@1')",
+            (digest,),
+        )
+        conn.execute(
+            "insert into videos"
+            " (video_id, version, run_id, candidate_id, candidate_version, sha256)"
+            " values ('v1', 1, 'run-1', 'c1', 1, %s)",
+            (digest,),
+        )
+        conn.execute(
+            "insert into review_records (run_id, review_round, video_id, video_version, decision,"
+            " reviewer_id, reviewed_at, caption, channel_id, publish_at, approval_digest)"
+            " values ('run-1', 1, 'v1', 1, 'approve', 'u1', '2026-12-28T00:00:00Z',"
+            " 'cap', 'ch', '2099-01-01T00:00:00Z', %s)",
+            (digest,),
+        )
+        conn.execute(
+            "insert into publications"
+            " (run_id, review_round, approval_digest, status, buffer_post_id)"
+            " values ('run-1', 1, %s, 'SCHEDULED', 'post-1')",
+            (digest,),
+        )
+
+    with pytest.raises(FatalError, match="CheckViolation"), connect() as conn:
+        conn.execute("update publications set status = 'CANCELLED' where run_id = 'run-1'")
+
+    before = rows("select * from publications")
+    assert migrate.run() == [new]
+    assert rows("select * from publications") == before
+
+    with connect() as conn:
+        conn.execute("update publications set status = 'CANCELLED' where run_id = 'run-1'")
+    assert rows("select status, buffer_post_id from publications where run_id = 'run-1'") == [
+        ("CANCELLED", "post-1")
+    ]
+    with pytest.raises(FatalError, match="CheckViolation"), connect() as conn:
+        conn.execute("update publications set status = 'BOGUS' where run_id = 'run-1'")
+    with pytest.raises(FatalError, match="CheckViolation"), connect() as conn:
+        conn.execute(
+            "update publications set published_at = '2099-01-01T00:00:00Z' where run_id = 'run-1'"
+        )
+    assert migrate.run() == []
