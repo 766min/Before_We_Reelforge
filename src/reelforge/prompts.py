@@ -130,7 +130,11 @@ class _ResumePrompt(Protocol):
 
 @dataclass(frozen=True)
 class PinnedPilotPrompt:
-    """실행 ID별로 파일럿 프롬프트 참조와 템플릿·운영 여부를 고정한다."""
+    """실행 ID별로 파일럿 프롬프트 참조와 템플릿·운영 여부를 고정한다.
+
+    read_pin, save_pin: 고정 정보를 폴더 밖에도 남기는 저장소. 없으면 폴더의 파일을 잃은
+    기존 실행은 복구하지 못하고 ManualRequiredError로 멈춘다. 새 프롬프트로 잇지 않는다.
+    """
 
     folder: Path
     start_prompt: Callable[[], tuple[Prompt, str, bool]] = start_pilot_prompt

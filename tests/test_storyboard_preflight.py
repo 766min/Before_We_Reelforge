@@ -3,7 +3,8 @@
 import json
 import os
 import re
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -64,7 +65,9 @@ _DEFAULT_BOARD = to_saved(
     speaker_id="doldori",
     persona_version="doldori@1",
 )
-_DEFAULT_FACTS = tuple(SOURCE.sources)
+_DEFAULT_TIL = AdoptedTil(
+    TIL, SHA, SOURCE.topic, SOURCE.answer, SOURCE.visual_requirement, tuple(SOURCE.sources)
+)
 _UNSET: Any = object()
 
 
@@ -106,22 +109,20 @@ def _guard(
     board: StoredStoryboard | None = None,
     missing_board: bool = False,
     check_til: Callable[[str], bool | None] | None = lambda _: True,
-    read_til_facts: Any = _UNSET,
+    read_til: Any = _UNSET,
     find_body: Callable[[StoredStoryboard], FoundBody | None] | None = None,
     service: str = DEST[0],
     project: str = DEST[1],
 ) -> StoryboardPreflight:
     resolved = None if missing_board else (board or _stored_board())
-    facts_reader: Callable[[str], Sequence[Source] | None] | None = (
-        (lambda key: _DEFAULT_FACTS if key == TIL.key else None)
-        if read_til_facts is _UNSET
-        else read_til_facts
+    til_reader: Callable[[str], AdoptedTil | None] | None = (
+        (lambda key: _DEFAULT_TIL if key == TIL.key else None) if read_til is _UNSET else read_til
     )
     return StoryboardPreflight(
         destinations=destinations,
         read_board=lambda candidate_id, version: resolved,
         check_til=check_til,
-        read_til_facts=facts_reader,
+        read_til=til_reader,
         find_body=find_body,
         service=service,
         project=project,
@@ -268,7 +269,7 @@ def test_invalid_target_or_destination_skips_lookup_and_hides_input(
         destinations=frozenset({DEST, (service, project)}),
         read_board=fail_lookup,
         check_til=fail_lookup,
-        read_til_facts=fail_lookup,
+        read_til=fail_lookup,
         find_body=fail_lookup,
         service=DEST[0],
         project=DEST[1],
@@ -364,7 +365,7 @@ def test_revise_blocks_when_board_changes_during_check_til(
         destinations=frozenset({DEST}),
         read_board=lambda *_: current,
         check_til=mutate_during_check,
-        read_til_facts=lambda key: _DEFAULT_FACTS if key == TIL.key else None,
+        read_til=lambda key: _DEFAULT_TIL if key == TIL.key else None,
         service=DEST[0],
         project=DEST[1],
     )
@@ -596,7 +597,7 @@ def test_storyboard_node_with_pg16_and_preflight_allows_and_blocks(
         destinations=frozenset({DEST}),
         read_board=storyboards.read,
         check_til=lambda key: til_allowed and key == TIL.key,
-        read_til_facts=lambda key: tuple(SOURCE.sources) if key == TIL.key else None,
+        read_til=lambda key: _DEFAULT_TIL if key == TIL.key else None,
         find_body=find_body,
         service=DEST[0],
         project=DEST[1],
@@ -689,7 +690,7 @@ def test_pg_revise_storyboard_allows_unknown_and_blocks_blocked_board(
         destinations=frozenset({DEST}),
         read_board=storyboards.read,
         check_til=lambda key: key == TIL.key,
-        read_til_facts=lambda key: tuple(SOURCE.sources) if key == TIL.key else None,
+        read_til=lambda key: _DEFAULT_TIL if key == TIL.key else None,
         find_body=lambda b: FoundBody(f"drv-{pg_run}-1", saved),
         service=DEST[0],
         project=DEST[1],
@@ -790,15 +791,15 @@ def test_revise_rejects_same_id_version_with_different_body_or_hash() -> None:
         assert check_body.reason == "FIELDS_UNVERIFIED"
 
 
-@pytest.mark.parametrize("mutate_during", ["read_til_facts", "find_body"])
-def test_revise_blocks_when_board_changes_during_facts_or_body_lookup(mutate_during: str) -> None:
+@pytest.mark.parametrize("mutate_during", ["read_til", "find_body"])
+def test_revise_blocks_when_board_changes_during_til_or_body_lookup(mutate_during: str) -> None:
     current = _stored_board()
 
-    def read_facts(key: str) -> tuple[Source, ...] | None:
+    def read_til(key: str) -> AdoptedTil | None:
         nonlocal current
-        if mutate_during == "read_til_facts":
+        if mutate_during == "read_til":
             current = _stored_board(release="BLOCK")
-        return _DEFAULT_FACTS if key == TIL.key else None
+        return _DEFAULT_TIL if key == TIL.key else None
 
     def find_body(b: StoredStoryboard) -> FoundBody | None:
         nonlocal current
@@ -810,7 +811,7 @@ def test_revise_blocks_when_board_changes_during_facts_or_body_lookup(mutate_dur
         destinations=frozenset({DEST}),
         read_board=lambda *_: current,
         check_til=lambda _: True,
-        read_til_facts=read_facts,
+        read_til=read_til,
         find_body=find_body,
         service=DEST[0],
         project=DEST[1],
@@ -1001,9 +1002,18 @@ def test_sources_must_match_allowed_til_facts_verbatim() -> None:
         assert check.reason == "FIELDS_UNVERIFIED"
 
 
-@pytest.mark.parametrize("reader", [None, lambda _k: None, lambda _k: ()])
-def test_missing_or_empty_til_facts_fails_closed(reader: Any) -> None:
-    guard = _guard(read_til_facts=reader)
+@pytest.mark.parametrize(
+    "reader",
+    [
+        None,
+        lambda _k: None,
+        lambda _k: replace(_DEFAULT_TIL, facts=()),
+        lambda _k: replace(_DEFAULT_TIL, facts=_DEFAULT_TIL.facts + _DEFAULT_TIL.facts[:1]),
+        lambda _k: replace(_DEFAULT_TIL, ref=TIL.model_copy(update={"version": 2})),
+    ],
+)
+def test_missing_or_mismatched_til_fails_closed(reader: Any) -> None:
+    guard = _guard(read_til=reader)
     check = guard.check(
         _prompt(_gen_payload()),
         purpose="GENERATE_STORYBOARD",
@@ -1013,6 +1023,108 @@ def test_missing_or_empty_til_facts_fails_closed(reader: Any) -> None:
     assert check.allowed is False
     assert check.fields_ok is False
     assert check.reason == "FIELDS_UNVERIFIED"
+
+
+@pytest.mark.parametrize("purpose", ["GENERATE_STORYBOARD", "REVISE_STORYBOARD"])
+@pytest.mark.parametrize("field", ["topic", "answer", "visual_requirement"])
+@pytest.mark.parametrize("value", ["다른 문서의 내용", " 앞뒤 빈칸만 다름 "])
+def test_every_til_field_must_match_the_original(
+    purpose: Literal["GENERATE_STORYBOARD", "REVISE_STORYBOARD"], field: str, value: str
+) -> None:
+    if value.startswith(" "):
+        value = f" {getattr(SOURCE, field)} "
+    generating = purpose == "GENERATE_STORYBOARD"
+    payload = (_gen_payload() if generating else _revise_payload()) | {field: value}
+    check = _guard().check(
+        _prompt(payload),
+        purpose=purpose,
+        target_id=TIL.document_id if generating else BOARD_ID,
+        version=1,
+    )
+    assert check.sharing_ok is True
+    assert check.reason == "FIELDS_UNVERIFIED"
+    assert "다른 문서의 내용" not in repr(check)
+
+
+@pytest.mark.parametrize(
+    ("purpose", "during"),
+    [
+        ("GENERATE_STORYBOARD", "read_til"),
+        ("REVISE_STORYBOARD", "read_til"),
+        ("REVISE_STORYBOARD", "find_body"),
+    ],
+)
+@pytest.mark.parametrize("change", ["none", "revoked", "sha", "answer", "gone"])
+def test_til_changed_while_reading_originals_calls_no_ai(
+    monkeypatch: pytest.MonkeyPatch,
+    purpose: Literal["GENERATE_STORYBOARD", "REVISE_STORYBOARD"],
+    during: str,
+    change: str,
+) -> None:
+    monkeypatch.setattr("storyboard.generate.load_persona", lambda _: (SOURCE.persona, "doldori@1"))
+    # generate_storyboard는 이번 실행의 콘티만 고친다
+    saved = to_saved(
+        Storyboard.model_validate_json(_OUTPUT),
+        candidate_id="run-1-doldori",
+        version=1,
+        speaker_id="doldori",
+        persona_version="doldori@1",
+    )
+    allowed = True
+    til: AdoptedTil | None = _DEFAULT_TIL
+    calls: list[str] = []
+
+    def happen(place: str) -> None:
+        nonlocal allowed, til
+        if place != during or change == "none":
+            return
+        if change == "revoked":
+            allowed = False
+        elif change == "sha":
+            til = replace(_DEFAULT_TIL, sha256="b" * 64)
+        elif change == "answer":
+            til = replace(_DEFAULT_TIL, answer="바뀐 답")
+        else:
+            til = None
+
+    def read_til(_key: str) -> AdoptedTil | None:
+        found = til
+        happen("read_til")  # 읽은 직후에 바뀐다
+        return found
+
+    def find_body(board: StoredStoryboard) -> FoundBody:
+        happen("find_body")
+        return FoundBody(board.drive_file_id or "", saved)
+
+    class CountingLLM:
+        def generate(self, prompt: str) -> str:
+            calls.append(prompt)
+            return str(_OUTPUT)
+
+    guard = _guard(
+        board=_stored_board(
+            candidate_id=saved["candidate_id"], content_sha256=saved["content_sha256"]
+        ),
+        check_til=lambda _: allowed,
+        read_til=read_til,
+        find_body=find_body,
+    )
+    generating = purpose == "GENERATE_STORYBOARD"
+    payload = _gen_payload() if generating else _revise_payload(saved)
+    with nullcontext() if change == "none" else pytest.raises(FatalError, match="보낼 수 없습니다"):
+        generate_storyboard(
+            PilotInput.model_validate(payload),
+            run_id="run-1",
+            prompt=Prompt("storyboard-pilot", "local-test", "지침", "bundled"),
+            llm=CountingLLM(),
+            may_send=lambda text: guard(
+                text,
+                purpose=purpose,
+                target_id=TIL.document_id if generating else saved["candidate_id"],
+                version=1,
+            ),
+        )
+    assert len(calls) == (1 if change == "none" else 0)
 
 
 def test_rejected_inputs_cause_zero_llm_calls(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1132,7 +1244,7 @@ def test_pg_storyboard_node_preflight_blocks_wrong_facts_and_tampered_body_with_
         destinations=frozenset({DEST}),
         read_board=storyboards.read,
         check_til=lambda key: key == TIL.key,
-        read_til_facts=lambda key: tuple(SOURCE.sources) if key == TIL.key else None,
+        read_til=lambda key: _DEFAULT_TIL if key == TIL.key else None,
         service=DEST[0],
         project=DEST[1],
     )
@@ -1192,7 +1304,7 @@ def test_pg_storyboard_node_preflight_blocks_wrong_facts_and_tampered_body_with_
         destinations=frozenset({DEST}),
         read_board=storyboards.read,
         check_til=lambda key: key == TIL.key,
-        read_til_facts=lambda key: tuple(SOURCE.sources) if key == TIL.key else None,
+        read_til=lambda key: _DEFAULT_TIL if key == TIL.key else None,
         find_body=lambda b: FoundBody(b.drive_file_id or "", other_saved),
         service=DEST[0],
         project=DEST[1],

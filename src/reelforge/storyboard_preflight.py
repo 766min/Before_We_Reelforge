@@ -6,7 +6,7 @@
 
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -15,12 +15,12 @@ from pydantic import ValidationError
 
 from adapters import storyboards
 from ports.storyboards import StoredStoryboard
-from storyboard.pilot import CHANNEL, PilotInput, Source, validate_saved
+from storyboard.pilot import CHANNEL, PilotInput, validate_saved
 
 from .contracts.documents import DocumentRef
 from .contracts.preflight import TransmissionCheck
 from .preflight import _leaks, is_safe_text
-from .storyboard_node import FoundBody
+from .storyboard_node import AdoptedTil, FoundBody
 
 _PAYLOAD_MARKER = "\n\n## 입력\n\n"
 _ALLOWED_KEYS = frozenset(PilotInput.model_fields)
@@ -61,24 +61,16 @@ def _extract_payload(text: object) -> dict[str, object] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _load_allowed_facts(
-    til_version: str,
-    read_til_facts: Callable[[str], Sequence[Source] | None] | None,
-) -> tuple[Source, ...] | None:
-    if read_til_facts is None:
+def _load_til(
+    til_version: str, read_til: Callable[[str], AdoptedTil | None] | None
+) -> AdoptedTil | None:
+    til = read_til(til_version) if read_til else None
+    if til is None or til.ref.key != til_version or not til.facts:
         return None
-    facts = read_til_facts(til_version)
-    if not isinstance(facts, Sequence) or isinstance(facts, str | bytes) or not facts:
+    refs = {fact.ref for fact in til.facts}
+    if len(refs) != len(til.facts) or not all(ref.startswith(f"{til_version}#") for ref in refs):
         return None
-    prefix = f"{til_version}#"
-    seen: set[str] = set()
-    normalized: list[Source] = []
-    for item in facts:
-        if not isinstance(item, Source) or not item.ref.startswith(prefix) or item.ref in seen:
-            return None
-        seen.add(item.ref)
-        normalized.append(item)
-    return tuple(normalized)
+    return til
 
 
 def _load_stored_body(
@@ -108,11 +100,11 @@ def _allowed_fields(
     target_id: str,
     version: int,
     board: StoredStoryboard | None,
-    allowed_facts: tuple[Source, ...] | None,
+    til: AdoptedTil | None,
     stored_body: dict[str, Any] | None,
     body_ok: bool,
 ) -> tuple[str, ...]:
-    if payload is None or allowed_facts is None or not body_ok:
+    if payload is None or til is None or not body_ok:
         return ()
     keys = payload.keys()
     if not keys <= _ALLOWED_KEYS or not _REQUIRED_KEYS <= keys:
@@ -127,9 +119,12 @@ def _allowed_fields(
         return ()
     if (validated.revision is not None) != (purpose == "REVISE_STORYBOARD"):
         return ()
-    if tuple((src.ref, src.text) for src in validated.sources) != tuple(
-        (fact.ref, fact.text) for fact in allowed_facts
-    ):
+    if (
+        validated.topic,
+        validated.answer,
+        validated.visual_requirement,
+        tuple(validated.sources),
+    ) != (til.question, til.answer, til.visual_requirement, til.facts):
         return ()
     if purpose == "REVISE_STORYBOARD":
         if board is None or validated.revision is None:
@@ -233,12 +228,16 @@ def _checked_context(
 
 @dataclass(frozen=True)
 class StoryboardPreflight:
-    """P04/P05(MaySend) 콘티 AI 전송 전 검사 구현체."""
+    """P04/P05(MaySend) 콘티 AI 전송 전 검사 구현체.
+
+    check_til, read_til: 그래프를 조립할 때 이번 실행의 채택본을 보게 넣는다. 하나라도 없으면
+    모두 막는다. read_til은 부를 때마다 원본을 새로 읽어야 한다(TilReader).
+    """
 
     destinations: frozenset[tuple[str, str]]
     read_board: Callable[[str, int], StoredStoryboard | None] = storyboards.read
     check_til: Callable[[str], bool | None] | None = None
-    read_til_facts: Callable[[str], Sequence[Source] | None] | None = None
+    read_til: Callable[[str], AdoptedTil | None] | None = None
     find_body: Callable[[StoredStoryboard], FoundBody | None] | None = None
     service: str = "openai"
     project: str = "default"
@@ -268,17 +267,24 @@ class StoryboardPreflight:
             if destination_ok and valid_target
             else None
         )
-        allowed_facts: tuple[Source, ...] | None = None
+        til: AdoptedTil | None = None
         stored_body: dict[str, Any] | None = None
         body_ok = True
         sharing_ok = checked is not None
         checked_board: StoredStoryboard | None = None
         if checked is not None:
             til_version, checked_board = checked
-            allowed_facts = _load_allowed_facts(til_version, self.read_til_facts)
+            til = _load_til(til_version, self.read_til)
             if checked_board is not None and self.find_body is not None:
                 stored_body = _load_stored_body(checked_board, self.find_body)
                 body_ok = stored_body is not None
+            # 원본을 읽는 사이에 정제본이 바뀌거나 공유가 철회됐을 수 있어 마지막에 다시 본다
+            if til is not None and (
+                _load_til(til_version, self.read_til) != til
+                or self.check_til is None
+                or self.check_til(til_version) is not True
+            ):
+                sharing_ok = False
             if checked_board is not None and not _board_unchanged(
                 target_id, version, checked_board, self.read_board
             ):
@@ -291,7 +297,7 @@ class StoryboardPreflight:
                 target_id=target_id,
                 version=version,
                 board=checked_board,
-                allowed_facts=allowed_facts,
+                til=til,
                 stored_body=stored_body,
                 body_ok=body_ok,
             )
