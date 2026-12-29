@@ -46,12 +46,13 @@ function Host() {
 }
 
 /** 요청마다 차례로 답한다. 보낸 요청을 돌려준다. */
-function open(...answers: [status: number, body?: object][]) {
+function open(...answers: [status: number, body?: object | string][]) {
   const sent: string[] = [];
   vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
     sent.push([init.method, path, init.body].filter(Boolean).join(" "));
     const [status, body] = answers.shift()!;
     if (status === 0) throw new TypeError("답을 받지 못함");
+    if (typeof body === "string") return new Response(body, { status }); // 잘린 JSON
     return Response.json(body ?? {}, { status });
   });
   render(<Host />);
@@ -105,6 +106,20 @@ test("답도 못 받고 다시 읽지도 못하면 확인하기 전에 또 바�
   expect(screen.queryByRole("button", { name: "바꾸기" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "설정 다시 불러오기" }));
   await screen.findByText("지금 설정: 매일 6시 (한국 시간)");
+});
+
+test("저장 답을 읽지 못하면 다시 한 번만 보내지 않고 실제 설정을 다시 읽는다", async () => {
+  const sent = open([200, MIDNIGHT], [200, "{"], [200, SIX]);
+  await change("0 6 * * *");
+  await screen.findByText("자동 실행 시각을 매일 6시로 바꿨어요.");
+  expect(sent.filter((line) => line.startsWith("PUT"))).toHaveLength(1);
+});
+
+test("저장 답도 다시 읽기도 못 읽으면 확인하기 전에 또 바꿀 수 없다", async () => {
+  open([200, MIDNIGHT], [200, "{"], [200, "{"]);
+  await change("0 6 * * *");
+  await screen.findByText("저장됐는지 알 수 없어요. 다시 불러와 확인해 주세요.");
+  expect(screen.queryByRole("button", { name: "바꾸기" })).toBeNull();
 });
 
 test("서버에 붙이지 않았으면 그렇게 알린다", async () => {
