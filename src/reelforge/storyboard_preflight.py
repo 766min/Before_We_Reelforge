@@ -1,4 +1,4 @@
-"""콘티 생성(GENERATE_STORYBOARD)과 수정(REVISE_STORYBOARD) 직전의 전송 검사.
+"""콘티 생성, 수정, 평가(GENERATE·REVISE·EVALUATE_STORYBOARD) 직전의 전송 검사.
 
 호출마다 허용 목적지, 대상, 연결된 TIL 공유 허용 여부, 입력 JSON 구조와 허용 필드,
 직렬화 텍스트와 JSON 리프의 민감 정보·공유 금지 표시를 새로 확인한다.
@@ -14,13 +14,16 @@ from typing import Any, Literal
 from pydantic import ValidationError
 
 from adapters import storyboards
+from common.exceptions import ManualRequiredError
 from ports.storyboards import StoredStoryboard
 from storyboard.pilot import CHANNEL, PilotInput, validate_saved
 
 from .contracts.documents import DocumentRef
 from .contracts.preflight import TransmissionCheck
+from .evaluation.persona import IndependentInput
 from .preflight import _leaks, is_safe_text
 from .storyboard_node import AdoptedTil, FoundBody
+from .storyboard_release import is_safe_storyboard
 
 _PAYLOAD_MARKER = "\n\n## 입력\n\n"
 _ALLOWED_KEYS = frozenset(PilotInput.model_fields)
@@ -329,3 +332,80 @@ class StoryboardPreflight:
     ) -> bool:
         """MaySend 프로토콜 구현. 모든 검사 조건이 확인된 경우에만 True를 돌려준다."""
         return self.check(text, purpose=purpose, target_id=target_id, version=version).allowed
+
+
+@dataclass(frozen=True)
+class EvaluationPreflight:
+    """E01이 콘티 하나를 외부 AI에 보내기 직전에 부르는 검사. 막히면 ManualRequiredError를 낸다.
+
+    재시도를 포함해 AI를 부를 때마다 새로 부른다. 허용한 결과를 보관했다가 다시 쓰지 않는다.
+    service, project: 평가 AI가 실제로 보내는 곳.
+    check_til, read_til: 이번 실행의 채택본을 보게 넣는다. read_til은 매번 원본을 새로 읽는다.
+    """
+
+    destinations: frozenset[tuple[str, str]]
+    service: str
+    project: str
+    check_til: Callable[[str], bool | None]
+    read_til: Callable[[str], AdoptedTil | None]
+    find_body: Callable[[StoredStoryboard], FoundBody | None]
+    read_board: Callable[[str, int], StoredStoryboard | None] = storyboards.read
+    block: Callable[[str, int], None] = storyboards.block
+
+    def __call__(self, packet: IndependentInput, text: str) -> None:
+        """text는 packet으로 만든, 실제로 보낼 요청 전체다."""
+        checked = self.check(packet, text)
+        if not checked.allowed:
+            key = f"{checked.target_id}@{checked.version}"
+            raise ManualRequiredError(f"평가 AI에 보낼 수 없는 콘티입니다: {key} {checked.reason}")
+
+    def check(self, packet: IndependentInput, text: str) -> TransmissionCheck:
+        target, payload = packet.target, packet.payload()
+        place = (target.candidate_id, target.version)
+        checked = (
+            _checked_context("REVISE_STORYBOARD", *place, self.read_board, self.check_til)
+            if (self.service, self.project) in self.destinations
+            else None
+        )
+        sharing_ok = fields_ok = False
+        if checked is not None and (board := checked[1]) is not None:
+            body = _load_stored_body(board, self.find_body)
+            til = _load_til(board.til_version, self.read_til)
+            if body is not None and not is_safe_storyboard(body):
+                self.block(*place)
+            fields_ok = (
+                body is not None
+                and til is not None
+                and target.til_version == board.til_version
+                and payload.keys() <= {"context", "storyboard", "aliases"}
+                and payload["storyboard"] == body
+                and _same_context(payload["context"], til)
+            )
+            # 읽는 사이에 정제본이나 콘티가 바뀌거나 공유가 철회됐을 수 있어 마지막에 다시 본다
+            sharing_ok = (
+                til is not None
+                and _load_til(board.til_version, self.read_til) == til
+                and self.check_til(board.til_version) is True
+                and _board_unchanged(*place, board, self.read_board)
+            )
+        return TransmissionCheck(
+            target_id=target.candidate_id,
+            version=target.version,
+            purpose="EVALUATE_STORYBOARD",
+            service=self.service,
+            project=self.project,
+            checked_at=datetime.now(UTC).isoformat(),
+            allowed_fields=tuple(sorted(payload)) if fields_ok else (),
+            sharing_ok=sharing_ok,
+            fields_ok=fields_ok,
+            redaction_ok=is_safe_text(text) and not _leaks(payload),
+        )
+
+
+def _same_context(context: dict[str, Any], til: AdoptedTil) -> bool:
+    return (
+        context["channel"] == CHANNEL.model_dump()
+        and (context["topic"], context["visual_requirement"])
+        == (til.question, til.visual_requirement)
+        and context["sources"] == [fact.model_dump() for fact in til.facts]
+    )

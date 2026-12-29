@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from fastapi.testclient import TestClient
@@ -53,7 +53,8 @@ from storyboard.pilot import PilotInput
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 VOICE_DEST = ("elevenlabs", "voice-workspace")
 WRITER_DEST = ("openai", "storyboard-writer")
-DESTINATIONS = APPROVED | {VOICE_DEST, WRITER_DEST}
+JUDGE_DEST = ("openai", "storyboard-evaluator")
+DESTINATIONS = APPROVED | {VOICE_DEST, WRITER_DEST, JUDGE_DEST}
 SETTINGS = {
     "config_rev": "1",
     "expected_rubric": "v2",
@@ -171,9 +172,21 @@ class Notion:
         _check_page(row, page_id)
         return row
 
-    def set_publish_info(self, key: Any, values: Any, *, page_id: str | None = None) -> None:
+    def set_publish_info(
+        self,
+        key: Any,
+        values: Any,
+        *,
+        page_id: str | None = None,
+        expected_scheduled_at: datetime | Literal["empty"] | None = None,
+    ) -> None:
         with self.lock:
             row = self._row_for_update("Publications", key, page_id)
+            if expected_scheduled_at is not None:
+                shown = row.get("Scheduled At")
+                now = datetime.fromisoformat(shown) if shown else "empty"
+                if now != expected_scheduled_at:
+                    raise ManualRequiredError("Notion의 예약 시각이 그사이 바뀌었습니다.")
             for name, value in values.items():
                 row[name] = value.isoformat() if isinstance(value, datetime) else value
 
@@ -205,6 +218,8 @@ class Outside:
     lose_booking: bool = False
     winner: str = "ieum"
     narration: str = "컨테이너를 지우면 어떻게 될까요?"
+    judged: list[str] = field(default_factory=list)  # 평가 AI에 보낸 콘티
+    before_judging: Callable[[], None] = lambda: None
     after_evaluation: Callable[[], None] = lambda: None
     while_speaking: Callable[[], None] = lambda: None
     model = "voice-model"
@@ -223,7 +238,7 @@ class Outside:
         return json.dumps(board)
 
     # E01. 아직 실제 노드가 없어 진짜 평가 코드와 DB에 정해 둔 점수를 넣는다
-    def evaluate(self, s: State) -> Update:
+    def evaluate(self, s: State, check: Callable[[IndependentInput, str], None]) -> Update:
         found = {}
         for key in s["expected"]:
             if key in s.get("results", {}):
@@ -249,6 +264,9 @@ class Outside:
                 request_id=f"req-{key}",
             )
             storyboards.request_evaluation(packet)
+            self.before_judging()
+            check(packet, json.dumps(packet.payload(), ensure_ascii=False))
+            self.judged.append(candidate_id)
             left = score = 90 if speaker == self.winner else 50
             areas = []
             for name, limit in (
@@ -349,6 +367,7 @@ def _build(til: TilNodes, outside: Outside, folder: Path, **change: Any) -> Buil
         "services": _services(outside),
         "writer": ModelBinding(outside, "writer", *WRITER_DEST),
         "evaluate": outside.evaluate,
+        "evaluator_destination": JUDGE_DEST,
         "storyboard_folder": folder / "storyboards",
         "video_folder": folder / "videos",
         **SETTINGS,
@@ -549,8 +568,9 @@ def test_interrupted_storyboard_save_is_completed_before_evaluation(
 @needs_db
 def test_sources_forbidden_before_production_never_reach_the_voice_service(studio: Studio) -> None:
     studio.outside.after_evaluation = studio.forbid
-    ended = studio.reply(studio.start())
-    assert (ended.values["production"], run_status(ended)) == ("BLOCK", "HELD")
+    # 평가하는 사이에 철회되면 통과한 콘티의 공유 상태를 확정하지 못해 고르기 전에 멈춘다
+    with pytest.raises(ManualRequiredError, match="공유 허용 상태"):
+        studio.reply(studio.start())
     assert studio.outside.spoken == []
 
 
@@ -559,8 +579,9 @@ def test_every_stage_asks_the_same_rule_who_may_decide_sharing(studio: Studio) -
     allowed = [True]
     studio.outside.after_evaluation = allowed.clear
     studio.allow_decider = lambda source: bool(allowed)
-    ended = studio.reply(studio.start())
-    assert (ended.values["production"], studio.outside.spoken) == ("BLOCK", [])
+    with pytest.raises(ManualRequiredError, match="공유 허용 상태"):
+        studio.reply(studio.start())
+    assert studio.outside.spoken == []
 
 
 @needs_db
@@ -720,15 +741,77 @@ def test_storyboard_blocked_during_the_last_production_check_is_not_spoken(
         "이 내용은 공유 금지입니다.",
     ],
 )
-def test_unsafe_generated_storyboard_is_blocked_before_voice_service(
+def test_unsafe_generated_storyboard_is_blocked_before_evaluation(
     studio: Studio, narration: str
 ) -> None:
     studio.outside.narration = narration
-    ended = studio.reply(studio.start())
-    assert (ended.values["production"], run_status(ended)) == ("BLOCK", "HELD")
-    winner = storyboards.read(f"{studio.run_id}-ieum", 1)
-    assert winner is not None and winner.release == "BLOCK"
-    assert studio.outside.spoken == []
+    with pytest.raises(ManualRequiredError, match="평가 AI에 보낼 수 없는"):
+        studio.reply(studio.start())
+    boards = [storyboards.read(f"{studio.run_id}-{name}", 1) for name in studio.outside.asked]
+    assert [board and board.release for board in boards].count("BLOCK") == 1  # 처음 본 콘티
+    assert (studio.outside.judged, studio.outside.spoken) == ([], [])
+    assert studio.status() == "MANUAL_REQUIRED"
+
+
+@needs_db
+@pytest.mark.parametrize("nth", [1, 2])
+@pytest.mark.parametrize("change", ["forbid", "block", "other_til"])
+def test_nothing_is_sent_to_the_evaluator_after_sharing_is_withdrawn(
+    studio: Studio, change: str, nth: int
+) -> None:
+    outside, turns = studio.outside, 0
+
+    def withdraw() -> None:
+        nonlocal turns
+        turns += 1
+        if turns != nth:
+            return
+        if change == "forbid":
+            studio.forbid()
+        elif change == "block":
+            for name in outside.asked:
+                storyboards.block(f"{studio.run_id}-{name}", 1)
+        else:
+            with connect() as conn:
+                conn.execute(
+                    "update storyboard_versions set til_version = 'TIL-OTHER-001@1'"
+                    " where candidate_id like %s",
+                    (f"{studio.run_id}-%",),
+                )
+
+    outside.before_judging = withdraw
+    with pytest.raises(ManualRequiredError):
+        studio.reply(studio.start())
+    assert len(outside.judged) == nth - 1
+    assert outside.spoken == []
+
+
+@needs_db
+@pytest.mark.parametrize("field_name", ["topic", "sources"])
+def test_evaluation_input_must_match_the_adopted_til(studio: Studio, field_name: str) -> None:
+    def change() -> None:
+        for data in studio.outside.asked.values():
+            if field_name == "topic":
+                data["topic"] = "다른 질문"
+            else:
+                data["sources"] = [fact | {"text": "다른 사실"} for fact in data["sources"]]
+
+    # 첫 콘티의 평가 자료는 이미 만들었으므로 두 번째 콘티부터 바뀐 값이 들어간다
+    studio.outside.before_judging = change
+    with pytest.raises(ManualRequiredError, match="FIELDS_UNVERIFIED"):
+        studio.reply(studio.start())
+    assert len(studio.outside.judged) == 1
+
+
+@needs_db
+def test_blocked_top_score_is_never_selected(studio: Studio) -> None:
+    outside = studio.outside
+    outside.after_evaluation = lambda: storyboards.block(f"{studio.run_id}-ieum", 1)
+    waiting = studio.reply(studio.start())
+    # 90점인 콘티를 빼면 통과작이 없어 마스터까지 가고, 마스터도 미달이라 관리자에게 묻는다
+    assert waiting.interrupts[0].value["stage"] == "H01"
+    assert not waiting.values.get("selected_id")
+    assert outside.spoken == []
 
 
 @needs_db
@@ -812,6 +895,8 @@ def test_unapproved_destinations_stop_before_anything_is_called(
         _build(*parts, services=_services(parts[1], voice_destination=other))
     with pytest.raises(FatalError, match="승인되지 않은"):
         _build(*parts, writer=ModelBinding(parts[1], "writer", *other))
+    with pytest.raises(FatalError, match="승인되지 않은"):
+        _build(*parts, evaluator_destination=other)
 
 
 ENV = {

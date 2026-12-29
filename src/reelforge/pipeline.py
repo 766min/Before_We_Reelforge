@@ -27,6 +27,7 @@ from storyboard.generate import PERSONAS
 from . import til_documents
 from .adoption_evidence import AdoptionEvidenceReader
 from .adoption_node import AdoptionNode
+from .evaluation.persona import IndependentInput
 from .graph import NODES, Node, Update, build_graph
 from .intake_node import IntakeNode
 from .prompts import PinnedPilotPrompt
@@ -34,7 +35,7 @@ from .publication_flow import ApprovedVideoStore, build_publication_nodes
 from .runs import Build, Graph
 from .state import State
 from .storyboard_node import MASTER, FoundBody, MaySend, StoryboardNode
-from .storyboard_preflight import StoryboardPreflight
+from .storyboard_preflight import EvaluationPreflight, StoryboardPreflight
 from .storyboard_release import wrap_evaluator
 from .storyboard_selection import StoryboardSelection
 from .til_pipeline import ModelBinding, TilNodes, _require_token
@@ -43,6 +44,10 @@ from .til_runner import TilBatchRunner, TopicBatch, lookup_recorded_run, resume_
 from .video_node import video_nodes
 from .voice_node import VoiceNode
 from .voice_preflight import VoicePreflight, _board_sharing_ok
+
+# E01. 두 번째 인자는 콘티를 평가 AI에 보내기 직전마다 (평가 자료, 보낼 요청 전체)로 부르는 검사다.
+# 보낼 수 없으면 예외를 내므로 잡지 말고 그대로 멈춘다
+type StoryboardEvaluator = Callable[[State, Callable[[IndependentInput, str], None]], Update]
 
 
 @dataclass(frozen=True)
@@ -98,7 +103,8 @@ def production_build(
     writer: ModelBinding,
     may_send: MaySend | None = None,
     load_prompt: Callable[[State], Prompt] | None = None,
-    evaluate: Node,
+    evaluate: StoryboardEvaluator,
+    evaluator_destination: tuple[str, str],
     expected_rubric: str,
     expected_policy: str,
     storyboards_folder_id: str,
@@ -118,8 +124,9 @@ def production_build(
         StoryboardPreflight를 쓴다.
     load_prompt: 생략하면 실행 ID별로 프롬프트 참조를 storyboard_folder에 고정하는
         PinnedPilotPrompt를 쓴다.
-    evaluate: 콘티를 평가하는 E01. 반환한 채점 결과를 wrap_evaluator로 감싸
-        안전한 통과·예외 대상 콘티만 CLEAR로 바꾸고 위험한 콘티는 BLOCK으로 막는다.
+    evaluator_destination: evaluate가 실제로 보내는 (서비스, 프로젝트).
+    evaluate: 콘티를 평가하는 E01. 받은 검사를 AI를 부르기 직전마다 불러야 한다. 반환한 채점
+        결과는 wrap_evaluator가 확인해 안전한 통과·예외 대상 콘티만 CLEAR로 바꾼다.
     expected_rubric, expected_policy: evaluate가 쓰는 평가 기준과 선정 정책의 버전.
     storyboards_folder_id: 콘티 JSON과 Markdown을 모으는 Drive 폴더.
     storyboard_folder: AI가 쓴 콘티와 고정한 프롬프트 참조를 남기는 서버 폴더.
@@ -134,7 +141,14 @@ def production_build(
     ):
         _require_token(value, label)
     destinations = til.preflight.destinations
-    if not {(writer.service, writer.project), services.voice_destination} <= destinations:
+    if (
+        not {
+            (writer.service, writer.project),
+            evaluator_destination,
+            services.voice_destination,
+        }
+        <= destinations
+    ):
         raise FatalError("승인되지 않은 외부 AI나 음성 전송 대상입니다.")
     if silent := sorted(name for name in PERSONAS if not services.voices.get(name)):
         raise FatalError(f"음성을 정하지 않은 화자입니다: {', '.join(silent)}")
@@ -193,11 +207,28 @@ def production_build(
             found.ref,
             found.sha256,
             run_id=s["run_id"],
+            allow_decider=til.preflight.allow_decider,
         )
         if board_preflight is not None:
             # 콘티 전송 검사는 State를 받지 않아, 이 실행이 채택한 TIL을 보게 여기서 묶는다
-            node = replace(node, may_send=replace(board_preflight, check_til=partial(til_ok, s)))
+            may_send = replace(
+                board_preflight,
+                check_til=partial(til_ok, s),
+                read_til=lambda _: load_til(s),
+                find_body=bodies.settle_body,
+            )
+            node = replace(node, may_send=may_send)
         return node(s)
+
+    def score(s: State) -> Update:
+        check = EvaluationPreflight(
+            destinations,
+            *evaluator_destination,
+            check_til=partial(til_ok, s),
+            read_til=lambda _: load_til(s),
+            find_body=bodies.settle_body,
+        )
+        return evaluate(s, check)
 
     service, project = services.voice_destination
     preflight = VoicePreflight(destinations, service=service, project=project)
@@ -235,7 +266,7 @@ def production_build(
         {
             "P04": partial(run_board, p04),
             "P05": partial(run_board, p05),
-            "E01": wrap_evaluator(evaluate, find_body=bodies.settle_body, check_til=til_ok),
+            "E01": wrap_evaluator(score, find_body=bodies.settle_body, check_til=til_ok),
             **video_nodes(voice, load_til=load_til),
             "M01": speak,
             **publication.as_graph_nodes(),
