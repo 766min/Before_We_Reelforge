@@ -1,7 +1,7 @@
 """실행 하나가 노드 사이로 넘기는 값. 파일과 본문은 넣지 않고 참조만 둔다."""
 
 from operator import add
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from common.exceptions import ManualRequiredError
 
@@ -12,6 +12,7 @@ class Result(TypedDict):
     score: int | None
     verdict: Literal["SCORED", "HOLD", "VERIFY_TIL", "ERROR"]
     evaluation_id: str
+    scored_evaluation_counts: NotRequired[dict[int, int]]
 
 
 class AdoptionBasis(TypedDict):
@@ -124,6 +125,8 @@ class State(Input, total=False):
     next_action: Literal[
         "FINISH_ORDINARY",
         "REVISE_MASTER",
+        # HOLD 뒤 새 평가를 반영하고 E02를 다시 실행하는 내부 경로
+        "REAGGREGATE",
         "PRODUCTION_CHECK",
         "HUMAN_SELECT",
         "NEW_MASTER",

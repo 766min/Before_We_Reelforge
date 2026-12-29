@@ -165,11 +165,24 @@ def _selection(
         {(ev.candidate_id, ev.version): ev for ev in evals.values()} if latest is None else latest
     )
     defaults: dict[str, Any] = {"expected_rubric": "v2", "expected_policy": "p1"}
+    options: dict[str, Any] = (
+        defaults
+        | {
+            "scored_evaluation_counts": lambda cid: {
+                ver: sum(
+                    ev.candidate_id == cid and ev.version == ver and ev.decision != "HOLD"
+                    for ev in evals.values()
+                )
+                for ver in {ev.version for ev in evals.values() if ev.candidate_id == cid}
+            }
+        }
+        | kwargs
+    )
     return StoryboardSelection(
         read_board=lambda cid, ver: boards.get((cid, ver)),
         read_evaluation=evals.get,
         latest_evaluation=lambda cid, ver: latest_map.get((cid, ver)),
-        **(defaults | kwargs),
+        **options,
     )
 
 
@@ -396,6 +409,114 @@ def test_check_til_is_required_and_fails_closed() -> None:
     )
 
 
+@pytest.mark.parametrize("change", ["block", "new_evaluation"])
+def test_override_rechecks_board_and_evaluation_after_til_check(change: str) -> None:
+    boards = {("cand-a", 1): _stored_board()}
+    ev = _stored_eval(total=72, decision="REVISE")
+    latest: dict[tuple[str, int], StoredEvaluation | None] = {("cand-a", 1): ev}
+
+    def check_til(s: State, til: str) -> bool:
+        if change == "block":
+            boards[("cand-a", 1)] = _stored_board(release="BLOCK")
+        else:
+            latest[("cand-a", 1)] = _stored_eval("ev-2", total=85)
+        return True
+
+    selection = _selection(boards, {"ev-1": ev}, latest, check_til=check_til)
+    assert selection.can_override(_base_state(_row(score=72)), "k1") is False
+
+
+def test_reevaluation_carries_all_scored_count_from_ledger() -> None:
+    old = _stored_eval(total=85)
+    newest = _stored_eval("ev-3", total=82)
+    selection = _selection(
+        {("cand-a", 1): _stored_board()},
+        {"ev-1": old},
+        {("cand-a", 1): newest},
+        scored_evaluation_counts=lambda cid: {1: 3},
+    )
+    found = selection.reevaluated(_base_state(_row(score=85)))
+    assert next(iter(found.values()))["scored_evaluation_counts"] == {1: 3}
+
+
+def test_pending_latest_request_stops_reaggregation() -> None:
+    board_a = _stored_board()
+    ev_a = _stored_eval(total=85)
+    only_pending = _selection(
+        {("cand-a", 1): board_a},
+        {"ev-1": ev_a},
+        {("cand-a", 1): None},
+        scored_evaluation_counts=lambda cid: {1: 1},
+    )
+    state_a = _base_state(_row(score=85))
+    assert only_pending.reevaluated(state_a) == {}
+    assert only_pending.can_produce(state_a) is False
+    assert only_pending.can_override(state_a, "k1") is False
+
+    hidden_before_pending = _selection(
+        {("cand-a", 1): board_a},
+        {"ev-1": ev_a},
+        {("cand-a", 1): None},
+        scored_evaluation_counts=lambda cid: {1: 2},
+    )
+    with pytest.raises(ManualRequiredError, match="체크포인트에 없는 이전 평가"):
+        hidden_before_pending.reevaluated(state_a)
+
+    board_b = _stored_board(candidate_id="cand-b")
+    ev_b = _stored_eval("ev-b1", candidate_id="cand-b", total=82)
+    ev_a2 = _stored_eval("ev-2", total=88)
+    partial_pending = _selection(
+        {("cand-a", 1): board_a, ("cand-b", 1): board_b},
+        {"ev-1": ev_a, "ev-b1": ev_b},
+        {("cand-a", 1): ev_a2, ("cand-b", 1): None},
+    )
+    state_ab = _base_state(
+        _row(score=85),
+        expected=["k1", "k2"],
+        results={
+            "k1": _row(score=85),
+            "k2": _row("ev-b1", candidate_id="cand-b", score=82),
+        },
+    )
+    with pytest.raises(ManualRequiredError, match="기다리고"):
+        partial_pending.reevaluated(state_ab)
+
+
+def test_production_rechecks_ledger_after_til_check() -> None:
+    board = _stored_board()
+    ev = _stored_eval(total=85)
+    counts = {1: 1}
+
+    def check_til(s: State, til: str) -> bool:
+        counts[1] = 2
+        return True
+
+    selection = _selection(
+        {("cand-a", 1): board},
+        {"ev-1": ev},
+        check_til=check_til,
+        scored_evaluation_counts=lambda cid: counts.copy(),
+    )
+    assert selection.can_produce(_base_state(_row(score=85))) is False
+
+
+def test_override_rechecks_ledger_after_til_check() -> None:
+    ev = _stored_eval(total=72, decision="REVISE")
+    counts = {1: 1}
+
+    def check_til(s: State, til: str) -> bool:
+        counts[1] = 2
+        return True
+
+    selection = _selection(
+        {("cand-a", 1): _stored_board()},
+        {"ev-1": ev},
+        check_til=check_til,
+        scored_evaluation_counts=lambda cid: counts.copy(),
+    )
+    assert selection.can_override(_base_state(_row(score=72)), "k1") is False
+
+
 @pytest.mark.parametrize(
     ("ev_kwargs", "sel_kwargs"),
     [
@@ -532,6 +653,7 @@ def test_reevaluated_detects_new_scored_and_hold_and_blocks_mismatch() -> None:
             "score": 75,
             "verdict": "SCORED",
             "evaluation_id": "ev-2",
+            "scored_evaluation_counts": {1: 1},
         }
     ]
 
@@ -682,6 +804,7 @@ def _build_with_selection(
     calls: list[tuple[str, str]],
     *,
     before_check: Any = None,
+    master_rows: dict[str, Result] | None = None,
 ) -> Any:
     def adopt_ok(s: State) -> AdoptionCheck:
         return {
@@ -699,7 +822,16 @@ def _build_with_selection(
 
     def p05(s: State) -> dict[str, Any]:
         calls.append(("P05", ""))
-        return {}
+        return (
+            {
+                "phase": "MASTER",
+                "expected": list(master_rows),
+                "results": master_rows,
+                "master_revision_count": 1,
+            }
+            if master_rows is not None
+            else {}
+        )
 
     def e01(s: State) -> dict[str, Any]:
         calls.append(("E01", ""))
@@ -836,7 +968,7 @@ def test_tie_admin_selection_and_duplicate_reply_with_real_db(run_id: str) -> No
 
 
 @needs_db
-def test_reevaluation_before_production_uses_db_ledger(run_id: str) -> None:
+def test_reevaluation_before_e02_requires_reconciliation(run_id: str) -> None:
     cand_a, ev_a = _store_and_eval(run_id, "doldori", f"{run_id}-ra1", f"{run_id}-ea1", 95)
     cand_b, ev_b = _store_and_eval(run_id, "susung", f"{run_id}-rb1", f"{run_id}-eb1", 84)
     cand_c, ev_c = _store_and_eval(run_id, "cheong", f"{run_id}-rc1", f"{run_id}-ec1", 59)
@@ -868,10 +1000,172 @@ def test_reevaluation_before_production_uses_db_ledger(run_id: str) -> None:
         expected_policy="p1",
     )
     build = _build_with_selection(sel, rows, calls, before_check=insert_reeval)
-    snap = runs.start(_first_input(run_id), build, _SilentNotifier())
-    assert (snap.values["selected_id"], snap.values["basis"]) == ("b@1", "TOP_SCORE")
-    assert snap.values["production"] == "PRODUCE"
-    assert [c for c in calls if c[0] == "M01"] == [("M01", "b@1")]
+    with pytest.raises(ManualRequiredError, match="체크포인트에 없는 평가"):
+        runs.start(_first_input(run_id), build, _SilentNotifier())
+    assert [c for c in calls if c[0] in ("P05", "M01")] == []
+
+
+@needs_db
+def test_hidden_same_version_scores_exceed_cap_before_more_work(run_id: str) -> None:
+    cand_a, ev_a = _store_and_eval(run_id, "doldori", f"{run_id}-ra1", f"{run_id}-ea1", 95)
+    cand_b, ev_b = _store_and_eval(run_id, "susung", f"{run_id}-rb1", f"{run_id}-eb1", 84)
+    cand_c, ev_c = _store_and_eval(run_id, "cheong", f"{run_id}-rc1", f"{run_id}-ec1", 59)
+    rows = {
+        "a@1": _row(ev_a, candidate_id=cand_a, score=95),
+        "b@1": _row(ev_b, candidate_id=cand_b, score=84),
+        "c@1": _row(ev_c, candidate_id=cand_c, score=59),
+    }
+    inserted = False
+
+    def insert_scores() -> None:
+        nonlocal inserted
+        if inserted:
+            return
+        inserted = True
+        for number, score in ((2, 81), (3, 80)):
+            _store_and_eval(
+                run_id,
+                "doldori",
+                f"{run_id}-ra{number}",
+                f"{run_id}-ea{number}",
+                score,
+                store_board=False,
+            )
+
+    calls: list[tuple[str, str]] = []
+    selection = StoryboardSelection(
+        check_til=lambda s, til: til == TIL.key,
+        expected_rubric="v2",
+        expected_policy="p1",
+    )
+    build = _build_with_selection(selection, rows, calls, before_check=insert_scores)
+    with pytest.raises(ManualRequiredError, match="체크포인트에 없는 평가"):
+        runs.start(_first_input(run_id), build, _SilentNotifier())
+    assert [name for name, _ in calls].count("E01") == 1
+    assert all(name not in ("P05", "M01") for name, _ in calls)
+
+
+@needs_db
+def test_master_h01_reaggregation_counts_all_scores_but_not_hold(run_id: str) -> None:
+    ordinary = {}
+    for speaker, score in (("doldori", 55), ("susung", 54), ("cheong", 53)):
+        candidate, evaluation = _store_and_eval(
+            run_id, speaker, f"{run_id}-{speaker}-r", f"{run_id}-{speaker}-e", score
+        )
+        ordinary[speaker] = _row(evaluation, candidate_id=candidate, score=score)
+    master, first = _store_and_eval(run_id, "master", f"{run_id}-mr1", f"{run_id}-me1", 59)
+    key = "master@1"
+    calls: list[tuple[str, str]] = []
+    selection = StoryboardSelection(
+        check_til=lambda s, til: til == TIL.key,
+        expected_rubric="v2",
+        expected_policy="p1",
+    )
+    build = _build_with_selection(
+        selection, ordinary, calls, master_rows={key: _row(first, candidate_id=master, score=59)}
+    )
+    notifier = _SilentNotifier()
+    waiting = runs.start(_first_input(run_id), build, notifier)
+    request = waiting.interrupts[0].value
+    assert (request["stage"], request["reason"]) == ("H01", "HUMAN_REVIEW_REQUIRED")
+    before = list(calls)
+    _store_and_eval(
+        run_id,
+        "master",
+        f"{run_id}-mr2",
+        f"{run_id}-me2",
+        72,
+        store_board=False,
+        gates={**ALL_YES, "Q1": "UNKNOWN"},
+    )
+    for number, score in ((3, 70), (4, 72)):
+        _store_and_eval(
+            run_id,
+            "master",
+            f"{run_id}-mr{number}",
+            f"{run_id}-me{number}",
+            score,
+            store_board=False,
+        )
+    resumed = runs.answer(
+        run_id,
+        {
+            "request_id": request["request_id"],
+            "decision": "select",
+            "selected_id": key,
+            "reviewer_id": "admin-1",
+            "role": "ADMIN",
+            "answered_at": "2026-12-28T00:00:00+00:00",
+            "feedback": "점수 재확인",
+        },
+        build,
+        notifier,
+    )
+    assert resumed.interrupts[0].value["stage"] == "H01"
+    assert [name for name, _ in calls[len(before) :] if name in ("P05", "E01", "M01")] == []
+    assert storyboards.scored_evaluation_counts(master) == {1: 3}
+
+
+@needs_db
+@pytest.mark.parametrize("change", ["block", "new_evaluation"])
+def test_master_override_rejects_mid_check_block_or_new_evaluation(
+    run_id: str, change: str
+) -> None:
+    ordinary = {}
+    for speaker, score in (("doldori", 55), ("susung", 54), ("cheong", 53)):
+        candidate, evaluation = _store_and_eval(
+            run_id, speaker, f"{run_id}-{speaker}-r", f"{run_id}-{speaker}-e", score
+        )
+        ordinary[speaker] = _row(evaluation, candidate_id=candidate, score=score)
+    master, first = _store_and_eval(run_id, "master", f"{run_id}-mr1", f"{run_id}-me1", 59)
+    key = "master@1"
+    calls: list[tuple[str, str]] = []
+    mutated = False
+
+    def check_til(s: State, til: str) -> bool:
+        nonlocal mutated
+        if not mutated and s.get("next_action") == "HUMAN_REVIEW_REQUIRED":
+            mutated = True
+            if change == "block":
+                storyboards.block(master, 1)
+            else:
+                _store_and_eval(
+                    run_id, "master", f"{run_id}-mr2", f"{run_id}-me2", 72, store_board=False
+                )
+        return til == TIL.key
+
+    selection = StoryboardSelection(
+        check_til=check_til,
+        expected_rubric="v2",
+        expected_policy="p1",
+    )
+    build = _build_with_selection(
+        selection, ordinary, calls, master_rows={key: _row(first, candidate_id=master, score=59)}
+    )
+    notifier = _SilentNotifier()
+    waiting = runs.start(_first_input(run_id), build, notifier)
+    request = waiting.interrupts[0].value
+    assert (request["stage"], request["reason"]) == ("H01", "HUMAN_REVIEW_REQUIRED")
+    resumed = runs.answer(
+        run_id,
+        {
+            "request_id": request["request_id"],
+            "decision": "select",
+            "selected_id": key,
+            "reviewer_id": "admin-1",
+            "role": "ADMIN",
+            "answered_at": "2026-12-28T00:00:00+00:00",
+            "feedback": "점수 재확인",
+        },
+        build,
+        notifier,
+    )
+    assert mutated is True
+    assert resumed.interrupts[0].value["stage"] == "H01"
+    assert resumed.interrupts[0].value["error"] == "고를 수 없는 콘티입니다."
+    assert resumed.values.get("answers", []) == []
+    assert not resumed.values.get("selected_id")
+    assert [name for name, _ in calls if name == "M01"] == []
 
 
 @needs_db

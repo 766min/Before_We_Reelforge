@@ -1273,6 +1273,43 @@ def test_held_master_edit_waits_too() -> None:
     finish(run)
 
 
+def test_user_cannot_trigger_reevaluation_lookup_at_h01() -> None:
+    lookups = 0
+
+    def later(s: State) -> dict[str, Result]:
+        nonlocal lookups
+        lookups += 1
+        return {}
+
+    run = Run((59, 55, 40), master=(80, "HOLD"), refilled=(85,), reevaluated=later).start()
+    run.resume(run.answer(decision="edit_conti", feedback="비유 교체"))
+    assert run.waiting["reason"] == "EDIT_ON_HOLD"
+    before = lookups
+    run.resume(run.answer(decision="reevaluate", role="USER"))
+    assert run.waiting["stage"] == "H01"
+    assert lookups == before
+
+
+def test_hold_reaggregation_marker_survives_checkpoint_restore() -> None:
+    saver = InMemorySaver()
+
+    def later(s: State) -> dict[str, Result]:
+        return (
+            {"b@1#1": {**result("b@1", 85), "evaluation_id": "ev-b@1#1"}}
+            if "b@1" in s["expected"]
+            else {}
+        )
+
+    run = Run((95, "HOLD", 59), reevaluated=later, saver=saver).start()
+    assert run.waiting["stage"] == "H02"
+    restored = Run((95, "HOLD", 59), reevaluated=later, saver=saver)
+    assert any(
+        snapshot.values.get("next_action") == "REAGGREGATE"
+        for snapshot in restored.app.get_state_history(restored.config)
+    )
+    assert restored.state["selected_id"] == run.state["selected_id"]
+
+
 def test_held_edit_never_reuses_an_earlier_evaluation() -> None:
     # H01이 보류된 키에 :H01을 붙이면 앞서 통과한 기록의 키와 같아진다
     found = iter((("m@2:late:H01", 90), ("m@2:late", "HOLD")))

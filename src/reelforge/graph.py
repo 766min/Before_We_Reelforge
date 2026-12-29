@@ -165,16 +165,22 @@ def _evaluations(s: State, row: Result) -> int:
         if old["candidate_id"] == row["candidate_id"] and old["verdict"] == "SCORED"
     ]
     # 같은 버전을 다시 채점한 만큼 더한다
-    return written + len(scored) - len(set(scored))
+    ledger = (
+        old.get("scored_evaluation_counts", {})
+        for old in s["results"].values()
+        if old["candidate_id"] == row["candidate_id"]
+    )
+    return written + max(
+        len(scored) - len(set(scored)),
+        *(sum(max(0, count - 1) for count in counts.values()) for counts in ledger),
+    )
 
 
 def _over_limit(s: State, found: Mapping[str, Result]) -> bool:
     """이 평가들을 더하면 유효 평가 상한을 넘는지 본다."""
     after: State = {**s, "results": {**s["results"], **found}}
     limit = MAX_EVALUATIONS if s["phase"] == "GENERAL" else MAX_MASTER_EVALUATIONS
-    return any(
-        row["verdict"] == "SCORED" and _evaluations(after, row) > limit for row in found.values()
-    )
+    return any(_evaluations(after, row) > limit for row in found.values())
 
 
 def _edited(s: State) -> str:
@@ -339,8 +345,17 @@ def select(
     reselects = s.get("reselect_count", 0)
     held = _held_edit(s)
     # 다시 채점하면 상한을 넘는 콘티는 다시 평가하지 않는다
-    if held and _over_limit(s, {held: {**s["results"][held], "verdict": "SCORED"}}):
-        held = ""
+    if held:
+        row = s["results"][held]
+        counts = row.get("scored_evaluation_counts", {})
+        revision = row["revision"]
+        projected: Result = {
+            **row,
+            "verdict": "SCORED",
+            "scored_evaluation_counts": {**counts, revision: counts.get(revision, 0) + 1},
+        }
+        if _over_limit(s, {held: projected}):
+            held = ""
     # 마스터를 사람이 다시 쓰게 하는 범위는 아직 정하지 않았다
     can_regenerate = s["next_action"] == "HUMAN_SELECT" and reselects < MAX_RESELECTS
     request_id = ":".join((s["run_id"], "H01", *s["expected"]))
@@ -393,6 +408,8 @@ def select(
             error = "기준 미달 콘티를 정한 이유가 필요합니다."
     if error:
         return {"answer_error": error}
+    if answer["decision"] == "reevaluate" and reevaluated is not None and reevaluated(s):
+        raise ManualRequiredError("관리자 답변 중 새 평가가 저장됐습니다.")
     target = held if answer["decision"] == "reevaluate" else answer.get("selected_id", "")
     update: Update = {
         "answer_error": "",
@@ -750,6 +767,19 @@ def build_graph(
         raise ValueError(f"노드 구성이 다릅니다: {sorted(nodes.keys() ^ set(NODES))}")
 
     def evaluate(s: State) -> Update:
+        if any(
+            key in s.get("results", {}) and s["results"][key]["verdict"] == "HOLD"
+            for key in s["expected"]
+        ) and (found := reevaluated(s)):
+            update = _select_again(s, found, close_selection=False)
+            return (
+                update
+                if update.get("next_action") == "OVER_LIMIT"
+                else {
+                    **update,
+                    "next_action": "REAGGREGATE",
+                }
+            )
         return aggregate(s, judge, can_override)
 
     def check(s: State) -> Update:
@@ -801,6 +831,7 @@ def build_graph(
     after_adoption = {"ADOPTED": "P04", "ASK": "H00"}
     branch("ADOPT", lambda s: after_adoption.get(s["til_adoption"], END), "P04", "H00", END)
     after_evaluation = {
+        "REAGGREGATE": "E02",
         "FINISH_ORDINARY": "P04",
         "REVISE_MASTER": "P05",
         "PRODUCTION_CHECK": "CHECK",
@@ -812,7 +843,16 @@ def build_graph(
         "CHECK_INPUT": END,
         "VERIFY_TIL": END,
     }
-    branch("E02", lambda s: after_evaluation[s["next_action"]], "P04", "P05", "CHECK", "H01", END)
+    branch(
+        "E02",
+        lambda s: after_evaluation[s["next_action"]],
+        "P04",
+        "P05",
+        "CHECK",
+        "H01",
+        "E02",
+        END,
+    )
     branch("H01", _after_select, "H01", "CHECK", "P04", "E01", "E02", END)
     branch("CHECK", _after_check, "E02", "M01", END)
     branch("H02", _after_review, "H02", "S01", "CHECK", "P04", "P05", END)

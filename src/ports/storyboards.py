@@ -104,3 +104,7 @@ class StoryboardStore(Protocol):
     def read_evaluation(self, evaluation_id: str) -> StoredEvaluation | None:
         """평가 ID로 찾는다. 콘티를 고를 때 본 평가는 다시 평가한 뒤에도 이것으로 확인한다."""
         ...
+
+    def scored_evaluation_counts(self, candidate_id: str) -> dict[int, int]:
+        """후보의 판본별 유효 평가 수. 보류는 제외한다."""
+        ...
