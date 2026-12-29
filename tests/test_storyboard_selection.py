@@ -1240,6 +1240,52 @@ def test_hidden_same_version_scores_exceed_cap_before_more_work(run_id: str) -> 
 
 
 @needs_db
+def test_scores_saved_between_count_and_latest_reads_are_counted_together(run_id: str) -> None:
+    rows = {}
+    for speaker, score in (("doldori", 84), ("susung", 72), ("cheong", 59)):
+        candidate, evaluation = _store_and_eval(
+            run_id, speaker, f"{run_id}-{speaker}-r1", f"{run_id}-{speaker}-e1", score
+        )
+        rows[speaker] = _row(evaluation, candidate_id=candidate, score=score)
+    target = rows["susung"]["candidate_id"]
+    calls: list[tuple[str, str]] = []
+    saved = False
+
+    def counts_then_two_more(candidate_id: str) -> dict[int, int]:
+        nonlocal saved
+        counts = storyboards.scored_evaluation_counts(candidate_id)
+        if candidate_id == target and not saved:
+            saved = True
+            for number, score in ((2, 73), (3, 74)):
+                _store_and_eval(
+                    run_id,
+                    "susung",
+                    f"{run_id}-susung-r{number}",
+                    f"{run_id}-susung-e{number}",
+                    score,
+                    store_board=False,
+                )
+        return counts
+
+    selection = StoryboardSelection(
+        check_til=lambda s, til: til == TIL.key,
+        expected_rubric="v2",
+        expected_policy="p1",
+        scored_evaluation_counts=counts_then_two_more,
+    )
+    snap = runs.start(
+        _first_input(run_id), _build_with_selection(selection, rows, calls), _SilentNotifier()
+    )
+    waiting = snap.interrupts[0].value
+    assert (waiting["stage"], waiting["reason"]) == ("H01", "OVER_LIMIT")
+    (used,) = [r for r in snap.values["results"].values() if r["evaluation_id"].endswith("-e3")]
+    assert used["scored_evaluation_counts"] == {1: 3}
+    names = [name for name, _ in calls]
+    assert (names.count("P04"), names.count("E01")) == (1, 1)
+    assert not {"P05", "M01"} & set(names)
+
+
+@needs_db
 def test_master_h01_reaggregation_counts_all_scores_but_not_hold(run_id: str) -> None:
     ordinary = {}
     for speaker, score in (("doldori", 55), ("susung", 54), ("cheong", 53)):

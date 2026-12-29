@@ -245,13 +245,17 @@ class StoryboardSelection:
         pending: list[str] = []
         for key in s.get("expected", []):
             current = results[key]
-            counts = self.scored_evaluation_counts(current["candidate_id"])
-            latest = self.latest_evaluation(current["candidate_id"], current["revision"])
+            counts: dict[int, int] | None = None
+            latest = None
+            # 읽는 사이 평가가 저장되면 횟수와 최신 평가가 어긋나므로 횟수가 같을 때까지 읽는다
+            while counts != (now := self.scored_evaluation_counts(current["candidate_id"])):
+                counts = now
+                latest = self.latest_evaluation(current["candidate_id"], current["revision"])
             if latest is None:
                 pending.append(key)
                 continue
             if latest.evaluation_id == current["evaluation_id"]:
-                if _missing_scores(s, current["candidate_id"], counts):
+                if _missing_scores(s, current["candidate_id"], now):
                     raise ManualRequiredError(f"체크포인트에 없는 이전 평가가 있습니다: {key}")
                 continue
             if (
@@ -278,7 +282,7 @@ class StoryboardSelection:
                 "score": None if latest.decision == "HOLD" else latest.total,
                 "verdict": "HOLD" if latest.decision == "HOLD" else "SCORED",
                 "evaluation_id": latest.evaluation_id,
-                "scored_evaluation_counts": counts,
+                "scored_evaluation_counts": now,
             }
         if pending and (found or s.get("next_action") in WRITES_STORYBOARD):
             raise RetryableError(f"최신 평가 결과를 기다리고 있습니다: {pending[0]}")
