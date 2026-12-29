@@ -25,6 +25,7 @@ def test_guard_rejects_invalid_dependencies() -> None:
 LAYERS = {
     "domain": set(),
     "scoring": set(),
+    "versions": set(),
     "application": {"domain"},
     "wire": {"application", "domain"},
     "til": {"application", "domain"},
