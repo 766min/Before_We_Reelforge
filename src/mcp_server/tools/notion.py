@@ -25,7 +25,7 @@ _SCHEMA_TYPES = {
 }
 _DATE_KEY = re.compile(r"^date:(.+):(start|end|is_datetime)$")
 # 공식 Notion MCP가 text/title/url 등에 붙이는 역슬래시 규칙과 맞춰 어댑터의 _unescaped를 상쇄한다
-_MCP_ESCAPE = re.compile(r"([\\*~`$\[\]<>{}|^_])")
+_MCP_ESCAPE = re.compile(r"([\\*~`$\[\]<>{}|^_:])")
 
 
 def _escape_mcp(text: str) -> str:

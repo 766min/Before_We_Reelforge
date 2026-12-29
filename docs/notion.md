@@ -227,7 +227,7 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
   - 페이지 주소는 `https://app.notion.com/p/페이지 ID` 모양입니다.
   - 글, 숫자, 선택지, `created_time`은 두 조회의 이름과 값이 같습니다.
   - 빈 글과 URL 컬럼은 `""`로 오고, 빈 관계, 선택지, 사람 컬럼은 응답에서 빠집니다.
-  - 글에 든 특수 문자 앞에는 두 조회 모두 `\[시험\]`처럼 `\`가 붙습니다. 대상은 ``\ * ~ ` $ [ ] < > { } | ^``입니다([Notion 안내](https://developers.notion.com/guides/data-apis/enhanced-markdown)). 안내에 없는 `_`에도 붙는 것을 2026-12-29에 `_`가 하나 든 Drive 파일 ID와 두 개 든 것으로 확인했습니다. 코드는 두 조회에서 이 `\`를 떼고 비교합니다.
+  - 글에 든 특수 문자 앞에는 두 조회 모두 `\[시험\]`처럼 `\`가 붙습니다. 대상은 ``\ * ~ ` $ [ ] < > { } | ^``입니다([Notion 안내](https://developers.notion.com/guides/data-apis/enhanced-markdown)). 안내에 없는 `_`와 `:`(예: `SRC:\:upload\::S03`)에도 붙는 것을 확인해 코드는 두 조회에서 이 `\`를 떼고 비교합니다.
   - 글을 쓸 때는 Markdown으로 읽습니다. 제목에 `*기호*`를 넣으면 기울임으로 저장되고 `<i>기호</i>`로 돌아옵니다. 제목은 비교하지 않습니다.
   - 이름이 `url`이나 `id`인 컬럼만 `userDefined:URL`처럼 바뀝니다(MCP `notion-update-page` 도구 설명). 네 DB에는 그런 이름이 없습니다.
 - 2026-12-28에 같은 시험 행으로 아래를 확인했습니다. 답을 잃은 경우는 실제로 쓴 뒤 코드에서 오류를 내어 만들었습니다.

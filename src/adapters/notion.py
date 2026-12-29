@@ -591,9 +591,9 @@ def _query(database: Database, key: Key) -> dict[str, Any]:
 
 
 def _unescaped(row: dict[str, Any]) -> dict[str, Any]:
-    """Notion이 글의 특수 문자 앞에 붙인 역슬래시를 뗀다. Drive 파일 ID의 `_`에도 붙는다."""
+    """Notion이 글의 특수 문자 앞에 붙인 역슬래시를 뗀다. `_`와 `:`에도 붙는다."""
     return {
-        name: re.sub(r"\\([\\*~`$\[\]<>{}|^_])", r"\1", value) if isinstance(value, str) else value
+        name: re.sub(r"\\([\\*~`$\[\]<>{}|^_:])", r"\1", value) if isinstance(value, str) else value
         for name, value in row.items()
     }
 

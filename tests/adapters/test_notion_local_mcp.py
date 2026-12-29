@@ -212,7 +212,7 @@ def test_local_mcp_preserves_backslashes_and_special_characters_roundtrip(
     page_url = f"https://app.notion.com/p/doc-1-{page_id.replace('-', '')}"
     special_title = r"C:\til\[시험]_*~`$<> {}|^\\"
     special_drive_id = r"drive_file\id_[v1]"
-    special_doc_id = r"SRC::git\repo::doc_1"
+    special_doc_id = "SRC::upload::S03"
     stored: dict[str, Any] = {}
 
     def reply(request: httpx.Request) -> httpx.Response:

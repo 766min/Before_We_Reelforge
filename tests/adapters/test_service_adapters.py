@@ -2581,3 +2581,41 @@ def test_notion_connects_one_at_a_time_even_after_failures(
         ]
     assert [type(call.exception()) for call in calls] == [RetryableError] * 4
     assert steps == ["연결", "닫기"] * 4
+
+
+def test_unescapes_notion_colons_and_underscores_in_document_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Notion이 `SRC::upload::S03`을 `SRC:\\:upload\\::S03`처럼 돌려줘도 원문으로 읽는다."""
+    raw_row = {
+        "url": PAGE_URL,
+        "Title": r"\[시험\] 제목",
+        "Document ID": r"SRC:\:upload\::S03",
+        "Version": 1,
+        "Type": "RAW",
+        "Drive File ID": r"file\_1\_a",
+        "Content Hash": SHA,
+    }
+    FakeNotion(monkeypatch, raw_row, source="documents-fake")
+    store = notion.NotionRecords()
+    key: dict[str, str | int] = {"Document ID": "SRC::upload::S03", "Version": 1}
+
+    found = store.find("Documents", key)
+    assert found is not None
+    assert found["Document ID"] == "SRC::upload::S03"
+    assert found["Drive File ID"] == "file_1_a"
+    assert found["Title"] == "[시험] 제목"
+
+    reused = store.create(
+        "Documents",
+        {
+            "Title": "[시험] 제목",
+            "Document ID": "SRC::upload::S03",
+            "Version": 1,
+            "Type": "RAW",
+            "Drive File ID": "file_1_a",
+            "Content Hash": SHA,
+        },
+    )
+    assert reused["url"] == PAGE_URL
+    assert store.read("Documents", key, PAGE_URL)["Document ID"] == "SRC::upload::S03"
