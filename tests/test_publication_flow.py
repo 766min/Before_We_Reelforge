@@ -15,7 +15,7 @@ from test_publication_nodes import CONTENT, DUE, HASH, REVIEWED, SENT, Publisher
 from test_publication_nodes import run_id as run_id
 from test_publish_record_node import PAGE, REEL  # type: ignore[import-not-found]
 
-from adapters import drive, videos
+from adapters import drive, resources, storyboards, videos
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError
 from ports.publisher import PostResult
@@ -27,13 +27,39 @@ from reelforge.state import Input, State
 
 pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="격리한 시험용 DB가 필요하다")
 BOARD = "b" * 32
+BOARD_HASH = "c" * 64
+BOARD_FILE = "storyboard_json_1"
+BOARD_SOURCE = "notion_storyboards_data_source_id"
 
 
 @pytest.fixture(autouse=True)
-def _clean_graph_events(run_id: str) -> Iterator[None]:
+def _registered_storyboard(run_id: str) -> Iterator[None]:
+    storyboards.mark_stored(run_id, 1, BOARD_FILE)
+    claim = resources.claim(
+        "notion",
+        "storyboards",
+        run_id,
+        1,
+        content_hash="a" * 64,
+        run_id=run_id,
+        parent_id=BOARD_SOURCE,
+    )
+    resources.mark_sent(claim)
+    resources.done(claim, BOARD)
     yield
     with connect() as conn:
         conn.execute("delete from execution_events where run_id = %s", (run_id,))
+
+
+def storyboard_row(run_id: str) -> dict[str, Any]:
+    return {
+        "Candidate ID": run_id,
+        "Version": 1,
+        "Run ID": run_id,
+        "url": "https://www.notion.so/Chosen-storyboard-" + BOARD,
+        "Content Hash": BOARD_HASH,
+        "Drive File ID": BOARD_FILE,
+    }
 
 
 class FakeDrive:
@@ -133,18 +159,22 @@ class Storage:
 class Cards:
     def __init__(self, run_id: str) -> None:
         self.run_id = run_id
+        self.board = storyboard_row(run_id)
         self.card: dict[str, Any] | None = None
         self.creates = 0
         self.writes: list[Any] = []
 
     def source_id(self, database: str) -> str:
+        if database == "Storyboards":
+            return BOARD_SOURCE
         assert database == "Publications"
         return "source-publications"
 
     def find(self, database: str, key: object, *, source_id: str | None = None) -> Any:
         if database == "Storyboards":
             assert key == {"Candidate ID": self.run_id, "Version": 1}
-            return {"url": "https://www.notion.so/" + BOARD, "Run ID": self.run_id}
+            assert source_id in (None, BOARD_SOURCE)
+            return self.board
         assert database == "Publications"
         return self.card
 
@@ -298,6 +328,71 @@ def test_publication_booking_rejects_card_ownership_change(run_id: str, tmp_path
     with pytest.raises(ManualRequiredError):
         flow["B01"](s)
     assert publisher.schedule_calls == 0 and videos.publication(run_id) is None
+
+
+def test_publication_card_requires_s01_output(run_id: str, tmp_path: Path) -> None:
+    s = approved(run_id, tmp_path)
+    cards, publisher = Cards(run_id), Publisher()
+    with pytest.raises(FatalError, match="S01에서 확인한 영상의 Drive ID"):
+        nodes(Storage(), cards, publisher)["S02"](s)
+    assert cards.creates == publisher.schedule_calls == 0
+
+
+@pytest.mark.parametrize("change", ["hash", "drive", "same-run-revision", "page", "registration"])
+def test_publication_card_requires_the_registered_storyboard(
+    run_id: str, tmp_path: Path, change: str
+) -> None:
+    s = approved(run_id, tmp_path)
+    cards, publisher = Cards(run_id), Publisher()
+    flow = nodes(Storage(), cards, publisher)
+    s.update(flow["S01"](s))
+    match change:
+        case "hash":
+            cards.board["Content Hash"] = "d" * 64
+        case "drive":
+            cards.board["Drive File ID"] = "another_file"
+        case "same-run-revision":
+            with connect() as conn:
+                conn.execute(
+                    "insert into storyboard_versions (candidate_id, version, content_sha256,"
+                    " status, drive_file_id, til_version)"
+                    " values (%s, 2, %s, 'STORED', %s, 'til@1')",
+                    (run_id, "d" * 64, "storyboard_json_2"),
+                )
+            other = storyboards.read(run_id, 2)
+            assert other is not None
+            cards.board.update(
+                {"Content Hash": other.content_sha256, "Drive File ID": other.drive_file_id}
+            )
+        case "page":
+            cards.board["url"] = "https://www.notion.so/" + "d" * 32
+        case "registration":
+            claim = resources.claim(
+                "notion", "storyboards", run_id, 1, content_hash="a" * 64, parent_id=BOARD_SOURCE
+            )
+            resources.unknown(claim)
+    with pytest.raises(ManualRequiredError):
+        flow["S02"](s)
+    assert cards.creates == publisher.schedule_calls == 0
+
+
+def test_publication_card_rechecks_storyboard_before_create(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    original_read = storage.read
+
+    def changed_while_reading_video(video: VideoRef) -> bytes:
+        cards.board["Drive File ID"] = "another_file"
+        return original_read(video)
+
+    monkeypatch.setattr(storage, "read", changed_while_reading_video)
+    with pytest.raises(ManualRequiredError):
+        flow["S02"](s)
+    assert cards.creates == publisher.schedule_calls == 0
 
 
 @pytest.mark.parametrize(
@@ -650,10 +745,13 @@ def test_publication_finish_preserves_late_fields_before_extended_card_lookup_re
     [
         "allow",
         "sharing",
+        "sharing-during-card-check",
         "card",
         "caption",
         "channel",
         "review",
+        "storyboard",
+        "duplicate-storyboard",
         "booked",
         "time",
         "time-tz",
@@ -682,13 +780,8 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
     operations: list[str] = []
     card: dict[str, Any] | None = None
     source = "notion_publications_data_source_id"
-    board_source = "notion_storyboards_data_source_id"
-    board = {
-        "Candidate ID": run_id,
-        "Version": 1,
-        "Run ID": run_id,
-        "url": "https://www.notion.so/Chosen-storyboard-" + BOARD,
-    }
+    board = storyboard_row(run_id)
+    board["Drive File ID"] = BOARD_FILE.replace("_", r"\_")
     for name in notion.DATA_SOURCES:
         monkeypatch.setenv(name, name.lower())
     monkeypatch.setenv("BUFFER_ORGANIZATION_ID", "organization-fake")
@@ -699,20 +792,25 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
         yield cast(Client[Any], object())
 
     async def notion_call(client: Any, tool: str, arguments: dict[str, Any], **kw: Any) -> Any:
-        nonlocal card
+        nonlocal card, sharing
         if "put" in operations:
             operations.append("notion-after-upload")
+            if change == "sharing-during-card-check":
+                sharing = False
         if tool == "notion-query-data-sources":
             query = arguments["data"]
-            row = board if query["data_source_url"] == "collection://" + board_source else card
+            is_board = query["data_source_url"] == "collection://" + BOARD_SOURCE
+            row = board if is_board else card
             expected = {f["property"]: f["value"]["value"] for f in query["filter"]["filters"]}
             matched = row is not None and all(row.get(k) == v for k, v in expected.items())
+            if is_board and change == "duplicate-storyboard":
+                return {"results": [board, board], "has_more": False}
             return {"results": [row] if matched else [], "has_more": False}
         if tool == "notion-fetch":
             is_board = arguments["id"].endswith(BOARD)
             row = board if is_board else card
             assert row
-            owner = board_source if is_board else source
+            owner = BOARD_SOURCE if is_board else source
             return {
                 "metadata": {"type": "page"},
                 "url": row["url"],
@@ -772,6 +870,8 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
             card["Buffer Channel ID"] = "other-channel"
         elif change == "review":
             card["Review Decision"] = "REJECTED"
+        elif change == "storyboard":
+            board["Content Hash"] = "d" * 64
         elif change == "booked":
             card["Buffer Post ID"] = "already-scheduled"
         elif change == "time":
@@ -814,6 +914,11 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
         can_share=lambda s: sharing,
     ).as_graph_nodes()
     s["drive_file_id"] = flow["S01"](s)["drive_file_id"]
+    if change == "duplicate-storyboard":
+        with pytest.raises(ManualRequiredError, match="행이 여러 개"):
+            flow["S02"](s)
+        assert card is None and "create_post" not in operations
+        return
     if change.startswith("s02-reapproval-"):
         s["notion_id"] = flow["S02"](s)["notion_id"]
         review = videos.reviews(run_id)[-1]
@@ -850,7 +955,7 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
     assert card and card["Review Decision"] == "APPROVED"
     assert card["date:Scheduled At:start"] == s["publish_at"]
     accepted = change in ("allow", "time-tz", "time-minute", "s02-reapproval-equivalent")
-    if change in ("card", "caption", "channel", "review", "booked", "time"):
+    if change in ("card", "caption", "channel", "review", "storyboard", "booked", "time"):
         with pytest.raises(ManualRequiredError):
             flow["B01"](s)
     else:
@@ -967,8 +1072,9 @@ def test_publication_done_booking_recovers_without_external_io_before_v01(
     assert publisher.lookups == ["post"]
 
 
+@pytest.mark.parametrize("storyboard_edited", [False, True])
 def test_publication_f01_accepts_legitimate_published_card_evidence(
-    run_id: str, tmp_path: Path
+    run_id: str, tmp_path: Path, storyboard_edited: bool
 ) -> None:
     s = approved(run_id, tmp_path)
     storage, cards, publisher = Storage(), Cards(run_id), Publisher()
@@ -978,6 +1084,8 @@ def test_publication_f01_accepts_legitimate_published_card_evidence(
     s.update(flow["B01"](s))
     publisher.post = PostResult("PUBLISHED", REEL, SENT)
     s.update(flow["V01"](s))
+    if storyboard_edited:
+        cards.board["Content Hash"] = "d" * 64
     assert cards.card
     cards.card.update(
         {
@@ -991,6 +1099,12 @@ def test_publication_f01_accepts_legitimate_published_card_evidence(
     flow["F01"](s)
     assert cards.writes[-1] == ("Publish Status", "PUBLISHED")
     assert publisher.schedule_calls == 1
+    saved = videos.publication(run_id)
+    assert saved and (saved.status, saved.buffer_post_id, saved.permalink) == (
+        "PUBLISHED",
+        "post",
+        REEL,
+    )
 
 
 @pytest.mark.parametrize(
