@@ -303,6 +303,7 @@ def test_publication_booking_rejects_card_ownership_change(run_id: str, tmp_path
         "s02-time-same",
         "s02-time-equivalent",
         "s02-time-changed",
+        "s02-time-cleared",
         "s02-initial-time-retry",
         "reapproved-time",
         "reapproved-manual-time",
@@ -500,11 +501,12 @@ def test_publication_production_nodes_reopen_postgres_graph_without_repeating_ef
                 "s02-time-same": DUE,
                 "s02-time-equivalent": "2099-12-25T09:00:00+09:00",
                 "s02-time-changed": "2099-12-25T01:00:00+00:00",
+                "s02-time-cleared": None,
             }[scenario]
             cards.card["date:Scheduled At:start"] = changed
         writes_before_resume = len(cards.writes)
         pending = runs.proceed(run_id, build, notifier)
-        if scenario == "s02-time-changed":
+        if scenario in ("s02-time-changed", "s02-time-cleared"):
             assert pending.interrupts[0].value["stage"] == "CONFIRM"
             assert pending.interrupts[0].value["node"] == "S02"
             assert cards.card["date:Scheduled At:start"] == changed
@@ -978,3 +980,49 @@ def test_publication_schedule_accepts_notion_timezone_and_minute_precision(
     cards.card[column] = due
     assert flow["B01"](s)["buffer_post_id"] == "post"
     assert publisher.schedule_calls == 1
+
+
+def test_publication_unconfirmed_first_schedule_is_not_written_again(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """시각을 썼는지 모르는 채 멈추면, 빈 카드를 보고 다시 쓰지 않고 사람이 확인하게 한다."""
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    attempts = 0
+
+    def unsure(*args: Any, **kwargs: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise ManualRequiredError("synthetic unconfirmed schedule write")
+
+    monkeypatch.setattr(cards, "set_publish_info", unsure)
+    s.update(nodes(storage, cards, publisher)["S01"](s))
+    for _ in range(2):
+        with pytest.raises(ManualRequiredError):
+            nodes(storage, cards, publisher)["S02"](s)
+    assert attempts == 1
+
+    # 사람이 승인한 시각을 직접 넣으면 그 값을 확인하고 이어 간다
+    assert cards.card
+    cards.card["date:Scheduled At:start"] = DUE
+    assert nodes(storage, cards, publisher)["S02"](s)["notion_id"] == PAGE
+    assert attempts == 1
+
+
+def test_publication_keeps_time_set_while_sharing_is_rechecked(run_id: str, tmp_path: Path) -> None:
+    """첫 시각을 쓰기 전 공유를 다시 확인하는 동안 담당자가 넣은 시각을 덮어쓰지 않는다."""
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    changed = "2099-12-25T01:00:00+00:00"
+
+    def share(_: State) -> bool:
+        if cards.card is not None:
+            cards.card["date:Scheduled At:start"] = changed
+        return True
+
+    flow = nodes(storage, cards, publisher, share)
+    s.update(flow["S01"](s))
+    with pytest.raises(ManualRequiredError):
+        flow["S02"](s)
+    assert cards.card and cards.card["date:Scheduled At:start"] == changed
+    assert cards.writes == []
