@@ -51,6 +51,7 @@ def test_a_possibility_or_a_question_is_not_shown_as_done() -> None:
         (["볼륨에 파일 저장", "삭제 후: 새 컨테이너 생성"], ("push", None)),
         # 파일만 지우면 담긴 곳은 남는다
         (["컨테이너에 파일 저장", "파일 삭제"], ("vanish", "file")),
+        (["캐시에 데이터 저장", "캐시 데이터 삭제"], ("vanish", "data")),
         # 뒤에 온 이름이 하려는 말이다
         (["컨테이너 삭제 후 볼륨에 파일 남음"], ("glow", "volume")),
         (["컨테이너 밖의 볼륨"], ("point", "volume")),

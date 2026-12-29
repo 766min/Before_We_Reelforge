@@ -18,10 +18,10 @@ type _Spot = tuple[float, float]  # 바닥 위의 자리 [x, z]. z가 클수록 
 # 장소마다 어울리는 말. 앞의 것이 이긴다. remotion/src/places.tsx에 같은 이름이 있어야 한다
 PLACES = {
     "room": r"localhost|자기 자신|로컬|내 컴퓨터",
-    "orchard": r"git|커밋|브랜치|병합|머지|merge|rebase|(?<![a-z])main(?![a-z])",
+    "orchard": r"git|커밋|브랜치|병합|머지|merge|rebase|저장소|깃허브|(?<![a-z])main(?![a-z])",
     "library": r"캐시|인덱스|검색|조회|쿼리|(?<![a-z])sql|rag|임베딩|문서|목차",
     "workshop": r"테스트|디버깅|디버그|버그|에러|오류|예외|리팩터링|빌드",
-    "town": r"네트워크|서비스 이름|주소|호스트|포트|dns|요청|응답|api|http|통신",
+    "town": r"네트워크|서비스 이름|주소|호스트|포트|dns|요청|응답|api(?! ?키)|http|통신",
     "warehouse": r"볼륨|volume|저장 공간|백업|보관",
     "harbor": r"도커|docker|컨테이너|이미지|배포|쓰기 ?(?:레이어|계층)",
 }
@@ -34,6 +34,7 @@ _DB = (
 # 이름, 찾는 말, 소품, 이름표, 다른 것을 담을 수 있는가. 앞의 것부터 찾고 찾은 글은 지운다
 _THINGS: list[tuple[str, str, str, str, bool]] = [
     # 쓰기 레이어는 컨테이너의 일부라 컨테이너로 본다. "쓰기"를 동사로 읽지 않게 먼저 찾는다
+    ("token", r"api ?키|시크릿|토큰|비밀번호|열쇠", "key", "키", False),
     ("fresh", r"새로운 컨테이너|새 ?컨테이너", "container", "새 컨테이너", True),
     ("web", r"(?<![a-z])web(?![a-z])(?: ?(?:컨테이너|서비스))?", "container", "web", True),
     ("db", _DB, "drum", "db", True),
@@ -42,6 +43,8 @@ _THINGS: list[tuple[str, str, str, str, bool]] = [
     ("cache", r"캐시", "shelf", "캐시", True),
     ("main", r"(?<![a-z])(?:main|master)(?![a-z])(?: 브랜치)?", "tree", "main", True),
     ("branch", r"(?:새 |기능 )?브랜치|(?<![a-z])feature(?![a-z])", "tree", "브랜치", True),
+    ("repo", r"(?:공개 |원격 )?저장소|깃허브|github", "shelf", "저장소", True),
+    ("env", r"환경 ?변수", "container", "환경 변수", True),
     ("server", r"서버|(?<![a-z])api(?![a-z])", "server", "서버", True),
     ("client", r"브라우저|클라이언트|사용자", "laptop", "클라이언트", True),
     ("test", r"테스트", "gauge", "테스트", True),
@@ -51,7 +54,6 @@ _THINGS: list[tuple[str, str, str, str, bool]] = [
     ("data", r"데이터|결과|값", "file", "데이터", False),
     ("commit", r"커밋", "fruit", "커밋", False),
     ("request", r"요청|응답|메시지", "letter", "요청", False),
-    ("token", r"토큰|비밀번호|열쇠", "key", "키", False),
     ("bug", r"버그|에러|오류", "bug", "오류", False),
 ]  # fmt: skip
 _SERVICES = {"web", "db", "server", "client", "container"}  # 마을에서는 주소가 있는 집이다
@@ -60,7 +62,7 @@ _SERVICES = {"web", "db", "server", "client", "container"}  # 마을에서는 �
 _RELATIONS = {
     "self": r"자신|자기|localhost",
     "remain": r"남[는음아은]|유지|그대로|보존",
-    "remove": r"삭제|지우|지운|지움|지워|제거|버리|버림",
+    "remove": r"삭제|지우|지운|지움|지워|제거|폐기|버리|버림",
     "lost": r"사라|없어|없음|날아",
     "fail": r"실패|깨[지짐진]|충돌|막[히힘]",
     "join": r"합치|합침|병합|머지|merge",
@@ -75,7 +77,12 @@ _RELATIONS = {
 }
 # "컨테이너 밖의 볼륨"처럼 뒤에 온 이름이 하려는 말인 관계
 _LAST = ("put", "link", "send", "has", "show", "remain")
-_CHANGES = {"remove", "lost", "fail"}  # "할 수 있다"거나 부정하면 일어난 일로 그리지 않는다
+_CHANGES = {
+    "remove",
+    "clear",
+    "lost",
+    "fail",
+}  # "할 수 있다"거나 부정하면 일어난 일로 그리지 않는다
 _DOUBT = re.compile(r"수 (?:있|없)|않|아니|안 |\?|까$|일지")
 _NOT = re.compile(r"미연결|않|못")  # "연결되지 않음"을 잇는 모습으로 그리지 않는다
 
@@ -94,7 +101,7 @@ _SHOTS: dict[str, tuple[str, str, str, float]] = {
     "put": ("medium", "both", "push", 0.25),
     "find": ("close", "both", "push", 0.1),
     "make": ("medium", "both", "pull", -0.2),
-    "has": ("detail", "target", "still", 0.4),
+    "has": ("medium", "both", "orbit", 0.3),
     "show": ("medium", "both", "orbit", 0.15),
 }
 # 화면 글이 나타나는 모양
@@ -311,6 +318,13 @@ def _read(text: str, at: _At) -> _Op:
             left = re.sub(words, lambda m: " " * len(m[0]), left)
     spots.sort()
     relation = next((name for name, words in _RELATIONS.items() if re.search(words, left)), "show")
+    if relation == "remove":
+        # "캐시 데이터 삭제"는 데이터만, "컨테이너와 파일 삭제"나 "컨테이너 삭제"는 담는 곳을 지운다
+        verb = re.search(_RELATIONS["remove"], left)
+        named = [spot for spot in spots if verb and spot[0] < verb.start()]
+        if named and not named[-1][2]:
+            between = left[named[-2][0] : named[-1][0]] if len(named) > 1 else ""
+            relation = "remove" if re.search(r"[와과] |및", between) else "clear"
     return _Op(
         relation,
         [name for _, name, holds in spots if holds],
@@ -370,7 +384,7 @@ def _act(stage: _Stage, ops: list[_Op], purpose: str, middle: float) -> None:
             relation = "doubt"
         elif relation == "remove" and not op.holders:
             # "파일 삭제"는 담긴 곳을 지우는 일이 아니다. "삭제 후:"만 있으면 지우지 않는다
-            relation = "lost" if op.items else "show"
+            relation = "clear" if op.items else "show"
         if relation == "make" and op.items and op.holders:
             relation = "put"  # "컨테이너에서 파일 만들기"
         target = _target(stage, op, relation, holder if holder.endswith(op.side) else "")
@@ -409,7 +423,7 @@ def _target(stage: _Stage, op: _Op, relation: str, holder: str) -> str:
     if op.holders:
         return (alive or [""])[-1 if relation in _LAST else 0]
     kept = [stage.inside[name] for name in op.items if name in stage.inside]
-    if op.items and relation in ("lost", "doubt"):
+    if op.items and relation in ("clear", "lost", "doubt"):
         # 지운 것과 함께 사라진 물건을, 다른 곳에 남은 같은 이름의 물건과 헷갈리지 않는다
         return "" if stage.gone else (kept or [holder])[0]
     # 물건이 남는다고 하면 그 물건이 살아 있는 곳을 본다
@@ -420,31 +434,39 @@ def _target(stage: _Stage, op: _Op, relation: str, holder: str) -> str:
 
 def _play(stage: _Stage, op: _Op, relation: str, target: str, other: str) -> None:
     at = op.at
-    if relation in ("put", "has"):
+    if relation in ("put", "has") or (relation == "remain" and op.holders):
         for name in op.items:
             if stage.inside.get(name) == target:
                 continue
-            if name in stage.inside:  # 다른 곳에 또 담으면 옮긴 것이 아니라 하나 더 있는 것이다
+            if (
+                name in stage.inside or name in stage.gone
+            ):  # 다른 곳에 또 담으면 옮긴 것이 아니라 하나 더 있는 것이다
                 copy = f"{name}@{target}"
                 stage.props[copy] = {**stage.props[name], "id": copy, "from": at}
                 name = copy
             if relation == "put":
                 stage.cue(at, "hold", prop=name)
-                stage.go(at, target)
+            stage.go(at, target)
             stage.cue(at, "put", prop=name, to=target)
             stage.inside[name] = target
-        if not op.items:
+        if relation != "remain" and not op.items:
             stage.go(at, target)
             stage.cue(at, "point", prop=target)
-    elif relation == "remove":
+    if relation in ("put", "has"):
+        return
+    if relation == "remove":
         stage.go(at, target)
         stage.cue(at, "push", prop=target)
         lost = [name for name, where in stage.inside.items() if where == target]
         stage.gone |= {target, *lost}
         for name in lost:
             del stage.inside[name]
-    elif relation == "lost":
-        stage.cue(at, "gasp")
+    elif relation in ("clear", "lost"):
+        if relation == "clear":  # 일부러 지운 것이라 놀라지 않는다
+            stage.go(at, target)
+            stage.cue(at, "point", prop=target)
+        else:
+            stage.cue(at, "gasp")
         inside = [name for name, where in stage.inside.items() if where == target]
         for name in [name for name in inside if not op.items or name.split("@")[0] in op.items]:
             stage.cue(at, "vanish", prop=name)
@@ -524,7 +546,7 @@ def _shot(at: _At, size: str, on: str, move: str, high: float) -> dict[str, Any]
 
 def _mood(ops: list[_Op], captions: Sequence[str], purpose: str) -> str:
     relations = {op.relation for op in ops if not op.doubt}
-    if relations & _CHANGES and "remain" not in relations:
+    if relations & (_CHANGES - {"clear"}) and "remain" not in relations:
         return "worried"
     if purpose == "wrap" or "remain" in relations:
         return "confident"
