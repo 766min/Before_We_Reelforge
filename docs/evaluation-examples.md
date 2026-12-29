@@ -186,16 +186,14 @@ in a returned comparison leads to `BLOCK`. Forbidden sharing also blocks
 adoption, even with an administrator response.
 
 [The reader](../src/reelforge/adoption_evidence.py) resolves the whole source
-set and lowest `STORED` TIL and checks the stored bytes. The [pipeline at
-the pinned base](../src/reelforge/pipeline.py) uses the default
-`read_comparison(first, sources)`, which returns `None`. Open PR #273 adds
-`0019_original_comparisons.sql`, `save` and `read` by comparison ID, and a
-`latest` lookup by first TIL and source set. Its P02 wrapper can run the judge
-and save the proof. ADOPT reads the adapter's `OriginalComparison`. A lookup
-with no row returns `None`. A malformed proof raises `ValueError` from
-`Result.from_row()` and a malformed DB record raises `FatalError` in the
-proposed adapter. The `Result` codec can validate the shared evidence value
-without a DB connection.
+set and lowest `STORED` TIL and checks the stored bytes. With comparison
+enabled, [P02](../src/reelforge/pipeline.py) runs the judge only when there is
+no matching result. The [adapter](../src/adapters/original_comparisons.py)
+stores the proof in `0019_original_comparisons.sql` and reads it by comparison
+ID or by first TIL and source set. ADOPT uses the latest matching
+`OriginalComparison`. A missing row returns `None`. A malformed proof raises
+`ValueError` from `Result.from_row()` and a malformed DB record raises
+`FatalError` in the adapter.
 
 The existing [`TilAdoption` record](../src/adapters/migrations/0005_til_adoptions.sql)
 stores the comparison ID, rule version, and pass flag alongside the current
@@ -215,21 +213,25 @@ sharing check. Its prompt treats input as data, asks for every source to be
 considered, and uses the full file's line numbering for the first TIL body
 after removing the header. One citation per source records the judge's basis.
 
-[The #273 discussion](https://github.com/766min/Before_We_Reelforge/pull/273#issuecomment-8175640595)
-tracks two P2 items at `a39ecba`. The cache-hit path still needs to check the
-first TIL's latest `BLOCK`. The adapter also needs to match each ordered source
-ref to its upload row. These checks require fresh ledger reads outside the
-standalone `Result` codec.
+The adapter accepts only the first stored TIL. Before saving, it pairs each
+source with its reference and checks the namespace, source ID, revision and
+hash against the same locked upload row. [Storage tests](../tests/adapters/test_original_comparisons.py)
+reject crossed references, a different revision and later versions.
 
-At that revision, #273 can reuse a stored `unknown` result for the same first
-TIL, source set, and rule version. The lookup does not filter by evaluator
-or prompt version. [#99](https://github.com/766min/Before_We_Reelforge/issues/99)
-still needs team agreement on evaluation materials, pass criteria, approved
-transmission purpose and destination, retention, and when a repeat should
-reuse a row, call the judge again, or record a failed attempt. The codec
-distinguishes an explicit `unknown` from a missing row. The offline example
-checks decision mapping and value readback. Model accuracy and the proposed
-production integration need separate evidence.
+ADOPT rereads earlier versions' latest sharing decisions during the check and
+again before saving. In the [handoff test](../tests/test_til_handoff.py), a
+new `BLOCK` on v1 stops v3 even with a stored PASS or an administrator's
+approval. The [production graph test](../tests/test_production_pipeline.py)
+enables comparison and reaches H02 without H00 using a simulated evaluator.
+The server defaults to H00 while [#99](https://github.com/766min/Before_We_Reelforge/issues/99)
+awaits agreement on evaluation materials, pass criteria, transmission purpose
+and destination, and retention.
+
+The lookup reuses a result, including an explicit `unknown`, for the same
+first TIL, source set and rule version. A timeout leaves no verdict row.
+The team still needs to decide whether evaluator or prompt changes require
+a fresh comparison and how to record failed attempts. Model accuracy and
+live service behavior require separate verification.
 
 ### Offline evaluation contracts
 
