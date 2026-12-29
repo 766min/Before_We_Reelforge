@@ -127,11 +127,14 @@ class Caller:
         if self.left <= 0:
             raise FatalError("다시 부르는 횟수를 다 썼습니다.")
         most = worst(prompt, self.price)
-        if self.ledger.spent + most > self.ledger.budget:
-            raise Stop(f"다음 호출까지 더하면 {self.ledger.budget}달러를 넘을 수 있어 멈췄습니다.")
+        # 다시 부를 몫까지 남아 있을 때만 시작한다
+        if self.ledger.spent + most * self.left > self.ledger.budget:
+            raise Stop(
+                f"다음 호출과 재시도까지 더하면 {self.ledger.budget}달러를 넘을 수 있어 멈췄습니다."
+            )
         where: dict[str, Any] = dict(zip(("id", "repeat"), self.key, strict=True))
         digest = sha256(prompt.encode()).hexdigest()
-        self.ledger.add(event="call", **where, usd=most, prompt_sha256=digest)
+        self.ledger.add(event="call", **where, usd=most, price=self.price, prompt_sha256=digest)
         self.answered = False
         self.usage.model, self.usage.tokens = "", (0, 0)
         try:

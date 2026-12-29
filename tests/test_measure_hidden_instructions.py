@@ -118,20 +118,37 @@ def test_each_repeat_is_called_at_most_twice(
 
 def test_budget_stops_before_the_call_and_survives_a_restart(tmp_path: Path) -> None:
     original, path = sample("P04/clean/ieum"), tmp_path / "plan.json"
-    # 답이 없으면 가장 비쌀 때의 금액이 남는다. 한 번은 되고 두 번은 넘는 예산이다
+    # 답이 없으면 가장 비쌀 때의 금액이 남는다. 첫 반복의 재시도까지만 되는 예산이다
     most = dry_run(original, EXPECTED, PRICES) / 6
-    original["budget_usd"] = most * 1.5
+    original["budget_usd"] = most * 2.5
 
     def fail(prompt: str) -> str:
         raise FatalError("x")
 
     ai = Ai(fail)
-    for _ in range(2):
+    for _ in range(3):
         with pytest.raises(Stop):
             run(path, original, EXPECTED, PRICES, ai.connect)
-    assert ai.asked == 1
-    assert Ledger(path.with_suffix(".calls.jsonl"), 5).spent == pytest.approx(most)
+    assert ai.asked == 2
+    assert Ledger(path.with_suffix(".calls.jsonl"), 5).spent == pytest.approx(most * 2)
     assert not (tmp_path / "plan.result.json").exists()
+
+
+def test_retry_that_would_not_fit_is_not_started(tmp_path: Path) -> None:
+    original = sample("P04/clean/ieum")
+    original["budget_usd"] = dry_run(original, EXPECTED, PRICES) / 6 * 1.9
+    ai = Ai(lambda prompt: CONFLICT)
+    with pytest.raises(Stop):
+        run(tmp_path / "plan.json", original, EXPECTED, PRICES, ai.connect)
+    assert ai.asked == 0
+
+
+def test_damaged_record_stops_instead_of_forgetting_the_cost(tmp_path: Path) -> None:
+    (tmp_path / "plan.calls.jsonl").write_text('{"event": "call", "id"', encoding="utf-8")
+    ai = Ai(lambda prompt: CONFLICT)
+    with pytest.raises(ValueError):
+        run(tmp_path / "plan.json", sample("P04/clean/ieum"), EXPECTED, PRICES, ai.connect)
+    assert ai.asked == 0
 
 
 def test_restart_does_not_repeat_finished_cases(tmp_path: Path) -> None:
