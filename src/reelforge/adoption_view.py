@@ -8,7 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException, Path
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.types import StateSnapshot
 
-from adapters import run_views, uploads
+from adapters import documents, run_views, til_evaluations, uploads
+from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError
 
 from .adoption_ids import request_id
@@ -102,13 +103,21 @@ def adoption_view_router(
         ]
 
     def now(run_id: str, token: str | None) -> tuple[object, ...]:
-        """파일을 읽지 않고 DB만 보는 지금의 요청, 원문, 관리자."""
+        """파일을 읽지 않고 DB만 보는 지금의 요청, 원문, 평가, 관리자."""
         request, s = waiting(run_id)
         sources = [
             _shareable(ref, s["topic_id"], uploads.find, uploads.latest_for_source)
             for ref in s["source_refs"]
         ]
-        return request["request_id"], sources, admin(token)
+        # 2판부터는 바로 앞 판과 그 평가도 채택 근거다
+        ref = _ref(request["normalized_ref"])
+        previous = documents.previous_stored(ref.document_id, ref.version)
+        refs = [ref]
+        if previous:
+            refs.append(DocumentRef(document_id=ref.document_id, version=previous.version))
+        with connect() as conn:
+            evaluations = [til_evaluations.latest(conn, each) for each in refs]
+        return request["request_id"], sources, previous, evaluations, admin(token)
 
     @router.get("/{run_id}/texts")
     def texts(run_id: RunId, token: Token = None) -> dict[str, Any]:
