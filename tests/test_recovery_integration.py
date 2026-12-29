@@ -509,6 +509,8 @@ def test_x01_first_cancelled_notion_unsynced_and_verify_syncs(
     resources.done(sb_claim, BOARD)
 
     class CandidateCards:
+        supports_publication_write_guard = True
+
         def __init__(self, target_run_id: str) -> None:
             self._inner = Cards(target_run_id)
             self._inner.board = {**storyboard_row(target_run_id), "Candidate ID": "a"}
@@ -552,15 +554,29 @@ def test_x01_first_cancelled_notion_unsynced_and_verify_syncs(
             *,
             page_id: str,
             expected_scheduled_at: Any = None,
+            before_write: Any = None,
         ) -> None:
             self._inner.set_publish_info(
-                key, values, page_id=page_id, expected_scheduled_at=expected_scheduled_at
+                key,
+                values,
+                page_id=page_id,
+                expected_scheduled_at=expected_scheduled_at,
+                before_write=before_write,
             )
 
         def set_status(
-            self, database: str, key: object, column: str, value: str, *, page_id: str
+            self,
+            database: str,
+            key: object,
+            column: str,
+            value: str,
+            *,
+            page_id: str,
+            before_write: Any = None,
         ) -> None:
-            self._inner.set_status(database, key, column, value, page_id=page_id)
+            self._inner.set_status(
+                database, key, column, value, page_id=page_id, before_write=before_write
+            )
 
     path = tmp_path / "approved.mp4"
     path.write_bytes(CONTENT)
@@ -737,6 +753,8 @@ def test_x01_cancelled_mismatched_done_journal_is_unverified_and_not_modified(
     resources.done(sb_claim, BOARD)
 
     class CandidateCards:
+        supports_publication_write_guard = True
+
         def __init__(self, target_run_id: str) -> None:
             self._inner = Cards(target_run_id)
             self._inner.board = {**storyboard_row(target_run_id), "Candidate ID": "a"}
@@ -776,15 +794,29 @@ def test_x01_cancelled_mismatched_done_journal_is_unverified_and_not_modified(
             *,
             page_id: str,
             expected_scheduled_at: Any = None,
+            before_write: Any = None,
         ) -> None:
             self._inner.set_publish_info(
-                key, values, page_id=page_id, expected_scheduled_at=expected_scheduled_at
+                key,
+                values,
+                page_id=page_id,
+                expected_scheduled_at=expected_scheduled_at,
+                before_write=before_write,
             )
 
         def set_status(
-            self, database: str, key: object, column: str, value: str, *, page_id: str
+            self,
+            database: str,
+            key: object,
+            column: str,
+            value: str,
+            *,
+            page_id: str,
+            before_write: Any = None,
         ) -> None:
-            self._inner.set_status(database, key, column, value, page_id=page_id)
+            self._inner.set_status(
+                database, key, column, value, page_id=page_id, before_write=before_write
+            )
 
     path = tmp_path / "approved.mp4"
     path.write_bytes(CONTENT)

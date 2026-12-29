@@ -2472,12 +2472,20 @@ def test_publication_cancelled_sync_retryable_error_keeps_run_at_v01(
     fail_cancel = True
     orig_set_status = cards.set_status
 
-    def flaky_set_status(database: Any, key: Any, column: str, value: str, *, page_id: str) -> None:
+    def flaky_set_status(
+        database: Any,
+        key: Any,
+        column: str,
+        value: str,
+        *,
+        page_id: str,
+        before_write: PublicationWriteGuard | None = None,
+    ) -> None:
         nonlocal fail_cancel
         if value == "CANCELLED" and fail_cancel:
             fail_cancel = False
             raise _retryable("transient cancel sync error", 600)
-        orig_set_status(database, key, column, value, page_id=page_id)
+        orig_set_status(database, key, column, value, page_id=page_id, before_write=before_write)
 
     monkeypatch.setattr(cards, "set_status", flaky_set_status)
 
