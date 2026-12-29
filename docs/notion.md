@@ -156,6 +156,11 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
 - 연결한 페이지는 주소가 아니라 페이지 ID로 비교합니다. 연결한 행이 맞는 버전인지는 부르는 쪽이 정합니다.
 - `create`에서 `FatalError`나 `RetryableError`가 나면 만들어지지 않은 것이고, `ManualRequiredError`면 이미 만들어졌거나 내용이 다른 행이 있을 수 있어 **다시 부르지 않습니다.** 사람이 Notion에서 확인합니다.
 - 조회 한도(`usage_limit_reached`)나 요청 한도(`rate_limited`)를 넘으면 `RetryableError`를 냅니다. Notion이 기다릴 시간을 알려 주면 `retry_after`에 초로 넣습니다. 조회 한도는 한 시간 가까이 기다려야 할 수도 있으므로, 부르는 쪽이 이 값을 보고 다시 시도합니다. 쓴 뒤 확인하다가 한도를 넘으면 이미 반영됐으므로 `ManualRequiredError`입니다.
+- `read`는 이미 아는 페이지를 ID로 다시 읽습니다. `rows`를 쓰지 않아 시간당 조회 한도에 들어가지 않습니다. 같은 키의 행이 더 생겼는지는 알 수 없으므로, 처음 찾을 때는 `find`를 씁니다.
+- 2026-12-29에 실제 Drive와 Notion에 시험 콘티 하나를 `StoryboardRecords.save`로 저장했습니다. 작업 기록은 임시 DB에 남겼습니다.
+  - Drive의 JSON·Markdown 내용과 `Storyboards` 행의 파일 ID, 링크, 해시, `Source TIL`, `Persona`가 모두 맞았습니다.
+  - 한 번 더 저장하면 새로 만들지 않고 같은 결과를 돌려줬습니다. `rows`는 두 번 모두 3번 썼습니다.
+- 휴지통에 있는 행은 `rows`에는 나오지 않지만, `notion-fetch`는 `<page url="..." deleted>`로 표시만 하고 내용을 그대로 줍니다(2026-12-29에 이전 시험 행으로 확인). 이 표시가 있으면 `ManualRequiredError`를 냅니다.
 - 조건으로 행을 찾는 조회(`rows`)는 `find`, `create`, `set_status`, `set_publish_info` 모두 한 번 부를 때 1번만 씁니다. Business와 Enterprise 요금제에 Notion AI가 있는 경우가 아니면 이 조회는 시간당 횟수가 정해져 있고, 작업 공간의 모든 사람과 앱이 함께 씁니다([Notion 안내](https://developers.notion.com/guides/mcp/tools-databases-reference#query-across-data-sources)). 저장된 보기(`view`)에는 이 한도가 없지만, 다른 DB의 보기거나 필터가 행을 가려도 응답으로 알 수 없어 쓰지 않습니다.
 - ID와 버전이 맞아도 행의 `url`에서 페이지 ID 하나를 확인할 수 없으면 직접 읽거나 쓰기 전에 `ManualRequiredError`를 냅니다. `save_once.create_row`는 이때 작업을 `UNKNOWN`으로 기록합니다.
 - `rows`로 찾은 행은 `notion-fetch`로 그 페이지를 직접 읽어 확인한 뒤에만 돌려주거나 고칩니다. 이미 적힌 값과 상태도 이때 읽은 값으로 판단합니다. 쓴 뒤에도 같은 페이지를 다시 읽습니다. 안내에는 시간당 한도가 `rows`와 SQL 조회에만 있습니다. 분당 요청 수 같은 [일반 한도](https://developers.notion.com/reference/request-limits)는 똑같이 적용됩니다.
@@ -210,7 +215,8 @@ NotionRecords().set_status("Publications", key, "Review Decision", "APPROVED")
   - 페이지 주소는 `https://app.notion.com/p/페이지 ID` 모양입니다.
   - 글, 숫자, 선택지, `created_time`은 두 조회의 이름과 값이 같습니다.
   - 빈 글과 URL 컬럼은 `""`로 오고, 빈 관계, 선택지, 사람 컬럼은 응답에서 빠집니다.
-  - 글에 든 특수 문자 앞에는 두 조회 모두 `\[시험\]`처럼 `\`가 붙습니다. 대상은 ``\ * ~ ` $ [ ] < > { } | ^``이고 `_`와 `-`는 아닙니다([Notion 안내](https://developers.notion.com/guides/data-apis/enhanced-markdown)). 지금 비교하는 ID와 해시에는 이런 글자가 없습니다. 제목이나 메모를 비교하려면 이 차이를 먼저 처리해야 합니다.
+  - 글에 든 특수 문자 앞에는 두 조회 모두 `\[시험\]`처럼 `\`가 붙습니다. 대상은 ``\ * ~ ` $ [ ] < > { } | ^``입니다([Notion 안내](https://developers.notion.com/guides/data-apis/enhanced-markdown)). 안내에 없는 `_`에도 붙는 것을 2026-12-29에 `_`가 하나 든 Drive 파일 ID와 두 개 든 것으로 확인했습니다. 코드는 두 조회에서 이 `\`를 떼고 비교합니다.
+  - 글을 쓸 때는 Markdown으로 읽습니다. 제목에 `*기호*`를 넣으면 기울임으로 저장되고 `<i>기호</i>`로 돌아옵니다. 제목은 비교하지 않습니다.
   - 이름이 `url`이나 `id`인 컬럼만 `userDefined:URL`처럼 바뀝니다(MCP `notion-update-page` 도구 설명). 네 DB에는 그런 이름이 없습니다.
 - 2026-12-28에 같은 시험 행으로 아래를 확인했습니다. 답을 잃은 경우는 실제로 쓴 뒤 코드에서 오류를 내어 만들었습니다.
   - `Review Status`를 바꾼 직후의 첫 `notion-fetch`에 새 값이 보였습니다(두 번 모두). 같은 값으로 다시 부르면 쓰지 않습니다.
@@ -250,3 +256,18 @@ row = create_row(
   - 같은 값으로 다시 부르거나, 작업 기록이 결과를 모르는 `SENT`이거나, 작업 기록 없이 행만 있을 때 모두 새로 만들지 않고 그 행을 돌려줬습니다. `SENT`는 임시 DB의 기록을 바꿔 만들었습니다.
   - 해시가 다르면 작업 기록이 있을 때는 `FatalError`, `create`로 Notion의 행과 직접 비교할 때는 `ManualRequiredError`로 멈췄습니다.
   - 두 번째 판본과 `Previous Version`, 같은 키의 행이 여러 개인 경우는 실제 Notion에서 해 보지 않았습니다. 가짜 응답 테스트로만 확인했습니다.
+
+### 정제 TIL 행 저장
+
+[`til_documents.register`](../src/reelforge/til_documents.py)는 채택한 정제본의 NORMALIZED 행을 확인하거나 만들고 페이지 ID를 돌려줍니다. 필요한 원문(RAW) 행과 앞 판본의 행도 먼저 만듭니다. 아직 부르는 노드는 없습니다. 채택이 지금도 유효한지는 부르는 쪽이 먼저 확인합니다.
+
+| 행 | `Document ID` | `Version` | `Title` | `Previous Version` |
+|---|---|---|---|---|
+| 원문 | `SRC::{source_namespace}::{source_id}` | 업로드할 때 발급한 `rN`의 N | `{source_id} rN` | 바로 앞 `r(N-1)`을 저장했을 때만 |
+| 정제본 | 정제본의 `document_id` | 정제본의 `version` | 채택한 판의 질문. 앞 판본도 같음 | 저장을 마친 바로 앞 판 |
+
+- 업로드한 파일 이름과 올린 사람은 보내지 않습니다.
+- `Version Status`는 더 높은 저장 판본 중 최신 채택 결정이 `APPROVED`인 판이 있으면 `SUPERSEDED`, 없으면 `ACTIVE`이며, 앞 판본은 `DRAFT`로 만듭니다. 대상 판본의 행을 만들거나 검증한 뒤 `Version Status`와 `Review Status`(최근 평가가 있을 때)를 DB 기준으로 동기화합니다. 앞 판본 중 승인 기록이 있거나 현재 `ACTIVE`인 행은 대상 판본이 `ACTIVE`로 확인된 뒤에만 `SUPERSEDED`로 바꿉니다.
+- 이미 끝난(`DONE`) 원문·앞 판본·대상 행은 작업 기록의 해시와 데이터 소스가 같으면 다시 쓰기 전에 `RecordStore.read`로 페이지를 직접 읽어 데이터 소스, ID·버전, 고정 컬럼, `Drive URL`이 맞고 휴지통에 없는지 확인합니다. 다르거나 휴지통에 있으면 작업을 `UNKNOWN`으로 남기고 `ManualRequiredError`를 냅니다. 작업 기록의 해시나 데이터 소스가 다르면 행을 건드리지 않고 `FatalError`로 멈춥니다. 모두 만든 뒤에 다시 부르면 `rows` 조회 없이 직접 읽기만 씁니다(`rows` 0번).
+- 채택한 파일의 해시가 다르거나, 원문을 저장하지 않았거나, revision이 `rN` 모양이 아니면 `ManualRequiredError`를 냅니다. 나머지 오류의 뜻은 `create_row`와 같습니다.
+- 가짜 Notion으로만 시험했습니다. 실제 Notion에서는 확인하지 않았습니다.
