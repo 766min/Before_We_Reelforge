@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, ApiError, type Role, type Run } from "./api";
 import type { Result } from "./uploads";
 
@@ -15,6 +15,7 @@ type History = { uploads: Upload[]; next: string | null };
 export function UploadHistory({ role, busy, run }: { role: Role | null; busy: boolean; run: Run }) {
   // undefined는 아직 불러오지 못한 상태
   const [found, setFound] = useState<History>();
+  const asked = useRef(false); // 처음 한 번만 저절로 불러온다. 실패해도 되풀이하지 않는다
   const path = role === "ADMIN" ? "/admin/uploads" : "/uploads/history";
 
   function refresh() {
@@ -38,8 +39,11 @@ export function UploadHistory({ role, busy, run }: { role: Role | null; busy: bo
   }
 
   useEffect(() => {
-    if (role) refresh();
-  }, [role]);
+    // 다른 일을 처리하는 동안 부른 run은 무시되므로 끝난 뒤에 부른다
+    if (!role || busy || asked.current) return;
+    asked.current = true;
+    refresh();
+  }, [role, busy]);
 
   if (!role) return null;
   return (

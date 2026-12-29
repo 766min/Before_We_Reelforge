@@ -1,5 +1,5 @@
 // 역할에 맞는 지난 업로드 결과만 보여 주고, 못 불러온 것을 빈 목록이나 옛 목록으로 보이지 않는지 확인한다
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 import { ApiError, type Notice, type Role } from "../app/api";
@@ -134,10 +134,8 @@ test("팀장이 팀원으로 바뀌면 모든 사람의 기록을 지운다", as
   history["/admin/uploads"] = [403, { detail: "관리자만 사용할 수 있습니다." }];
   history["/uploads/history"] = [200, { uploads: [OLD], next: null }];
   press("다시 불러오기");
-  await screen.findByText("관리자만 사용할 수 있습니다.");
-  expect(screen.queryByText("rag.md")).toBeNull();
-  press("다시 불러오기");
   await screen.findByText("옛글.md");
+  expect(screen.queryByText("rag.md")).toBeNull();
 });
 
 test("불러오는 중과 빈 목록을 구분한다", async () => {
@@ -167,4 +165,23 @@ test.each([401, 403])("더 보기가 %i이면 역할을 다시 확인하지 못�
   await screen.findByText("볼 수 없어요.");
   expect(screen.queryByText("rag.md")).toBeNull();
   expect(screen.queryByRole("button", { name: "더 보기" })).toBeNull();
+});
+
+test("업로드 기록을 보던 팀장이 다시 로그인해도 목록을 불러온다", async () => {
+  openPage({ "/admin/uploads": [200, LAST] }, "ADMIN", "ADMIN");
+  const answer = fetch;
+  vi.stubGlobal("fetch", async (path: string) => {
+    // 로그인한 뒤 팀원 목록을 받는 동안에는 다른 요청을 시작하지 못한다
+    if (path === "/admin/users") await new Promise((done) => setTimeout(done, 30));
+    return answer(path);
+  });
+  await screen.findByRole("heading", { name: "팀원 관리" });
+  await waitFor(() => expect(screen.getByRole("main").inert).toBeFalsy());
+  press("업로드 기록");
+  await screen.findByText("rag.md");
+  press("로그아웃");
+  fireEvent.change(await screen.findByLabelText("이메일"), { target: { value: "me@b.test" } });
+  fireEvent.change(screen.getByLabelText("비밀번호"), { target: { value: "password-1" } });
+  fireEvent.submit(screen.getByLabelText("비밀번호").closest("form")!);
+  await screen.findByText("rag.md");
 });
