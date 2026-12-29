@@ -28,7 +28,7 @@ from test_publication_nodes import (  # type: ignore[import-not-found]
     selected_result,
 )
 
-from adapters import bookings, notion, users, videos
+from adapters import bookings, notion, resources, users, videos
 from adapters.approved_video import ApprovedVideos
 from adapters.bookings import BookingCards, BufferBookings, Post
 from adapters.checkpoint import open_run
@@ -55,7 +55,7 @@ class Buffer(Publisher):  # type: ignore[misc]
     def __init__(self) -> None:
         super().__init__()
         self.saved: Post | None = Post("scheduled", datetime.fromisoformat(DUE), ("문구", ("v",)))
-        self.lost = False  # 지웠지만 확인하지 못한 채 끊긴다
+        self.lost = False  # 지우거나 옮겼지만 확인하지 못한 채 끊긴다
         self.deletes = 0
         self.stuck = False  # 시각을 바꿔 달라는 요청이 듣지 않는다
         self.published = False
@@ -81,6 +81,8 @@ class Buffer(Publisher):  # type: ignore[misc]
         assert self.saved
         if not self.stuck:
             self.saved = Post("scheduled", due, self.saved.content)
+        if self.lost:
+            raise RetryableError("끊겼다")
         return self.saved
 
 
@@ -306,6 +308,27 @@ def test_a_time_not_written_to_notion_is_a_failure_until_pressed_again(
 def test_a_move_buffer_ignored_leaves_the_card_as_it_was(booked: Booked) -> None:
     booked.buffer.stuck = True
     assert booked.post("ADMIN", "time", MOVE) == 502
+    assert booked.card() == (APPROVED, "SYNCED")
+
+
+def test_a_move_with_a_lost_answer_is_unknown_until_pressed_again(booked: Booked) -> None:
+    booked.buffer.lost = True
+    assert booked.post("ADMIN", "time", MOVE) == 500
+    assert booked.card() == (APPROVED, "UNKNOWN")
+
+    booked.buffer.lost = False
+    assert booked.post("ADMIN", "time", MOVE) == 204
+    assert booked.card() == (LATER, "SYNCED")
+
+
+def test_nothing_moves_before_the_booking_is_written_to_notion(booked: Booked) -> None:
+    key = resources.operation_key("notion", "publication_scheduled", booked.run_id, 1)
+    with connect() as conn:
+        conn.execute(
+            "update external_resources set status = 'UNKNOWN' where operation_key = %s", (key,)
+        )
+    assert booked.post("ADMIN", "time", MOVE) == 409
+    assert booked.buffer.saved and booked.buffer.saved.due_at == APPROVED
     assert booked.card() == (APPROVED, "SYNCED")
 
 
