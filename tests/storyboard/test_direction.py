@@ -4,6 +4,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from storyboard.direction import _THINGS, PLACES, direct
 from storyboard.pilot import DiagramScene, Scene
 
@@ -40,6 +42,30 @@ def test_a_possibility_or_a_question_is_not_shown_as_done() -> None:
     for text in ("컨테이너가 사라질 수 있음", "컨테이너 삭제하면 사라질까?"):
         done = {name for name, _ in did(plan(text))}
         assert done == {"think", "waver"}, text
+
+
+@pytest.mark.parametrize(
+    ("steps", "expected"),
+    [
+        # 지운 것의 이름이 없으면 앞에서 말한 볼륨을 지우지 않는다
+        (["볼륨에 파일 저장", "삭제 후: 새 컨테이너 생성"], ("push", None)),
+        # 파일만 지우면 담긴 곳은 남는다
+        (["컨테이너에 파일 저장", "파일 삭제"], ("vanish", "file")),
+        # 뒤에 온 이름이 하려는 말이다
+        (["컨테이너 삭제 후 볼륨에 파일 남음"], ("glow", "volume")),
+        (["컨테이너 밖의 볼륨"], ("point", "volume")),
+        # 이름의 일부를 다른 물건으로 읽지 않는다
+        (["main 브랜치에 커밋 추가"], ("put", "main")),
+        (["main에서 새 브랜치로 나누기"], ("pop", "branch")),
+        # 이어지지 않았다는 말을 잇는 모습으로 그리지 않는다
+        (["web과 db의 네트워크 미연결"], ("link", None)),
+    ],
+)
+def test_the_right_object_is_acted_on(steps: list[str], expected: tuple[str, str | None]) -> None:
+    do, target = expected
+    cues = [cue for cue in plan(*steps)["cues"] if cue["do"] == do]
+
+    assert [cue["to"] if do == "put" else cue["prop"] for cue in cues] == [target] * bool(target)
 
 
 def test_narration_alone_never_changes_an_object() -> None:

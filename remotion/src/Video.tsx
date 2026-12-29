@@ -19,17 +19,19 @@ const Words = ({ scene, first, background }: { scene: Scene; first: boolean; bac
   const caption = captionAt(scene, frame);
   const empty = Object.keys(scene.visual).length === 0;
   // 첫 화면은 멈춰 있어도 무슨 영상인지 보이게 처음부터 다 나와 있다
+  // 뒤에 같은 색 물건이 와도 읽히게 글자 둘레를 배경색으로 두른다
+  const edge = scene.direction && ({ WebkitTextStroke: `14px rgba(${theme.shade},0.92)`, paintOrder: "stroke fill" } as const);
   const title = empty || (first && frame < titleEnd(scene));
   return (
     <AbsoluteFill style={{ color: theme.ink, textShadow: `0 0 26px rgba(${theme.shade},0.75), 0 2px 8px rgba(${theme.shade},0.6)` }}>
       <div style={{ position: "absolute", left: 70, top: 230, width: 940 }}>
         {title ? (
           <Fit width={940} height={420}>
-            <div style={{ fontSize: 132, lineHeight: 1.18, textAlign: "center" }}>{keepOptions(scene.subtitle)}</div>
+            <div style={{ fontSize: 132, lineHeight: 1.18, textAlign: "center", ...edge }}>{keepOptions(scene.subtitle)}</div>
           </Fit>
         ) : (
           <>
-            {scene.direction && !("code" in scene.visual) ? <Caption scene={scene} theme={theme} how={scene.direction.words} /> : <Board scene={scene} theme={theme} />}
+            {scene.direction && !("code" in scene.visual) ? <div style={edge}><Caption scene={scene} theme={theme} how={scene.direction.words} /></div> : <Board scene={scene} theme={theme} />}
           </>
         )}
       </div>
@@ -37,7 +39,7 @@ const Words = ({ scene, first, background }: { scene: Scene; first: boolean; bac
       <div style={{ position: "absolute", left: 70, bottom: 370 }}>
         {caption && (
           <Fit key={caption.from} width={940} height={200}>
-            <div style={{ fontSize: 74, lineHeight: 1.32, textAlign: "center", textWrap: "balance" }}>{keepOptions(caption.text)}</div>
+            <div style={{ fontSize: 74, lineHeight: 1.32, textAlign: "center", textWrap: "balance", ...edge }}>{keepOptions(caption.text)}</div>
           </Fit>
         )}
       </div>

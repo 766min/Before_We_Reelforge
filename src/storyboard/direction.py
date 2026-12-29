@@ -19,7 +19,7 @@ type _Spot = tuple[float, float]  # 바닥 위의 자리 [x, z]. z가 클수록 
 PLACES = {
     "room": r"localhost|자기 자신|로컬|내 컴퓨터",
     "orchard": r"git|커밋|브랜치|병합|머지|merge|rebase|(?<![a-z])main(?![a-z])",
-    "library": r"캐시|인덱스|검색|조회|쿼리|sql|rag|임베딩|문서|목차",
+    "library": r"캐시|인덱스|검색|조회|쿼리|(?<![a-z])sql|rag|임베딩|문서|목차",
     "workshop": r"테스트|디버깅|디버그|버그|에러|오류|예외|리팩터링|빌드",
     "town": r"네트워크|서비스 이름|주소|호스트|포트|dns|요청|응답|api|http|통신",
     "warehouse": r"볼륨|volume|저장 공간|백업|보관",
@@ -40,8 +40,8 @@ _THINGS: list[tuple[str, str, str, str, bool]] = [
     ("container", r"쓰기 ?(?:레이어|계층)|컨테이너", "container", "컨테이너", True),
     ("volume", r"(?:named |네임드 |별도 )?(?:볼륨|volume)", "drum", "볼륨", True),
     ("cache", r"캐시", "shelf", "캐시", True),
-    ("branch", r"(?:새 |기능 )?브랜치|(?<![a-z])feature(?![a-z])", "tree", "브랜치", True),
     ("main", r"(?<![a-z])(?:main|master)(?![a-z])(?: 브랜치)?", "tree", "main", True),
+    ("branch", r"(?:새 |기능 )?브랜치|(?<![a-z])feature(?![a-z])", "tree", "브랜치", True),
     ("server", r"서버|(?<![a-z])api(?![a-z])", "server", "서버", True),
     ("client", r"브라우저|클라이언트|사용자", "laptop", "클라이언트", True),
     ("test", r"테스트", "gauge", "테스트", True),
@@ -60,7 +60,7 @@ _SERVICES = {"web", "db", "server", "client", "container"}  # 마을에서는 �
 _RELATIONS = {
     "self": r"자신|자기|localhost",
     "remain": r"남[는음아은]|유지|그대로|보존",
-    "remove": r"삭제|지우|지운|지움|제거|버리|버림",
+    "remove": r"삭제|지우|지운|지움|지워|제거|버리|버림",
     "lost": r"사라|없어|없음|날아",
     "fail": r"실패|깨[지짐진]|충돌|막[히힘]",
     "join": r"합치|합침|병합|머지|merge",
@@ -70,11 +70,14 @@ _RELATIONS = {
     "link": r"연결|이어|통신|접속|네트워크|붙[이임는]",
     "put": r"저장|쓰기|(?:에|에만|를|을) 쓴|넣|담[기는음]|기록|들어[가감]",
     "find": r"찾|검색|확인|조회|읽|열기|접근|고치|고침",
-    "make": r"만들|만든|생성|실행|시작|띄우|추가|다시 켜",
+    "make": r"만들|만든|만듦|생성|실행|시작|띄우|추가|다시 켜",
     "has": r"있음|있는|담긴",
 }
+# "컨테이너 밖의 볼륨"처럼 뒤에 온 이름이 하려는 말인 관계
+_LAST = ("put", "link", "send", "has", "show", "remain")
 _CHANGES = {"remove", "lost", "fail"}  # "할 수 있다"거나 부정하면 일어난 일로 그리지 않는다
 _DOUBT = re.compile(r"수 (?:있|없)|않|아니|안 |\?|까$|일지")
+_NOT = re.compile(r"미연결|않|못")  # "연결되지 않음"을 잇는 모습으로 그리지 않는다
 
 # 관계마다 무엇을 보여 줘야 하는지: 크기, 볼 것, 움직임, 카메라 높이
 _SHOTS: dict[str, tuple[str, str, str, float]] = {
@@ -114,6 +117,7 @@ class _Op:
     items: list[str]
     at: _At
     doubt: bool = False
+    denied: bool = False
     side: str = ""  # 비교의 왼쪽은 -L, 오른쪽은 -R
 
 
@@ -265,7 +269,7 @@ def _ops(scene: Scene) -> list[_Op]:
     pair = scene.visual_type == "diagram" and scene.visual.kind == "comparison"
     for n, text in enumerate(texts):
         # "삭제 후에도 남음"은 지우는 일과 남는 일 두 가지다
-        cut = r"\s*(?:·|—|: |\. |, )\s*|(?<=후에도) |(?<=지워도) "
+        cut = r"\s*(?:·|—|: |\. |, )\s*|(?<=후에도) |(?<=지워도) |(?<=삭제 후) "
         # 화면도 화살표마다 글을 바꾸므로(Caption.tsx) 먼저 화살표로 시간을 나눈다
         arrows = text.split(" → ")
         parts = [
@@ -313,6 +317,7 @@ def _read(text: str, at: _At) -> _Op:
         [name for _, name, holds in spots if not holds],
         at,
         doubt=bool(_DOUBT.search(text)),
+        denied=bool(_NOT.search(text)),
     )
 
 
@@ -361,8 +366,11 @@ def _act(stage: _Stage, ops: list[_Op], purpose: str, middle: float) -> None:
     holder = ""  # 바로 앞에서 다룬 곳. "파일 저장"처럼 어디인지 빠진 글에 쓴다
     for op in ops:
         at, relation = op.at, op.relation
-        if relation in _CHANGES and op.doubt:
+        if (relation in _CHANGES and op.doubt) or (relation != "show" and op.denied):
             relation = "doubt"
+        elif relation == "remove" and not op.holders:
+            # "파일 삭제"는 담긴 곳을 지우는 일이 아니다. "삭제 후:"만 있으면 지우지 않는다
+            relation = "lost" if op.items else "show"
         if relation == "make" and op.items and op.holders:
             relation = "put"  # "컨테이너에서 파일 만들기"
         target = _target(stage, op, relation, holder if holder.endswith(op.side) else "")
@@ -399,7 +407,7 @@ def _target(stage: _Stage, op: _Op, relation: str, holder: str) -> str:
     """행동의 대상이 될 곳. 말한 것이 모두 사라졌으면 빈 글이다."""
     alive = [name for name in op.holders if name not in stage.gone]
     if op.holders:
-        return (alive or [""])[-1 if relation in ("put", "link", "send", "has") else 0]
+        return (alive or [""])[-1 if relation in _LAST else 0]
     kept = [stage.inside[name] for name in op.items if name in stage.inside]
     if op.items and relation in ("lost", "doubt"):
         # 지운 것과 함께 사라진 물건을, 다른 곳에 남은 같은 이름의 물건과 헷갈리지 않는다
@@ -437,7 +445,8 @@ def _play(stage: _Stage, op: _Op, relation: str, target: str, other: str) -> Non
             del stage.inside[name]
     elif relation == "lost":
         stage.cue(at, "gasp")
-        for name in [name for name in stage.inside if stage.inside[name] == target]:
+        inside = [name for name, where in stage.inside.items() if where == target]
+        for name in [name for name in inside if not op.items or name.split("@")[0] in op.items]:
             stage.cue(at, "vanish", prop=name)
             stage.gone.add(name)
             del stage.inside[name]
@@ -464,6 +473,16 @@ def _play(stage: _Stage, op: _Op, relation: str, target: str, other: str) -> Non
         stage.cue(at, "send" if relation == "send" else "link", prop=other, to=target)
         stage.go(at, target, run=relation == "send")
         stage.cue(at, "point", prop=target)
+    elif relation == "split" and other:
+        stage.go(at, target)
+        stage.cue(at, "point", prop=target)
+        # 갈라져 나온 것은 가리킨 뒤에 생긴다
+        later = (at[0], at[1], round(at[2] + 0.4, 3))
+        if stage.props[other]["from"] in (None, at):
+            stage.props[other]["from"] = later
+        stage.cue(later, "link", prop=target, to=other)
+        stage.cue(later, "pop", prop=other)
+        stage.go(later, other)
     elif relation == "find":
         stage.go(at, target)
         stage.cue(at, "look", prop=target)
