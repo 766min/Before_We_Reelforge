@@ -1,5 +1,6 @@
 """채택한 정제본과 원문의 Documents 행. DB는 진짜고 Drive와 Notion은 가짜다. DB는 CI에만 있다."""
 
+import dataclasses
 import json
 import os
 import threading
@@ -29,6 +30,7 @@ from adapters.storyboard_bodies import StoryboardBodies
 from adapters.storyboard_records import StoryboardRecords
 from adapters.til_evaluations import TilEvaluation
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from reelforge.adoption_evidence import AdoptionEvidenceReader
 from reelforge.contracts.documents import DocumentRef
 from reelforge.refine_node import FACT_HEADER, HANDOFF, RECORDS, _file_name, _table
 from reelforge.til_documents import register
@@ -1013,6 +1015,42 @@ def test_only_new_version_blocked_after_activation_keeps_the_valid_one(
     if not undo_fails:
         world.register(first)  # 유효한 앞 판본은 그대로 다시 쓸 수 있다
         assert _active_versions(world, first.document_id) == [1]
+
+
+@pytest.mark.parametrize("nth_from_last", [1, 2])
+def test_block_seen_only_by_a_late_evaluation_read_never_succeeds(
+    world: World, monkeypatch: pytest.MonkeyPatch, nth_from_last: int
+) -> None:
+    source = world.source()
+    ref = world.document(source)
+    world.evaluate(ref, "READY", evaluation_id=f"{ref.key}-ev2")
+    world.decide(ref, APPROVE)
+    world.register(ref)
+    row = world.row(ref.document_id, 1)
+    assert (row["Version Status"], row["Review Status"]) == ("ACTIVE", "READY")
+    real, reads, block_at = AdoptionEvidenceReader, 0, 0
+
+    def reader(*args: Any, **options: Any) -> Any:
+        made = real(*args, **options)
+
+        def read_evaluation(asked: DocumentRef) -> Any:
+            nonlocal reads
+            reads += 1
+            found = made.read_evaluation(asked)
+            return (
+                found.model_copy(update={"release": "BLOCK"})
+                if found and reads == block_at
+                else found
+            )
+
+        return dataclasses.replace(made, read_evaluation=read_evaluation)
+
+    monkeypatch.setattr("reelforge.til_documents.AdoptionEvidenceReader", reader)
+    world.register(ref)  # 평가를 몇 번 읽는지 센다
+    reads, block_at = 0, reads - nth_from_last + 1
+    with pytest.raises(ManualRequiredError, match="공유 허용을 확인하지 못한 정제본"):
+        world.register(ref)
+    assert (row["Version Status"], row["Review Status"]) == ("DRAFT", "READY")
 
 
 def test_v1_stays_active_on_reregister_when_approved_v2_is_still_draft(world: World) -> None:

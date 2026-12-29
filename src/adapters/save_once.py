@@ -79,7 +79,7 @@ def create_row(
     values: Values,
     *,
     run_id: str | None = None,
-    before_write: Callable[[], None] | None = None,
+    before_write: Callable[[], object] | None = None,
 ) -> dict[str, Any]:
     """행을 한 번만 만들어 돌려준다. 보낸 적이 있으면 만들지 않고 찾아서 내용을 확인한다.
 
