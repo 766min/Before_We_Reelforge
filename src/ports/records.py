@@ -23,6 +23,14 @@ class RecordStore(Protocol):
         """
         ...
 
+    def read(self, database: Database, key: Key, page_id: str) -> dict[str, Any]:
+        """이미 아는 페이지를 ID로 다시 읽는다. 시간당 정해진 조회 횟수를 쓰지 않는다.
+
+        휴지통에 있거나 key와 다른 행이면 ManualRequiredError, 읽을 수 없으면 FatalError다.
+        같은 key의 다른 행이 더 있는지는 알 수 없다. 그것까지 보려면 find를 쓴다.
+        """
+        ...
+
     def create(
         self,
         database: Database,
