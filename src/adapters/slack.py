@@ -22,9 +22,11 @@ class SlackNotifier:
 
     async def _send(self, text: str) -> None:
         url = optional("MCP_SERVER_URL", "http://127.0.0.1:8000/mcp")
+        token = optional("MCP_AUTH_TOKEN", "")
         kind: type[ReelforgeError] = RetryableError
         try:
-            async with asyncio.timeout(15), Client(url) as client:
+            client = Client(url, auth=token) if token else Client(url)
+            async with asyncio.timeout(15), client:
                 kind = ManualRequiredError  # 여기부터 끊기면 Slack에 갔는지 알 수 없다
                 result = await client.call_tool(
                     "send_slack_message", {"text": text}, raise_on_error=False

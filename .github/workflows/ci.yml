@@ -114,6 +114,8 @@ jobs:
         run: |
           export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
           echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD" >> "$GITHUB_ENV"
+          export MCP_AUTH_TOKEN="$(openssl rand -hex 24)"
+          echo "MCP_AUTH_TOKEN=$MCP_AUTH_TOKEN" >> "$GITHUB_ENV"
           docker tag reelforge:test reelforge-app
           migrate() { docker compose -p reelforge run --rm -T --no-deps app python -m adapters.migrate; }
           query() { docker compose -p reelforge exec -T db psql -U postgres -d reelforge -Atc "$1"; }

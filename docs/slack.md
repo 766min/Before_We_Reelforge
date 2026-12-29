@@ -31,7 +31,7 @@ uv run python -c "from adapters.slack import SlackNotifier; SlackNotifier().send
 ```
 
 ### 도커에서
-`docker compose` 명령은 `.env`에 [`POSTGRES_PASSWORD`](database.md#준비)가 있어야 실행됩니다.
+`docker compose` 명령은 `.env`에 [`POSTGRES_PASSWORD`](database.md#준비)와 `MCP_AUTH_TOKEN`이 모두 있어야 실행됩니다. 기존 `.env`에서 전환할 때도 `MCP_AUTH_TOKEN`에 임의의 공유 비밀값을 먼저 넣으세요.
 
 ```bash
 docker compose up -d --build mcp

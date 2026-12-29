@@ -136,6 +136,16 @@ class _SavedLogin(OAuth):
 
 
 def connect(login: bool = False) -> Client[Any]:
+    mode = optional("NOTION_MCP_MODE", "").strip().lower()
+    if mode == "local":
+        # 자체 MCP 서버에는 Notion OAuth 토큰을 보내지 않는다
+        local_url = optional(
+            "NOTION_LOCAL_MCP_URL", optional("MCP_SERVER_URL", "http://127.0.0.1:8000/mcp")
+        )
+        auth_token = optional("MCP_AUTH_TOKEN", "")
+        return Client(local_url, auth=auth_token) if auth_token else Client(local_url)
+    if mode not in ("", "oauth"):
+        raise FatalError("NOTION_MCP_MODE는 비우거나 oauth, local 중 하나여야 합니다.")
     folder = Path(optional("NOTION_TOKEN_DIR", "secrets/notion"))
     # 갱신 토큰이 들어 있어 본인만 열 수 있게 한다
     make_private_folder(folder)
@@ -581,9 +591,9 @@ def _query(database: Database, key: Key) -> dict[str, Any]:
 
 
 def _unescaped(row: dict[str, Any]) -> dict[str, Any]:
-    """Notion이 글의 특수 문자 앞에 붙인 역슬래시를 뗀다. Drive 파일 ID의 `_`에도 붙는다."""
+    """Notion이 글의 특수 문자 앞에 붙인 역슬래시를 뗀다. `_`와 `:`에도 붙는다."""
     return {
-        name: re.sub(r"\\([\\*~`$\[\]<>{}|^_])", r"\1", value) if isinstance(value, str) else value
+        name: re.sub(r"\\([\\*~`$\[\]<>{}|^_:])", r"\1", value) if isinstance(value, str) else value
         for name, value in row.items()
     }
 

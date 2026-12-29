@@ -26,6 +26,8 @@ SAVED = json.loads((Path(__file__).parents[1] / "fixtures/notion_schema.json").r
 
 @pytest.fixture(autouse=True)
 def notion_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("NOTION_MCP_MODE", raising=False)
+    monkeypatch.delenv("NOTION_LOCAL_MCP_URL", raising=False)
     monkeypatch.setenv("NOTION_TOKEN_DIR", str(tmp_path / "notion"))
     for name in notion.DATA_SOURCES:
         monkeypatch.setenv(name, name.lower())
