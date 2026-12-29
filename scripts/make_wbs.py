@@ -29,7 +29,7 @@ BEF = {
 ISSUE = {bef: number for number, bef in BEF.items()}
 
 # 노드, 하는 일, 팀 WBS의 담당자, 이슈 번호, 코드. 팀 WBS와 그래프, PR을 보고 사람이 적는다
-NODES_CHECKED = "2026-12-29, dev 9e1110f"
+NODES_CHECKED = "2026-12-29, dev c622336"
 TEAM_WBS = "2026-12-28 09:38에 Slack에 올라온 팀 WBS"
 LINKED = "코드 있음, 실제 그래프에 연결됨"
 BUILT = "코드 있음, 실제 그래프에는 연결 전"
