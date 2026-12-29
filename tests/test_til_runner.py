@@ -704,6 +704,35 @@ def test_lookup_recorded_run_skips_db_for_blank_or_invalid_id(
     assert lookup_recorded_run(run_id, _unused_build) is None
 
 
+@pytest.mark.parametrize("lookup", [False, True])
+def test_batch_without_a_run_id_is_skipped_and_the_rest_still_starts(lookup: bool) -> None:
+    started: list[str] = []
+
+    def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
+        started.append(first["topic_id"])
+        return StateSnapshot(dict(first), (), {}, None, None, None, (), ())
+
+    extra: dict[str, Any] = {"find_existing": lambda run_id, build: None} if lookup else {}
+    summary = TilBatchRunner(
+        discover=lambda: (
+            TopicBatch("topic-old", ("upload/S01@r1",)),
+            TopicBatch("topic-now", ("upload/S02@r1",)),
+        ),
+        build=_unused_build,
+        notifier=QUIET,
+        config_rev="cfg-1",
+        new_run_id=lambda batch, key: None if batch.topic_id == "topic-old" else key[:32],
+        start_run=start,
+        **extra,
+    )()
+    assert [(o.status, o.run_id, o.run_status) for o in summary.outcomes][0] == (
+        "SKIPPED",
+        "",
+        None,
+    )
+    assert started == ["topic-now"]
+
+
 def test_lookup_recorded_run_returns_none_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     def fail_inspect(run_id: str, build: Build) -> recovery.RecoveryPlan:
         raise AssertionError("checkpoint should only be read for FAILED runs")

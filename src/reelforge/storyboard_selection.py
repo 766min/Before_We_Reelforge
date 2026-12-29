@@ -112,7 +112,7 @@ class StoryboardSelection:
         loaded = self._load(s, row)
         if loaded is None:
             raise ManualRequiredError(f"평가 기록과 저장된 콘티를 확인할 수 없습니다: {key}")
-        ev, _ = loaded
+        ev, board = loaded
         if _missing_scores(s, ev.candidate_id, self.scored_evaluation_counts(ev.candidate_id)):
             latest = self.latest_evaluation(ev.candidate_id, ev.version)
             if latest is not None and not self._matches_versions(latest):
@@ -129,7 +129,15 @@ class StoryboardSelection:
             or ev.decision == "HOLD"
         ):
             raise ManualRequiredError(f"평가 점수와 판정이 맞지 않습니다: {key}")
-        return ev.decision
+        if board.release == "BLOCK":
+            return "EXCLUDE"
+        if board.release == "CLEAR":
+            return ev.decision
+        if board.release == "UNKNOWN":
+            if ev.decision == "PASS":
+                raise ManualRequiredError(f"콘티의 공유 허용 상태를 확인하세요: {key}")
+            return ev.decision
+        raise ManualRequiredError(f"콘티의 공유 허용 상태를 확인하세요: {key}")
 
     def can_override(self, s: State, key: str) -> bool:
         """필수 조건·사실·공유에 문제가 없고 점수만 미달한 최신 평가인지 본다."""

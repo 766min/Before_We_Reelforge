@@ -105,6 +105,7 @@ def _stored_eval(
     til_version: str = TIL.key,
     total: int = 85,
     decision: str = "PASS",
+    areas: dict[str, int] | None = None,
     gates: dict[str, str] | None = None,
     fabricated_experience: bool = False,
     fact_reversal: bool = False,
@@ -128,7 +129,7 @@ def _stored_eval(
         evaluator=evaluator,
         total=total,
         decision=decision,  # type: ignore[arg-type]
-        areas=_areas(total),
+        areas=_areas(total) if areas is None else areas,
         evidence_points=10,
         gates=dict(ALL_YES if gates is None else gates),
         fabricated_experience=fabricated_experience,
@@ -241,6 +242,132 @@ def test_judge_rejects_mismatched_or_tampered_records(
     boards = {("cand-a", board.version): board} if board else {}
     evals = {"ev-1": ev} if ev else {}
     sel = _selection(boards, evals)
+    with pytest.raises(ManualRequiredError):
+        sel.judge(_base_state(row), "k1", row)
+
+
+def test_aggregate_excludes_blocked_high_score_and_selects_clear_pass() -> None:
+    rows = {
+        "high": _row("ev-high", candidate_id="high", score=95),
+        "low": _row("ev-low", candidate_id="low", score=85),
+        "other": _row("ev-other", candidate_id="other", score=82),
+    }
+    boards = {
+        (name, 1): _stored_board(name, release="BLOCK" if name == "high" else "CLEAR")
+        for name in rows
+    }
+    evals = {
+        f"ev-{name}": _stored_eval(f"ev-{name}", candidate_id=name, total=row["score"] or 0)
+        for name, row in rows.items()
+    }
+    selection = _selection(boards, evals)
+    state = _base_state(rows["high"], expected=list(rows), results=rows, phase="GENERAL")
+    update = aggregate(state, selection.judge, selection.can_override)
+    assert update["next_action"] == "PRODUCTION_CHECK"
+    assert update["selected_id"] == "low"
+    assert update["basis"] == "TOP_SCORE"
+    assert update["eligible_ids"] == ["low", "other"]
+
+
+def test_aggregate_excludes_blocked_revise_instead_of_revising() -> None:
+    rows = {
+        "rev": _row("ev-rev", candidate_id="rev", score=72),
+        "ok": _row("ev-ok", candidate_id="ok", score=85),
+        "bad": _row("ev-bad", candidate_id="bad", score=55),
+    }
+    boards = {
+        ("rev", 1): _stored_board("rev", release="BLOCK"),
+        ("ok", 1): _stored_board("ok", release="CLEAR"),
+        ("bad", 1): _stored_board("bad", release="CLEAR"),
+    }
+    evals = {
+        "ev-rev": _stored_eval("ev-rev", candidate_id="rev", total=72, decision="REVISE"),
+        "ev-ok": _stored_eval("ev-ok", candidate_id="ok", total=85, decision="PASS"),
+        "ev-bad": _stored_eval("ev-bad", candidate_id="bad", total=55, decision="EXCLUDE"),
+    }
+    selection = _selection(boards, evals)
+    state = _base_state(rows["ok"], expected=list(rows), results=rows, phase="GENERAL")
+    assert selection.judge(state, "rev", rows["rev"]) == "EXCLUDE"
+    update = aggregate(state, selection.judge, selection.can_override)
+    assert update["next_action"] == "PRODUCTION_CHECK"
+    assert update["selected_id"] == "ok"
+    assert update["basis"] == "SINGLE_PASS"
+
+
+def test_aggregate_stops_on_unknown_pass_candidate() -> None:
+    rows = {
+        "high": _row("ev-high", candidate_id="high", score=95),
+        "low": _row("ev-low", candidate_id="low", score=85),
+        "other": _row("ev-other", candidate_id="other", score=82),
+    }
+    boards = {
+        (name, 1): _stored_board(name, release="UNKNOWN" if name == "high" else "CLEAR")
+        for name in rows
+    }
+    evals = {
+        f"ev-{name}": _stored_eval(f"ev-{name}", candidate_id=name, total=row["score"] or 0)
+        for name, row in rows.items()
+    }
+    selection = _selection(boards, evals)
+    state = _base_state(rows["high"], expected=list(rows), results=rows, phase="GENERAL")
+    with pytest.raises(ManualRequiredError, match="공유 허용 상태"):
+        aggregate(state, selection.judge, selection.can_override)
+
+
+@pytest.mark.parametrize(
+    ("total", "decision", "extra_ev"),
+    [
+        (85, "PASS", {}),
+        (72, "REVISE", {"gates": {**ALL_YES, "Q3": "NO"}}),
+        (55, "EXCLUDE", {"fact_reversal": True}),
+    ],
+)
+def test_judge_rejects_invalid_release_for_every_decision(
+    total: int, decision: str, extra_ev: dict[str, Any]
+) -> None:
+    row = _row(score=total)
+    sel = _selection(
+        {("cand-a", 1): _stored_board(release="INVALID")},
+        {"ev-1": _stored_eval(total=total, decision=decision, **extra_ev)},
+    )
+    with pytest.raises(ManualRequiredError, match="공유 허용 상태"):
+        sel.judge(_base_state(row), "k1", row)
+
+
+@pytest.mark.parametrize(
+    ("total", "decision", "extra_ev"),
+    [
+        (72, "REVISE", {"gates": {**ALL_YES, "Q3": "NO"}}),
+        (55, "EXCLUDE", {"fact_reversal": True}),
+    ],
+)
+def test_judge_allows_unknown_release_for_non_pass_decisions(
+    total: int, decision: str, extra_ev: dict[str, Any]
+) -> None:
+    row = _row(score=total)
+    sel = _selection(
+        {("cand-a", 1): _stored_board(release="UNKNOWN")},
+        {"ev-1": _stored_eval(total=total, decision=decision, **extra_ev)},
+    )
+    assert sel.judge(_base_state(row), "k1", row) == decision
+
+
+@pytest.mark.parametrize(
+    ("ev_kwargs", "sel_kwargs"),
+    [
+        ({"areas": _areas(84)}, {}),
+        ({"rubric_version": "v1"}, {"expected_rubric": "v2", "expected_policy": "p1"}),
+    ],
+)
+def test_judge_still_rejects_tampered_or_mismatched_eval_when_blocked(
+    ev_kwargs: dict[str, Any], sel_kwargs: dict[str, Any]
+) -> None:
+    row = _row(score=85)
+    sel = _selection(
+        {("cand-a", 1): _stored_board(release="BLOCK")},
+        {"ev-1": _stored_eval(total=85, decision="PASS", **ev_kwargs)},
+        **sel_kwargs,
+    )
     with pytest.raises(ManualRequiredError):
         sel.judge(_base_state(row), "k1", row)
 
@@ -729,8 +856,6 @@ def _store_and_eval(
                     "update storyboard_versions set release = 'CLEAR' where candidate_id = %s",
                     (stored.candidate_id,),
                 )
-        elif release == "BLOCK":
-            storyboards.block(stored.candidate_id, 1)
     target = StoryboardIdentity(
         run_id,
         saved["candidate_id"],
@@ -778,6 +903,8 @@ def _store_and_eval(
             fact_reversal=False,
         )
         storyboards.save_evaluation(result)
+    if store_board and release == "BLOCK":
+        storyboards.block(saved["candidate_id"], 1)
     return saved["candidate_id"], eval_id
 
 
@@ -804,6 +931,7 @@ def _build_with_selection(
     calls: list[tuple[str, str]],
     *,
     before_check: Any = None,
+    before_e02: Any = None,
     master_rows: dict[str, Result] | None = None,
 ) -> Any:
     def adopt_ok(s: State) -> AdoptionCheck:
@@ -835,9 +963,14 @@ def _build_with_selection(
 
     def e01(s: State) -> dict[str, Any]:
         calls.append(("E01", ""))
+        if before_e02 is not None:
+            before_e02()
+        return {}
+
+    def reevaluated(s: State) -> dict[str, Result]:
         if before_check is not None:
             before_check()
-        return {}
+        return selection.reevaluated(s)
 
     def m01(s: State) -> dict[str, Any]:
         calls.append(("M01", s["selected_id"]))
@@ -875,7 +1008,7 @@ def _build_with_selection(
             judge=selection.judge,
             can_override=selection.can_override,
             can_produce=selection.can_produce,
-            reevaluated=selection.reevaluated,
+            reevaluated=reevaluated,
             check_adoption=adopt_ok,
             save_adoption=lambda target: None,
             checkpointer=checkpointer,
@@ -968,7 +1101,7 @@ def test_tie_admin_selection_and_duplicate_reply_with_real_db(run_id: str) -> No
 
 
 @needs_db
-def test_reevaluation_before_e02_requires_reconciliation(run_id: str) -> None:
+def test_reevaluation_before_production_uses_db_ledger(run_id: str) -> None:
     cand_a, ev_a = _store_and_eval(run_id, "doldori", f"{run_id}-ra1", f"{run_id}-ea1", 95)
     cand_b, ev_b = _store_and_eval(run_id, "susung", f"{run_id}-rb1", f"{run_id}-eb1", 84)
     cand_c, ev_c = _store_and_eval(run_id, "cheong", f"{run_id}-rc1", f"{run_id}-ec1", 59)
@@ -1000,6 +1133,45 @@ def test_reevaluation_before_e02_requires_reconciliation(run_id: str) -> None:
         expected_policy="p1",
     )
     build = _build_with_selection(sel, rows, calls, before_check=insert_reeval)
+    snap = runs.start(_first_input(run_id), build, _SilentNotifier())
+    assert (snap.values["selected_id"], snap.values["basis"]) == ("b@1", "TOP_SCORE")
+    assert snap.values["production"] == "PRODUCE"
+    assert [c for c in calls if c[0] == "M01"] == [("M01", "b@1")]
+
+
+@needs_db
+def test_reevaluation_before_e02_requires_reconciliation(run_id: str) -> None:
+    cand_a, ev_a = _store_and_eval(run_id, "doldori", f"{run_id}-ra1", f"{run_id}-ea1", 95)
+    cand_b, ev_b = _store_and_eval(run_id, "susung", f"{run_id}-rb1", f"{run_id}-eb1", 84)
+    cand_c, ev_c = _store_and_eval(run_id, "cheong", f"{run_id}-rc1", f"{run_id}-ec1", 59)
+    rows = {
+        "a@1": _row(ev_a, candidate_id=cand_a, score=95),
+        "b@1": _row(ev_b, candidate_id=cand_b, score=84),
+        "c@1": _row(ev_c, candidate_id=cand_c, score=59),
+    }
+    reeval_done = False
+
+    def insert_reeval() -> None:
+        nonlocal reeval_done
+        if reeval_done:
+            return
+        reeval_done = True
+        _store_and_eval(
+            run_id,
+            "doldori",
+            f"{run_id}-ra2",
+            f"{run_id}-ea2",
+            82,
+            store_board=False,
+        )
+
+    calls: list[tuple[str, str]] = []
+    sel = StoryboardSelection(
+        check_til=lambda s, til: til == TIL.key,
+        expected_rubric="v2",
+        expected_policy="p1",
+    )
+    build = _build_with_selection(sel, rows, calls, before_e02=insert_reeval)
     with pytest.raises(ManualRequiredError, match="체크포인트에 없는 평가"):
         runs.start(_first_input(run_id), build, _SilentNotifier())
     assert [c for c in calls if c[0] in ("P05", "M01")] == []
@@ -1038,7 +1210,7 @@ def test_hidden_same_version_scores_exceed_cap_before_more_work(run_id: str) -> 
         expected_rubric="v2",
         expected_policy="p1",
     )
-    build = _build_with_selection(selection, rows, calls, before_check=insert_scores)
+    build = _build_with_selection(selection, rows, calls, before_e02=insert_scores)
     with pytest.raises(ManualRequiredError, match="체크포인트에 없는 평가"):
         runs.start(_first_input(run_id), build, _SilentNotifier())
     assert [name for name, _ in calls].count("E01") == 1
@@ -1207,7 +1379,7 @@ def test_newer_request_after_saved_result_stops_more_generation(
         selection,
         ordinary,
         calls,
-        before_check=newer,
+        before_e02=newer,
         master_rows={"master@1": _row(first, candidate_id=master, score=score)},
     )
     if save_eval:
@@ -1226,6 +1398,50 @@ def test_newer_request_after_saved_result_stops_more_generation(
     masters = {"revise": 0, "new_master": int(save_eval), "revise_master": 1}[stage]
     assert (names.count("P04"), names.count("P05")) == (1, masters)
     assert names.count("E01") == 1 + masters
+
+
+@needs_db
+def test_blocked_high_score_does_not_block_clear_pass_and_keeps_original_eval(
+    run_id: str,
+) -> None:
+    cand_a, ev_a = _store_and_eval(
+        run_id, "doldori", f"{run_id}-ra", f"{run_id}-ea", 95, release="BLOCK"
+    )
+    cand_b, ev_b = _store_and_eval(
+        run_id, "susung", f"{run_id}-rb", f"{run_id}-eb", 88, release="CLEAR"
+    )
+    cand_c, ev_c = _store_and_eval(
+        run_id,
+        "cheong",
+        f"{run_id}-rc",
+        f"{run_id}-ec",
+        55,
+        release="UNKNOWN",
+        gates={**ALL_YES, "Q3": "NO"},
+    )
+    rows = {
+        "a@1": _row(ev_a, candidate_id=cand_a, score=95),
+        "b@1": _row(ev_b, candidate_id=cand_b, score=88),
+        "c@1": _row(ev_c, candidate_id=cand_c, score=55),
+    }
+    calls: list[tuple[str, str]] = []
+    sel = StoryboardSelection(
+        check_til=lambda s, til: til == TIL.key,
+        expected_rubric="v2",
+        expected_policy="p1",
+    )
+    build = _build_with_selection(sel, rows, calls)
+    snap = runs.start(_first_input(run_id), build, _SilentNotifier())
+    assert snap.values["selected_id"] == "b@1"
+    assert snap.values["basis"] == "SINGLE_PASS"
+    assert snap.values["production"] == "PRODUCE"
+    assert [c for c in calls if c[0] == "M01"] == [("M01", "b@1")]
+
+    # DB 원장의 95점 평가와 BLOCK 상태는 변경되지 않는다
+    board_a = storyboards.read(cand_a, 1)
+    eval_a = storyboards.read_evaluation(ev_a)
+    assert board_a is not None and board_a.release == "BLOCK"
+    assert eval_a is not None and (eval_a.total, eval_a.decision) == (95, "PASS")
 
 
 @needs_db
