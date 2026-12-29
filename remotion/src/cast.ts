@@ -1,4 +1,5 @@
 import { type Acting, mouthAt } from "./character";
+import { MASTER } from "./master";
 import type { Spot } from "./parts";
 
 /** 앞쪽에 번지듯 칠한 무늬. */
@@ -225,7 +226,7 @@ const duck = (eye: "calm" | "asking"): Lump[] => [
   ]),
 ];
 
-type Actor = { calm: Lump[]; asking: Lump[]; joints: Joints; pose: (acting: Acting) => Pose };
+export type Actor = { calm: Lump[]; asking: Lump[]; joints: Joints; pose: (acting: Acting) => Pose };
 
 const HEAD: Joints = { head: { at: [0, 0.6, 0] } };
 /** 말하는 동안 고개를 가볍게 끄덕이고 갸웃한다. */
@@ -238,6 +239,7 @@ const swing = (time: number, speed: number) => {
 
 // 모습이 없는 화자는 배경만 보인다
 export const ACTORS: Record<string, Actor | undefined> = {
+  master: MASTER,
   doldori: {
     calm: monkey("open"),
     asking: monkey("shut"),

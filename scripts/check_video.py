@@ -32,19 +32,23 @@ SCREENS: list[tuple[str, dict[str, Any]]] = [
 ]
 # 긴 낱말이 이어져 줄이 자주 바뀌는 대사
 NARRATION = "컨테이너에서도 데이터베이스는 애플리케이션은 쿠버네티스에서"
+# 마지막 자막이 '?'로 끝나야 질문 표정이 나온다. 평서문과 질문을 한 번에 본다
+MASTER_NARRATION = NARRATION + ". 지우면 사라질까?"
 TOO_LONG = {"language": "text", "code": "긴 줄\n" * 100, "highlight_lines": [1]}
 
 
-def board(screens: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
-    text = {"narration": NARRATION, "subtitle": "시험", "screen": "시험", "evidence_refs": []}
+def board(
+    screens: list[tuple[str, dict[str, Any]]], speaker: str = "doldori", narration: str = NARRATION
+) -> dict[str, Any]:
+    text = {"narration": narration, "subtitle": "시험", "screen": "시험", "evidence_refs": []}
     scenes = [{**text, "visual_type": kind, "visual": visual} for kind, visual in screens]
     head = {"status": "OK", "hook_type": "question", "title": "시험", "caption": "시험"}
     return to_saved(
         Storyboard.model_validate({**head, "scenes": scenes}),
-        candidate_id="check-doldori",
+        candidate_id=f"check-{speaker}",
         version=1,
-        speaker_id="doldori",
-        persona_version="doldori@1",
+        speaker_id=speaker,
+        persona_version=f"{speaker}@1",
     )
 
 
@@ -99,6 +103,18 @@ def main() -> None:
             )
             size = made.path.stat().st_size
             print(f"{background} 배경으로 영상을 만들고 규격을 확인했습니다: {size}바이트")
+        # 마스터 캐릭터는 돌돌이 배경 시험과 별도로 한 번만 그려 본다
+        master = say(1.2)
+        plan = timeline(board(SCREENS[:1], "master", MASTER_NARRATION), master, BACKGROUNDS[0], 1.2)
+        texts = [caption["text"] for scene in plan["scenes"] for caption in scene["captions"]]
+        if not any(text.endswith("?") for text in texts) or not any(
+            not text.endswith("?") for text in texts
+        ):
+            raise SystemExit(f"master 시험에 질문 자막과 평서문 자막이 모두 있어야 합니다: {texts}")
+        made = make_video(plan, [master], "check-master", 1, folder)
+        print(
+            f"master 캐릭터로 영상을 만들고 규격을 확인했습니다: {made.path.stat().st_size}바이트"
+        )
         short = say(0.6)
         try:
             make_video(timeline(long, short, BACKGROUNDS[0], 0.6), [short], "long", 1, folder)
