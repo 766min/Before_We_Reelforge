@@ -510,7 +510,15 @@ def test_row_waiting_for_a_person_is_not_linked(world: World) -> None:
 
 @pytest.mark.parametrize(
     "tamper",
-    [{"Drive File ID": "other-file"}, {"Content Hash": "b" * 64}, {"Version": 99}, "trashed"],
+    [
+        {"Drive File ID": "other-file"},
+        {"Content Hash": "b" * 64},
+        {"Version": 99},
+        {"Drive URL": ""},
+        {"Drive URL": None},
+        {"Drive URL": "https://drive.google.com/file/d/other-file/view"},
+        "trashed",
+    ],
 )
 def test_tampered_or_trashed_raw_row_is_marked_unknown_and_not_linked(
     world: World, tamper: dict[str, Any] | str
@@ -523,11 +531,35 @@ def test_tampered_or_trashed_raw_row_is_marked_unknown_and_not_linked(
     else:
         assert isinstance(tamper, dict)
         raw |= tamper
-    with pytest.raises(ManualRequiredError):
-        world.register(world.document(source, topic="b"))
+    second = world.document(source, topic="b")
+    for _ in range(2):
+        with pytest.raises(ManualRequiredError):
+            world.register(second)
     work = resources.read(f"notion:documents:SRC::upload::{source.source_id}:v1")
     assert work and work.status == "UNKNOWN"
     assert len(world.notion.made) == 2
+
+
+@pytest.mark.parametrize("tamper", [{"Drive File ID": "other-file"}, {"Drive URL": ""}, "trashed"])
+def test_tampered_or_trashed_previous_raw_revision_stops_newer_revision(
+    world: World, tamper: dict[str, Any] | str
+) -> None:
+    first = world.source()
+    second = world.source(first)
+    world.register(world.document(second, topic="a"))
+    raw = world.raw(first)
+    if tamper == "trashed":
+        world.notion.trashed.add(page(raw))
+    else:
+        assert isinstance(tamper, dict)
+        raw |= tamper
+    next_til = world.document(second, topic="b")
+    for _ in range(2):
+        with pytest.raises(ManualRequiredError):
+            world.register(next_til)
+    work = resources.read(f"notion:documents:SRC::upload::{first.source_id}:v1")
+    assert work and work.status == "UNKNOWN"
+    assert len(world.notion.made) == 3
 
 
 @pytest.mark.parametrize(
@@ -537,6 +569,9 @@ def test_tampered_or_trashed_raw_row_is_marked_unknown_and_not_linked(
         {"Content Hash": "b" * 64},
         {"Source Documents": [OTHER_SOURCE]},
         {"Version": 99},
+        {"Drive URL": ""},
+        {"Drive URL": None},
+        {"Drive URL": "https://drive.google.com/file/d/other-file/view"},
         "trashed",
     ],
 )
@@ -553,11 +588,49 @@ def test_tampered_or_trashed_earlier_normalized_row_is_marked_unknown(
     else:
         assert isinstance(tamper, dict)
         first_row |= tamper
-    with pytest.raises(ManualRequiredError):
-        world.register(second)
+    for _ in range(2):
+        with pytest.raises(ManualRequiredError):
+            world.register(second)
     work = resources.read(f"notion:documents:{first.document_id}:v1")
     assert work and work.status == "UNKNOWN"
     assert len(world.notion.made) == 2
+
+
+def test_skipped_earlier_version_stored_later_raises_fatal_without_marking_unknown(
+    world: World,
+) -> None:
+    source = world.source()
+    world.document(source)
+    skipped = world.document(stored=False)
+    third = world.document(source)
+    world.register(third)
+
+    world._store(skipped, markdown(skipped, [(source.source_id, source.revision)], "질문"))
+    with pytest.raises(FatalError, match="다른 내용이나 위치"):
+        world.register(third)
+    work = resources.read(f"notion:documents:{third.document_id}:v3")
+    assert work and work.status == "DONE"
+    assert len(world.rows("NORMALIZED")) == 3  # v1, v3 + 새로 만든 v2만 있고 중복은 없다
+
+
+def test_blank_drive_url_on_created_row_is_marked_unknown(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = world.source()
+    ref = world.document(source)
+    real_create = world.notion.create
+
+    def create_blank_url(database: str, values: dict[str, Any], **options: Any) -> Any:
+        row = real_create(database, values, **options)
+        if values.get("Type") == "NORMALIZED":
+            row["Drive URL"] = ""
+        return row
+
+    monkeypatch.setattr(world.notion, "create", create_blank_url)
+    with pytest.raises(ManualRequiredError, match="Drive URL"):
+        world.register(ref)
+    work = resources.read(f"notion:documents:{ref.document_id}:v1")
+    assert work and work.status == "UNKNOWN"
 
 
 def test_existing_draft_hold_row_is_synced_to_active_and_ready(world: World) -> None:

@@ -1,11 +1,13 @@
 """채택한 정제본과 그 원문, 앞 판본의 행을 Notion Documents에 한 번만 만든다."""
 
+import hashlib
+import json
 import re
 from typing import Any
 
 from adapters import adoptions, documents, resources
 from adapters.db import connect
-from adapters.notion import _page_id, _same_content
+from adapters.notion import _DRIVE_LINK, _fixed, _page_id, _same_content
 from adapters.save_once import create_row
 from common.exceptions import ManualRequiredError
 from ports.files import FileStore
@@ -205,42 +207,65 @@ def _save(
     }
     if previous:
         full_values["Previous Version"] = [previous]
-    if verified := _verify_saved_page(records, document_id, version, full_values):
+    fixed = json.dumps(_fixed("Documents", full_values))
+    expected_hash = hashlib.sha256(fixed.encode()).hexdigest()
+    if verified := _verify_saved_page(
+        records, document_id, version, full_values, file_id, expected_hash
+    ):
         return verified
     row = create_row(records, "Documents", full_values, run_id=run_id)
+    try:
+        _check_drive_url(row, file_id)
+    except ManualRequiredError:
+        _mark_doc_unknown(document_id, version, expected_hash)
+        raise
     return _page_id(row, "Documents"), row
 
 
 def _verify_saved_page(
-    records: RecordStore, document_id: str, version: int, values: Values
+    records: RecordStore,
+    document_id: str,
+    version: int,
+    values: Values,
+    file_id: str,
+    expected_hash: str,
 ) -> tuple[str, dict[str, Any]] | None:
     """이미 끝난 작업의 페이지를 ID로 직접 읽어, 같은 데이터 소스의 같은 행인지 확인한다."""
     work = resources.read(resources.operation_key("notion", "documents", document_id, version))
     if (
         work
         and work.status == "DONE"
-        and work.parent_id == records.source_id("Documents")
         and work.external_id
+        and work.parent_id == records.source_id("Documents")
+        and work.content_hash == expected_hash
     ):
         try:
             row = records.read(
                 "Documents", {"Document ID": document_id, "Version": version}, work.external_id
             )
             _same_content("Documents", row, values)
+            _check_drive_url(row, file_id)
         except ManualRequiredError:
-            _mark_doc_unknown(document_id, version)
+            _mark_doc_unknown(document_id, version, expected_hash)
             raise
         return work.external_id, row
     return None
 
 
-def _mark_doc_unknown(document_id: str, version: int) -> None:
+def _check_drive_url(row: dict[str, Any], file_id: str) -> None:
+    shown = row.get("Drive URL")
+    link = _DRIVE_LINK.fullmatch(shown) if isinstance(shown, str) else None
+    if link is None or link[1] != file_id:
+        raise ManualRequiredError("Documents의 Drive URL이 저장한 파일과 다릅니다. 확인하세요.")
+
+
+def _mark_doc_unknown(document_id: str, version: int, expected_hash: str) -> None:
     """만든 행을 확인 필요로 남긴다. 아직 만들지 않았으면 남길 기록이 없다."""
     work = resources.read(resources.operation_key("notion", "documents", document_id, version))
     if (
         work is not None
         and work.status == "DONE"
-        and work.content_hash is not None
+        and work.content_hash == expected_hash
         and _SHA256.fullmatch(work.content_hash)
     ):
         claim = resources.claim(
