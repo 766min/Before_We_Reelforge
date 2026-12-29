@@ -189,9 +189,13 @@ def _json(value: dict[str, Any]) -> bytes:
 def _wav_duration(sound: bytes) -> float:
     with wave.open(io.BytesIO(sound)) as wav:
         rate = wav.getframerate()
+        nframes = wav.getnframes()
         if rate <= 0:
             raise ValueError("invalid framerate")
-        return float(wav.getnframes() / rate)
+        size = nframes * wav.getnchannels() * wav.getsampwidth()
+        if len(wav.readframes(nframes)) != size:  # 뒤가 잘려도 헤더에는 원래 길이가 남는다
+            raise ValueError("truncated wav")
+        return float(nframes / rate)
 
 
 def _matches_scene(scene: _Scene, line: str, wav_duration: float) -> bool:

@@ -224,8 +224,22 @@ def test_failed_scene_gives_nothing_and_is_the_first_to_continue(world: World) -
             [0.0] * len(LINES[0]),
             [0.0] * len(LINES[0]),
         ),
+        # ④ 헤더 길이는 정상이지만 뒤 PCM 바이트가 잘린 WAV
+        Speech(
+            sound(1, 4.0)[:-4],
+            4.0,
+            list(LINES[0]),
+            [n / 2 for n in range(len(LINES[0]))],
+            [n / 2 + 0.5 for n in range(len(LINES[0]))],
+        ),
     ],
-    ids=["wav_duration_mismatch", "invalid_wav_bytes", "word_text_mismatch", "word_time_mismatch"],
+    ids=[
+        "wav_duration_mismatch",
+        "invalid_wav_bytes",
+        "word_text_mismatch",
+        "word_time_mismatch",
+        "truncated_pcm_wav",
+    ],
 )
 def test_invalid_speech_is_not_saved_and_can_resume(
     world: World, monkeypatch: pytest.MonkeyPatch, bad_speech: Speech
@@ -316,6 +330,25 @@ def test_wrong_times_are_not_used_again(world: World, changed: dict[str, Any]) -
     assert world.spoken[3:] == [(LINES[1], "voiceA")]
     # 다시 만든 소리의 해시만 바뀌고 시각은 처음과 같다
     remade = sha256(path.with_suffix(".wav").read_bytes()).hexdigest()
+    assert remade != right["scenes"][1]["audio_sha256"]
+    right["scenes"][1]["audio_sha256"] = remade
+    assert json.loads(Path(done["timings_ref"]).read_bytes()) == right
+
+
+def test_truncated_pcm_wav_is_not_reused(world: World) -> None:
+    """헤더 길이가 시간표와 같고 해시를 다시 맞춰도 PCM이 잘린 WAV는 재사용하지 않는다."""
+    right = json.loads(Path(world.node(state())["timings_ref"]).read_bytes())
+    wav_path = next(world.node.folder.rglob("002.wav"))
+    truncated = wav_path.read_bytes()[:-4]
+    wav_path.write_bytes(truncated)
+    json_path = wav_path.with_suffix(".json")
+    saved = json.loads(json_path.read_bytes())
+    saved["wav_sha256"] = sha256(truncated).hexdigest()
+    json_path.write_text(json.dumps(saved), encoding="utf-8")
+
+    done = world.node(state())
+    assert world.spoken[3:] == [(LINES[1], "voiceA")]
+    remade = sha256(wav_path.read_bytes()).hexdigest()
     assert remade != right["scenes"][1]["audio_sha256"]
     right["scenes"][1]["audio_sha256"] = remade
     assert json.loads(Path(done["timings_ref"]).read_bytes()) == right
