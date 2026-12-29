@@ -13,9 +13,9 @@
 | 시간과 결과 | 시작과 끝 시각, 실패했다면 오류 종류 |
 | 실행 환경 | `APP_ENV` |
 
-Langfuse SDK가 공개키, SDK와 OpenTelemetry 버전, 프로그램 종류(`unknown_service:python`), 무작위 실행 번호도 함께 보냅니다. 배포 환경에 따라 커밋 번호가 포함됩니다.
+Langfuse SDK가 공개키, SDK 버전, 무작위 실행 번호도 함께 보냅니다. HTTP 요청의 `User-Agent`에는 OpenTelemetry 내보내기 라이브러리 버전이 들어갑니다. 배포 환경에 따라 커밋 번호가 포함됩니다.
 
-질문, 답, 오류 문구, 그래프 상태, 사람 확인 요청 내용은 보내지 않습니다. AI 회사가 모르는 모델 이름이나 토큰 항목을 돌려줘도 그 글자는 보내지 않습니다.
+질문, 답, 오류 문구, 그래프 상태, 사람 확인 요청 내용은 보내지 않습니다. AI 회사가 모르는 모델 이름이나 토큰 항목을 돌려줘도 그 글자는 보내지 않습니다. 상위 호출에 붙은 사용자 ID와 메타데이터, 그리고 `OTEL_RESOURCE_ATTRIBUTES`나 `OTEL_SERVICE_NAME`으로 설정한 리소스 속성도 기록에서 제외합니다.
 
 ## 켜는 방법
 두 가지가 모두 있어야 기록합니다.
@@ -63,8 +63,9 @@ Langfuse SDK가 공개키, SDK와 OpenTelemetry 버전, 프로그램 종류(`unk
 - **키가 없거나 주소가 `https`가 아님:** `.env`를 고치고 다시 실행합니다.
 - **TLS 인증서의 호스트 이름 불일치:** 담당자가 승인된 주소와 서버 인증서의 이름을 대조합니다. 인증서 검증을 유지합니다.
 - **키가 틀림:** `Failed to export spans batch code: 401` 오류가 남습니다. `.env`의 키를 확인하고 다시 실행합니다.
+- **공용 OTLP 헤더가 설정됨:** `OTEL_EXPORTER_OTLP_HEADERS` 또는 `OTEL_EXPORTER_OTLP_TRACES_HEADERS`에 값이 있으면 Langfuse 기록을 건너뜁니다. 다른 수집기의 헤더가 Langfuse로 전달되는 것을 막기 위해서입니다.
+- **공용 샘플러가 꺼져 있음:** `OTEL_TRACES_SAMPLER=always_off`이면 `LANGFUSE_SAMPLE_RATE`의 비율과 관계없이 Langfuse 기록을 건너뜁니다.
+- **SDK에만 실행 환경이 설정됨:** `APP_ENV`가 비어 있을 때 `LANGFUSE_TRACING_ENVIRONMENT`가 설정되어 있으면 빈 문자열이어도 Langfuse 기록을 건너뜁니다. 실행 환경을 보낼 때는 승인된 `APP_ENV` 값을 사용합니다.
 - **목록에 없는 단계 이름:** `Step`에 있는 이름을 쓰거나 새 이름을 추가합니다.
 - **실행 중에 설정이 바뀜:** 같은 공개키의 주소, 비밀키, `APP_ENV`가 프로그램 안에서 바뀌면 그 뒤에 새로 만든 `LangChainGenerator`는 기록하지 않습니다. 프로그램을 다시 시작합니다.
 - **Langfuse 서버가 꺼져 있음:** AI 호출은 느려지지 않지만 프로그램이 끝날 때 약 3~6초 기다립니다. 밀린 기록이 많으면 더 걸립니다. 이때는 위 문구 대신 `Failed to export spans batch` 오류가 로그에 남습니다.
-
-기록을 켜면 다른 MCP 서버로 가는 요청에 무작위 추적 번호가 붙을 수 있습니다. 본문이나 개인정보는 들어 있지 않습니다.
