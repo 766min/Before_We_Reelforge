@@ -10,13 +10,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 
-from adapters import migrate, storyboards
+from adapters import migrate, storyboards, users
 from adapters.checkpoint import open_run
 from adapters.users import Role, User
 from common.exception_handlers import register_exception_handlers
 from common.exceptions import RetryableError
 from reelforge import waiting
-from reelforge.auth import logged_in
+from reelforge.auth import COOKIE
 from reelforge.runs import start
 from reelforge.selection_api import selection_router
 from reelforge.storyboard_node import FoundBody
@@ -37,8 +37,18 @@ def body(row: Any) -> FoundBody:
     return FoundBody("file", {**board, "scenes": [{**scene, "visual": {}}], "content_sha256": "x"})
 
 
+@pytest.fixture
+def sessions(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(users, "find", lambda token: Site.sessions.get(token))
+    yield
+    Site.sessions.clear()
+
+
 class Site:
+    sessions: dict[str, User] = {}
+
     def __init__(self, run_id: str, run: Run) -> None:
+        self.run_id = run_id
         self.run, self.url = run, f"/admin/selections/{run_id}"
         self.app = FastAPI()
         register_exception_handlers(self.app)
@@ -54,8 +64,8 @@ class Site:
         self.login("ADMIN")
 
     def login(self, role: Role) -> None:
-        user = User("u1", "u1@x.test", role, None, "유")
-        self.app.dependency_overrides[logged_in] = lambda: user
+        self.client.cookies.set(COOKIE, self.run_id)
+        self.sessions[self.run_id] = User("u1", "u1@x.test", role, None, "유")
 
     def request(self) -> dict[str, Any]:
         found: dict[str, Any] = self.client.get(self.url).json()["request"]
@@ -67,7 +77,7 @@ class Site:
 
 
 @pytest.fixture
-def run_id(made_runs: list[str], monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+def run_id(sessions: None, made_runs: list[str], monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     finding = {
         "location": {"field": "narration", "scene_id": "s1"},
         "description": "근거가 약함",
@@ -175,3 +185,56 @@ def test_same_user_in_two_tabs_gets_conflict(run_id: str, monkeypatch: pytest.Mo
             .values
         )
     assert state["answers"][-1]["target"] == first
+
+
+@pytest.mark.parametrize("status", [401, 403, 409])
+def test_recheck_after_storyboard_read(
+    run_id: str, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    site = Site(run_id, Run((80, 80, 59)))
+    request = site.request()["request_id"]
+    original = storyboards.read
+
+    def read(*args: Any) -> Any:
+        row = original(*args)
+        monkeypatch.setattr(storyboards, "read", original)
+        if status == 401:
+            del site.sessions[run_id]
+        elif status == 403:
+            site.login("USER")
+        else:
+            assert site.send("select", selected_id="a@1").status_code == 200
+        return row
+
+    monkeypatch.setattr(storyboards, "read", read)
+    response = site.client.get(site.url + "/storyboards", params={"request_id": request})
+    assert response.status_code == status
+    assert "a@1" not in response.text
+    if status != 409:
+        assert not site.run.calls
+        site.login("ADMIN")
+        assert site.request()["request_id"] == request
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_recheck_before_selection(
+    run_id: str, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    site = Site(run_id, Run((80, 80, 59)))
+    request = site.request()["request_id"]
+    original = waiting.Waiting.asked
+
+    def revoke(self: waiting.Waiting, run_id: str, request_id: str) -> Any:
+        result = original(self, run_id, request_id)
+        monkeypatch.setattr(waiting.Waiting, "asked", original)
+        if status == 401:
+            del site.sessions[run_id]
+        else:
+            site.login("USER")
+        return result
+
+    monkeypatch.setattr(waiting.Waiting, "asked", revoke)
+    assert site.send("select", selected_id="a@1").status_code == status
+    site.login("ADMIN")
+    assert site.request()["request_id"] == request
+    assert not site.run.calls

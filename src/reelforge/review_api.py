@@ -5,15 +5,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import Field
 from starlette.types import Receive, Scope, Send
 
-from adapters.users import User
 from ports.notifier import Notifier
 
-from .auth import current_user
+from .auth import Token, current_user
 from .runs import Build
 from .waiting import Reply, Waiting
 
@@ -77,22 +76,21 @@ def review_router(build: Build, notifier: Notifier) -> APIRouter:
             raise HTTPException(409, "영상 파일이 만든 뒤에 바뀌었어요.")
 
     @router.get("/{run_id}/video")
-    def video(run_id: str, request_id: str) -> FileResponse:
+    def video(run_id: str, request_id: str, token: Token) -> FileResponse:
         _, state = waiting.asked(run_id, request_id)
         folder = TemporaryDirectory()
         try:
             copy = Path(folder.name) / "preview.mp4"
             check_video(state, copy)
+            waiting.recheck(run_id, request_id, token)
             return Preview(copy, folder)
         except Exception:
             folder.cleanup()
             raise
 
     @router.post("/{run_id}")
-    def answer(
-        run_id: str, body: ReviewReply, user: Annotated[User, Depends(current_user)]
-    ) -> dict[str, Any]:
+    def answer(run_id: str, body: ReviewReply, token: Token) -> dict[str, Any]:
         check = check_video if body.decision == "approve" else None
-        return waiting.answer(run_id, body, user, check=check)
+        return waiting.answer(run_id, body, token, check=check)
 
     return router

@@ -2,17 +2,16 @@
 
 import logging
 from collections.abc import Callable
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter
 
 from adapters import storyboards
-from adapters.users import User
 from common.exceptions import ReelforgeError
 from ports.notifier import Notifier
 from ports.storyboards import StoredStoryboard
 
-from .auth import current_admin, current_user
+from .auth import Token, current_admin
 from .runs import Build
 from .state import Result
 from .storyboard_node import FoundBody
@@ -70,15 +69,15 @@ def selection_router(
         }
 
     @router.get("/{run_id}/storyboards")
-    def boards(run_id: str, request_id: str) -> list[dict[str, Any]]:
+    def boards(run_id: str, request_id: str, token: Token) -> list[dict[str, Any]]:
         """이번에 비교할 콘티. 고를 수 없는 것도 견줘 볼 수 있게 함께 준다."""
         _, state = waiting.asked(run_id, request_id)
-        return [candidate(key, state["results"][key]) for key in state["expected"]]
+        boards = [candidate(key, state["results"][key]) for key in state["expected"]]
+        waiting.recheck(run_id, request_id, token)
+        return boards
 
     @router.post("/{run_id}")
-    def answer(
-        run_id: str, body: SelectionReply, user: Annotated[User, Depends(current_user)]
-    ) -> dict[str, Any]:
-        return waiting.answer(run_id, body, user)
+    def answer(run_id: str, body: SelectionReply, token: Token) -> dict[str, Any]:
+        return waiting.answer(run_id, body, token)
 
     return router

@@ -14,13 +14,13 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from test_graph import VIDEO, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 from test_runs import reviewable  # type: ignore[import-not-found]
 
-from adapters import migrate, run_records, videos
+from adapters import migrate, run_records, users, videos
 from adapters.checkpoint import open_run
 from adapters.users import Role, User
 from common.exception_handlers import register_exception_handlers
 from common.exceptions import FatalError
 from reelforge import waiting
-from reelforge.auth import current_user
+from reelforge.auth import COOKIE
 from reelforge.review_api import review_router
 from reelforge.runs import start
 
@@ -32,8 +32,17 @@ class Quiet:
         pass
 
 
+@pytest.fixture
+def sessions(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(users, "find", lambda token: Site.sessions.get(token))
+    yield
+    Site.sessions.clear()
+
+
 class Site:
     """영상 검수에서 멈춘 실행 하나와 그것을 보는 화면."""
+
+    sessions: dict[str, User] = {}
 
     def __init__(self, run_id: str, preview: Path, **nodes: Any) -> None:
         preview.write_bytes(b"0123456789")
@@ -58,10 +67,9 @@ class Site:
         self.client = TestClient(self.app)
         self.login("USER")
 
-    def login(self, role: Role) -> None:
-        self.app.dependency_overrides[current_user] = lambda: User(
-            "u1", "u1@x.test", role, None, "유"
-        )
+    def login(self, role: Role | None) -> None:
+        self.client.cookies.set(COOKIE, self.run_id)
+        self.sessions[self.run_id] = User("u1", "u1@x.test", role, None, "유")
 
     def request(self) -> dict[str, Any]:
         found: dict[str, Any] = self.client.get(self.url).json()["request"]
@@ -73,7 +81,7 @@ class Site:
 
 
 @pytest.fixture
-def run_id(made_runs: list[str]) -> Iterator[str]:
+def run_id(sessions: None, made_runs: list[str]) -> Iterator[str]:
     migrate.run()
     name = "review_" + os.urandom(4).hex()
     made_runs.append(name)
@@ -269,9 +277,7 @@ def test_loser_of_two_answers_is_told(run_id: str, tmp_path: Path) -> None:
     first.start()
     try:
         assert saving.wait(20)
-        site.app.dependency_overrides[current_user] = lambda: User(
-            "u2", "u2@x", "ADMIN", None, "나"
-        )
+        site.sessions[run_id] = User("u2", "u2@x", "ADMIN", None, "나")
         body = {"request_id": asked, "decision": "discard", "feedback": "이유"}
         assert site.client.post(site.url, json=body).status_code == 409
     finally:
@@ -329,3 +335,35 @@ def test_same_user_in_two_tabs_gets_conflict(
     assert site.run.calls.count("S01") == 1
     (saved,) = videos.reviews(run_id)
     assert saved.request and saved.request.publish_at == "2099-12-25T00:00:00+00:00"
+
+
+@needs_db
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("approve", [False, True])
+def test_recheck_after_hash(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, approve: bool
+) -> None:
+    site = Site(run_id, tmp_path / "v.mp4")
+    request = site.request()["request_id"]
+    original = Path.open
+
+    def open_file(path: Path, *args: Any, **kwargs: Any) -> Any:
+        file = original(path, *args, **kwargs)
+        if path == tmp_path / "v.mp4":
+            if status == 401:
+                del site.sessions[run_id]
+            else:
+                site.login(None)
+        return file
+
+    monkeypatch.setattr(Path, "open", open_file)
+    if approve:
+        response = site.send("approve")
+    else:
+        response = site.client.get(site.url + "/video", params={"request_id": request})
+    assert response.status_code == status
+    assert b"0123456789" not in response.content
+    site.login("USER")
+    assert site.request()["request_id"] == request
+    assert videos.reviews(run_id) == []
+    assert not site.run.calls

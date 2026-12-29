@@ -21,6 +21,7 @@ from adapters.users import User
 from ports.notifier import Notifier
 
 from . import runs
+from .auth import Token, current_admin, current_user, logged_in
 from .graph import approval_digest, run_status
 from .state import HumanAnswer, State
 
@@ -81,11 +82,19 @@ class Waiting:
             raise HTTPException(409, "이미 처리했거나 내용이 바뀌었어요. 다시 확인해 주세요.")
         return request, snapshot.values
 
+    def recheck(self, run_id: str, request_id: str, token: Token) -> User:
+        """파일을 읽는 동안 요청이나 권한이 바뀌었을 수 있어 쿠키로 다시 조회한다."""
+        self.asked(run_id, request_id)
+        user = current_user(logged_in(token))
+        if self.stage == "H01":
+            current_admin(user)
+        return user
+
     def answer(
         self,
         run_id: str,
         body: Reply,
-        user: User,
+        token: Token,
         *,
         check: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
@@ -96,6 +105,7 @@ class Waiting:
         request, before = self.asked(run_id, body.request_id)
         if check:
             check(before)
+        user = self.recheck(run_id, body.request_id, token)
         # 보내지 않은 칸은 빼야 그래프가 정해 둔 값을 쓴다
         reply = body.model_dump(exclude_none=True) | {
             "reviewer_id": user.user_id,
