@@ -170,6 +170,16 @@ LLM_MODEL_LUNA=
 - Langfuse에는 실행 ID, 노드, 후보 버전, 모델 ID, 프롬프트 버전, 토큰 사용량, 비용, 소요 시간을 기록합니다. 인증정보와 민감한 원문은 제외합니다.
 - PR 검사는 모의 응답으로 진행하고 실제 모델 평가는 비용 한도를 정한 뒤 별도로 실행하는 안입니다.
 
+### 3. 그래프까지 서버 켜기
+
+`uv run python -m reelforge.server`는 기본으로 로그인과 업로드만 켠다. `.env`에 `REELFORGE_GRAPH_ENABLED=true`를 적으면 [`graph_server.py`](../../src/reelforge/graph_server.py)가 A01~F01 그래프, 자동 실행, 게시 확인, 답을 받는 API(H00·H01·H02·CONFIRM)를 같은 그래프로 묶어 켠다. X01과 C01은 아직 연결하지 않아 그 단계에서 멈춘다.
+
+- 필요한 이름은 `graph_server.py`의 `SETTINGS`와 `ACCESS`에 있고 설명은 [`.env.example`](../../.env.example)에 있다. 하나라도 비면 외부를 부르지 않고 빠진 이름을 모두 알려 주며 멈춘다. `REELFORGE_PROMPT_LABEL`을 쓰면 Langfuse 키와 주소도 필요하다. 값이 맞는지, Drive·Notion에 로그인했는지, Notion Personas에 화자 4명의 행이 있는지는 켤 때 확인하지 않는다.
+- `APPROVED_DESTINATIONS`에는 자료를 보내도 된다고 사람이 확인한 `서비스/프로젝트`만 적는다. AI와 음성이 실제로 보내는 곳이 여기에 없으면 켜지지 않는다.
+- P01·P04·P05는 TERA, P02·E01은 SOL을 쓴다. 위 배정안은 P04·P05와 E01을 모두 SOL로 두지만, 쓴 모델로는 평가할 수 없게 막혀 있어 쓰는 쪽을 TERA로 뒀다. 두 모델 이름은 달라야 한다.
+- `config_rev`는 비밀값을 뺀 `SETTINGS`와 프롬프트 라벨로 만든 해시다. 이 설정을 바꾸고 다시 켜면 그 전에 시작한 실행은 이어 갈 수 없고, 되돌리면 다시 이어 간다. 키만 바꾸는 것은 괜찮다.
+- 자동 실행은 0시, 6시, 12시, 18시 중 저장한 시각에 바뀐 학습 질문을 찾아 시작한다. 수동 시작 버튼은 없다. 관리자가 시각을 저장한 적이 없으면 `SCAN_CRON`을 따른다.
+
 ## 미결정 사항과 영향
 
 > **원문** · `2026-12-24-meeting.md` 3절 · `2026-12-23-integration-wbs.md` 2절 · `v1-workflow.md` 5절. 후속 확인으로 해결된 80점 포함 여부는 목록에서 제외했다.
