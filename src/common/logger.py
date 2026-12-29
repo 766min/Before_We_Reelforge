@@ -18,13 +18,44 @@ _PATTERNS = (
     re.compile(r"""(["'](?:\w*token|client_secret)["']\s*:\s*["'])[^"']+"""),
     re.compile(r"(://[^:/\s@]+:)[^\s/]+(?=@)"),
 )
-_PERSONAL = re.compile(
-    r"[\w.+-]+@[\w-]+\.[\w.-]+"  # 이메일
-    r"|(?:\+82[- ]?0?|\b0)1\d[- ]?\d{3,4}[- ]?\d{4}\b",  # 휴대폰 번호
+_EMAIL_LOCAL = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.+-")
+_EMAIL_DOMAIN_HEAD = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+_EMAIL_DOMAIN_TAIL = _EMAIL_DOMAIN_HEAD | frozenset(".")
+_PHONE = re.compile(
+    r"(?:\+82[- ]?0?|\b0)1\d[- ]?\d{3,4}[- ]?\d{4}\b",  # 휴대폰 번호
     re.ASCII,  # 뒤에 붙은 한글 조사까지 지우지 않는다
 )
 # DEBUG로 켰을 때 요청 내용까지 쏟아내는 라이브러리
 _NOISY = ("httpcore", "httpx", "openai", "urllib3")
+
+
+def _mask_emails(text: str) -> str:
+    """이메일 주소를 선형 시간으로 ***로 바꾼다."""
+    if "@" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while (at := text.find("@", pos)) != -1:
+        start = at
+        while start > pos and text[start - 1] in _EMAIL_LOCAL:
+            start -= 1
+        head = at + 1
+        while head < n and text[head] in _EMAIL_DOMAIN_HEAD:
+            head += 1
+        if start < at and head > at + 1 and head < n and text[head] == ".":
+            end = head + 1
+            while end < n and text[end] in _EMAIL_DOMAIN_TAIL:
+                end += 1
+            if end > head + 1:
+                out.append(text[pos:start])
+                out.append("***")
+                pos = end
+                continue
+        out.append(text[pos : at + 1])
+        pos = at + 1
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def mask(text: str) -> str:
@@ -36,7 +67,7 @@ def mask(text: str) -> str:
             text = text.replace(value, "***")
     for pattern in _PATTERNS:
         text = pattern.sub(r"\1***", text)
-    return _PERSONAL.sub("***", text)
+    return _PHONE.sub("***", _mask_emails(text))
 
 
 class MaskingFormatter(logging.Formatter):

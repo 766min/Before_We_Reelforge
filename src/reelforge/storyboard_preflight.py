@@ -351,6 +351,9 @@ class EvaluationPreflight:
     find_body: Callable[[StoredStoryboard], FoundBody | None]
     read_board: Callable[[str, int], StoredStoryboard | None] = storyboards.read
     block: Callable[[str, int], None] = storyboards.block
+    expected_run_id: str | None = None
+    expected_rubric: str | None = None
+    expected_policy: str | None = None
 
     def __call__(self, packet: IndependentInput, text: str) -> None:
         """text는 packet으로 만든, 실제로 보낼 요청 전체다."""
@@ -362,24 +365,41 @@ class EvaluationPreflight:
     def check(self, packet: IndependentInput, text: str) -> TransmissionCheck:
         target, payload = packet.target, packet.payload()
         place = (target.candidate_id, target.version)
+        destination_ok = (
+            _is_identifier(self.service)
+            and _is_identifier(self.project)
+            and (self.service, self.project) in self.destinations
+            and _valid_target("REVISE_STORYBOARD", *place)
+        )
         checked = (
             _checked_context("REVISE_STORYBOARD", *place, self.read_board, self.check_til)
-            if (self.service, self.project) in self.destinations
+            if destination_ok
             else None
         )
         sharing_ok = fields_ok = False
+        body_safe = True
         if checked is not None and (board := checked[1]) is not None:
             body = _load_stored_body(board, self.find_body)
             til = _load_til(board.til_version, self.read_til)
-            if body is not None and not is_safe_storyboard(body):
+            body_safe = body is None or is_safe_storyboard(body)
+            if body is not None and not body_safe:
                 self.block(*place)
+            identity_ok = (
+                (self.expected_run_id is None or target.run_id == self.expected_run_id)
+                and (self.expected_rubric is None or target.rubric_version == self.expected_rubric)
+                and (
+                    self.expected_policy is None
+                    or target.selection_policy_version == self.expected_policy
+                )
+            )
             fields_ok = (
                 body is not None
                 and til is not None
+                and identity_ok
                 and target.til_version == board.til_version
                 and payload.keys() <= {"context", "storyboard", "aliases"}
-                and payload["storyboard"] == body
-                and _same_context(payload["context"], til)
+                and payload.get("storyboard") == body
+                and _same_context(payload.get("context"), til)
             )
             # 읽는 사이에 정제본이나 콘티가 바뀌거나 공유가 철회됐을 수 있어 마지막에 다시 본다
             sharing_ok = (
@@ -398,14 +418,15 @@ class EvaluationPreflight:
             allowed_fields=tuple(sorted(payload)) if fields_ok else (),
             sharing_ok=sharing_ok,
             fields_ok=fields_ok,
-            redaction_ok=is_safe_text(text) and not _leaks(payload),
+            redaction_ok=body_safe and is_safe_text(text) and not _leaks(payload),
         )
 
 
-def _same_context(context: dict[str, Any], til: AdoptedTil) -> bool:
+def _same_context(context: object, til: AdoptedTil) -> bool:
     return (
-        context["channel"] == CHANNEL.model_dump()
-        and (context["topic"], context["visual_requirement"])
+        isinstance(context, dict)
+        and context.get("channel") == CHANNEL.model_dump()
+        and (context.get("topic"), context.get("visual_requirement"))
         == (til.question, til.visual_requirement)
-        and context["sources"] == [fact.model_dump() for fact in til.facts]
+        and context.get("sources") == [fact.model_dump() for fact in til.facts]
     )

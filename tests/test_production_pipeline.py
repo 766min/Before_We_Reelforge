@@ -755,7 +755,7 @@ def test_unsafe_generated_storyboard_is_blocked_before_evaluation(
 
 @needs_db
 @pytest.mark.parametrize("nth", [1, 2])
-@pytest.mark.parametrize("change", ["forbid", "block", "other_til"])
+@pytest.mark.parametrize("change", ["forbid", "block", "other_til", "unconfirmed", "til_hash"])
 def test_nothing_is_sent_to_the_evaluator_after_sharing_is_withdrawn(
     studio: Studio, change: str, nth: int
 ) -> None:
@@ -771,6 +771,20 @@ def test_nothing_is_sent_to_the_evaluator_after_sharing_is_withdrawn(
         elif change == "block":
             for name in outside.asked:
                 storyboards.block(f"{studio.run_id}-{name}", 1)
+        elif change == "unconfirmed":
+            with connect() as conn:
+                conn.execute(
+                    "update storyboard_versions set status = 'RESERVED', drive_file_id = null"
+                    " where candidate_id like %s",
+                    (f"{studio.run_id}-%",),
+                )
+        elif change == "til_hash":
+            with connect() as conn:
+                conn.execute(
+                    "update external_resources set content_hash = %s"
+                    " where run_id = %s and resource_type = 'til_normalized'",
+                    ("f" * 64, studio.run_id),
+                )
         else:
             with connect() as conn:
                 conn.execute(

@@ -227,6 +227,9 @@ def production_build(
             check_til=partial(til_ok, s),
             read_til=lambda _: load_til(s),
             find_body=bodies.settle_body,
+            expected_run_id=s["run_id"],
+            expected_rubric=expected_rubric,
+            expected_policy=expected_policy,
         )
         return evaluate(s, check)
 

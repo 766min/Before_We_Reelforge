@@ -14,13 +14,15 @@ from pydantic import ValidationError
 
 from adapters import migrate, run_records, storyboards
 from adapters.db import connect
-from common.exceptions import FatalError
+from common.exceptions import FatalError, ManualRequiredError
 from ports.prompt import Prompt
 from ports.storyboards import StoredStoryboard
 from reelforge.contracts.documents import DocumentRef
+from reelforge.evaluation.domain import StoryboardIdentity
+from reelforge.evaluation.persona import IndependentInput
 from reelforge.state import State
 from reelforge.storyboard_node import AdoptedTil, FoundBody, MaySend, StoryboardNode
-from reelforge.storyboard_preflight import StoryboardPreflight
+from reelforge.storyboard_preflight import EvaluationPreflight, StoryboardPreflight
 from storyboard.generate import generate_storyboard
 from storyboard.pilot import Feedback, Persona, PilotInput, Revision, Source, Storyboard, to_saved
 
@@ -1319,3 +1321,149 @@ def test_pg_storyboard_node_preflight_blocks_wrong_facts_and_tampered_body_with_
     assert rev_check.fields_ok is False
     assert rev_check.reason == "FIELDS_UNVERIFIED"
     assert calls == []
+
+
+def _eval_packet(
+    *,
+    run_id: str = "run-1",
+    til_version: str = TIL.key,
+    rubric_version: str = "v2",
+    selection_policy_version: str = "p1",
+    saved: dict[str, Any] | None = None,
+) -> IndependentInput:
+    board = _DEFAULT_BOARD if saved is None else saved
+    source = SOURCE.model_copy(
+        update={
+            "persona": Persona(
+                speaker_id=board["speaker_id"],
+                guide=SOURCE.persona.guide,
+            )
+        }
+    )
+    target = StoryboardIdentity(
+        run_id=run_id,
+        candidate_id=board["candidate_id"],
+        version=board["version"],
+        til_version=til_version,
+        persona_version=board["persona_version"],
+        template_version=board["template_version"],
+        rubric_version=rubric_version,
+        selection_policy_version=selection_policy_version,
+    )
+    return IndependentInput(target, source, board, author="writer", request_id="req-eval-1")
+
+
+def _eval_guard(
+    *,
+    board: StoredStoryboard | None = None,
+    destinations: frozenset[tuple[str, str]] = frozenset({DEST}),
+    check_til: Callable[[str], bool | None] = lambda key: key == TIL.key,
+    read_til: Callable[[str], AdoptedTil | None] = lambda key: (
+        _DEFAULT_TIL if key == TIL.key else None
+    ),
+    saved: dict[str, Any] | None = None,
+    block: Callable[[str, int], None] = lambda *_: None,
+    expected_run_id: str | None = "run-1",
+    expected_rubric: str | None = "v2",
+    expected_policy: str | None = "p1",
+) -> EvaluationPreflight:
+    resolved = _stored_board() if board is None else board
+    body = _DEFAULT_BOARD if saved is None else saved
+    return EvaluationPreflight(
+        destinations=destinations,
+        service=DEST[0],
+        project=DEST[1],
+        check_til=check_til,
+        read_til=read_til,
+        find_body=lambda b: FoundBody(b.drive_file_id or "", body),
+        read_board=lambda *_: resolved,
+        block=block,
+        expected_run_id=expected_run_id,
+        expected_rubric=expected_rubric,
+        expected_policy=expected_policy,
+    )
+
+
+def test_evaluation_preflight_allows_verified_input() -> None:
+    packet = _eval_packet()
+    text = json.dumps(packet.payload(), ensure_ascii=False)
+    check = _eval_guard().check(packet, text)
+    assert check.allowed is True
+    assert check.purpose == "EVALUATE_STORYBOARD"
+    assert check.reason is None
+
+
+@pytest.mark.parametrize(
+    ("board", "destinations", "check_til", "expected_reason"),
+    [
+        (_stored_board(release="BLOCK"), frozenset({DEST}), lambda _: True, "SHARING_UNVERIFIED"),
+        (_stored_board(status="DRAFT"), frozenset({DEST}), lambda _: True, "SHARING_UNVERIFIED"),
+        (
+            _stored_board(drive_file_id=" "),
+            frozenset({DEST}),
+            lambda _: True,
+            "SHARING_UNVERIFIED",
+        ),
+        (_stored_board(), frozenset(), lambda _: True, "SHARING_UNVERIFIED"),
+        (_stored_board(), frozenset({DEST}), lambda _: False, "SHARING_UNVERIFIED"),
+    ],
+)
+def test_evaluation_preflight_blocks_unconfirmed_or_blocked_before_external_call(
+    board: StoredStoryboard,
+    destinations: frozenset[tuple[str, str]],
+    check_til: Callable[[str], bool | None],
+    expected_reason: str,
+) -> None:
+    packet = _eval_packet()
+    text = json.dumps(packet.payload(), ensure_ascii=False)
+    guard = _eval_guard(board=board, destinations=destinations, check_til=check_til)
+    check = guard.check(packet, text)
+    assert check.allowed is False
+    assert check.reason == expected_reason
+    external_calls: list[str] = []
+    with pytest.raises(ManualRequiredError, match=expected_reason):
+        guard(packet, text)
+        external_calls.append("called")
+    assert external_calls == []
+
+
+@pytest.mark.parametrize(
+    ("override", "expected_reason"),
+    [
+        ({"run_id": "other-run"}, "FIELDS_UNVERIFIED"),
+        ({"rubric_version": "v99"}, "FIELDS_UNVERIFIED"),
+        ({"selection_policy_version": "p99"}, "FIELDS_UNVERIFIED"),
+    ],
+)
+def test_evaluation_preflight_rejects_identity_mismatches(
+    override: dict[str, Any], expected_reason: str
+) -> None:
+    packet = _eval_packet(**override)
+    text = json.dumps(packet.payload(), ensure_ascii=False)
+    check = _eval_guard().check(packet, text)
+    assert check.allowed is False
+    assert check.reason == expected_reason
+
+
+def test_evaluation_preflight_blocks_unsafe_body_and_marks_board_block() -> None:
+    unsafe_raw = json.loads(_OUTPUT)
+    unsafe_raw["scenes"][0]["narration"] = "문의는 someone@example.com 으로 주세요."
+    unsafe_saved = to_saved(
+        Storyboard.model_validate(unsafe_raw),
+        candidate_id=BOARD_ID,
+        version=1,
+        speaker_id="doldori",
+        persona_version="doldori@1",
+    )
+    blocked: list[tuple[str, int]] = []
+    guard = _eval_guard(
+        board=_stored_board(content_sha256=unsafe_saved["content_sha256"]),
+        saved=unsafe_saved,
+        block=lambda cid, ver: blocked.append((cid, ver)),
+    )
+    packet = _eval_packet(saved=unsafe_saved)
+    text = json.dumps(packet.payload(), ensure_ascii=False)
+    check = guard.check(packet, text)
+    assert check.allowed is False
+    assert check.reason == "REDACTION_UNVERIFIED"
+    assert blocked == [(BOARD_ID, 1)]
