@@ -75,14 +75,15 @@ def _default_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _with_statuses(*statuses: str) -> list[str]:
+    """상태를 하나씩 읽는 사이에 상태가 바뀐 실행도 한 번만 넣는다."""
+    return list(dict.fromkeys(run_id for s in statuses for run_id in run_views.with_status(s)))
+
+
 def _list_candidates() -> list[str]:
     """V01에서 꺼지면 PUBLISHING, 조회가 실패하면 FAILED로 남는다."""
     # shortcut: 다른 단계에서 멈춘 FAILED도 매번 열어 본다. 느려지면 단계를 DB에서 거른다
-    return [
-        run_id
-        for status in ("SCHEDULED", "PUBLISHING", "FAILED")
-        for run_id in run_views.with_status(status)
-    ]
+    return _with_statuses("SCHEDULED", "PUBLISHING", "FAILED")
 
 
 def _parse_due(value: object) -> datetime | None:
@@ -147,25 +148,24 @@ def unresolved(build: Build) -> list[dict[str, Any]]:
     with run_views.open_to_read() as saver:
         graph = build(saver)
         # shortcut: 다른 단계에서 멈춘 실행도 모두 열어 본다. 느려지면 단계를 DB에서 거른다
-        for status in ("PUBLISHING", "FAILED", "MANUAL_REQUIRED"):
-            for run_id in run_views.with_status(status):
-                snapshot = _read_committed(graph, run_id)
-                step = _next_step(snapshot, _default_now())
-                if step == "SKIP" or snapshot.interrupts or run_views.is_working(run_id):
-                    continue
-                stages = snapshot.next or tuple(task.name for task in snapshot.tasks)
-                recorded = videos.publication(run_id)
-                found.append(
-                    {
-                        "run_id": run_id,
-                        "action": "RETRY" if step == "CHECK" else "MANUAL",
-                        "stage": stages[0] if stages else None,
-                        "publication": snapshot.values.get("publication"),
-                        # 체크포인트와 게시 원장의 게시물 ID가 다르면 둘 다 보고 판단한다
-                        "buffer_post_id": snapshot.values.get("buffer_post_id"),
-                        "recorded_post_id": recorded.buffer_post_id if recorded else None,
-                    }
-                )
+        for run_id in _with_statuses("PUBLISHING", "FAILED", "MANUAL_REQUIRED"):
+            snapshot = _read_committed(graph, run_id)
+            step = _next_step(snapshot, _default_now())
+            if step == "SKIP" or snapshot.interrupts or run_views.is_working(run_id):
+                continue
+            stages = snapshot.next or tuple(task.name for task in snapshot.tasks)
+            recorded = videos.publication(run_id)
+            found.append(
+                {
+                    "run_id": run_id,
+                    "action": "RETRY" if step == "CHECK" else "MANUAL",
+                    "stage": stages[0] if stages else None,
+                    "publication": snapshot.values.get("publication"),
+                    # 체크포인트와 게시 원장의 게시물 ID가 다르면 둘 다 보고 판단한다
+                    "buffer_post_id": snapshot.values.get("buffer_post_id"),
+                    "recorded_post_id": recorded.buffer_post_id if recorded else None,
+                }
+            )
     return found
 
 

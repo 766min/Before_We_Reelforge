@@ -34,7 +34,7 @@ from test_runs import (  # type: ignore[import-not-found]
     when_free,
 )
 
-from adapters import migrate, run_records, users, videos
+from adapters import migrate, run_records, run_views, users, videos
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
@@ -583,6 +583,30 @@ def test_pg_temporary_lookup_error_is_retried_next_round(
     assert buffer.lookups == ["post"] * 3
     assert buffer.schedule_calls == 1
     assert _bookings(booked_run) == ONE_BOOKING
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+def test_pg_run_changing_status_while_listing_is_handled_once(
+    booked_run: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PUBLISHING을 읽은 직후 FAILED로 바뀌어 두 조회에 모두 나와도 한 번만 다룬다."""
+    _killed_at(booked_run, "V01")
+    build = _booked_build(booked_run, FakeBuffer())
+    real = run_views.with_status
+
+    def changing(status: str) -> list[str]:
+        found: list[str] = real(status)
+        if status == "PUBLISHING":
+            run_records.set_status(booked_run, "FAILED")
+        return found
+
+    monkeypatch.setattr(run_views, "with_status", changing)
+    rows = publication_schedule.unresolved(build)
+    assert [row["action"] for row in rows if row["run_id"] == booked_run] == ["RETRY"]
+
+    run_records.set_status(booked_run, "PUBLISHING")
+    outcomes = PublicationCheckRunner(build, QUIET)().outcomes
+    assert [item.status for item in outcomes if item.run_id == booked_run] == ["CHECKED"]
 
 
 @pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
