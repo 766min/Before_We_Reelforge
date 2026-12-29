@@ -64,6 +64,7 @@ test("지나온 단계를 열면 단계마다 결과를 보여 준다", async ()
   vi.stubGlobal("fetch", async (path: string) => {
     expect(decodeURIComponent(path)).toBe("/progress/정제 중");
     return Response.json([
+      { node: "A01", status: "STARTED", created_at: "2026-12-30T00:00:00Z", findings: [] },
       { node: "A01", status: "SUCCEEDED", created_at: "2026-12-30T00:00:00Z", findings: [] },
       {
         node: "P02",
@@ -71,6 +72,7 @@ test("지나온 단계를 열면 단계마다 결과를 보여 준다", async ()
         created_at: "2026-12-30T00:01:00Z",
         findings: ["질문 하나에 맞게 답하지 않음"],
       },
+      { node: "P03", status: "STARTED", created_at: "2026-12-30T00:02:00Z", findings: [] },
     ]);
   });
   open("ADMIN");
@@ -79,5 +81,6 @@ test("지나온 단계를 열면 단계마다 결과를 보여 준다", async ()
   fireEvent(details, new Event("toggle"));
   await row("정제 중").findByText("원문 확인");
   expect(row("정제 중").getAllByText("끝")).toHaveLength(2);
+  expect(row("정제 중").getAllByText("시작")).toHaveLength(1);
   row("정제 중").getByText("걸린 점: 질문 하나에 맞게 답하지 않음");
 });

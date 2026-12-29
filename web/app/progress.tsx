@@ -282,7 +282,12 @@ function History({ work }: { work: Work }) {
     if (!open) return;
     let live = true;
     api<Step[]>("GET", `/progress/${encodeURIComponent(work.run_id)}`).then(
-      (found) => live && setSteps(found),
+      // 결과가 나온 단계의 시작 줄은 빼서 단계마다 한 줄만 남긴다
+      (found) =>
+        live &&
+        setSteps(
+          found.filter((one, n) => one.status !== "STARTED" || found[n + 1]?.node !== one.node),
+        ),
       () => live && setSteps(null),
     );
     return () => {
