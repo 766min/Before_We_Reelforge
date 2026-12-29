@@ -12,7 +12,8 @@ from common.exceptions import FatalError
 _FORMAT = "%(asctime)s [%(levelname)s] %(name)s:%(lineno)d - %(message)s"
 _SECRET_SUFFIXES = ("_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_WEBHOOK_URL")
 _PATTERNS = (
-    re.compile(r"\b(sk-)[A-Za-z0-9_\-]{8,}"),
+    # 한글은 \w라서 "는sk-"를 못 잡으므로 이 패턴의 경계만 ASCII로 본다
+    re.compile(r"(?a:\b)(sk-)[A-Za-z0-9_\-]{8,}"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=\-]+"),
     re.compile(r"(access_token=)[^&\s]+"),
     re.compile(r"""(["'](?:\w*token|client_secret)["']\s*:\s*["'])[^"']+"""),
