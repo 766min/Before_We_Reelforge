@@ -52,17 +52,17 @@ def register(
             verified_older.append((old, old_page_id, old_row))
             previous = old_page_id
 
-        desired_status = "SUPERSEDED" if _has_active_higher_approved(records, ref) else "ACTIVE"
+        desired_status = (
+            "SUPERSEDED" if _has_active_higher_approved(reader, records, ref) else "ACTIVE"
+        )
 
         page_id, row = _save_til(
             reader, records, ref, adopted, question, previous, desired_status, run_id
         )
-        if (
-            desired_status == "ACTIVE"
-            and row.get("Version Status") != "ACTIVE"
-            and _has_active_higher_approved(records, ref)
-        ):
-            desired_status = "SUPERSEDED"
+        # _save_til 중 상위 승인과 행 상태가 바뀔 수 있으므로 상태 반영 직전에 다시 확인한다
+        desired_status = (
+            "SUPERSEDED" if _has_active_higher_approved(reader, records, ref) else "ACTIVE"
+        )
         if row.get("Version Status") != desired_status:
             records.set_status(
                 "Documents",
@@ -71,16 +71,16 @@ def register(
                 desired_status,
                 page_id=page_id,
             )
-        # 지연된 ACTIVE 쓰기가 끝난 직후에도 더 높은 승인 판본이 ACTIVE면 하나로 수렴시킨다
-        if desired_status == "ACTIVE" and _has_active_higher_approved(records, ref):
-            desired_status = "SUPERSEDED"
-            records.set_status(
-                "Documents",
-                {"Document ID": ref.document_id, "Version": ref.version},
-                "Version Status",
-                desired_status,
-                page_id=page_id,
-            )
+            # 지연된 ACTIVE 쓰기가 끝난 직후에도 더 높은 승인 판본이 ACTIVE면 하나로 수렴시킨다
+            if desired_status == "ACTIVE" and _has_active_higher_approved(reader, records, ref):
+                desired_status = "SUPERSEDED"
+                records.set_status(
+                    "Documents",
+                    {"Document ID": ref.document_id, "Version": ref.version},
+                    "Version Status",
+                    desired_status,
+                    page_id=page_id,
+                )
         evaluation = reader.read_evaluation(ref)
         if evaluation and row.get("Review Status") != evaluation.decision:
             records.set_status(
@@ -147,8 +147,10 @@ def _approved_higher_versions(ref: DocumentRef) -> list[tuple[DocumentRef, str, 
         return approved
 
 
-def _has_active_higher_approved(records: RecordStore, ref: DocumentRef) -> bool:
-    """더 높은 승인 판본의 실제 Notion 행이 존재하고 ACTIVE로 검증됐는지 확인한다."""
+def _has_active_higher_approved(
+    reader: AdoptionEvidenceReader, records: RecordStore, ref: DocumentRef
+) -> bool:
+    """더 높은 승인 판본의 실제 Notion 행이 원장·관계 계약과 맞고 ACTIVE인지 확인한다."""
     approved = _approved_higher_versions(ref)
     if not approved:
         return False
@@ -161,30 +163,91 @@ def _has_active_higher_approved(records: RecordStore, ref: DocumentRef) -> bool:
         )
         if work is None or work.parent_id != source_id:
             continue
+        if work.status == "UNKNOWN" and work.external_id:
+            raise ManualRequiredError(
+                f"이전 요청의 결과를 사람이 확인해야 합니다: {work.operation_key}"
+            )
         key: dict[str, str | int] = {
             "Document ID": higher_ref.document_id,
             "Version": higher_ref.version,
         }
-        row: dict[str, Any] | None
-        if work.status == "DONE" and work.external_id:
-            row = records.read("Documents", key, work.external_id)
-        elif work.status == "SENT":
+        row: dict[str, Any] | None = None
+        if work.status == "SENT":
             row = records.find("Documents", key, source_id=source_id)
-        else:
+            if row is None:
+                continue
+        elif not (work.status == "DONE" and work.external_id):
             continue
-        if row is not None and _is_verified_active_row(row, drive_file_id, approved_sha256):
+        verified_row = _verify_higher_row(
+            reader, records, higher_ref, drive_file_id, approved_sha256, work, row
+        )
+        if verified_row.get("Version Status") == "ACTIVE":
             return True
     return False
 
 
-def _is_verified_active_row(row: dict[str, Any], drive_file_id: str, expected_sha256: str) -> bool:
-    return (
-        row.get("Type") == "NORMALIZED"
-        and row.get("Version Status") == "ACTIVE"
-        and row.get("Drive File ID") == drive_file_id
-        and row.get("Content Hash") == expected_sha256
-        and _has_valid_drive_url(row, drive_file_id)
+def _verify_higher_row(
+    reader: AdoptionEvidenceReader,
+    records: RecordStore,
+    higher_ref: DocumentRef,
+    drive_file_id: str,
+    approved_sha256: str,
+    work: resources.Record,
+    row: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """상위 판본의 작업 기록과 Notion 행이 원장·관계 계약과 일치하는지 검증한다."""
+    stored, parsed = _read(reader, higher_ref)
+    if stored.drive_file_id != drive_file_id or stored.sha256 != approved_sha256:
+        raise ManualRequiredError(f"상위 판본의 저장 파일이 채택 기록과 다릅니다: {higher_ref.key}")
+    sources = [
+        _verify_source_page(reader, records, parsed.source_namespace, source_id, revision)
+        for source_id, revision in parsed.sources
+    ]
+    previous = _verified_previous_page(records, higher_ref)
+    values: dict[str, str | int | float | list[str]] = {
+        "Type": "NORMALIZED",
+        "Source Documents": sources,
+    }
+    full_values, expected_hash = _prepare_save(values, drive_file_id, approved_sha256, previous)
+    if work.content_hash != expected_hash:
+        raise ManualRequiredError(f"상위 판본의 작업 기록이 원장과 다릅니다: {higher_ref.key}")
+    if work.status == "DONE" and work.external_id:
+        verified = _verify_saved_page(
+            records,
+            higher_ref.document_id,
+            higher_ref.version,
+            full_values,
+            drive_file_id,
+            expected_hash,
+        )
+        if verified is None:
+            raise ManualRequiredError(
+                f"상위 판본의 작업 기록을 확인할 수 없습니다: {higher_ref.key}"
+            )
+        return verified[1]
+    assert row is not None
+    _same_content("Documents", row, full_values)
+    _check_drive_url(row, drive_file_id)
+    return row
+
+
+def _verified_previous_page(records: RecordStore, higher_ref: DocumentRef) -> str | None:
+    prev_stored = documents.previous_stored(higher_ref.document_id, higher_ref.version)
+    if prev_stored is None:
+        return None
+    prev_work = resources.read(
+        resources.operation_key("notion", "documents", higher_ref.document_id, prev_stored.version)
     )
+    if (
+        prev_work is None
+        or prev_work.status != "DONE"
+        or not prev_work.external_id
+        or prev_work.parent_id != records.source_id("Documents")
+    ):
+        raise ManualRequiredError(
+            f"상위 판본의 이전 판본 행을 확인할 수 없습니다: {higher_ref.key}"
+        )
+    return prev_work.external_id
 
 
 def _read(reader: AdoptionEvidenceReader, ref: DocumentRef) -> tuple[StoredTil, _ParsedMarkdown]:
@@ -233,6 +296,32 @@ def _save_til(
     )
 
 
+def _source_details(
+    reader: AdoptionEvidenceReader, namespace: str, source_id: str, revision: str
+) -> tuple[int, str, str, str, str | None]:
+    if not re.fullmatch(r"r[1-9][0-9]*", revision):
+        raise ManualRequiredError(f"원문의 revision이 시스템이 발급한 형식이 아닙니다: {source_id}")
+    version = int(revision[1:])
+    document_id = f"SRC::{namespace}::{source_id}"
+    source = reader.find_source(namespace, source_id, revision)
+    if source is None or source.status != "SAVED" or not source.drive_file_id:
+        raise ManualRequiredError(f"저장을 마친 원문이 아닙니다: {source_id}@{revision}")
+    before = reader.find_source(namespace, source_id, f"r{version - 1}") if version > 1 else None
+    prev_rev = before.revision if before and before.status == "SAVED" else None
+    return version, document_id, source.drive_file_id, source.sha256, prev_rev
+
+
+def _raw_values(
+    document_id: str, version: int, source_id: str, revision: str
+) -> dict[str, str | int | float | list[str]]:
+    return {
+        "Title": f"{source_id} {revision}",
+        "Document ID": document_id,
+        "Version": version,
+        "Type": "RAW",
+    }
+
+
 def _save_source(
     reader: AdoptionEvidenceReader,
     records: RecordStore,
@@ -242,33 +331,65 @@ def _save_source(
     run_id: str,
 ) -> str:
     """원문 행의 페이지 ID. 파일 이름과 올린 사람은 개인정보일 수 있어 보내지 않는다."""
-    if not re.fullmatch(r"r[1-9][0-9]*", revision):
-        raise ManualRequiredError(f"원문의 revision이 시스템이 발급한 형식이 아닙니다: {source_id}")
-    version = int(revision[1:])
-    document_id = f"SRC::{namespace}::{source_id}"
-    source = reader.find_source(namespace, source_id, revision)
-    if source is None or source.status != "SAVED" or not source.drive_file_id:
-        raise ManualRequiredError(f"저장을 마친 원문이 아닙니다: {source_id}@{revision}")
-    previous = None
-    before = reader.find_source(namespace, source_id, f"r{version - 1}") if version > 1 else None
-    if before and before.status == "SAVED":
-        previous = _save_source(reader, records, namespace, source_id, before.revision, run_id)
-    values: dict[str, str | int | float | list[str]] = {
-        "Title": f"{source_id} {revision}",
-        "Document ID": document_id,
-        "Version": version,
-        "Type": "RAW",
-    }
+    version, document_id, file_id, sha256, prev_rev = _source_details(
+        reader, namespace, source_id, revision
+    )
+    previous = (
+        _save_source(reader, records, namespace, source_id, prev_rev, run_id) if prev_rev else None
+    )
     return _save(
         records,
-        values,
+        _raw_values(document_id, version, source_id, revision),
         document_id,
         version,
-        source.drive_file_id,
-        source.sha256,
+        file_id,
+        sha256,
         previous,
         run_id,
     )[0]
+
+
+def _verify_source_page(
+    reader: AdoptionEvidenceReader,
+    records: RecordStore,
+    namespace: str,
+    source_id: str,
+    revision: str,
+) -> str:
+    version, document_id, file_id, sha256, prev_rev = _source_details(
+        reader, namespace, source_id, revision
+    )
+    previous = (
+        _verify_source_page(reader, records, namespace, source_id, prev_rev) if prev_rev else None
+    )
+    full_values, expected_hash = _prepare_save(
+        _raw_values(document_id, version, source_id, revision), file_id, sha256, previous
+    )
+    verified = _verify_saved_page(
+        records, document_id, version, full_values, file_id, expected_hash
+    )
+    if verified is None:
+        raise ManualRequiredError(
+            f"상위 판본의 원문 행을 확인할 수 없습니다: {document_id}@{version}"
+        )
+    return verified[0]
+
+
+def _prepare_save(
+    values: dict[str, str | int | float | list[str]],
+    file_id: str,
+    sha256: str,
+    previous: str | None,
+) -> tuple[dict[str, str | int | float | list[str]], str]:
+    full_values = values | {
+        "Drive File ID": file_id,
+        "Drive URL": f"https://drive.google.com/file/d/{file_id}/view",
+        "Content Hash": sha256,
+    }
+    if previous:
+        full_values["Previous Version"] = [previous]
+    fixed = json.dumps(_fixed("Documents", full_values))
+    return full_values, hashlib.sha256(fixed.encode()).hexdigest()
 
 
 def _save(
@@ -281,15 +402,7 @@ def _save(
     previous: str | None,
     run_id: str,
 ) -> tuple[str, dict[str, Any]]:
-    full_values = values | {
-        "Drive File ID": file_id,
-        "Drive URL": f"https://drive.google.com/file/d/{file_id}/view",
-        "Content Hash": sha256,
-    }
-    if previous:
-        full_values["Previous Version"] = [previous]
-    fixed = json.dumps(_fixed("Documents", full_values))
-    expected_hash = hashlib.sha256(fixed.encode()).hexdigest()
+    full_values, expected_hash = _prepare_save(values, file_id, sha256, previous)
     if verified := _verify_saved_page(
         records, document_id, version, full_values, file_id, expected_hash
     ):
