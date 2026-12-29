@@ -535,7 +535,7 @@ def test_crash_after_saving_comparison_reuses_saved_row_on_proceed(
     assert world.adoption_details() == [("SYSTEM", "APPROVED", cid, RULE, True)]
 
 
-def test_revised_v2_compares_v1_first_and_auto_adopts_v2(world: World) -> None:
+def _revise_once(world: World) -> None:
     first_fact, second_fact = _draft_payload()["facts"]
 
     def author(prompt: str) -> str:
@@ -549,6 +549,10 @@ def test_revised_v2_compares_v1_first_and_auto_adopts_v2(world: World) -> None:
 
     world.author = ScriptedLLM(author)
     world.evaluator = ScriptedLLM(_comparing_evaluator("preserved", base=review_base))
+
+
+def test_revised_v2_compares_v1_first_and_auto_adopts_v2(world: World) -> None:
+    _revise_once(world)
     with pytest.raises(RetryableError, match="연결하지 않은"):
         start(world.first, world.build(compare_originals=True), Silent())
 

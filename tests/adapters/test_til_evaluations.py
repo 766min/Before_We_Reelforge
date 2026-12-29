@@ -282,6 +282,18 @@ def test_nothing_is_compared_without_the_previous_one(run_id: str, change: dict[
 
 
 @needs_db
+def test_earlier_sharing_requires_latest_clear_for_every_stored_version(run_id: str) -> None:
+    third = record(run_id, version=3)
+    with connect() as conn:
+        til_evaluations.save(conn, record(run_id, "first"))
+        assert not til_evaluations.earlier_sharing_clear(conn, third)
+        til_evaluations.save(conn, record(run_id, "second", version=2))
+        assert til_evaluations.earlier_sharing_clear(conn, third)
+        til_evaluations.save(conn, record(run_id, "withdrawn", release="BLOCK"))
+        assert not til_evaluations.earlier_sharing_clear(conn, third)
+
+
+@needs_db
 def test_version_being_stored_waits_until_the_comparison_is_kept(run_id: str) -> None:
     first, third = record(run_id), record(run_id, version=3)
     with connect() as conn:

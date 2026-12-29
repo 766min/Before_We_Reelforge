@@ -65,6 +65,8 @@ def confirm_current_til_sharing(
     with connect() as conn:
         adoption = adoptions.latest(conn, til.ref)
         evaluation = til_evaluations.latest(conn, til.ref)
+        if not til_evaluations.earlier_sharing_clear(conn, til.ref):
+            return False
     if (
         adoption is None
         or evaluation is None
