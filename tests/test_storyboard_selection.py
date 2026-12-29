@@ -1286,6 +1286,43 @@ def test_scores_saved_between_count_and_latest_reads_are_counted_together(run_id
 
 
 @needs_db
+def test_scores_that_keep_arriving_stop_before_new_work_and_can_resume(run_id: str) -> None:
+    rows = {}
+    for speaker, score in (("doldori", 84), ("susung", 55), ("cheong", 53)):
+        candidate, evaluation = _store_and_eval(
+            run_id, speaker, f"{run_id}-{speaker}-r1", f"{run_id}-{speaker}-e1", score
+        )
+        rows[speaker] = _row(evaluation, candidate_id=candidate, score=score)
+    calls: list[tuple[str, str]] = []
+    reads, busy = 0, True
+
+    def changing(candidate_id: str) -> dict[int, int]:
+        nonlocal reads
+        reads += 1
+        counts = storyboards.scored_evaluation_counts(candidate_id)
+        return {1: counts[1] + reads} if busy else counts
+
+    selection = StoryboardSelection(
+        check_til=lambda s, til: til == TIL.key,
+        expected_rubric="v2",
+        expected_policy="p1",
+        scored_evaluation_counts=changing,
+    )
+    build = _build_with_selection(selection, rows, calls)
+    with pytest.raises(RetryableError, match="계속 저장됩니다"):
+        runs.start(_first_input(run_id), build, _SilentNotifier())
+    assert reads == 6
+    names = [name for name, _ in calls]
+    assert (names.count("P04"), names.count("E01")) == (1, 1)
+    assert not {"P05", "M01"} & set(names)
+    busy = False
+    snap = runs.proceed(run_id, build, _SilentNotifier())
+    assert snap.values["selected_id"] == "doldori"
+    names = [name for name, _ in calls]
+    assert (names.count("P04"), names.count("E01"), names.count("P05")) == (1, 1, 0)
+
+
+@needs_db
 def test_master_h01_reaggregation_counts_all_scores_but_not_hold(run_id: str) -> None:
     ordinary = {}
     for speaker, score in (("doldori", 55), ("susung", 54), ("cheong", 53)):

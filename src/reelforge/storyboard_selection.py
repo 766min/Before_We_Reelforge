@@ -58,6 +58,9 @@ def _unique_key(base: str, used: set[str]) -> str:
     return f"{base}:{suffix}"
 
 
+_SNAPSHOT_READS = 3  # 평가가 계속 저장될 때 실행 잠금을 오래 쥐지 않게 이만큼만 다시 읽는다
+
+
 def _missing_scores(s: State, candidate_id: str, counts: dict[int, int]) -> bool:
     rows = [row for row in s.get("results", {}).values() if row["candidate_id"] == candidate_id]
     return any(
@@ -245,17 +248,20 @@ class StoryboardSelection:
         pending: list[str] = []
         for key in s.get("expected", []):
             current = results[key]
-            counts: dict[int, int] | None = None
-            latest = None
-            # 읽는 사이 평가가 저장되면 횟수와 최신 평가가 어긋나므로 횟수가 같을 때까지 읽는다
-            while counts != (now := self.scored_evaluation_counts(current["candidate_id"])):
-                counts = now
+            # 읽는 사이 평가가 저장되면 횟수와 최신 평가가 어긋나므로 앞뒤 횟수가 같을 때만 쓴다
+            for _ in range(_SNAPSHOT_READS):
+                before = self.scored_evaluation_counts(current["candidate_id"])
                 latest = self.latest_evaluation(current["candidate_id"], current["revision"])
+                counts = self.scored_evaluation_counts(current["candidate_id"])
+                if before == counts:
+                    break
+            else:
+                raise RetryableError(f"읽는 동안 새 평가가 계속 저장됩니다: {key}")
             if latest is None:
                 pending.append(key)
                 continue
             if latest.evaluation_id == current["evaluation_id"]:
-                if _missing_scores(s, current["candidate_id"], now):
+                if _missing_scores(s, current["candidate_id"], counts):
                     raise ManualRequiredError(f"체크포인트에 없는 이전 평가가 있습니다: {key}")
                 continue
             if (
@@ -282,7 +288,7 @@ class StoryboardSelection:
                 "score": None if latest.decision == "HOLD" else latest.total,
                 "verdict": "HOLD" if latest.decision == "HOLD" else "SCORED",
                 "evaluation_id": latest.evaluation_id,
-                "scored_evaluation_counts": now,
+                "scored_evaluation_counts": counts,
             }
         if pending and (found or s.get("next_action") in WRITES_STORYBOARD):
             raise RetryableError(f"최신 평가 결과를 기다리고 있습니다: {pending[0]}")
