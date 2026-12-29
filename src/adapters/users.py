@@ -13,6 +13,7 @@ from unicodedata import normalize
 
 from psycopg.errors import UniqueViolation
 
+from common.config import optional
 from common.exceptions import FatalError
 
 from .db import connect
@@ -127,18 +128,47 @@ def login(email: str, password: str, email_code: str = "") -> str | None:
 def google_login(sub: str, email: str) -> str | None:
     """구글 계정으로 로그인하고, 처음이면 승인을 기다리는 계정을 만든다.
 
+    email은 구글이 확인한 값만 받는다. 새 계정이면 최초 관리자인지도 본다.
     같은 이메일로 비밀번호 가입이 있으면 None. 기존 비밀번호 계정과 자동으로 합치지 않는다.
     """
     with connect() as conn:
         # 구글의 이메일은 바뀔 수 있어 sub로 찾는다
-        conn.execute(
+        added = conn.execute(
             "insert into users (user_id, email, google_sub, email_verified)"
             " values (%s, %s, %s, true)"
             " on conflict do nothing",
             (_new_id(), email.lower(), sub),
         )
         row = conn.execute("select user_id from users where google_sub = %s", (sub,)).fetchone()
+        if added.rowcount and row and _is_initial_admin(email):
+            _grant_first_admin(conn, row[0])
     return _open_session(row[0], None) if row else None
+
+
+def _is_initial_admin(email: str) -> bool:
+    """INITIAL_ADMIN_EMAIL과 같은가. 비었거나 주소 하나가 아니면 누구도 아니다."""
+    # 형식을 먼저 본다. ASCII가 아닌 글자는 소문자로 바꾸면 ASCII가 될 수 있다
+    wanted = optional("INITIAL_ADMIN_EMAIL", "")
+    both = re.fullmatch(EMAIL, wanted) and re.fullmatch(EMAIL, email)
+    return bool(both) and wanted.lower() == email.lower()
+
+
+def _grant_first_admin(conn: Any, user_id: str) -> None:
+    """관리자가 있은 적이 없을 때만 ADMIN으로 만들고 기록한다."""
+    # 역할을 바꾸는 쪽은 모두 role_changes에 적으므로, 이 잠금이 동시에 하는 승인과 순서를 정한다
+    conn.execute("lock table role_changes in share row exclusive mode")
+    had_admin = conn.execute(
+        "select exists (select 1 from users where role = 'ADMIN')"
+        " or exists (select 1 from role_changes where 'ADMIN' in (old_role, new_role))"
+    ).fetchone()
+    if had_admin[0]:
+        return
+    conn.execute("update users set role = 'ADMIN' where user_id = %s", (user_id,))
+    conn.execute(
+        "insert into role_changes (user_id, old_role, new_role, changed_by)"
+        " values (%s, null, 'ADMIN', 'initial-admin')",
+        (user_id,),
+    )
 
 
 def _open_session(user_id: str, password_hash: str | None) -> str | None:

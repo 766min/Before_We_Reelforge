@@ -97,6 +97,7 @@ def test_exceptions_do_not_overlap() -> None:
         "PGPASSWORD",
         "SMTP_USER",
         "SMTP_FROM",
+        "INITIAL_ADMIN_EMAIL",
     ],
 )
 def test_log_hides_env_secrets(monkeypatch: pytest.MonkeyPatch, name: str) -> None:

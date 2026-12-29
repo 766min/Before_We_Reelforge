@@ -11,9 +11,11 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import psycopg
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from psycopg.conninfo import make_conninfo
 
 from adapters import google_login, migrate, signup_mail, users
 from adapters.db import connect
@@ -423,6 +425,116 @@ def test_google_does_not_open_a_password_account(
         answer = _google(client, monkeypatch, GoogleUser("sub-" + email, email))
         assert answer.headers["location"] == "/?error=password"
         assert auth.COOKIE not in client.cookies
+
+
+@pytest.fixture
+def empty_db(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """관리자가 있은 적 없는 DB. 함께 쓰는 DB에는 다른 시험의 관리자가 있을 수 있다."""
+    url = os.environ["DATABASE_URL"]
+    name = "bef285_" + os.urandom(4).hex()
+    with psycopg.connect(url, autocommit=True) as conn:
+        conn.execute(f"create database {name}".encode())
+        monkeypatch.setenv("DATABASE_URL", make_conninfo(url, dbname=name))
+        migrate.run()
+        yield
+        conn.execute(f"drop database {name} with (force)".encode())
+
+
+BOSS = "boss@example.test"
+
+
+def _roles() -> tuple[list[str | None], list[tuple[Any, ...]]]:
+    with connect() as conn:
+        changes = conn.execute(
+            "select old_role, new_role, changed_by from role_changes order by change_id"
+        ).fetchall()
+    return [user["role"] for user in users.everyone()], changes
+
+
+@needs_db
+def test_initial_admin_signs_in_once_and_is_never_promoted_again(
+    empty_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", "Boss@Example.test")
+    monkeypatch.setattr(signup_mail, "allowed", lambda *args: True)
+    with _client() as other, _client() as boss:
+        _google(other, monkeypatch, GoogleUser("sub-other", "other@example.test"))
+        assert other.get("/auth/me").json()["role"] is None
+        _google(boss, monkeypatch, GoogleUser("sub-boss", BOSS))
+        me = boss.get("/auth/me").json()
+        assert me["role"] == "ADMIN"
+        assert _roles()[1] == [(None, "ADMIN", "initial-admin")]
+        assert users.set_role(me["user_id"], None)
+        _google(boss, monkeypatch, GoogleUser("sub-boss", BOSS))
+        assert boss.get("/auth/me").json()["role"] is None
+        # 회수한 기록만 남아도, 새 계정의 첫 로그인이어도 주지 않는다
+        monkeypatch.setenv("INITIAL_ADMIN_EMAIL", "next@example.test")
+        _google(boss, monkeypatch, GoogleUser("sub-next", "next@example.test"))
+        assert boss.get("/auth/me").json()["role"] is None
+    assert len(_roles()[1]) == 2
+
+
+@needs_db
+@pytest.mark.parametrize("setting", ["", f"{BOSS},else@example.test"])
+def test_unset_wrong_or_broken_setting_grants_nothing(
+    empty_db: None, monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", setting)
+    assert users.google_login("sub-boss", BOSS)
+    # 설정을 고쳐도 이미 가입한 계정은 올리지 않는다
+    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", BOSS)
+    assert users.google_login("sub-boss", BOSS)
+    assert _roles() == ([None], [])
+
+
+@needs_db
+def test_password_signup_and_existing_admin_get_no_initial_admin(
+    empty_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", BOSS)
+    _join(BOSS)
+    assert users.google_login("sub-boss", BOSS) is None
+    assert _roles() == ([None], [])
+    # 기록 없이 DB에 직접 만든 관리자도 있는 것으로 본다
+    with connect() as conn:
+        conn.execute("update users set role = 'ADMIN', verify_code = null")
+    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", "late@example.test")
+    assert users.google_login("sub-late", "late@example.test")
+    assert _roles() == (["ADMIN", None], [])
+
+
+@needs_db
+def test_initial_admin_logins_at_once_grant_once(
+    empty_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", BOSS)
+    with ThreadPoolExecutor(4) as pool:
+        tokens = list(pool.map(lambda _: users.google_login("sub-boss", BOSS), range(4)))
+    assert all(tokens)
+    assert _roles() == (["ADMIN"], [(None, "ADMIN", "initial-admin")])
+
+
+@needs_db
+def test_initial_admin_waits_for_an_approval_in_progress(
+    empty_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", BOSS)
+    other = _join("other@example.test")
+    with ThreadPoolExecutor(1) as pool:
+        with connect() as conn:
+            # 다른 계정에 ADMIN을 주고 아직 저장하지 않은 상태
+            conn.execute(
+                "update users set role = 'ADMIN', verify_code = null where user_id = %s", (other,)
+            )
+            conn.execute(
+                "insert into role_changes (user_id, new_role, changed_by)"
+                " values (%s, 'ADMIN', 'command')",
+                (other,),
+            )
+            late = pool.submit(users.google_login, "sub-boss", BOSS)
+            _wait_for_locks(1)
+        assert late.result(timeout=10)
+    assert _roles()[0] == ["ADMIN", None]
 
 
 def test_google_callback_needs_the_browser_that_started(monkeypatch: pytest.MonkeyPatch) -> None:

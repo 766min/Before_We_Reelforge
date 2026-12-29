@@ -48,7 +48,7 @@ def _mask_personal(text: str) -> str:
 def mask(text: str) -> str:
     """키, 토큰, 이메일, 휴대폰 번호를 ***로 바꾼다."""
     for key, value in os.environ.items():
-        if key in {"PGPASSWORD", "SMTP_USER", "SMTP_FROM"} and value:
+        if key in {"PGPASSWORD", "SMTP_USER", "SMTP_FROM", "INITIAL_ADMIN_EMAIL"} and value:
             text = text.replace(value, "***")
         elif key.endswith(_SECRET_SUFFIXES) and len(value) >= 8:
             text = text.replace(value, "***")
