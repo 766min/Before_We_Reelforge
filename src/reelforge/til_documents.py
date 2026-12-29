@@ -15,6 +15,7 @@ from adapters.checkpoint import open_locked
 from adapters.db import connect
 from adapters.notion import _DRIVE_LINK, _fixed, _page_id, _same_content
 from adapters.save_once import create_row
+from adapters.til_evaluations import TilEvaluation
 from common.exceptions import ManualRequiredError, ReelforgeError, RetryableError
 from ports.files import FileStore
 from ports.records import RecordStore, Values
@@ -56,9 +57,10 @@ def register(
 
         read = {old: _read(reader, old) for old in older} | {ref: adopted}
 
-        def check() -> None:
-            for til, (_, parsed) in read.items():
-                _check_shared(reader, til, parsed)
+        def check() -> TilEvaluation:
+            """모두 공유가 허용됐으면 그때 읽은 ref의 평가를 돌려준다."""
+            checked = {til: _check_shared(reader, til, parsed) for til, (_, parsed) in read.items()}
+            return checked[ref]
 
         check()
         previous = None
@@ -83,10 +85,10 @@ def register(
         )
         status = row.get("Version Status")
 
-        def recheck() -> None:
+        def recheck() -> TilEvaluation:
             """공유가 철회됐으면 멈춘다. 그때 대상 행이 ACTIVE면 채택본으로 보이지 않게 내린다."""
             try:
-                check()
+                return check()
             except ManualRequiredError:
                 if status == "ACTIVE":
                     try:
@@ -121,9 +123,9 @@ def register(
                     recheck()  # 철회됐으면 유효한 앞 판본을 내리지 않는다
                     _set_status(records, old, "Version Status", "SUPERSEDED", old_page_id)
 
-        recheck()
-        evaluation = reader.read_evaluation(ref)
-        if evaluation and row.get("Review Status") != evaluation.decision:
+        # 따로 읽으면 그사이 BLOCK이 된 평가를 놓칠 수 있어 방금 확인한 평가를 그대로 쓴다
+        evaluation = recheck()
+        if row.get("Review Status") != evaluation.decision:
             _set_status(records, ref, "Review Status", evaluation.decision, page_id)
             recheck()
         return page_id
@@ -313,7 +315,7 @@ def _save_til(
     previous: str | None,
     version_status: str,
     run_id: str,
-    check: Callable[[], None],
+    check: Callable[[], object],
 ) -> tuple[str, dict[str, Any]]:
     stored, parsed = read
     sources = [
@@ -346,7 +348,7 @@ def _save_til(
 
 def _check_shared(
     reader: AdoptionEvidenceReader, til: DocumentRef, parsed: _ParsedMarkdown
-) -> None:
+) -> TilEvaluation:
     """정제본과 그 원문, 원문의 앞 판본까지 지금도 모두 공유가 허용됐는지 본다."""
     evaluation = reader.read_evaluation(til)
     if evaluation is None or evaluation.release != "CLEAR":
@@ -367,6 +369,7 @@ def _check_shared(
                     f"공유 허용을 확인하지 못한 원문입니다: {source_id}@{revision}"
                 )
             revision = previous
+    return evaluation
 
 
 def _source_details(
@@ -402,7 +405,7 @@ def _save_source(
     source_id: str,
     revision: str,
     run_id: str,
-    check: Callable[[], None],
+    check: Callable[[], object],
 ) -> str:
     """원문 행의 페이지 ID. 파일 이름과 올린 사람은 개인정보일 수 있어 보내지 않는다."""
     version, document_id, file_id, sha256, prev_rev = _source_details(
@@ -478,7 +481,7 @@ def _save(
     sha256: str,
     previous: str | None,
     run_id: str,
-    check: Callable[[], None],
+    check: Callable[[], object],
 ) -> tuple[str, dict[str, Any]]:
     full_values, expected_hash = _prepare_save(values, file_id, sha256, previous)
     if verified := _verify_saved_page(
