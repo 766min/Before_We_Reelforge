@@ -5,6 +5,7 @@ import type { Lump } from "./cast";
 import { cutout, dye, plank, puff, spun, Woolly } from "./craft";
 import { rack } from "./furniture";
 import { paint, wool } from "./parts";
+import { FONT } from "./theme";
 
 /** 설명하는 물건. 바닥이 0이고 폭은 1쯤이다. top은 담은 것이 놓이는 높이, tag는 이름표의 [높이, 앞]이다. */
 type Thing = { make: () => THREE.BufferGeometry; top: number; tag: [number, number] };
@@ -93,7 +94,7 @@ export const Tag = ({ text, tall = 0.24 }: { text: string; tall?: number }) => {
           pen.strokeRect(12, 12, long - 24, 136);
           pen.setLineDash([]);
           pen.fillStyle = "#3a2a20";
-          pen.font = "700 98px 'Noto Sans CJK KR', 'Malgun Gothic', sans-serif";
+          pen.font = `700 98px ${FONT}`;
           pen.textAlign = "center";
           pen.textBaseline = "middle";
           pen.fillText(text, long / 2, 84);

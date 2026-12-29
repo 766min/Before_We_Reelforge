@@ -1,3 +1,6 @@
+// 도커에는 Noto가 있다. Windows의 맑은 고딕은 \를 ₩로 그려서, \와 영문은 앞에 둔 Segoe UI로 그린다
+export const FONT = "'Noto Sans CJK KR', 'Segoe UI', 'Malgun Gothic', sans-serif";
+
 export type Theme = {
   ink: string; // 글자
   soft: string; // 덜 중요한 글자

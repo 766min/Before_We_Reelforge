@@ -8,7 +8,7 @@ import { lensAt, resolve } from "./direction";
 import { Fit, keepOptions } from "./Fit";
 import type { Scene, VideoProps } from "./props";
 import { Stage } from "./Stage";
-import { THEMES } from "./theme";
+import { FONT, THEMES } from "./theme";
 
 const captionAt = (scene: Scene, frame: number) =>
   scene.captions.find(({ from, to }) => from <= frame && frame < to);
@@ -79,7 +79,7 @@ export const Video = ({ scenes, speaker, background }: VideoProps) => {
   return (
     <AbsoluteFill
       style={{
-        fontFamily: "'Noto Sans CJK KR', 'Malgun Gothic', sans-serif",
+        fontFamily: FONT,
         fontWeight: 700,
         letterSpacing: "-0.03em",
         wordBreak: "keep-all",
