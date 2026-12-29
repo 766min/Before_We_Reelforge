@@ -10,6 +10,9 @@ import pytest
 from adapters.llm import LangChainGenerator
 from common.exceptions import FatalError, RetryableError
 from ports.prompt import Prompt
+from reelforge.contracts.documents import DocumentRef
+from reelforge.storyboard_node import AdoptedTil
+from reelforge.storyboard_preflight import StoryboardPreflight
 from storyboard.generate import generate_storyboard, load_persona
 from storyboard.pilot import PilotInput, Source
 
@@ -43,16 +46,35 @@ def test_source_is_sent_apart_from_instructions(monkeypatch: pytest.MonkeyPatch)
         answer="답",
         visual_requirement="차이",
         persona=load_persona("doldori")[0],
-        sources=[Source(ref="T@1#1", text=HIDDEN)],
+        sources=[Source(ref="TIL-DOC-001@1#1", text=HIDDEN)],
+    )
+    private = data.model_copy(
+        update={"sources": [Source(ref="TIL-DOC-001@1#1", text="someone@example.com")]}
     )
 
-    def run(llm: LangChainGenerator, allowed: bool) -> None:
+    def run(llm: LangChainGenerator, given: PilotInput, shared: bool = True) -> None:
+        # 제품이 쓰는 전송 검사를 그대로 거친다
+        preflight = StoryboardPreflight(
+            frozenset({("openai", "default")}),
+            check_til=lambda version: shared,
+            read_til=lambda version: AdoptedTil(
+                DocumentRef(document_id="TIL-DOC-001", version=1),
+                "0" * 64,
+                given.topic,
+                given.answer,
+                given.visual_requirement,
+                tuple(given.sources),
+            ),
+        )
+
         def may_send(text: str) -> bool:
             checked.append(text)
-            return allowed
+            return preflight(
+                text, purpose="GENERATE_STORYBOARD", target_id="TIL-DOC-001", version=1
+            )
 
         generate_storyboard(
-            data,
+            given,
             run_id="run-1",
             prompt=Prompt("pilot", "1", RULES, "test"),
             llm=llm,
@@ -70,12 +92,13 @@ def test_source_is_sent_apart_from_instructions(monkeypatch: pytest.MonkeyPatch)
         }.items():
             monkeypatch.setenv(name, value)
         llm = LangChainGenerator("SOL")
-        with pytest.raises(FatalError):
-            run(llm, allowed=False)
+        for given, shared in ((data, False), (private, True)):  # 공유 금지, 개인정보
+            with pytest.raises(FatalError):
+                run(llm, given, shared)
         assert sent == []
         checked.clear()
         with pytest.raises(RetryableError):
-            run(llm, allowed=True)
+            run(llm, data)
         llm.generate("그냥 글")
         server.shutdown()
 
