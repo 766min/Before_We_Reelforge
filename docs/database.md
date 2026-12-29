@@ -9,7 +9,7 @@
 - 실제로 반영된 사용자 결정은 체크포인트의 `answers`에서 확인합니다. 응답 시각은 `answered_at`, 기록을 저장한 시각은 `created_at`입니다. [응답 복구 기준](schema.md#실행-이력과-응답-복구)에서 저장 중 중단된 경우와 이력만 누락된 경우를 구분해 확인하세요.
 
 ## 준비
-1. `.env`의 `POSTGRES_PASSWORD`에 DB 비밀번호를 정하고 저장소 루트에서 DB를 켭니다. PostgreSQL 16이고 데이터는 Docker 볼륨 `pgdata`에 남습니다. 비어 있으면 켜지지 않고, 이미 볼륨이 있으면 [그 DB에 설정된 비밀번호](login.md#서버-켜기)를 적습니다.
+1. `.env`의 `POSTGRES_PASSWORD`에 DB 비밀번호를, `MCP_AUTH_TOKEN`에 MCP 서비스용 비밀값을 정하고 저장소 루트에서 DB를 켭니다(Compose는 실행할 때 `compose.yml` 전체의 필수 변수를 검사합니다). PostgreSQL 16이고 데이터는 Docker 볼륨 `pgdata`에 남습니다. 비어 있으면 켜지지 않고, 이미 볼륨이 있으면 [그 DB에 설정된 비밀번호](login.md#서버-켜기)를 적습니다.
 
    ```bash
    docker compose up -d --wait db

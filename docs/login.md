@@ -35,7 +35,7 @@ uv run python -m adapters.users 이메일 --fix-name "새 이름"
 
 먼저 서버용 환경 파일에 다음 값을 지정합니다. 실제 값은 커밋하지 않습니다.
 
-- `POSTGRES_PASSWORD`는 Compose에서 필수입니다. 비어 있으면 컨테이너를 시작하지 않습니다.
+- `POSTGRES_PASSWORD`와 `MCP_AUTH_TOKEN`은 Compose에서 필수입니다. 둘 중 하나라도 비어 있으면 `docker compose`가 시작하지 않습니다.
   기존 볼륨은 환경변수를 바꿔도 DB 비밀번호가 바뀌지 않습니다. DB에 설정된 값과 맞추세요.
 - 로컬 앱의 `DATABASE_URL`은 `127.0.0.1:5442`의 `reelforge` DB에 연결합니다.
   컨테이너 앱은 `db:5432`로 연결하고 `PGPASSWORD`에 같은 비밀번호를 전달합니다.
