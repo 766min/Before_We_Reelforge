@@ -59,7 +59,7 @@ class Waiting:
         router.get("/{run_id}")(self.one)
         return router
 
-    def everything(self) -> list[dict[str, Any]]:
+    def everything(self, token: Token) -> list[dict[str, Any]]:
         found = []
         with run_views.open_to_read() as saver:
             for run_id in run_views.with_status(self.status):
@@ -67,11 +67,14 @@ class Waiting:
                     found.append(self._view(saver, run_id))
                 except HTTPException:  # 저장된 실행이 없는 기록 하나가 목록을 막지 않게 한다
                     logger.warning("목록에서 뺀 실행: %s", run_id)
+        self._authorized(token)
         return found
 
-    def one(self, run_id: str) -> dict[str, Any]:
+    def one(self, run_id: str, token: Token) -> dict[str, Any]:
         with run_views.open_to_read() as saver:
-            return self._view(saver, run_id)
+            result = self._view(saver, run_id)
+        self._authorized(token)
+        return result
 
     def asked(self, run_id: str, request_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
         """기다리는 요청과 State. 그사이 다른 요청이 됐으면 409다."""
@@ -85,6 +88,9 @@ class Waiting:
     def recheck(self, run_id: str, request_id: str, token: Token) -> User:
         """파일을 읽는 동안 요청이나 권한이 바뀌었을 수 있어 쿠키로 다시 조회한다."""
         self.asked(run_id, request_id)
+        return self._authorized(token)
+
+    def _authorized(self, token: Token) -> User:
         user = current_user(logged_in(token))
         if self.stage == "H01":
             current_admin(user)
@@ -107,17 +113,23 @@ class Waiting:
             check(before)
         user = self.recheck(run_id, body.request_id, token)
         # 보내지 않은 칸은 빼야 그래프가 정해 둔 값을 쓴다
-        reply = body.model_dump(exclude_none=True) | {
-            "reviewer_id": user.user_id,
-            "role": user.role,
-        }
+        reply = body.model_dump(exclude_none=True)
+
+        def authorized_build(saver: BaseCheckpointSaver[Any]) -> runs.Graph:
+            # runs.answer가 실행 잠금을 얻은 뒤 이 실행에서만 호출한다.
+            graph = self.build(saver)
+            fresh = self._authorized(token)
+            reply.update(reviewer_id=fresh.user_id, role=fresh.role)
+            return graph
+
         # 데몬이 아니라서 서버를 끄면 외부에 쓰던 단계가 끝날 때까지 기다린다
-        work = Thread(target=self._resume, args=(run_id, reply))
+        work = Thread(target=self._resume, args=(run_id, reply, authorized_build))
         work.start()
         work.join(WAIT_SECONDS)
         with run_views.open_to_read() as saver:
             found = self._view(saver, run_id)
             after = self._read(saver, run_id).values
+        self._authorized(token)
         # 두 사람이 함께 답하면 하나만 들어간다. 버려진 답을 처리하고 있다고 알리면 안 된다
         new = after.get("answers", [])[len(before.get("answers", [])) :]
         mine = new and self._matches(new[0], user, body, request, cast(State, before))
@@ -160,9 +172,13 @@ class Waiting:
             return saved["target"] == approval_digest({**before, "publish_at": normalized})
         return saved["target"] == approval_digest(before)
 
-    def _resume(self, run_id: str, reply: dict[str, object]) -> None:
+    def _resume(self, run_id: str, reply: dict[str, object], build: runs.Build) -> None:
         try:
-            runs.answer(run_id, reply, self.build, self.notifier)
+            runs.answer(run_id, reply, build, self.notifier)
+        except HTTPException as error:
+            if error.status_code not in (401, 403):
+                raise
+            logger.info("%s 답변 권한 만료: %s", self.stage, error.status_code)
         except Exception as error:
             # 예외 문구에는 비공개 자료가 섞일 수 있어 종류와 코드 위치만 남긴다
             where = "".join(traceback.format_tb(error.__traceback__))

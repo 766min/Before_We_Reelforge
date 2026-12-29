@@ -238,3 +238,52 @@ def test_recheck_before_selection(
     site.login("ADMIN")
     assert site.request()["request_id"] == request
     assert not site.run.calls
+
+
+@pytest.mark.parametrize("single", [True, False])
+@pytest.mark.parametrize("status", [401, 403])
+def test_revoke_during_read(
+    run_id: str, monkeypatch: pytest.MonkeyPatch, single: bool, status: int
+) -> None:
+    site = Site(run_id, Run((80, 80, 59)))
+    original = waiting.Waiting._view
+
+    def change(self: waiting.Waiting, saver: Any, key: str) -> Any:
+        result = original(self, saver, key)
+        if status == 401:
+            site.sessions.pop(run_id, None)
+        else:
+            site.login("USER")
+        return result
+
+    monkeypatch.setattr(waiting.Waiting, "_view", change)
+    response = site.client.get(site.url if single else "/admin/selections")
+    assert response.status_code == status
+    assert run_id not in response.text
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_revoke_inside_run_lock(run_id: str, monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    from contextlib import contextmanager
+
+    site = Site(run_id, Run((80, 80, 59)))
+    request = site.request()["request_id"]
+    original = waiting.runs.open_run
+    entered = []
+
+    @contextmanager
+    def locked(key: str) -> Iterator[Any]:
+        with original(key) as saver:
+            entered.append(key)
+            if status == 401:
+                del site.sessions[run_id]
+            else:
+                site.login("USER")
+            yield saver
+
+    monkeypatch.setattr(waiting.runs, "open_run", locked)
+    assert site.send("select", selected_id="a@1").status_code == status
+    assert entered == [run_id]
+    site.login("ADMIN")
+    assert site.request()["request_id"] == request
+    assert not site.run.calls

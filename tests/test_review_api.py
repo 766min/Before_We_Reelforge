@@ -367,3 +367,57 @@ def test_recheck_after_hash(
     assert site.request()["request_id"] == request
     assert videos.reviews(run_id) == []
     assert not site.run.calls
+
+
+@needs_db
+@pytest.mark.parametrize("single", [True, False])
+@pytest.mark.parametrize("status", [401, 403])
+def test_revoke_during_read(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, single: bool, status: int
+) -> None:
+    site = Site(run_id, tmp_path / "v.mp4")
+    original = waiting.Waiting._view
+
+    def change(self: waiting.Waiting, saver: Any, key: str) -> Any:
+        result = original(self, saver, key)
+        if status == 401:
+            site.sessions.pop(run_id, None)
+        else:
+            site.login(None)
+        return result
+
+    monkeypatch.setattr(waiting.Waiting, "_view", change)
+    response = site.client.get(site.url if single else "/reviews")
+    assert response.status_code == status
+    assert run_id not in response.text
+
+
+@needs_db
+@pytest.mark.parametrize("status", [401, 403])
+def test_revoke_inside_run_lock(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    from contextlib import contextmanager
+
+    site = Site(run_id, tmp_path / "v.mp4")
+    request = site.request()["request_id"]
+    original = waiting.runs.open_run
+    entered = []
+
+    @contextmanager
+    def locked(key: str) -> Iterator[Any]:
+        with original(key) as saver:
+            entered.append(key)
+            if status == 401:
+                del site.sessions[run_id]
+            else:
+                site.login(None)
+            yield saver
+
+    monkeypatch.setattr(waiting.runs, "open_run", locked)
+    assert site.send("approve").status_code == status
+    assert entered == [run_id]
+    site.login("USER")
+    assert site.request()["request_id"] == request
+    assert videos.reviews(run_id) == []
+    assert not site.run.calls
