@@ -331,6 +331,16 @@ async function diagnose(stage: string, reply: Reply, changes = {}) {
   return made;
 }
 
+test("P04 재개 후 H01에 도착하면 콘티 고르기를 안내한다", async () => {
+  const { notices } = await diagnose("P04", [200, { run_id: "run-1", run_status: "PENDING_SELECT" }]);
+  type(/확인 내용/, "확인");
+  check(/대상과 처리/);
+  fireEvent.click(button("단계 재개하기"));
+  await vi.waitFor(() => expect(notices).toHaveLength(1));
+  expect(notices[0].text).toMatch(/H01.*콘티 고르기/);
+  expect(notices[0].error).toBeFalsy();
+});
+
 test.each(["P04", "P05", "M03"])("%s 재개 대상 고정과 중복 방지", async (stage) => {
   const { sent, notices } = await diagnose(stage, [200, { run_id: "run-1", run_status: "PENDING_APPROVAL" }]);
   check(/대상과 처리/);

@@ -212,6 +212,7 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
         const result = await api<{ run_status: string; run_id: string }>("POST", path, body);
         const status = result.run_status;
         if (result.run_id !== plan.run_id || !status) throw new ApiError(0, "결과를 읽지 못했어요.");
+        if (status === "PENDING_SELECT") return { text: "H01에 도착했어요. 콘티 고르기 메뉴에서 콘티를 선택해 주세요." };
         if (status === "PENDING_APPROVAL") return { text: "H02에 도착했어요. 영상 확인 메뉴에서 검토해 주세요." };
         if (status === "DISCARDED") return { text: "실행을 폐기했어요." };
         return { text: `실행 상태: ${status}. 다시 진단해 다음 단계를 확인해 주세요.`, error: true };
