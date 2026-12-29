@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -76,6 +77,16 @@ def _sample_board(
     )
 
 
+def _escaped(row: dict[str, Any]) -> dict[str, Any]:
+    """실제 Notion처럼 글의 특수 문자 앞에 역슬래시를 붙인다. 주소에는 붙이지 않는다."""
+    return {
+        name: re.sub(r"([\\*~`$\[\]<>{}|^_])", r"\\\1", value)
+        if isinstance(value, str) and not value.startswith("https://")
+        else value
+        for name, value in row.items()
+    }
+
+
 class FakeMultiNotion:
     """Documents, Personas, Storyboards 세 데이터 소스를 흉내 내는 가짜 Notion MCP."""
 
@@ -98,6 +109,7 @@ class FakeMultiNotion:
         self.refusal = ""
         self.lost = False
         self.hide_created = False
+        self.trashed: set[str] = set()
         self.next_ids = [SB_V1_ID, SB_V2_ID]
         self.more: dict[str, Any] = {"has_more": False}
 
@@ -121,9 +133,10 @@ class FakeMultiNotion:
             matched = [
                 row
                 for row in self.tables[db_name]
-                if all(row.get(item["property"]) == item["value"]["value"] for item in filters)
+                if row["url"] not in self.trashed
+                and all(row.get(item["property"]) == item["value"]["value"] for item in filters)
             ]
-            return {"results": matched} | self.more
+            return {"results": [_escaped(row) for row in matched]} | self.more
 
         @server.tool(name="notion-fetch")
         def fetch(id: str) -> dict[str, Any]:
@@ -135,10 +148,12 @@ class FakeMultiNotion:
                             sid for sid, name in self.sources.items() if name == db_name
                         )
                         text = (
-                            f'<page url="{row["url"]}">\n<ancestor-path>\n'
+                            # 2026-12-29에 실제 응답에서 확인한 휴지통 표시
+                            f'<page url="{row["url"]}"'
+                            f"{' deleted' * (row['url'] in self.trashed)}>\n<ancestor-path>\n"
                             f'<parent-data-source url="collection://{source_id}"'
                             f' name="{db_name}"/>\n'
-                            f"</ancestor-path>\n<properties>\n{json.dumps(row)}\n</properties>\n"
+                            f"</ancestor-path>\n<properties>\n{json.dumps(_escaped(row))}\n</properties>\n"
                             "</page>"
                         )
                         return {"metadata": {"type": "page"}, "url": row["url"], "text": text}
@@ -637,9 +652,8 @@ def test_drive_saved_then_notion_fails_recovers_without_reupload(
 
     if mode == "lost_then_retryable":
         case.notion.lost = True
-        # Documents·Personas를 저장 전과 행 생성 직전에 두 번씩, Storyboards를 한 번 조회한 뒤
-        # create 실패 후 재조회에서 일시 오류
-        case.notion.query_errors = [""] * 5 + ['{"code":"rate_limited"}']
+        # Documents, Personas, create 직전 Storyboards 조회 후, create 실패 뒤 재조회에서 일시 오류
+        case.notion.query_errors = [""] * 3 + ['{"code":"rate_limited"}']
     else:
         case.notion.refusal = json.dumps({"code": mode, "retry_after_seconds": 1})
 
@@ -990,15 +1004,15 @@ def _changed(case: Case, change: str) -> None:
         rows[0]["Version"] = 9
     elif what == "type":
         rows[0]["Type"] = "RAW"
-    elif what == "page":
-        rows[0]["url"] = _page_url("9" * 32)
     else:
-        rows.append(rows[0] | {"url": _page_url("9" * 32)})
+        case.notion.trashed.add(rows[0]["url"])
+        if what == "replaced":
+            rows.append(rows[0] | {"url": _page_url("9" * 32)})
 
 
 CHANGES = [
-    *("Documents version", "Documents type", "Documents page", "Documents twice"),
-    *("Personas version", "Personas page", "Personas twice"),
+    *("Documents version", "Documents type", "Documents trashed", "Documents replaced"),
+    *("Personas version", "Personas trashed", "Personas replaced"),
 ]
 
 
@@ -1051,8 +1065,7 @@ def test_link_changed_while_creating_the_row_marks_unknown(
         ("Persona", [PERSONA_V2_PAGE]),
         ("Drive URL", "https://drive.google.com/file/d/wrong-md-id/view"),
         ("Drive File ID", "wrong-json-id"),
-        ("url", _page_url("9" * 32)),
-        ("twice", None),
+        ("trashed", None),
     ],
 )
 def test_row_changed_while_checking_the_links_marks_unknown(
@@ -1063,8 +1076,8 @@ def test_row_changed_while_checking_the_links_marks_unknown(
     def check_then_change(*args: Any) -> None:
         check_links(*args)
         rows = case.notion.tables["Storyboards"]
-        if rows and column == "twice":
-            rows.append(rows[0] | {"url": _page_url("9" * 32)})
+        if rows and column == "trashed":
+            case.notion.trashed.add(rows[0]["url"])
         elif rows:
             rows[0][column] = value
 
@@ -1079,17 +1092,25 @@ def test_row_changed_while_checking_the_links_marks_unknown(
 
 
 @needs_db
-def test_new_row_not_visible_yet_is_retried(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
-    find = NotionRecords.find
-
-    def late(self: NotionRecords, database: Any, *args: Any, **kwargs: Any) -> Any:
-        return None if database == "Storyboards" else find(self, database, *args, **kwargs)
-
+def test_rechecks_do_not_spend_the_hourly_query_limit(case: Case) -> None:
     board = case.board()
     case.reserve(board)
-    with monkeypatch.context() as patch:
-        patch.setattr(NotionRecords, "find", late)
-        with pytest.raises(RetryableError):
-            case.records.save(board)
     case.records.save(board)
-    assert len(case.notion.created) == 1
+    # Documents, Personas, Storyboards를 한 번씩만 조회하고 나머지는 페이지 ID로 읽는다
+    assert len(case.notion.queries) == 3
+
+
+@needs_db
+def test_ids_with_underscores_are_the_same_after_notion_escapes_them(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = iter(["1a9joK_5fMtkqy5_naWY", "1Jbj_B0z__NePk"])
+    monkeypatch.setattr(DriveFiles, "new_file_id", lambda _: next(ids))
+    board = case.board(title="[시험] a_b_c \\ *굵게*")
+    case.reserve(board)
+    saved = case.records.save(board)
+    assert saved.json_file_id == "1a9joK_5fMtkqy5_naWY"
+    assert case.records.save(board) == saved
+    key: dict[str, str | int] = {"Candidate ID": case.candidate_id, "Version": 1}
+    row = NotionRecords().read("Storyboards", key, saved.notion_page_id)
+    assert row["Title"] == board["title"]
