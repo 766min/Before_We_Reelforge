@@ -13,6 +13,35 @@ type Plan = {
 };
 type Verified = { run_status: string; publication: string | null };
 
+type Options = {
+  run_id: string;
+  stage: string | null;
+  target: string | null;
+  shorten: {
+    stage: string;
+    request_id: string;
+    selected_id: string;
+    reason: string;
+    can_retry: boolean;
+    error: string;
+  } | null;
+};
+
+function allowed(plan: Plan, options: Options) {
+  if (options.run_id !== plan.run_id) return;
+  const { stage, target, shorten } = options;
+  if (plan.action === "ANSWER" && plan.stage === "SHORTEN" &&
+      stage === null && target === null && shorten?.stage === "SHORTEN" &&
+      shorten.request_id?.trim() && shorten.selected_id && typeof shorten.can_retry === "boolean") {
+    return shorten;
+  }
+  if (plan.action === "MANUAL" && plan.reason === "FAILED_STEP_REQUIRES_INVESTIGATION" &&
+      stage && stage === plan.stage && ["P04", "P05", "M03"].includes(stage) &&
+      target?.trim() && shorten === null) {
+    return { stage, target };
+  }
+}
+
 const ACTIONS: Record<string, string> = {
   ANSWER: "사람의 답을 기다려요",
   RESUME: "저장된 단계부터 이어야 해요",
@@ -88,7 +117,13 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
   const [feedback, setFeedback] = useState("");
   const [checked, setChecked] = useState(false);
 
+  const [option, setOption] = useState<ReturnType<typeof allowed>>();
+  const [decision, setDecision] = useState("");
+  const pending = useRef(false);
+
   function reset() {
+    setOption(undefined);
+    setDecision("");
     setPlan(undefined);
     setFeedback("");
     setChecked(false);
@@ -96,7 +131,13 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
 
   const read = async (id: string) => {
     try {
-      setPlan(await api<Plan>("GET", `/admin/recovery/${encodeURIComponent(id)}`));
+      const path = `/admin/recovery/${encodeURIComponent(id)}`;
+      const current = await api<Plan>("GET", path);
+      if (current.run_id !== id) throw new ApiError(409, "실행 ID가 달라요. 다시 진단해 주세요.");
+      if (current.reason === "FAILED_STEP_REQUIRES_INVESTIGATION" || current.stage === "SHORTEN") {
+        setOption(allowed(current, await api<Options>("GET", path + "/resume")));
+      }
+      setPlan(current);
     } catch (error) {
       // 라우터를 붙이지 않은 서버는 FastAPI의 기본 404를 준다
       if (error instanceof ApiError && error.status === 404 && error.message === "Not Found") {
@@ -156,6 +197,37 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
     return { text: `게시 확인을 이어 갔어요. 실행 상태: ${after.run_status}` };
   }
 
+  function recover(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!plan || !option || busy || pending.current || !checked || !feedback.trim()) return;
+    const short = "request_id" in option;
+    if (short && decision !== "discard" && !(decision === "edit_conti" && option.can_retry)) return;
+    const body = short
+      ? { request_id: option.request_id, decision, feedback }
+      : { stage: option.stage, target: option.target, feedback };
+    const path = `/admin/recovery/${encodeURIComponent(plan.run_id)}/${short ? "shorten" : "resume"}`;
+    pending.current = true;
+    run(async () => {
+      try {
+        const result = await api<{ run_status: string; run_id: string }>("POST", path, body);
+        const status = result.run_status;
+        if (result.run_id !== plan.run_id || !status) throw new ApiError(0, "결과를 읽지 못했어요.");
+        if (status === "PENDING_SELECT") return { text: "H01에 도착했어요. 콘티 고르기 메뉴에서 콘티를 선택해 주세요." };
+        if (status === "PENDING_APPROVAL") return { text: "H02에 도착했어요. 영상 확인 메뉴에서 검토해 주세요." };
+        if (status === "DISCARDED") return { text: "실행을 폐기했어요." };
+        return { text: `실행 상태: ${status}. 다시 진단해 다음 단계를 확인해 주세요.`, error: true };
+      } catch (error) {
+        if (!(error instanceof ApiError) || [401, 403].includes(error.status)) throw error;
+        const message = error.status === 409 ? "상태나 대상을 다시 확인해 주세요."
+          : "처리 결과를 다시 진단해 주세요.";
+        return { text: `${message} ${error.message}`, error: true };
+      } finally {
+        reset();
+        pending.current = false;
+      }
+    });
+  }
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     inspect(runId);
@@ -170,6 +242,7 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
       <form className="row" onSubmit={submit}>
         <input
           className="email"
+          disabled={busy}
           aria-label="실행 ID"
           placeholder="실행 ID"
           required
@@ -211,7 +284,54 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
           {plan.action === "ANSWER" && ANSWER_TABS[plan.stage ?? ""] && (
             <p>‘{ANSWER_TABS[plan.stage!]}’ 메뉴에서 답해 주세요.</p>
           )}
-          {verifiable(plan) ? (
+          {option ? (
+            <form className="field" onSubmit={recover}>
+              {"request_id" in option ? (
+                <>
+                  <h2>콘티 줄이기 · {option.selected_id}</h2>
+                  <p>{option.reason} {option.error}</p>
+                  <small>요청 ID: {option.request_id}</small>
+                  <label>
+                    처리 방법
+                    <select required value={decision} onChange={(event) => {
+                      setDecision(event.target.value);
+                      setChecked(false);
+                      setFeedback("");
+                    }}>
+                      <option value="">선택해 주세요</option>
+                      {option.can_retry && <option value="edit_conti">콘티 수정 후 영상 다시 만들기</option>}
+                      <option value="discard">실행 폐기</option>
+                    </select>
+                  </label>
+                  {!option.can_retry && <p>영상 재시도 한도에 도달해 폐기만 가능해요.</p>}
+                </>
+              ) : (
+                <>
+                  <h2>{option.stage} 재개 · {option.target}</h2>
+                  <p>{option.stage === "M03" ? "같은 영상 판본으로 다시 시도해요. 길이가 넘치면 콘티 수정 요청으로 넘어가요."
+                    : "해당 단계의 모든 화자 등록을 확인해 주세요."}</p>
+                </>
+              )}
+              <p>콘티 수정이나 재개 시 생성 비용이 발생할 수 있어요.</p>
+              <label className="field">
+                {decision === "edit_conti" ? "어떤 내용을 줄일까요?" : "확인 내용 또는 폐기 사유"}
+                <textarea required maxLength={2000} value={feedback} onChange={(event) => {
+                  setFeedback(event.target.value);
+                  setChecked(false);
+                }} />
+              </label>
+              <label className="choice">
+                <input type="checkbox" checked={checked}
+                  onChange={(event) => setChecked(event.target.checked)} />
+                대상과 처리 내용을 확인했어요
+              </label>
+              <button className="primary" disabled={busy || !checked || !feedback.trim() ||
+                ("request_id" in option && !decision)}>
+                {busy ? "처리 중…" : decision === "discard" ? "실행 폐기하기" :
+                  decision === "edit_conti" ? "콘티 수정 요청하기" : "단계 재개하기"}
+              </button>
+            </form>
+          ) : verifiable(plan) ? (
             <form
               className="field"
               onSubmit={(event) => {
@@ -232,7 +352,7 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
                   maxLength={2000}
                   rows={3}
                   value={feedback}
-                  onChange={(event) => setFeedback(event.target.value)}
+                  onChange={(event) => { setFeedback(event.target.value); setChecked(false); }}
                 />
               </label>
               <label className="choice">
