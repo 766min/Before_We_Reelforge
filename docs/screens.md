@@ -12,12 +12,14 @@
 | 이름 묻기 | 승인됐지만 [이름](login.md#이름별명)이 비어 있는 사람 | 이름이나 별명 저장. 한 번만 정할 수 있음 |
 | TIL 올리기 | 팀원, 팀장 | `.md` 파일 올리기, 외부 AI에 보내도 되는지 확인, 저장 결과와 실패 이유 보기 |
 | 팀원 관리 | 팀장 | 가입 승인, 역할 변경, 승인 취소 |
+| TIL 확인 | 팀장 | 자동으로 채택하지 못한 정제본을 원문과 비교해 승인하거나 반려 |
 | 콘티 고르기 | 팀장 | 자동으로 정하지 못한 콘티 비교, 한 편 고르기, 모두 새로 쓰기, 다시 평가, 폐기 |
 | 영상 확인 | 팀원, 팀장 | 완성된 영상과 게시할 글 보기, 게시 시각을 정해 승인 |
 | 영상 확인 | 팀장 | 이유를 적어 영상만 다시 만들기, 콘티를 고쳐 다시 만들기, 폐기 |
 | 업로드 기록 | 팀원, 팀장 | 최근 1년 동안 올린 파일의 저장 결과와 실패 이유 보기. 본인 것만 보이고, 서버에서 [설정](database.md#업로드-기록-보기)을 켜면 팀장은 모든 사람의 것도 볼 수 있음 |
+| 자동 실행 | 팀장 | TIL 정제를 시작할 시각과 다음 실행 보기, 0시·6시·12시·18시(한국 시간) 중에서 바꾸기 |
 
-콘티 고르기와 영상 확인은 화면과 API만 만들었고 서버에는 아직 붙이지 않았습니다. 그래서 지금 열면 연결되지 않았다는 안내가 나옵니다. 붙이는 방법은 [답을 받는 API](#답을-받는-api)에 있습니다. 시험용 DB와 가짜 노드로만 확인했고, 실제 그래프와 Drive에 저장한 콘티로는 아직 확인하지 않았습니다.
+TIL 확인, 콘티 고르기, 영상 확인은 화면과 API만 만들었고 서버에는 아직 붙이지 않았습니다. 그래서 지금 열면 연결되지 않았다는 안내가 나옵니다. 붙이는 방법은 [답을 받는 API](#답을-받는-api)에 있습니다. 시험용 DB와 가짜 노드로만 확인했고, 실제 그래프와 Drive에 저장한 콘티로는 아직 확인하지 않았습니다.
 
 ## TIL 올리기
 [`upload_api.py`](../src/reelforge/upload_api.py)의 `POST /uploads`가 받을 수 있는 파일인지 확인하고, [`UploadService`](../src/reelforge/upload_service.py)가 [업로드 기록](database.md#업로드-기록-보기)에 남긴 뒤 Drive에 원문 그대로 저장합니다. 실제 Drive에 올려 보는 것은 아직 확인하지 않았습니다.
@@ -57,7 +59,7 @@
 ## TIL 확인 (H00)
 자동으로 채택하지 못한 정제본을 팀장이 원문과 나란히 놓고 비교해, 쓸지 말지 정하는 화면입니다. 언제 묻고 답한 뒤 어떻게 되는지는 [그래프 설계](architecture/graph-design.md)가 정합니다.
 
-**아직 열 수 없습니다.** 목록과 본문을 읽는 API, 화면 컴포넌트([adoptions.tsx](../web/app/adoptions.tsx))만 만들었고 서버와 메뉴에는 붙이지 않았습니다. 시험용 DB에서 실제 그래프를 돌려 확인했지만 AI와 Drive는 가짜였습니다.
+**지금은 메뉴를 열어도 "아직 서버에 연결되지 않아 쓸 수 없어요"가 나옵니다.** 메뉴와 화면([adoptions.tsx](../web/app/adoptions.tsx))은 있지만 기본 [server.py](../src/reelforge/server.py)가 이 API를 붙이지 않습니다. [`create_graph_app`](../src/reelforge/server_wiring.py)에 `adoption_view`를 넣으면 켜집니다. 시험용 DB에서 실제 그래프를 돌려 확인했지만 AI와 Drive는 가짜였습니다.
 
 | 요청 | 돌려주는 것 |
 |---|---|
@@ -75,14 +77,25 @@
 
 확인하는 시험은 [test_adoption_view.py](../tests/test_adoption_view.py)와 [adoptions.test.tsx](../web/test/adoptions.test.tsx)입니다.
 
+## 자동 실행
+[`schedule.py`](../src/reelforge/schedule.py)의 `/admin/schedule`을 씁니다. 저장 규칙과 선택지는 [앱 설정](schema.md#앱-설정)에 있습니다.
+
+**지금은 메뉴를 열어도 "아직 서버에 연결되지 않아 쓸 수 없어요"가 나옵니다.** [`server.py`](../src/reelforge/server.py)가 정제 함수 없이 `create_app()`을 불러 이 주소가 `404`입니다. `create_app(scheduled_run=정제 함수)`나 [`create_graph_app`](../src/reelforge/server_wiring.py)의 `scheduled_run`으로 켜야 쓸 수 있습니다.
+
+| 상황 | 화면 |
+|---|---|
+| 저장한 시각과 적용된 시각이 다름 | 아직 적용되지 않았다고 알리고 다음 실행을 감춤. 서버가 1분마다 다시 적용함 |
+| 저장 요청의 답을 받지 못했거나 서버 오류(5xx) | 다시 보내지 않고 지금 설정을 읽어 결과를 알림 |
+| 지금 설정도 읽지 못함 | 저장됐는지 알 수 없다고 알림. 다시 불러오기 전에는 바꿀 수 없음 |
+| 서버 설정(`SCAN_CRON`)이 선택지에 없는 시각 | 적힌 값을 그대로 보여 줌 |
+
 ## 만들 화면
 계획이며 아직 구현하지 않았습니다. 완료 기준은 [#45](https://github.com/766min/Before_We_Reelforge/issues/45)와 [#46](https://github.com/766min/Before_We_Reelforge/issues/46)에 있습니다.
 
 | 화면 | 누가 쓰나 | 넣을 기능 | 먼저 필요한 것 |
 |---|---|---|---|
 | 작업 목록 | 팀원, 팀장 | 제목과 상태 | 실행 목록 API |
-| 작업 확인 | 팀장 | TIL 확인(H00), 저장 결과 확인(CONFIRM) | #86 |
-| 자동 실행 시각 | 팀장 | 0시, 6시, 12시, 18시 중에 고르기 | #43 |
+| 작업 확인 | 팀장 | 저장 결과 확인(CONFIRM) | #86 |
 
 ### 영상 예약 (제안)
 **팀 확인이 필요한 제안입니다.** 민지는 Buffer 화면 링크를 보내지 않고 우리 화면에서 직접 예약하는 방식을 제안합니다. 예약 버튼을 따로 두지 않고, 영상 확인에서 게시 시각을 정해 승인하면 [그래프](../src/reelforge/graph.py)가 저장을 마친 뒤 예약하는 방식입니다.
@@ -135,7 +148,7 @@
 
 처음 빌드하는 명령은 [서버 켜기](login.md#서버-켜기)에 있습니다. 고친 뒤에는 `npm --prefix web run build`를 다시 하고 새로고침합니다. `next dev`에는 로그인 API가 없어서 이 방법으로 확인합니다.
 
-`npm --prefix web test`는 저장한 뒤 다음 요청만 실패했거나 저장됐는지 모를 때 같은 일을 다시 보내지 않는지, 받아들이지 않은 답을 됐다고 알리지 않는지 업로드 재시도를 포함해 확인합니다([uploads.test.tsx](../web/test/uploads.test.tsx), [page.test.tsx](../web/test/page.test.tsx), [reviews.test.tsx](../web/test/reviews.test.tsx)). 내용을 읽지 못한 콘티를 고를 수 없는지도 봅니다([selections.test.tsx](../web/test/selections.test.tsx)). 서버 답은 가짜이고 색과 배치는 보지 않습니다. CI에서도 돌립니다. 빌드와 달리 Node.js 20.19 이상(21과 22.12 미만의 22 제외)이 필요합니다.
+`npm --prefix web test`는 저장한 뒤 다음 요청만 실패했거나 저장됐는지 모를 때 같은 일을 다시 보내지 않는지, 받아들이지 않은 답을 됐다고 알리지 않는지 업로드 재시도를 포함해 확인합니다([uploads.test.tsx](../web/test/uploads.test.tsx), [page.test.tsx](../web/test/page.test.tsx), [reviews.test.tsx](../web/test/reviews.test.tsx)). 내용을 읽지 못한 콘티를 고를 수 없는지도 봅니다([selections.test.tsx](../web/test/selections.test.tsx)). 자동 실행과 TIL 확인 메뉴가 팀장에게만 보이는지는 [schedule.test.tsx](../web/test/schedule.test.tsx)에서 봅니다. 서버 답은 가짜이고 색과 배치는 보지 않습니다. CI에서도 돌립니다. 빌드와 달리 Node.js 20.19 이상(21과 22.12 미만의 22 제외)이 필요합니다.
 
 | 파일 (`web/app/`) | 내용 |
 |---|---|
@@ -146,9 +159,10 @@
 | `waiting.tsx` | 답을 기다리는 목록, 답 보내기와 결과 안내. 아래 두 화면이 함께 씁니다 |
 | `selections.tsx` | 콘티 고르기 |
 | `reviews.tsx` | 영상 확인 |
+| `schedule.tsx` | 자동 실행 시각 보기와 바꾸기 |
 | `uploads.tsx` | TIL 올리기와 결과 |
 | `upload-history.tsx` | 업로드 기록 |
-| `adoptions.tsx` | TIL 확인. 메뉴에는 아직 없음 |
+| `adoptions.tsx` | TIL 확인 |
 | `api.ts` | API 호출과 오류 처리 |
 | `layout.tsx`, `globals.css` | 배경, 색, 카드, 버튼 |
 
