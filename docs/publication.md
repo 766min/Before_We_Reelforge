@@ -63,6 +63,11 @@ and `Drive File ID` with the exact stored storyboard version in PostgreSQL.
 the Markdown copy. The completed Notion registration must match the page ID
 and data source. Missing, duplicate, unconfirmed or inconsistent Storyboards
 records stop S02 before creating a Publications row.
+After checking for an existing Publications row, the Notion adapter reads the
+Storyboards row again in the same connection. S02 compares the new row with the
+durable storyboard and the page selected for the new card. A mismatch stops the
+create request and leaves the operation available for retry after correction.
+The final sharing and approval checks still run before Notion creates the card.
 It creates a Publications row through `save_once.create_row`, with video ID/version,
 Drive ID/hash, the storyboard relation and an existing previous-version relation
 when available. Its initial review is `APPROVED`, physical storage is `PENDING`,
@@ -101,12 +106,24 @@ Before a fresh booking and every F01 card lookup, the flow checks the row's page
 run, video/version, Drive ID/hash, storyboard and previous-version relations.
 The caption, Buffer channel and `Review Decision=APPROVED` must also agree with
 the persisted approval, including in the Buffer after-upload callback.
+Before S02 writes an initial or reapproved scheduled time, it reads the current
+Publications row after the storyboard and previous-video lookups. It stops for
+manual verification if those lookups overlap with a video or relation change,
+or if the current time conflicts with the approved time.
 For a new booking, B01 rechecks sharing and the stored storyboard hash, JSON
 file ID and Notion registration before sending to Buffer and again after the
-asset upload, before creating the post. These reads can detect changes that
-have already reached Notion. A concurrent change between the final read and
-the remote write can still occur. F01 continues recording an already confirmed
-post when only those storyboard properties have subsequently been edited.
+asset upload, before creating the post. It uses the same lookup order as S02
+so a change to the schedule or existing booking evidence can stop a new request.
+A concurrent change between the final read and
+the remote write can still occur. F01 accepts a later change to the storyboard's
+content hash when its registered page, data source and JSON file ID still match.
+F01 checks the video card and its previous-video relation before reading the
+storyboard, then rereads the card and checks those fields again before handling
+the storyboard result or writing anything. A storyboard mismatch stops the
+Notion update. F01 can still preserve a newly confirmed permalink or publish
+time for the verified post when the reread confirms video ownership. A video
+card mismatch stops both writes. If the ownership recheck fails temporarily,
+F01 returns the retry error and leaves the ledger and card as they were.
 The completed Notion resource journal must name that same page and current data
 source. Relation arrays and the JSON-string relation format returned by the real
 Notion adapter are supported. Inconsistent or unresolved ownership stops the flow.
@@ -209,7 +226,7 @@ When Buffer also validates the channel and organization after upload, that check
 
 V01 accepts an ID only when the checkpoint, publication ledger and completed journal entry agree. When it confirms publication, it hands F01 the journal operation reference. Pair `PublicationResultNode` with `PublishRecordNode(publisher, records, require_ledger=True)`. In this mode an absent, empty or mismatched reference requires manual verification before F01 queries Buffer or reads or writes the Notion card. The two-argument constructor also validates any checkpoint that contains the `verification_ref` key, including an empty value. Legacy and pilot calls can use the two-argument constructor with checkpoints that omit the key.
 
-F01 verifies the same approval, video revision and Buffer ID and checks the existing Notion card. It ignores links that cannot be stored and saves a late, validated same-post link or actual timestamp to the ledger before writing the Notion card. If the first card lookup fails with a retryable error, F01 still saves those verified fields and returns the error without writing to Notion. A later retry uses the committed fields even when the refresh leaves them out. A mismatched card blocks enrichment and card writes. Conflicting post identities still require manual verification. The scheduled time belongs to the approved request and is never written as the actual timestamp.
+F01 verifies the same approval, video revision and Buffer ID and checks the existing Notion card. It ignores links that cannot be stored and saves a late, validated same-post link or actual timestamp to the ledger before writing the Notion card. If the first card lookup fails with a retryable error, F01 still saves those verified fields and returns the error without writing to Notion. A later retry uses the committed fields even when the refresh leaves them out. A card for a different video blocks enrichment and card writes. Conflicting post identities still require manual verification. The scheduled time belongs to the approved request and is never written as the actual timestamp.
 
 ## Validation and remaining verification
 

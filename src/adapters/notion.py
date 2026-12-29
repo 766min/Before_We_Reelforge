@@ -22,7 +22,14 @@ from adapters.mcp_call import UnreadableAnswerError, call, is_id, run
 from common.config import optional, require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.private_folder import make_private_folder
-from ports.records import Database, Key, ScheduleExpectation, Values
+from ports.records import (
+    CreatePreconditionFailed,
+    Database,
+    Key,
+    RelatedRowGuard,
+    ScheduleExpectation,
+    Values,
+)
 
 # 로그인 토큰을 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://mcp.notion.com/mcp"
@@ -239,7 +246,15 @@ class NotionRecords:
         async def work(client: Client[Any]) -> dict[str, Any]:
             if row := await _find(client, query, key):
                 return _same_content(database, row, values)
-            if before_write:
+            if isinstance(before_write, RelatedRowGuard):
+                related = _query(before_write.database, before_write.key)
+                _check_source(before_write.database, related, before_write.source_id)
+                try:
+                    before_write.validate(await _find(client, related, before_write.key))
+                except ManualRequiredError as error:
+                    raise CreatePreconditionFailed(str(error)) from None
+                before_write.before_write()
+            elif before_write:
                 before_write()  # 연결 순서를 기다리는 사이에 작업을 놓쳤으면 만들지 않는다
             page = {"parent": parent, "pages": [{"properties": dict(values)}]}
             # 뒤에서 바로 조회하므로 다 만든 뒤에 응답하게 한다

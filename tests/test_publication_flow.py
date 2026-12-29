@@ -17,7 +17,7 @@ from test_publish_record_node import PAGE, REEL  # type: ignore[import-not-found
 
 from adapters import drive, resources, storyboards, videos
 from adapters.db import connect
-from common.exceptions import FatalError, ManualRequiredError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.publisher import PostResult
 from ports.records import RecordStore, ScheduleExpectation
 from reelforge.contracts.publication import PublicationRequest, VideoRef
@@ -740,18 +740,172 @@ def test_publication_finish_preserves_late_fields_before_extended_card_lookup_re
     assert publisher.schedule_calls == 1
 
 
+@pytest.mark.parametrize("tampered", ["page-and-relation", "json-file"])
+def test_publication_finish_preserves_post_and_rejects_changed_storyboard_identity(
+    run_id: str, tmp_path: Path, tampered: str
+) -> None:
+    s = approved(run_id, tmp_path)
+    cards, publisher = Cards(run_id), Publisher()
+    flow = nodes(Storage(), cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    s.update(flow["B01"](s))
+    publisher.post = PostResult("PUBLISHED", None)
+    s.update(flow["V01"](s))
+    publisher.post = PostResult("PUBLISHED", REEL, SENT)
+    assert cards.card is not None
+    writes = cards.writes.copy()
+
+    if tampered == "page-and-relation":
+        replacement = "d" * 32
+        cards.board["url"] = "https://www.notion.so/" + replacement
+        cards.card["Storyboard"] = [replacement]
+    else:
+        cards.board["Drive File ID"] = "different_json"
+
+    with pytest.raises(ManualRequiredError):
+        flow["F01"](s)
+    assert cards.writes == writes
+    saved = videos.publication(run_id)
+    assert saved and (saved.status, saved.buffer_post_id, saved.permalink, saved.published_at) == (
+        "PUBLISHED",
+        "post",
+        REEL,
+        SENT,
+    )
+
+    cards.board = storyboard_row(run_id)
+    cards.card["Storyboard"] = [BOARD]
+    publisher.post = PostResult("PUBLISHED", None)
+    flow["F01"](s)
+    assert cards.writes[-2]["Instagram URL"] == REEL
+    assert cards.writes[-2]["Published At"] == SENT
+    assert publisher.schedule_calls == 1
+
+
+@pytest.mark.parametrize("storyboard_changed", [False, True])
+def test_publication_finish_preserves_ledger_when_video_card_does_not_match(
+    run_id: str, tmp_path: Path, storyboard_changed: bool
+) -> None:
+    s = approved(run_id, tmp_path)
+    cards, publisher = Cards(run_id), Publisher()
+    flow = nodes(Storage(), cards, publisher)
+    for step in ("S01", "S02", "B01"):
+        s.update(flow[step](s))
+    publisher.post = PostResult("PUBLISHED", None)
+    s.update(flow["V01"](s))
+    before = videos.publication(run_id)
+    writes = cards.writes.copy()
+    assert before and before.status == "PUBLISHED" and before.permalink is None
+    assert cards.card is not None
+    cards.card["Drive File ID"] = "another_video"
+    if storyboard_changed:
+        cards.board["Drive File ID"] = "another_storyboard"
+    publisher.post = PostResult("PUBLISHED", REEL, SENT)
+
+    with pytest.raises(ManualRequiredError, match="승인한 영상"):
+        flow["F01"](s)
+    assert cards.writes == writes
+    assert videos.publication(run_id) == before
+
+
+@pytest.mark.parametrize(
+    ("change", "late", "expected", "message"),
+    [
+        ("video", False, ManualRequiredError, "승인한 영상"),
+        ("video", True, ManualRequiredError, "승인한 영상"),
+        ("board-mismatch-and-video", True, ManualRequiredError, "승인한 영상"),
+        ("board-retry-and-video", True, ManualRequiredError, "승인한 영상"),
+        ("previous", True, ManualRequiredError, "이전 영상 판본"),
+        ("board-relation", True, ManualRequiredError, "콘티 판본"),
+        ("board-retry", True, RetryableError, "storyboard temporarily unavailable"),
+        ("ownership-retry", True, RetryableError, "ownership read temporarily unavailable"),
+    ],
+    ids=[
+        "replaced-video-known-result",
+        "replaced-video-late-result",
+        "replaced-video-and-storyboard",
+        "replaced-video-and-storyboard-retry",
+        "changed-previous-video",
+        "changed-storyboard-relation",
+        "storyboard-retry-with-owned-video",
+        "ownership-retry",
+    ],
+)
+def test_publication_finish_rechecks_latest_card_after_storyboard(
+    run_id: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    late: bool,
+    expected: type[Exception],
+    message: str,
+) -> None:
+    s = approved(run_id, tmp_path)
+    cards, publisher = Cards(run_id), Publisher()
+    flow = nodes(Storage(), cards, publisher)
+    for step in ("S01", "S02", "B01"):
+        s.update(flow[step](s))
+    publisher.post = PostResult("PUBLISHED", None if late else REEL, None if late else SENT)
+    s.update(flow["V01"](s))
+    before = videos.publication(run_id)
+    writes = cards.writes.copy()
+    publisher.post = PostResult("PUBLISHED", REEL, SENT)
+    assert before is not None and cards.card is not None
+    card = cards.card
+    find = cards.find
+    storyboard_read = False
+    unavailable = RetryableError("ownership read temporarily unavailable")
+    unavailable.retry_after = 11
+
+    def find_snapshot(database: str, key: object, *, source_id: str | None = None) -> Any:
+        nonlocal storyboard_read
+        if database == "Storyboards" and not storyboard_read:
+            storyboard_read = True
+            if change in ("video", "board-mismatch-and-video", "board-retry-and-video"):
+                card["Drive File ID"] = "different-approved-video"
+            if change == "board-mismatch-and-video":
+                cards.board["Drive File ID"] = "different-storyboard-json"
+            if change in ("board-retry", "board-retry-and-video"):
+                raise RetryableError("storyboard temporarily unavailable")
+            if change == "previous":
+                card["Previous Version"] = ["d" * 32]
+            if change == "board-relation":
+                card["Storyboard"] = ["d" * 32]
+        if database == "Publications" and storyboard_read and change == "ownership-retry":
+            raise unavailable
+        row = find(database, key, source_id=source_id)
+        # The real adapter returns a snapshot of each query, independent of later card edits.
+        return row.copy() if row is not None else None
+
+    monkeypatch.setattr(cards, "find", find_snapshot)
+    with pytest.raises(expected, match=message) as stopped:
+        flow["F01"](s)
+    assert storyboard_read and cards.writes == writes
+    after = videos.publication(run_id)
+    if change in ("board-relation", "board-retry"):
+        assert after and (after.permalink, after.published_at) == (REEL, SENT)
+    else:
+        assert after == before
+    if change == "ownership-retry":
+        assert stopped.value is unavailable
+
+
 @pytest.mark.parametrize(
     "change",
     [
         "allow",
         "sharing",
         "sharing-during-card-check",
+        "card-time-during-storyboard-query",
+        "card-post-during-storyboard-query",
         "card",
         "caption",
         "channel",
         "review",
         "storyboard",
         "duplicate-storyboard",
+        "storyboard-during-create-lookup",
         "booked",
         "time",
         "time-tz",
@@ -760,6 +914,12 @@ def test_publication_finish_preserves_late_fields_before_extended_card_lookup_re
         "s02-reapproval-edit",
         "s02-reapproval-clear",
         "s02-reapproval-equivalent",
+        "s02-post-create-drive",
+        "s02-post-create-hash",
+        "s02-post-create-time",
+        "s02-reapproval-drive",
+        "s02-reapproval-storyboard",
+        "s02-reapproval-previous",
     ],
 )
 def test_publication_real_notion_adapter_inside_buffer_async_guard(
@@ -779,6 +939,16 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
     sharing = True
     operations: list[str] = []
     card: dict[str, Any] | None = None
+    card_edit_during_storyboard = {
+        "s02-post-create-drive": (1, "Drive File ID", "other-video"),
+        "s02-post-create-hash": (1, "Video Hash", "e" * 64),
+        "s02-post-create-time": (1, "date:Scheduled At:start", "2099-12-25T01:00:00+00:00"),
+        "s02-reapproval-drive": (3, "Drive File ID", "other-video"),
+        "s02-reapproval-storyboard": (3, "Storyboard", json.dumps(["d" * 32])),
+        "s02-reapproval-previous": (3, "Previous Version", json.dumps(["d" * 32])),
+    }.get(change)
+    post_create_storyboard_reads = 0
+    card_edited = False
     source = "notion_publications_data_source_id"
     board = storyboard_row(run_id)
     board["Drive File ID"] = BOARD_FILE.replace("_", r"\_")
@@ -792,7 +962,7 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
         yield cast(Client[Any], object())
 
     async def notion_call(client: Any, tool: str, arguments: dict[str, Any], **kw: Any) -> Any:
-        nonlocal card, sharing
+        nonlocal card, sharing, post_create_storyboard_reads, card_edited
         if "put" in operations:
             operations.append("notion-after-upload")
             if change == "sharing-during-card-check":
@@ -801,6 +971,19 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
             query = arguments["data"]
             is_board = query["data_source_url"] == "collection://" + BOARD_SOURCE
             row = board if is_board else card
+            if is_board and card is not None and card_edit_during_storyboard is not None:
+                post_create_storyboard_reads += 1
+                read_number, field, value = card_edit_during_storyboard
+                if post_create_storyboard_reads == read_number:
+                    card[field] = value
+                    card_edited = True
+            if is_board and "put" in operations and card is not None:
+                if change == "card-time-during-storyboard-query":
+                    card["date:Scheduled At:start"] = "2099-12-25T01:00:00+00:00"
+                elif change == "card-post-during-storyboard-query":
+                    card["Buffer Post ID"] = "already-scheduled"
+            if not is_board and card is None and change == "storyboard-during-create-lookup":
+                board["Content Hash"] = "d" * 64
             expected = {f["property"]: f["value"]["value"] for f in query["filter"]["filters"]}
             matched = row is not None and all(row.get(k) == v for k, v in expected.items())
             if is_board and change == "duplicate-storyboard":
@@ -914,6 +1097,14 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
         can_share=lambda s: sharing,
     ).as_graph_nodes()
     s["drive_file_id"] = flow["S01"](s)["drive_file_id"]
+    if change == "storyboard-during-create-lookup":
+        with pytest.raises(ManualRequiredError):
+            flow["S02"](s)
+        assert card is None and "create_post" not in operations
+        key = resources.operation_key("notion", "publications", run_id, 1)
+        saved = resources.read(key)
+        assert saved and (saved.status, saved.external_id) == ("PENDING", None)
+        return
     if change == "duplicate-storyboard":
         with pytest.raises(ManualRequiredError, match="행이 여러 개"):
             flow["S02"](s)
@@ -940,8 +1131,23 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
         s["publish_at"] = new_time
         s["reviewed_at"] = reviewed_at.isoformat()
         s["approval_digest"] = approval_digest(s)
-        edit_before_write = True
+        edit_before_write = change in edited_time
+        post_create_storyboard_reads = 0
         operations.clear()
+    if card_edit_during_storyboard is not None:
+        first_schedule = resources.operation_key("notion", "publication_first_schedule", run_id, 1)
+        prior_schedule = resources.read(first_schedule)
+        with pytest.raises(ManualRequiredError):
+            flow["S02"](s)
+        assert card_edited and card is not None
+        expected_time = DUE if change.startswith("s02-reapproval-") else None
+        if change == "s02-post-create-time":
+            expected_time = str(card_edit_during_storyboard[2])
+        assert card.get("date:Scheduled At:start") == expected_time
+        assert "notion-update-page" not in operations and "create_post" not in operations
+        assert resources.read(first_schedule) == prior_schedule
+        assert videos.publication(run_id) is None
+        return
     if change in edited_time and change != "s02-reapproval-equivalent":
         with pytest.raises(ManualRequiredError):
             s["notion_id"] = flow["S02"](s)["notion_id"]
@@ -955,7 +1161,17 @@ def test_publication_real_notion_adapter_inside_buffer_async_guard(
     assert card and card["Review Decision"] == "APPROVED"
     assert card["date:Scheduled At:start"] == s["publish_at"]
     accepted = change in ("allow", "time-tz", "time-minute", "s02-reapproval-equivalent")
-    if change in ("card", "caption", "channel", "review", "storyboard", "booked", "time"):
+    if change in (
+        "card",
+        "caption",
+        "channel",
+        "review",
+        "storyboard",
+        "booked",
+        "time",
+        "card-time-during-storyboard-query",
+        "card-post-during-storyboard-query",
+    ):
         with pytest.raises(ManualRequiredError):
             flow["B01"](s)
     else:

@@ -12,9 +12,17 @@ from typing import Any, Protocol, cast
 
 from adapters import resources, save_once, storyboards, videos
 from adapters.mcp_call import read_approved
-from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.publisher import Publisher
-from ports.records import Database, Key, RecordStore, ScheduleExpectation, Values
+from ports.records import (
+    CreatePreconditionFailed,
+    Database,
+    Key,
+    RecordStore,
+    RelatedRowGuard,
+    ScheduleExpectation,
+    Values,
+)
 
 from .contracts.publication import VideoRef
 from .graph import Node, Update
@@ -134,6 +142,9 @@ class StoreApprovedVideoNode:
 class _CardWriter:
     records: RecordStore
     guard: Callable[[], None]
+    storyboard_key: Key
+    storyboard_source: str
+    check_storyboard: Callable[[dict[str, Any] | None], None]
 
     def source_id(self, database: Database) -> str:
         return self.records.source_id(database)
@@ -154,7 +165,24 @@ class _CardWriter:
             if before_write:
                 before_write()
 
-        return self.records.create(database, values, source_id=source_id, before_write=guard)
+        def read_storyboard() -> dict[str, Any] | None:
+            return self.records.find(
+                "Storyboards", self.storyboard_key, source_id=self.storyboard_source
+            )
+
+        check = RelatedRowGuard(
+            "Storyboards",
+            self.storyboard_key,
+            self.storyboard_source,
+            read_storyboard,
+            self.check_storyboard,
+            guard,
+        )
+        return self.records.create(database, values, source_id=source_id, before_write=check)
+
+
+class _StoryboardMismatch(ManualRequiredError):
+    """영상 카드 확인 이후 발견한 콘티 연결 오류."""
 
 
 @dataclass(frozen=True)
@@ -162,13 +190,14 @@ class PublicationCardNode:
     stored: StoreApprovedVideoNode
     records: RecordStore
 
-    def _check_storyboard(self, video: videos.Video, board: dict[str, Any], page_id: str) -> None:
+    def _check_storyboard(
+        self, video: videos.Video, board: dict[str, Any], page_id: str, *, verify_hash: bool
+    ) -> None:
         saved = storyboards.read(video.candidate_id, video.candidate_version)
         if saved is None or saved.status != "STORED" or not saved.drive_file_id:
             raise ManualRequiredError("선택한 콘티의 저장 기록을 확인할 수 없습니다.")
-        if (board.get("Content Hash"), board.get("Drive File ID")) != (
-            saved.content_sha256,
-            saved.drive_file_id,
+        if board.get("Drive File ID") != saved.drive_file_id or (
+            verify_hash and board.get("Content Hash") != saved.content_sha256
         ):
             raise ManualRequiredError(
                 "Notion 콘티의 내용 해시 또는 Drive 파일이 저장 기록과 다릅니다."
@@ -186,17 +215,23 @@ class PublicationCardNode:
         ):
             raise ManualRequiredError("Notion 콘티가 등록한 페이지 또는 데이터 소스와 다릅니다.")
 
-    def values(self, s: State, *, verify_storyboard: bool = True) -> Values:
-        video = _stored_video(s)
-        board = self.records.find(
-            "Storyboards", {"Candidate ID": video.candidate_id, "Version": video.candidate_version}
-        )
+    def _storyboard_page(
+        self, video: videos.Video, board: dict[str, Any] | None, *, verify_hash: bool
+    ) -> str:
         if board is None or board.get("Run ID") != video.run_id:
             raise ManualRequiredError("선택한 콘티의 Notion 카드가 실행과 다릅니다.")
         storyboard_page = _page(board.get("url"))
-        if verify_storyboard:
-            self._check_storyboard(video, board, storyboard_page)
-        values: dict[str, Any] = {
+        self._check_storyboard(video, board, storyboard_page, verify_hash=verify_hash)
+        return storyboard_page
+
+    @staticmethod
+    def _storyboard_key(video: videos.Video) -> Key:
+        return {"Candidate ID": video.candidate_id, "Version": video.candidate_version}
+
+    @staticmethod
+    def _video_values(s: State, video: videos.Video) -> Values:
+        assert video.drive_file_id
+        return {
             "Title": f"{video.video_id} v{video.version}",
             "Run ID": video.run_id,
             "Video ID": video.video_id,
@@ -204,7 +239,6 @@ class PublicationCardNode:
             "Drive File ID": video.drive_file_id,
             "Video Hash": video.sha256,
             "Video URL": f"https://drive.google.com/file/d/{video.drive_file_id}/view",
-            "Storyboard": [storyboard_page],
             "Review Decision": "APPROVED",
             "Storage Status": "PENDING",
             "Sync Status": "SYNCED",
@@ -212,6 +246,8 @@ class PublicationCardNode:
             "Caption": s["caption"],
             "Buffer Channel ID": s["channel_id"],
         }
+
+    def _previous_relation(self, video: videos.Video) -> list[str]:
         previous = videos.videos(video.run_id)[:-1]
         if previous:
             old = previous[-1]
@@ -225,17 +261,42 @@ class PublicationCardNode:
                     old.run_id,
                 ):
                     raise ManualRequiredError("이전 판본의 카드와 영상 기록이 다릅니다.")
-                values["Previous Version"] = [_page(row.get("url"))]
-        return values
+                return [_page(row.get("url"))]
+        return []
 
     def __call__(self, s: State) -> Update:
         self.stored.guard(s)
         self.stored.verify(_ref(_stored_video(s)))
-        values = self.values(s)
+        video = _stored_video(s)
+        storyboard_key = self._storyboard_key(video)
+        storyboard_source = self.records.source_id("Storyboards")
+        board = self.records.find("Storyboards", storyboard_key, source_id=storyboard_source)
+        storyboard_page = self._storyboard_page(video, board, verify_hash=True)
+        values = dict(self._video_values(s, video))
+        values["Storyboard"] = [storyboard_page]
+        if previous := self._previous_relation(video):
+            values["Previous Version"] = previous
         if s.get("notion_id"):
             self.check(s)
-        guarded = cast(RecordStore, _CardWriter(self.records, lambda: self.stored.guard(s)))
-        row = save_once.create_row(guarded, "Publications", values, run_id=s["run_id"])
+
+        def check_storyboard(current: dict[str, Any] | None) -> None:
+            if self._storyboard_page(video, current, verify_hash=True) != storyboard_page:
+                raise ManualRequiredError("게시 카드를 만들기 전에 콘티 페이지가 바뀌었습니다.")
+
+        guarded = cast(
+            RecordStore,
+            _CardWriter(
+                self.records,
+                lambda: self.stored.guard(s),
+                storyboard_key,
+                storyboard_source,
+                check_storyboard,
+            ),
+        )
+        try:
+            row = save_once.create_row(guarded, "Publications", values, run_id=s["run_id"])
+        except CreatePreconditionFailed as error:
+            raise ManualRequiredError(str(error)) from None
         page_id = _page(row.get("url"))
         # 공유를 확인하는 사이에 바뀐 시각도 보도록 카드는 쓰기 직전에 읽는다.
         self.stored.guard(s)
@@ -348,8 +409,8 @@ class PublicationCardNode:
             return None
         return datetime.fromisoformat(previous.request.publish_at)
 
-    def check(self, s: State, *, verify_storyboard: bool = True) -> dict[str, Any]:
-        values = self.values(s, verify_storyboard=verify_storyboard)
+    def _check_video_card(self, s: State, video: videos.Video) -> dict[str, Any]:
+        values = self._video_values(s, video)
         key: Key = {"Video ID": s["video_id"], "Video Version": s["video_version"]}
         row = self.records.find("Publications", key)
         work = resources.read(
@@ -376,9 +437,57 @@ class PublicationCardNode:
         ):
             if row.get(name) != values[name]:
                 raise ManualRequiredError("Notion 카드와 승인한 영상이 다릅니다.")
-        for name in ("Storyboard", "Previous Version"):
-            if _relations(row.get(name)) != _relations(values.get(name)):
-                raise ManualRequiredError("Notion 카드의 콘티 또는 이전 판본이 다릅니다.")
+        return row
+
+    @staticmethod
+    def _check_previous_version(row: dict[str, Any], previous: list[str]) -> None:
+        if _relations(row.get("Previous Version")) != set(previous):
+            raise ManualRequiredError("Notion 카드의 이전 영상 판본이 다릅니다.")
+
+    @staticmethod
+    def _check_storyboard_relation(row: dict[str, Any], page: str) -> None:
+        if _relations(row.get("Storyboard")) != {page}:
+            raise ManualRequiredError("Notion 카드의 콘티 판본이 다릅니다.")
+
+    def check(self, s: State) -> dict[str, Any]:
+        """예약 시각을 쓰거나 예약하기 전에 최신 카드와 연결 관계를 확인한다."""
+        video = _stored_video(s)
+        board = self.records.find("Storyboards", self._storyboard_key(video))
+        page = self._storyboard_page(video, board, verify_hash=True)
+        previous = self._previous_relation(video)
+        # 콘티와 이전 판본을 읽는 동안 바뀐 영상, 관계, 예약 시각도 확인한다.
+        row = self._check_video_card(s, video)
+        self._check_previous_version(row, previous)
+        self._check_storyboard_relation(row, page)
+        return row
+
+    def check_result_card(self, s: State) -> dict[str, Any]:
+        video = _stored_video(s)
+        first = self._check_video_card(s, video)
+        board_error: ManualRequiredError | RetryableError | None = None
+        page: str | None = None
+        try:
+            previous = self._previous_relation(video)
+            self._check_previous_version(first, previous)
+            try:
+                board = self.records.find("Storyboards", self._storyboard_key(video))
+                page = self._storyboard_page(video, board, verify_hash=False)
+            except (ManualRequiredError, RetryableError) as error:
+                board_error = error
+            # 콘티 조회 도중 바뀐 영상과 관계를 확인한 뒤에만 결과를 기록한다.
+            row = self._check_video_card(s, video)
+            self._check_previous_version(row, previous)
+        except RetryableError as error:
+            raise _ResultOwnershipUnavailable(error) from None
+        if isinstance(board_error, ManualRequiredError):
+            raise _StoryboardMismatch(str(board_error)) from None
+        if board_error is not None:
+            raise board_error
+        assert page is not None
+        try:
+            self._check_storyboard_relation(row, page)
+        except ManualRequiredError as error:
+            raise _StoryboardMismatch(str(error)) from None
         return row
 
     def check_new_booking(self, s: State) -> None:
@@ -432,6 +541,18 @@ def _relations(value: object) -> set[str]:
     return {_page(page) for page in value}
 
 
+class _ResultCardMismatch(RetryableError):
+    """F01이 카드 오류를 내기 전에 확인한 게시 결과를 원장에 저장하도록 한다."""
+
+
+class _ResultOwnershipUnavailable(ReelforgeError):
+    """영상 소유권 재확인에 실패하면 F01 원장을 변경하지 않고 재시도한다."""
+
+    def __init__(self, error: RetryableError) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
 @dataclass(frozen=True)
 class _ResultCards:
     card: PublicationCardNode
@@ -443,8 +564,11 @@ class _ResultCards:
             "Video Version": self.state["video_version"],
         }:
             raise ManualRequiredError("결과를 기록할 카드가 현재 영상과 다릅니다.")
-        # 이미 확인한 게시 결과는 게시 뒤에 수정된 콘티 속성 때문에 잃지 않는다.
-        return self.card.check(self.state, verify_storyboard=False)
+        try:
+            return self.card.check_result_card(self.state)
+        except _StoryboardMismatch as error:
+            # 나중에 받은 링크와 시각을 먼저 저장하고 카드에는 쓰지 않는다.
+            raise _ResultCardMismatch(str(error)) from None
 
     def set_publish_info(self, key: Key, values: Any, *, page_id: str | None = None) -> None:
         self.card.records.set_publish_info(key, values, page_id=page_id)
@@ -484,9 +608,15 @@ class PublicationNodes:
 
     def finish(self, s: State) -> Update:
         # F01의 원장 검증 → Buffer 조회 → 카드 확인 순서를 유지한다.
-        # 카드 조회가 일시 실패해도 F01은 방금 확인한 게시값부터 원장에 남긴다.
+        # 첫 카드 조회의 일시 실패는 기존대로 처리한다. 이후 소유권을 확인하지
+        # 못했다면 새 게시값을 쓰지 않고 원래 재시도 오류를 돌려준다.
         records = cast(RecordStore, _ResultCards(self.card, s))
-        return replace(self.record, records=records)(s)
+        try:
+            return replace(self.record, records=records)(s)
+        except _ResultCardMismatch as error:
+            raise ManualRequiredError(str(error)) from None
+        except _ResultOwnershipUnavailable as error:
+            raise error.error from None
 
 
 def build_publication_nodes(
