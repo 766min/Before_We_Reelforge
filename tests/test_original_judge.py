@@ -18,6 +18,7 @@ from test_til_handoff import (  # type: ignore[import-not-found]  # tests는 패
 
 from adapters import resources
 from adapters.documents import Issued
+from adapters.til_evaluations import TilEvaluation
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.files import Sharing
 from reelforge.adoption_evidence import _parse_stored
@@ -107,6 +108,28 @@ class Box(InMemoryLedger):  # type: ignore[misc]
             "file_id": file_id,
             "content": text.encode(),
         }
+        self.evaluate(ref.version)
+
+    def evaluated(self, version: int, **change: Any) -> TilEvaluation:
+        work = self.works[resources.operation_key("drive", "til_normalized", DOC, version)]
+        values = {
+            "document_id": DOC,
+            "version": version,
+            "evaluation_id": f"ev-{len(self.evaluations) + 1}",
+            "run_id": "run-1",
+            "rubric_version": "v2",
+            "evaluator": "judge",
+            "sha256": work["content_hash"],
+            "decision": "READY",
+            "release": "CLEAR",
+        }
+        return TilEvaluation(**(values | change))
+
+    def evaluate(self, version: int, **change: Any) -> None:
+        """이 판의 가장 최근 평가를 남긴다."""
+        record = self.evaluated(version, **change)
+        self.evaluations[record.evaluation_id] = record
+        self.eval_seq[record.evaluation_id] = len(self.evaluations)
 
     def judge(self, **change: Any) -> OriginalJudge:
         values: dict[str, Any] = {
@@ -242,15 +265,17 @@ def test_sharing_revoked_after_preflight_is_never_sent(
     """검사를 통과한 뒤, AI를 부르기 바로 전에 다시 읽은 값으로 막는다."""
     box.store()
     clear = OriginalJudge._clear
+    seen: list[bool] = []  # 안에서 단언하면 compare_originals가 예외를 삼킨다
 
     def then_revoke(self: OriginalJudge, *values: Any) -> Any:
         clearance = clear(self, *values)
-        assert all(check.allowed for check in clearance.checks)
+        seen.extend(check.allowed for check in clearance.checks)
         box.set_source_sharing(2, "FORBIDDEN")
         return clearance
 
     monkeypatch.setattr(OriginalJudge, "_clear", then_revoke)
     assert box.compare() is None
+    assert seen == [True, True, True]
     assert box.prompts == []
 
 
@@ -273,17 +298,96 @@ def test_preflight_itself_records_the_revoked_original(
     assert [check.sharing_ok for check in seen[0].checks] == [False, True, True]
 
 
-def test_first_til_written_from_a_now_forbidden_original_is_never_sent(box: Box) -> None:
-    """지금 판은 쓰지 않는 원문이라도 최초 정제본에 그 내용이 들어 있다."""
+def swap_revision(box: Box) -> None:
+    old = box.sources.pop(("upload", "S02", "r1"))
+    box.sources[("upload", "S02", "r2")] = replace(
+        old, requested="upload/S02@r2", record=replace(old.record, revision="r2")
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda box: box.add_source(3, "# 셋째\n\n새 원문이다.\n둘째 줄이다.\n"),
+        lambda box: box.sources.pop(("upload", "S02", "r1")),
+        swap_revision,
+    ],
+    ids=["added", "removed", "revised"],
+)
+def test_first_til_written_from_other_originals_is_not_compared(
+    box: Box, change: Callable[[Box], object]
+) -> None:
+    """최초본과 지금 판의 원문이 다르면 어느 쪽과 비교해도 자동으로 통과시킬 수 없다."""
     box.store(1)
-    removed = box.sources.pop(("upload", "S02", "r1"))
+    kept = dict(box.sources)
+    change(box)
     box.store(2)
-    box.sources[("upload", "S02", "r1")] = removed
-    found = box.compare(2)
-    assert found is not None and len(found.refs) == 1
-    box.set_source_sharing(2, "FORBIDDEN")
+    box.sources = kept | box.sources  # 빠진 원문도 업로드 기록에는 남아 있다
     assert box.compare(2) is None
-    assert len(box.prompts) == 1
+    assert box.prompts == []
+    assert sorted(box.opened) == ["til-1", "til-2"]
+
+
+def test_same_originals_in_another_order_are_compared(box: Box) -> None:
+    box.store(1)
+    box.store(2, evidence=[_evidence_item(1, 2), _evidence_item(2, 1)])
+    found = box.compare(2)
+    assert found is not None
+    assert [ref.source_id for ref in found.refs] == ["S02", "S01"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"release": "BLOCK"}, {"sha256": "1" * 64}, {"version": 2}, {"document_id": "TIL-DOC-002"}],
+    ids=["blocked", "other-file", "other-version", "other-document"],
+)
+@pytest.mark.parametrize("when", ["before", "after-preflight"])
+def test_first_til_needs_its_latest_evaluation_clear(
+    box: Box, change: dict[str, Any], when: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    box.store()
+    latest = {"now": box.evaluated(1)}
+    reader = replace(box.evidence_reader(), read_evaluation=lambda ref: latest["now"])
+    changed = latest["now"].model_copy(update=change)
+    if when == "before":
+        latest["now"] = changed
+    clear = OriginalJudge._clear
+    seen: list[bool] = []
+
+    def then_change(self: OriginalJudge, *values: Any) -> Any:
+        clearance = clear(self, *values)
+        seen.append(clearance.checks[-1].allowed)
+        latest["now"] = changed
+        return clearance
+
+    monkeypatch.setattr(OriginalJudge, "_clear", then_change)
+    assert box.compare(reader=reader) is None
+    assert seen == [when != "before"]
+    assert box.prompts == []
+
+
+def test_first_til_without_evaluation_is_never_sent(box: Box) -> None:
+    box.store()
+    box.evaluations.clear()
+    assert box.compare() is None
+    assert box.prompts == []
+
+
+def test_held_first_til_is_compared_when_a_fixed_version_is_adopted(box: Box) -> None:
+    box.store(1)
+    box.evaluate(1, decision="HOLD")
+    box.store(2)
+    found = box.compare(2)
+    assert found is not None
+    assert found.comparison.key == f"{DOC}@1"
+
+
+def test_blocked_first_til_stops_a_clear_later_version(box: Box) -> None:
+    box.store(1)
+    box.evaluate(1, release="BLOCK")
+    box.store(2)
+    assert box.compare(2) is None
+    assert box.prompts == []
 
 
 def test_til_record_changed_while_reading_is_never_sent(box: Box) -> None:

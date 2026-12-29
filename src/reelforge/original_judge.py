@@ -84,6 +84,14 @@ class OriginalJudge:
     None은 비교 결과가 없다는 뜻이다. 보낼 수 없는 자료, AI 호출 실패, 규칙에 어긋난 답이 모두
     None이고 통과가 아니다. 파일이나 기록을 읽지 못하면 채택 근거를 읽을 때와 같은 예외를 낸다.
 
+    원문을 더하거나 뺐거나 revision이 바뀌어 최초본과 지금 판의 원문이 다르면 AI를 부르지 않고
+    None을 돌려준다. 어느 쪽 원문과 비교해도 자동으로 통과시킬 수 없어 관리자가 확인한다. 순서만
+    다르면 같은 원문이다.
+
+    최초본은 가장 최근 평가가 지금 파일의 것이고 release가 CLEAR일 때만 보낸다. BLOCK이면 공유가
+    금지된 것이고, 평가가 없으면 공유해도 되는지 확인하지 못한 것이라 둘 다 None이다. decision은
+    보지 않는다. 최초본이 HOLD여도 고친 판을 채택할 수 있다.
+
     reader: 채택 단계에 넣은 것. 같은 원장과 공유 기준으로 읽는다.
     destinations: 글을 보내도 되는 (서비스, 프로젝트).
     author, evaluator: 정제본을 쓴 모델과 판정할 모델의 이름. 같으면 부르지 않는다. 이름이 실제
@@ -103,11 +111,13 @@ class OriginalJudge:
         _, parsed = _parse_stored(ref, content)
         first, content = reader._read_first(ref, current, content)
         first_body, first_parsed = _parse_stored(first, content)
+        refs = _refs(parsed)
+        if set(refs) != set(_refs(first_parsed)):
+            return None
         shared = reader._read_sources(parsed)
         # 하나라도 보낼 수 없으면 본문을 읽지 않는다
         if any(row.sharing != "ALLOWED" for row in shared):
             return None
-        refs = _refs(parsed)
         manifest = tuple(zip(refs, (row.source for row in shared), strict=True))
         data = InputSet(
             manifest=manifest,
@@ -118,15 +128,23 @@ class OriginalJudge:
             project=self.model.project,
         )
         by_source = {source: r for r, source in manifest}
-        # 지금 판은 쓰지 않아도 최초 정제본에 내용이 들어 있는 원문
-        earlier = set(_refs(first_parsed)) - set(refs)
 
         def sharing(file: AdoptionSource | StoredTil) -> bool:
             """지금의 기록으로 이 파일을 보내도 되는지 본다."""
             if isinstance(file, AdoptionSource):
-                return self._shared(by_source[file], file, parsed.topic_id)
-            return _draft_ok(file, reader.read_document, reader.read_resource) and all(
-                self._shared(r, None, parsed.topic_id) for r in earlier
+                return _source_sharing_ok(
+                    by_source[file],
+                    file,
+                    reader.find_source,
+                    reader.allow_decider,
+                    parsed.topic_id,
+                    reader.find_latest,
+                )
+            latest = reader.read_evaluation(file)
+            return (
+                latest is not None
+                and (latest.key, latest.sha256, latest.release) == (file.key, file.sha256, "CLEAR")
+                and _draft_ok(file, reader.read_document, reader.read_resource)
             )
 
         return compare_originals(
@@ -138,12 +156,6 @@ class OriginalJudge:
         if found is None or not found.drive_file_id:
             raise ManualRequiredError("원문을 읽는 사이에 업로드 기록이 바뀌었습니다.")
         return self.reader.files.read_til(found.drive_file_id, source.sha256, found.sharing)
-
-    def _shared(self, ref: SourceRef, expected: AdoptionSource | None, topic_id: str) -> bool:
-        reader = self.reader
-        return _source_sharing_ok(
-            ref, expected, reader.find_source, reader.allow_decider, topic_id, reader.find_latest
-        )
 
     def _clear(
         self,
