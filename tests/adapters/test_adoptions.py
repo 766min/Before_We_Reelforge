@@ -476,10 +476,7 @@ class FakeConnection:
         yield
         raise psycopg.OperationalError("secret")
 
-    def __enter__(self) -> "FakeConnection":
-        return self
-
-    def __exit__(self, *_: object) -> None: ...
+    closed = True  # 저장 응답을 잃은 연결은 풀에 반납할 수 없다.
 
 
 def test_unknown_commit_is_not_reported_as_saved(monkeypatch: pytest.MonkeyPatch) -> None:

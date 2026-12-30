@@ -346,10 +346,7 @@ def test_uncertain_commit_stops_before_sending(monkeypatch: pytest.MonkeyPatch) 
             yield
             raise psycopg.OperationalError("secret")
 
-        def __enter__(self) -> "Connection":
-            return self
-
-        def __exit__(self, *_: object) -> None: ...
+        closed = True  # 저장 응답을 잃은 연결은 풀에 반납할 수 없다.
 
     monkeypatch.setenv("DATABASE_URL", "postgresql://fake")
     monkeypatch.setattr(psycopg, "connect", lambda *_, **__: Connection())
