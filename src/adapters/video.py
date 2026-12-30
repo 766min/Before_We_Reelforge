@@ -401,6 +401,8 @@ def _fit_upload(path: Path, frames: int, source: str) -> Path:
             "copy",
             "-c:v",
             "libx264",
+            "-preset",
+            "veryfast",
             "-pix_fmt",
             "yuv420p",
             "-b:v",
