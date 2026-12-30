@@ -334,6 +334,8 @@ function Why({ work, found }: { work: Work; found: Diagnosis }) {
     : found.evaluations.length || found.til_status
       ? RECORD[found.record]
       : "";
+  // 끝난 실행은 언제까지 멈췄는지 알 근거가 없어 기간을 세지 않는다
+  const over = finished({ ...work, status: found.run_status });
   return (
     <div className="diagnosis">
       {note && <p>{note}</p>}
@@ -369,13 +371,15 @@ function Why({ work, found }: { work: Work; found: Diagnosis }) {
       {found.adoption_blocked && <p>채택이 차단됐어요. 채택 단계의 걸린 점을 확인해 주세요.</p>}
       {found.stops.map((stop) => (
         <p key={`${stop.node} ${stop.failed_at}`}>
-          {NODES[stop.node]?.[1] ?? stop.node} · {KIND[stop.kind]} · {at(stop.failed_at)}부터{" "}
+          {NODES[stop.node]?.[1] ?? stop.node} · {KIND[stop.kind]} · {at(stop.failed_at)}
           {stop.resumed_at
-            ? `${lasted(stop.failed_at, stop.resumed_at)} 멈춘 뒤 다시 시작`
-            : `지금까지 ${lasted(stop.failed_at, null)}`}
+            ? `부터 ${lasted(stop.failed_at, stop.resumed_at)} 멈춘 뒤 다시 시작`
+            : over
+              ? "에 멈춤 · 재시작 기록 없음"
+              : `부터 지금까지 ${lasted(stop.failed_at, null)}`}
         </p>
       ))}
-      {!!found.stops.some((stop) => !stop.resumed_at) && place(work) === "recovery" && (
+      {!over && found.stops.some((stop) => !stop.resumed_at) && place(work) === "recovery" && (
         <p>이어 갈 수 있는지는 ‘멈춘 이유 보기’에서 확인해 주세요.</p>
       )}
     </div>
@@ -390,12 +394,30 @@ function History({ work, admin }: { work: Work; admin: boolean }) {
   useEffect(() => {
     if (!open || !admin) return;
     let live = true;
-    api<Diagnosis>("GET", `/progress/${encodeURIComponent(work.run_id)}/diagnosis`).then(
-      (diagnosis) => live && setFound(diagnosis),
-      () => live && setFound(null),
-    );
+    let latest = 0;
+    let busy = false;
+    // 실행 상태가 그대로여도 공유가 철회될 수 있어 10초마다 다시 읽고, 읽는 동안에는 앞 상세를 숨긴다
+    function read() {
+      const mine = ++latest;
+      setFound(undefined);
+      busy = !document.hidden;
+      if (!busy) return;
+      api<Diagnosis>("GET", `/progress/${encodeURIComponent(work.run_id)}/diagnosis`)
+        .catch(() => null)
+        .then((diagnosis) => {
+          if (!live || mine !== latest) return;
+          busy = false;
+          setFound(diagnosis);
+        });
+    }
+    read();
+    const timer = setInterval(() => busy || read(), 10_000);
+    document.addEventListener("visibilitychange", read);
     return () => {
       live = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", read);
+      setFound(undefined);
     };
   }, [open, admin, work.node, work.node_status, work.since]);
   useEffect(() => {
@@ -419,6 +441,7 @@ function History({ work, admin }: { work: Work; admin: boolean }) {
       <summary>지나온 단계</summary>
       {steps === undefined && <p>불러오고 있어요.</p>}
       {steps === null && <p>불러오지 못했어요. 닫았다가 다시 열어 주세요.</p>}
+      {admin && found === undefined && <p>평가 진단을 불러오고 있어요.</p>}
       {admin && found && <Why work={work} found={found} />}
       {admin && found === null && <p>평가 진단을 불러오지 못했어요.</p>}
       <ol className="history">

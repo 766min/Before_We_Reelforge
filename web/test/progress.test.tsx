@@ -1,9 +1,13 @@
 // 지금 단계와 할 일이 역할에 맞게 보이는지 확인한다
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { ProgressBoard, type Work } from "../app/progress";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 const work = (category: string, status: string, node: string, more = {}): Work => ({
   run_id: category,
@@ -160,7 +164,8 @@ test("멈춘 시간은 같은 실행 안에서 다시 시작할 때까지다", a
     },
     { node: "M03", kind: "UNKNOWN", failed_at: "2026-12-30T09:00:00Z", resumed_at: null },
   ];
-  await history("ADMIN", "서버가 꺼짐", diagnosis({ stops, evaluations: [], record: "NONE" }));
+  const running = diagnosis({ run_status: "RENDERING", stops, evaluations: [], record: "NONE" });
+  await history("ADMIN", "서버가 꺼짐", running);
   const found = row("서버가 꺼짐");
   await found.findByText(/노트 정제 · 일시 오류 .*3분 56초 멈춘 뒤 다시 시작/);
   found.getByText(/영상 만들기 · 분류하지 못한 오류 .*지금까지/);
@@ -170,4 +175,115 @@ test("멈춘 시간은 같은 실행 안에서 다시 시작할 때까지다", a
 test("팀원은 진단을 요청하지 않는다", async () => {
   const paths = await history("USER", "평가 탈락", diagnosis());
   expect(paths).toEqual(["/progress/평가 탈락"]);
+});
+
+test.each(["DISCARDED", "COMPENSATED", "PUBLISHED"])(
+  "끝난 실행(%s)은 다시 시작한 기록이 없는 멈춤의 기간을 세지 않는다",
+  async (run_status) => {
+    const failed_at = "2026-12-30T09:00:00Z";
+    const stops = [{ node: "M03", kind: "PERMANENT", failed_at, resumed_at: null }];
+    await history("ADMIN", "서버가 꺼짐", diagnosis({ run_status, stops }));
+    await row("서버가 꺼짐").findByText(/에 멈춤 · 재시작 기록 없음/);
+    expect(row("서버가 꺼짐").queryByText(/지금까지|‘멈춘 이유 보기’에서/)).toBeNull();
+  },
+);
+
+// 진단 응답을 원하는 때에 보내는 가짜 서버
+function held() {
+  const answers: ((found: object) => void)[] = [];
+  vi.stubGlobal("fetch", (path: string) =>
+    path.endsWith("/diagnosis")
+      ? new Promise<Response>((done) => answers.push((found) => done(Response.json(found))))
+      : Promise.resolve(Response.json([])),
+  );
+  return answers;
+}
+const pass = (ms = 0) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+const toggle = async (opened: boolean) => {
+  const details = row("평가 탈락").getByText("지나온 단계").closest("details")!;
+  details.open = opened;
+  fireEvent(details, new Event("toggle"));
+  await pass();
+};
+const answer = async (send: (found: object) => void, found = diagnosis()) => {
+  send(found);
+  await pass();
+};
+const shown = () => screen.queryByText("걸린 점: 첫 판의 사유") !== null;
+const blocked = () => diagnosis({ blocked: true, rounds: [] });
+
+test("다시 열면 새 답이 올 때까지 앞서 받은 상세를 보이지 않는다", async () => {
+  vi.useFakeTimers();
+  const answers = held();
+  open("ADMIN");
+  await toggle(true);
+  await answer(answers[0]);
+  expect(shown()).toBe(true);
+  await toggle(false);
+  await toggle(true);
+  expect(shown()).toBe(false);
+  row("평가 탈락").getByText("평가 진단을 불러오고 있어요.");
+  await answer(answers[1], blocked());
+  row("평가 탈락").getByText(/공유할 수 있는지 확인되지 않아/);
+  expect(shown()).toBe(false);
+});
+
+test("열어 둔 진단은 10초마다 다시 읽고 닫으면 멈춘다", async () => {
+  vi.useFakeTimers();
+  const answers = held();
+  open("ADMIN");
+  await toggle(true);
+  await answer(answers[0]);
+  await pass(10_000);
+  expect([answers.length, shown()]).toEqual([2, false]);
+  await pass(30_000); // 답이 늦으면 겹쳐 요청하지 않는다
+  expect(answers).toHaveLength(2);
+  await answer(answers[1], blocked());
+  row("평가 탈락").getByText(/공유할 수 있는지 확인되지 않아/);
+  await pass(10_000);
+  await toggle(false);
+  await answer(answers[2]);
+  await pass(30_000);
+  expect([answers.length, shown()]).toEqual([3, false]);
+});
+
+test("화면이 숨으면 상세를 버리고 다시 보일 때 새로 읽는다", async () => {
+  vi.useFakeTimers();
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const answers = held();
+  open("ADMIN");
+  await toggle(true);
+  await answer(answers[0]);
+  await pass(10_000);
+  hidden.mockReturnValue(true);
+  fireEvent(document, new Event("visibilitychange"));
+  await answer(answers[1]); // 숨기 전에 보낸 요청의 늦은 답은 버린다
+  await pass(30_000);
+  expect([answers.length, shown()]).toEqual([2, false]);
+  hidden.mockReturnValue(false);
+  fireEvent(document, new Event("visibilitychange"));
+  await pass();
+  await answer(answers[2], blocked());
+  row("평가 탈락").getByText(/공유할 수 있는지 확인되지 않아/);
+});
+
+test("팀장 권한이 바뀌는 동안 늦게 온 답과 앞서 받은 상세는 보이지 않는다", async () => {
+  vi.useFakeTimers();
+  const answers = held();
+  const overview = { runs, queued: [], next_run_at: null };
+  const board = (role: "USER" | "ADMIN") => (
+    <ProgressBoard overview={overview} role={role} go={vi.fn()} />
+  );
+  const { rerender } = render(board("ADMIN"));
+  await toggle(true);
+  rerender(board("USER"));
+  await answer(answers[0]);
+  expect(shown()).toBe(false);
+  rerender(board("ADMIN"));
+  await toggle(true);
+  expect(shown()).toBe(false);
+  await answer(answers.at(-1)!);
+  expect(shown()).toBe(true);
+  rerender(board("USER"));
+  expect(shown()).toBe(false);
 });
