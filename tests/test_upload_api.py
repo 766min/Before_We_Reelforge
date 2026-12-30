@@ -586,6 +586,8 @@ def test_revises_with_non_markdown_fails_without_allocating_r2(world: World) -> 
         {
             "file_number": 1,
             "file_name": "photo.png",
+            "sharing": None,
+            "uploader_confirmed": False,
             "status": "FAILED",
             "failure_reason": NOT_MARKDOWN,
         }
