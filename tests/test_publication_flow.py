@@ -351,6 +351,76 @@ def test_publication_storage_rejects_changes_before_external_write(
     assert (storage.saved, cards.creates, publisher.schedule_calls) == (0, 0, 0)
 
 
+@pytest.mark.parametrize("node", ["S01", "S02"])
+def test_publication_storage_status_follows_the_drive_evidence(
+    run_id: str, tmp_path: Path, node: str
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    assert cards.card
+    cards.writes.clear()
+    storage.content = b"changed in Drive"
+    with pytest.raises(ManualRequiredError, match="Drive 영상 바이트"):
+        flow[node](s)
+    assert cards.writes == [("Storage Status", "UNKNOWN")]
+    storage.content = CONTENT
+    # 카드를 만든 뒤 체크포인트를 잃어 notion_id가 없는 재시작
+    s.pop("notion_id")
+    flow["S02"](s)
+    assert cards.writes == [("Storage Status", "UNKNOWN"), ("Storage Status", "PENDING")]
+    assert cards.card["Publish Status"] == "READY_TO_SCHEDULE"
+
+
+@pytest.mark.parametrize("case", ["retryable", "APPROVED", "REJECTED", "TRASHED", "foreign"])
+def test_publication_storage_status_is_left_alone_without_evidence(
+    run_id: str, tmp_path: Path, case: str
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    assert cards.card
+    cards.writes.clear()
+    error: type[Exception] = ManualRequiredError
+    storage.content = b"changed in Drive"
+    if case == "retryable":
+        error = RetryableError
+
+        def fail(_video: VideoRef) -> bytes:
+            raise RetryableError("synthetic Drive outage")
+
+        storage.read = fail  # type: ignore[assignment, method-assign]
+    elif case == "foreign":
+        cards.card["Video Hash"] = "f" * 64
+    else:
+        cards.card["Storage Status"] = case
+    with pytest.raises(error):
+        flow["S02"](s)
+    assert cards.writes == []
+
+
+def test_publication_storage_status_write_failure_keeps_the_drive_error(
+    run_id: str, tmp_path: Path
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise ManualRequiredError("synthetic lost Notion reply")
+
+    cards.set_status = fail  # type: ignore[method-assign]
+    storage.content = b"changed in Drive"
+    with pytest.raises(ManualRequiredError, match="Drive 영상 바이트"):
+        flow["S02"](s)
+
+
 def test_publication_booking_rejects_card_ownership_change(run_id: str, tmp_path: Path) -> None:
     s = approved(run_id, tmp_path)
     storage, cards, publisher = Storage(), Cards(run_id), Publisher()
