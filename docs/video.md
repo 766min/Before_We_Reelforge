@@ -61,6 +61,7 @@ nodes.update(video_nodes(voice, load_til=load_til))
 | `M03` | `video_id`, `video_version`, `preview_ref`(영상 경로), `preview_sha256`, `qc`, `channel_id`, `publish_at` |
 
 - **영상 시간표:** 대사가 들어 있어 State에 넣지 않고, 음성과 같은 폴더에 `timeline-<내용의 해시>.json`으로 둡니다. `M03`은 내용이 이름의 해시와 다르면 멈춥니다. `timings.json`도 `timings_sha256`과 다시 비교합니다. 시간표에 적힌 콘티 ID, 버전, `timings_sha256`이 지금 고른 콘티와 다르면 그리지 않습니다.
+- **영상만 다시 만들기(`redo_video`):** `M01`은 새 `voice-vNNN` 폴더를 만들되, 직전 폴더의 음성을 확인해 옮겨 쓰므로 음성 서비스를 부르지 않습니다. 직전 `timings.json`이 State의 `timings_sha256`과 같고 콘티 ID·버전·내용 해시가 지금 콘티와 같아야 합니다. 장면마다 대사·음성·모델, 소리 파일 해시, 단어 시각도 맞아야 하며 맞지 않는 장면만 다시 합성합니다. 제작 조건은 이때도 확인합니다. 콘티를 고치는 `edit_conti`에는 적용하지 않습니다.
 - **제작 조건:** 두 노드 모두 시작할 때 다시 확인합니다. 멈췄다 이어 가면 `CHECK`를 거치지 않기 때문입니다. `M03`은 영상을 그린 뒤에도 한 번 더 확인합니다. 조건이 맞지 않으면 `ManualRequiredError`로 멈춥니다.
 - **버전:** 완성해 `H02`에 올린 영상의 순번(1 + `H02`에서 반려·수정한 횟수)입니다. 글이 넘쳐 못 만든 시도는 세지 않아 `M01`의 음성 폴더 번호(`video_retry` + 1)보다 작을 수 있습니다. `video_id`는 한 실행에서 `{run_id}-video` 하나이고, 다시 만들면 버전만 올라갑니다.
 - **`qc`:** `make_video`가 규격이 맞는 영상만 돌려주므로 언제나 참입니다. 규격이 틀리면 노드가 오류로 멈춥니다.

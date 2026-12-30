@@ -79,13 +79,14 @@ class VoiceNode:
         ]:
             raise ManualRequiredError(f"읽을 대사가 없는 장면이 있습니다: {key} {silent}")
 
-        # 영상을 다시 만들면 새 폴더라 음성도 새로 만든다
+        # 영상마다 새 폴더다. 영상만 다시 만들 때는 앞 영상의 음성을 확인해 옮겨 온다
         folder = self.folder / s["run_id"] / f"voice-v{s.get('video_retry', 0) + 1:03}"
         make_private_folder(folder)
         requests = [_hash(json.dumps([line, voice, self.speech.model]).encode()) for line in lines]
         # 앞서 만들다 멈췄으면 이어서 한다. 같은 대사에 비용을 두 번 쓰지 않는다
+        before = self._approved(s, board)
         made = [
-            _read(folder, n, request, line)
+            _read(folder, n, request, line) or _reuse(before, folder, n, request, line)
             for n, (request, line) in enumerate(zip(requests, lines, strict=True), start=1)
         ]
         # 한 장면이라도 보낼 수 없으면 하나도 보내지 않는다
@@ -168,6 +169,23 @@ class VoiceNode:
             raise ManualRequiredError(f"고른 콘티와 저장한 콘티가 다릅니다: {key}")
         return board
 
+    def _approved(self, s: State, board: SavedStoryboard) -> tuple[Path, list[Any]] | None:
+        """영상만 다시 만들 때 앞 영상의 음성 폴더와 그 시간표의 장면. 확인되지 않으면 None."""
+        if s.get("decision") != "redo_video":
+            return None
+        folder = self.folder / s["run_id"] / f"voice-v{s.get('video_retry', 0):03}"
+        try:
+            content = (folder / "timings.json").read_bytes()
+        except FileNotFoundError:
+            return None
+        if _hash(content) != s.get("timings_sha256"):
+            return None
+        timings = json.loads(content)  # 해시가 같으면 이 노드가 쓴 내용이다
+        made_from = [timings[k] for k in ("candidate_id", "version", "content_sha256")]
+        if made_from != [board.candidate_id, board.version, board.content_sha256]:
+            return None
+        return folder, timings["scenes"]
+
     def _check(self, text: str, board: SavedStoryboard) -> None:
         if not self.may_send(text, target_id=board.candidate_id, version=board.version):
             raise ManualRequiredError(
@@ -218,6 +236,37 @@ def _read(folder: Path, n: int, request: str, line: str) -> _Scene | None:
     except (FileNotFoundError, ValueError, wave.Error, EOFError):
         return None
     return saved if _matches_scene(saved, line, duration) else None
+
+
+def _reuse(
+    before: tuple[Path, list[Any]] | None, folder: Path, n: int, request: str, line: str
+) -> _Scene | None:
+    """앞 영상의 장면을 새 폴더로 옮긴다. 시간표와 소리나 시각이 다르면 옮기지 않는다."""
+    if before is None:
+        return None
+    source, scenes = before
+    scene = _read(source, n, request, line)
+    approved = scenes[n - 1]
+    if scene is None or scene.wav_sha256 != approved["audio_sha256"]:
+        return None
+    # 장면 기록(json)은 시간표에 해시가 없어 길이와 단어 시각을 대조한다. 반올림 오차만 받는다
+    start = approved["start"]
+    kept = [(start, start + scene.duration)]
+    kept += [(start + word.start, start + word.end) for word in scene.words]
+    wanted = [(approved["start"], approved["end"])]
+    wanted += [(word["start"], word["end"]) for word in approved["words"]]
+    if len(kept) != len(wanted) or any(
+        abs(a - c) > 0.002 or abs(b - d) > 0.002
+        for (a, b), (c, d) in zip(kept, wanted, strict=True)
+    ):
+        return None
+    sound = (source / _name(n)).read_bytes()
+    if _hash(sound) != scene.wav_sha256:
+        return None
+    path = folder / _name(n)
+    _write(path, sound)
+    _write(path.with_suffix(".json"), scene.model_dump_json().encode())
+    return scene
 
 
 def _save(folder: Path, n: int, request: str, line: str, speech: Speech) -> _Scene:

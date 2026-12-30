@@ -652,5 +652,5 @@ def test_graph_goes_from_voice_to_video_review(world: World) -> None:
     ).start()
     assert run.waiting["stage"] == "H02" and len(world.spoken) == 3
     run.resume(run.answer(decision="redo_video", feedback="다시"))
-    assert run.waiting["stage"] == "H02" and len(world.spoken) == 6
+    assert run.waiting["stage"] == "H02" and len(world.spoken) == 3
     assert "voice-v002" in run.state["timings_ref"]
