@@ -112,8 +112,12 @@ a {
 }
 header {
   display: flex;
-  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
   padding: 24px clamp(28px, 3.4vw, 60px);
+}
+header .brand {
+  margin-right: auto;
 }
 .brand {
   gap: 10px;
@@ -202,16 +206,9 @@ button:disabled {
 .primary:disabled {
   background: #d9c8ae;
 }
-.quiet,
-.link {
-  box-shadow: none;
-}
-.quiet {
-  background: #ffffffc9;
-}
-/* 로그인·로그아웃. 메인 화면의 버튼 모양보다 먼저 적용한다 */
-header button.icon,
-header button.icon:hover:not(:disabled) {
+/* 글자 없는 버튼 */
+button.icon,
+button.icon:is(:hover, :disabled) {
   display: grid;
   place-items: center;
   width: 44px;
@@ -220,7 +217,7 @@ header button.icon:hover:not(:disabled) {
   background: none;
   box-shadow: none;
 }
-header button.icon:hover:not(:disabled) {
+button.icon:hover:not(:disabled) {
   color: var(--brand);
 }
 .icon svg {
@@ -232,7 +229,6 @@ header button.icon:hover:not(:disabled) {
   stroke-linejoin: round;
 }
 .who {
-  align-self: center;
   padding: 7px 14px;
   border-radius: 99px;
   background: #fde0cb;
@@ -243,6 +239,7 @@ header button.icon:hover:not(:disabled) {
 }
 .link {
   min-height: 0;
+  box-shadow: none;
   padding: 4px;
   background: none;
   color: var(--brand);
@@ -320,78 +317,67 @@ li input {
   width: 130px;
 }
 
-.menu {
-  position: relative;
-  z-index: 2; /* 펼친 목록이 공책의 스프링 위로 온다 */
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+/* 왼쪽에서 나오는 업무 메뉴 */
+.scrim,
+.menu nav {
+  position: fixed;
+  z-index: 6;
+  inset: 0;
+  visibility: hidden;
+  transition: 0.24s ease-out;
+  transition-property: opacity, translate, visibility;
 }
-.menu details {
-  position: relative;
+.scrim {
+  background: #47210f40;
+  opacity: 0;
 }
-.menu button,
-.menu summary {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-height: 46px;
-  padding: 0 18px;
-  border-radius: 14px;
-  background: #fffaf0a6;
-  box-shadow: none;
-  color: var(--muted);
-  font-size: 16px;
-  font-weight: 600;
-  list-style: none;
-  cursor: pointer;
-}
-.menu summary::-webkit-details-marker {
-  display: none;
-}
-.menu summary::after {
-  content: "";
-  width: 7px;
-  height: 7px;
-  border: solid currentColor;
-  border-width: 0 2px 2px 0;
-  translate: 0 -2px;
-  rotate: 45deg;
-}
-.menu details[open] summary::after {
-  translate: 0 2px;
-  rotate: 225deg;
-}
-.menu :is(button, summary):hover,
-.menu details[open] summary {
-  background: var(--paper);
-}
-.menu button[aria-pressed="true"],
-.menu summary.now {
-  background: var(--paper);
-  color: #8f3714;
-}
-.menu details > div {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
+.menu nav {
+  right: auto;
   display: grid;
-  min-width: 168px;
-  padding: 6px;
-  border-radius: 18px;
+  align-content: start;
+  gap: 18px;
+  width: min(270px, 82vw);
+  padding: 88px 18px 28px;
+  overflow-y: auto;
+  border-right: 9px solid #e07b46;
+  border-radius: 0 28px 28px 0;
   background: var(--paper);
-  box-shadow:
-    0 0 0 1.5px var(--line),
-    0 14px 30px #47210f2e;
+  translate: -100%;
 }
-.menu details button {
+.menu [data-open="true"] {
+  visibility: visible;
+  opacity: 1;
+  translate: none;
+}
+.menu > .icon {
+  position: relative;
+  z-index: 7; /* 메뉴가 나와도 같은 자리에서 닫는다 */
+}
+.menu nav div {
+  display: grid;
+}
+.menu nav small {
+  padding: 0 14px 4px;
+}
+.menu nav button {
   min-height: 44px;
   padding: 0 14px;
   background: none;
-  white-space: nowrap;
+  box-shadow: none;
+  text-align: left;
 }
-.menu details button:is(:hover, [aria-pressed="true"]) {
+.menu nav button:is(:hover, [aria-pressed="true"]) {
   background: #fde0cb80;
+}
+.menu nav button[aria-pressed="true"] {
+  color: #8f3714;
+  font-weight: 700;
+}
+@media (prefers-reduced-motion: reduce) {
+  .scrim,
+  .menu nav {
+    transition: none;
+  }
 }
 .review {
   display: grid;
@@ -653,19 +639,6 @@ input.wide {
   header,
   .row {
     flex-wrap: wrap;
-  }
-  .menu {
-    gap: 6px;
-  }
-  .menu > button,
-  .menu summary {
-    gap: 7px;
-    padding: 0 11px;
-    font-size: 15px;
-  }
-  .menu details:last-child > div {
-    right: 0;
-    left: auto;
   }
   .panel {
     padding: 40px 22px 28px;

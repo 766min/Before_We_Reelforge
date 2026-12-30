@@ -1,5 +1,5 @@
 // 메인에서 업무 화면으로 갔다가 돌아오는 길과, 위쪽 줄의 숫자를 확인한다. 3D는 없는 상태다
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { tally, week } from "../app/home";
 import Page from "../app/page";
@@ -89,13 +89,13 @@ test("적던 노트는 메인에 다녀와도 남는다", async () => {
   server("USER");
   await fetch("/auth/login", { method: "POST" });
   render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "업무 화면" }));
   fireEvent.click(await screen.findByRole("button", { name: "TIL 올리기" }));
   fireEvent.click(await screen.findByRole("button", { name: "글로 붙여 넣기" }));
   const box = await screen.findByLabelText("노트 내용");
   fireEvent.change(box, { target: { value: "# 적던 노트" } });
   fireEvent.click(screen.getByRole("button", { name: "작업실로 돌아가기" }));
-  const show = await screen.findByRole("button", { name: "업무 화면" });
-  fireEvent.click(within(show.closest("header")!).getByRole("button", { name: "TIL 올리기" }));
+  fireEvent.click(await screen.findByRole("button", { name: "업무 화면" }));
   await waitFor(() =>
     expect((screen.getByLabelText("노트 내용") as HTMLTextAreaElement).value).toBe("# 적던 노트"),
   );

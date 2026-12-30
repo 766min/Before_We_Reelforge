@@ -1,74 +1,71 @@
-import { type KeyboardEvent, useEffect, useRef } from "react";
+import { useRef, useState } from "react";
+import { IconButton } from "./icon-button";
 
-export type MenuGroup<Tab extends string> = { label: string; tabs: Tab[] };
-
-/** 업무 메뉴. 화면이 하나뿐인 묶음은 바로 열고, 나머지는 눌러서 펼친다. */
+/** 업무 메뉴. 평소에는 숨기고 버튼을 누르면 왼쪽에서 나온다. */
 export function Menu<Tab extends string>({
   groups,
   names,
   active,
-  open,
+  busy,
+  go,
 }: {
-  groups: MenuGroup<Tab>[];
+  groups: { label?: string; tabs: Tab[] }[];
   names: Record<Tab, string>;
   active: Tab;
-  open: (tab: Tab) => void;
+  busy: boolean;
+  go: (tab: Tab) => void;
 }) {
-  const nav = useRef<HTMLElement>(null);
-  const opened = () => nav.current?.querySelector<HTMLDetailsElement>("details[open]");
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
 
-  // 메뉴 밖을 누르거나 초점이 나가면 접는다
-  useEffect(() => {
-    const leave = (event: Event) => {
-      const group = opened();
-      if (group && !group.contains(event.target as Node)) group.open = false;
-    };
-    document.addEventListener("pointerdown", leave);
-    document.addEventListener("focusin", leave);
-    return () => {
-      document.removeEventListener("pointerdown", leave);
-      document.removeEventListener("focusin", leave);
-    };
-  }, []);
-
-  /** 접고 초점을 펼쳤던 자리로 돌려준다. */
-  function fold() {
-    const group = opened();
-    if (!group) return false;
-    group.open = false;
-    group.querySelector("summary")!.focus();
-    return true;
+  /** 숨기고 초점을 메뉴 버튼으로 돌려준다. */
+  function close() {
+    setOpen(false);
+    button.current!.focus();
   }
 
-  // 펼친 메뉴가 있으면 Esc는 메뉴만 접고 업무 화면은 닫지 않는다
-  function escape(event: KeyboardEvent) {
-    if (event.key === "Escape" && fold()) event.stopPropagation();
-  }
-
-  const item = (tab: Tab) => (
-    <button
-      key={tab}
-      aria-pressed={active === tab}
-      onClick={() => {
-        fold();
-        open(tab);
+  return (
+    <div
+      className="menu"
+      inert={busy}
+      // 메뉴가 나와 있으면 Esc는 메뉴만 닫고 업무 화면은 닫지 않는다
+      onKeyDown={(event) => {
+        if (!open || event.key !== "Escape") return;
+        event.stopPropagation();
+        close();
+      }}
+      // 탭 키로 메뉴를 벗어나면 숨긴다
+      onBlur={({ currentTarget, relatedTarget }) => {
+        if (relatedTarget && !currentTarget.contains(relatedTarget)) setOpen(false);
       }}
     >
-      {names[tab]}
-    </button>
-  );
-  return (
-    <nav className="menu" aria-label="업무" ref={nav} onKeyDown={escape}>
-      {groups.map(({ label, tabs }) =>
-        tabs.length === 1 ? (
-          item(tabs[0])
-        ) : (
-          <details key={label} name="menu">
-            <summary className={tabs.includes(active) ? "now" : undefined}>{label}</summary>
-            <div>{tabs.map(item)}</div>
-          </details>
-        ),
-      )}
-    </nav>
+      <IconButton
+        ref={button}
+        label="메뉴"
+        icon="M4 7h16M4 12h16M4 17h16"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      />
+      <div className="scrim" data-open={open} onClick={close} />
+      <nav data-open={open} aria-label="업무">
+        {groups.map(({ label, tabs }) => (
+          <div key={tabs[0]}>
+            {label && <small>{label}</small>}
+            {tabs.map((tab) => (
+              <button
+                key={tab}
+                aria-pressed={active === tab}
+                onClick={() => {
+                  close();
+                  go(tab);
+                }}
+              >
+                {names[tab]}
+              </button>
+            ))}
+          </div>
+        ))}
+      </nav>
+    </div>
   );
 }

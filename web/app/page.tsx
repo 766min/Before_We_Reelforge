@@ -1,14 +1,15 @@
 "use client";
 
-import { type ComponentProps, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Adoptions } from "./adoptions";
 import { type Account, api, ApiError, type Me, type Notice, ROLES } from "./api";
 import { Bookings } from "./bookings";
 import { Confirmations } from "./confirmations";
 import { Home, type Studio } from "./home";
+import { IconButton } from "./icon-button";
 import { Login } from "./login";
 import { Members } from "./members";
-import { Menu, type MenuGroup } from "./menu";
+import { Menu } from "./menu";
 import { AskName } from "./name";
 import { ProgressBoard, useOverview } from "./progress";
 import { Publications } from "./publications";
@@ -41,8 +42,8 @@ const TABS = {
   publications: "게시 확인",
   recovery: "실행 복구",
 };
-const MENUS: MenuGroup<keyof typeof TABS>[] = [
-  { label: "진행 상황", tabs: ["progress"] },
+const MENUS: { label?: string; tabs: (keyof typeof TABS)[] }[] = [
+  { tabs: ["progress"] },
   { label: "TIL", tabs: ["uploads", "adoptions", "history"] },
   { label: "릴스", tabs: ["selections", "reviews", "bookings"] },
   { label: "관리", tabs: ["members", "schedule", "confirmations", "publications", "recovery"] },
@@ -260,17 +261,16 @@ export default function Page() {
       />
       <header className="home-bar" inert={shown} aria-hidden={shown}>
         <Brand />
-        {ready && (
-          <>
-            <button className="primary" onClick={() => open("uploads")}>
-              TIL 올리기
-            </button>
-            <button onClick={() => open("progress")}>업무 화면</button>
-          </>
-        )}
         {me && (
           <>
             <Who me={me} />
+            {ready && (
+              <IconButton
+                label="업무 화면"
+                icon="M8 4H5v17h14V4h-3M8 2.5h8V6H8zM8.5 11.5h7M8.5 16h5"
+                onClick={() => open(tab)} // 마지막에 보던 화면. 적던 노트가 남는다
+              />
+            )}
             <SignButton out disabled={busy} onClick={logout} />
           </>
         )}
@@ -278,20 +278,29 @@ export default function Page() {
       </header>
       <div className="work" ref={layer} tabIndex={-1} hidden={!shown && !closing}>
         <header>
+          {ready && (
+            <Menu
+              groups={MENUS.map(({ label, tabs }) => ({
+                label,
+                tabs: tabs.filter((name) => me.role === "ADMIN" || !ADMIN_ONLY.includes(name)),
+              })).filter(({ tabs }) => tabs.length)}
+              names={TABS}
+              active={activeTab}
+              busy={busy}
+              go={open}
+            />
+          )}
           <Brand />
-          <div className="row">
-            {me && (
-              <>
-                <Who me={me} />
-                <SignButton out disabled={busy} onClick={logout} />
-              </>
-            )}
-            {!stuck && (
-              <button className="quiet" disabled={busy} onClick={close}>
-                작업실로 돌아가기
-              </button>
-            )}
-          </div>
+          {me && <Who me={me} />}
+          {!stuck && (
+            <IconButton
+              label="작업실로 돌아가기"
+              icon="M3.5 11.5 12 4l8.5 7.5M6 9.5V20h12V9.5M10 20v-6h4v6"
+              disabled={busy}
+              onClick={close}
+            />
+          )}
+          {me && <SignButton out disabled={busy} onClick={logout} />}
         </header>
         <main inert={busy}>
           <p className="notice" role="status">
@@ -328,17 +337,6 @@ export default function Page() {
             />
           )}
           {me?.role && !me.name && <AskName run={run} reopen={reopen} />}
-          {me?.name && me.role && (
-            <Menu
-              groups={MENUS.map(({ label, tabs }) => ({
-                label,
-                tabs: tabs.filter((name) => me.role === "ADMIN" || !ADMIN_ONLY.includes(name)),
-              })).filter(({ tabs }) => tabs.length)}
-              names={TABS}
-              active={activeTab}
-              open={open}
-            />
-          )}
           {live && me.role && activeTab === "progress" && (
             <ProgressBoard overview={overview} role={me.role} go={open} />
           )}
@@ -396,16 +394,13 @@ function Who({ me }: { me: Me }) {
   );
 }
 
-function SignButton({ out, ...rest }: { out?: boolean } & ComponentProps<"button">) {
-  const label = out ? "로그아웃" : "로그인";
+function SignButton({ out, ...rest }: { out?: boolean; disabled?: boolean; onClick: () => void }) {
   return (
-    <button {...rest} className="icon" aria-label={label} title={label}>
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <path
-          d={out ? "M10 4H5v16h5M10 12h10m-4-4 4 4-4 4" : "M14 4h5v16h-5M4 12h10m-4-4 4 4-4 4"}
-        />
-      </svg>
-    </button>
+    <IconButton
+      {...rest}
+      label={out ? "로그아웃" : "로그인"}
+      icon={out ? "M10 4H5v16h5M10 12h10m-4-4 4 4-4 4" : "M14 4h5v16h-5M4 12h10m-4-4 4 4-4 4"}
+    />
   );
 }
 

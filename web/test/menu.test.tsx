@@ -1,42 +1,37 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { Menu } from "../app/menu";
 
-afterEach(cleanup);
+const go = vi.fn();
+const closeWork = vi.fn();
+const button = () => screen.getByRole("button", { name: "메뉴" });
+const shown = () => button().getAttribute("aria-expanded") === "true";
 
-const names = { one: "하나", two: "둘", three: "셋" };
-
-function show() {
-  const open = vi.fn();
-  const groups = [
-    { label: "하나", tabs: ["one" as const] },
-    { label: "묶음", tabs: ["two" as const, "three" as const] },
-  ];
-  render(<Menu groups={groups} names={names} active="one" open={open} />);
-  const group = screen.getByText("묶음").closest("details")!;
-  group.open = true;
-  return { open, group };
-}
-
-test("펼친 메뉴에서 Esc를 누르면 메뉴만 접고 업무 화면을 닫는 곳까지 알리지 않는다", () => {
-  const { group } = show();
-  const closeWork = vi.fn();
+beforeEach(() => {
   addEventListener("keydown", closeWork);
-  fireEvent.keyDown(screen.getByText("둘"), { key: "Escape" });
-  expect(group.open).toBe(false);
-  expect(closeWork).not.toHaveBeenCalled();
-  fireEvent.keyDown(screen.getByText("묶음"), { key: "Escape" });
-  expect(closeWork).toHaveBeenCalledOnce();
+  const names = { one: "하나", two: "둘" };
+  const groups = [{ tabs: ["one" as const] }, { label: "묶음", tabs: ["two" as const] }];
+  render(<Menu groups={groups} names={names} active="one" busy={false} go={go} />);
+  fireEvent.click(button());
+});
+afterEach(() => {
   removeEventListener("keydown", closeWork);
+  vi.clearAllMocks();
+  cleanup();
 });
 
-test("화면을 고르거나 메뉴 밖을 누르면 접는다", () => {
-  const { open, group } = show();
-  fireEvent.click(screen.getByText("셋"));
-  expect(open).toHaveBeenCalledWith("three");
-  expect(group.open).toBe(false);
-  group.open = true;
-  fireEvent.pointerDown(document.body);
-  expect(group.open).toBe(false);
+test("나온 메뉴에서 Esc를 누르면 메뉴만 숨기고 업무 화면은 닫지 않는다", () => {
+  expect(shown()).toBe(true);
+  fireEvent.keyDown(screen.getByText("둘"), { key: "Escape" });
+  expect(shown()).toBe(false);
+  expect(closeWork).not.toHaveBeenCalled();
+  fireEvent.keyDown(button(), { key: "Escape" });
+  expect(closeWork).toHaveBeenCalledOnce();
+});
+
+test("화면을 고르면 그 화면으로 가고 메뉴를 숨긴다", () => {
+  fireEvent.click(screen.getByText("둘"));
+  expect(go).toHaveBeenCalledWith("two");
+  expect(shown()).toBe(false);
 });
