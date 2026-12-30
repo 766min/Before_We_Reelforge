@@ -71,6 +71,8 @@ class StoryboardBodies:
 
     def _find(self, row: StoredStoryboard, *, settle: bool) -> FoundBody | None:
         key = f"{row.candidate_id}@{row.version}"
+        # 그래프 체크포인트는 예외 이름으로 수동 확인을 분류한다.
+        mismatch = ManualRequiredError if settle else StoryboardMismatch
         work = resources.read(
             resources.operation_key("drive", "storyboard_json", row.candidate_id, row.version)
         )
@@ -81,7 +83,7 @@ class StoryboardBodies:
         # PENDING은 보낸 적이 없거나 분명히 거절된 것이라, 적어 둔 ID의 파일이 없다
         if work is None or work.status == "PENDING":
             if row.drive_file_id:
-                raise StoryboardMismatch(f"DB와 작업 기록의 Drive 파일이 다릅니다: {key}")
+                raise mismatch(f"DB와 작업 기록의 Drive 파일이 다릅니다: {key}")
             return None
         claim = None
         if settle:
@@ -97,7 +99,7 @@ class StoryboardBodies:
                 resources.release(claim)
                 raise RetryableError(f"작업 기록이 방금 바뀌었습니다: {key}")
         try:
-            found = self._read(row, work)
+            found = self._read(row, work, mismatch)
         except ManualRequiredError:
             if claim:
                 resources.unknown(claim)
@@ -114,12 +116,14 @@ class StoryboardBodies:
             resources.done(claim, found.file_id)
         return found
 
-    def _read(self, row: StoredStoryboard, work: resources.Record) -> FoundBody:
+    def _read(
+        self, row: StoredStoryboard, work: resources.Record, mismatch: type[ManualRequiredError]
+    ) -> FoundBody:
         """파일이 없거나 기록, 콘티와 다르면 ManualRequiredError. 다른 오류는 읽지 못한 것이다."""
         key = f"{row.candidate_id}@{row.version}"
         file_id = work.external_id or ""
         if row.drive_file_id not in (None, file_id):
-            raise StoryboardMismatch(f"DB와 작업 기록의 Drive 파일이 다릅니다: {key}")
+            raise mismatch(f"DB와 작업 기록의 Drive 파일이 다릅니다: {key}")
         content = self.files.read_document(
             kind="application/json",
             folder_id=work.parent_id or "",  # 저장한 뒤 설정이 바뀌어도 그때의 폴더에서 찾는다
@@ -127,18 +131,18 @@ class StoryboardBodies:
             file_id=file_id,
         )
         if hashlib.sha256(content).hexdigest() != work.content_hash:
-            raise StoryboardMismatch(f"저장한 콘티의 파일이 바뀌었습니다: {key}")
+            raise mismatch(f"저장한 콘티의 파일이 바뀌었습니다: {key}")
         try:
             storyboard = json.loads(content)
             board = validate_saved(storyboard)
         except ValueError:  # 원래 오류에는 콘티 내용이 들어 있을 수 있다
-            raise StoryboardMismatch(f"저장한 콘티의 형식이나 내용이 다릅니다: {key}") from None
+            raise mismatch(f"저장한 콘티의 형식이나 내용이 다릅니다: {key}") from None
         if (board.candidate_id, board.version, board.content_sha256) != (
             row.candidate_id,
             row.version,
             row.content_sha256,
         ):
-            raise StoryboardMismatch(f"Drive에 다른 콘티가 있습니다: {key}")
+            raise mismatch(f"Drive에 다른 콘티가 있습니다: {key}")
         return FoundBody(file_id, storyboard)
 
 
