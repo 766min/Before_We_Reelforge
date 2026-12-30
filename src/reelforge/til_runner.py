@@ -73,6 +73,7 @@ class RunOutcome:
     run_status: RunStatus | None = None
     error_type: str | None = None
     needs_recovery: bool = False
+    split_source_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -288,4 +289,13 @@ class TilBatchRunner:
         except Exception as error:
             error_type = _log_failure(batch, run_id, error)
             return RunOutcome(batch.topic_id, run_id, dedup_key, action, error_type=error_type)
-        return RunOutcome(batch.topic_id, run_id, dedup_key, action, run_status=status)
+        raw_splits = snapshot.values.get("split_source_refs") or ()
+        split_refs = tuple(sorted(str(ref) for ref in raw_splits))
+        return RunOutcome(
+            batch.topic_id,
+            run_id,
+            dedup_key,
+            action,
+            run_status=status,
+            split_source_refs=split_refs,
+        )

@@ -505,8 +505,10 @@ def test_0020_allows_cancelled_status_and_preserves_rows(
 def test_0021_sql_avoids_if_not_exists_and_transaction_control() -> None:
     text = (migrate.FOLDER / "0021_category_topics.sql").read_text(encoding="utf-8").lower()
     assert "if not exists" not in text
-    assert not re.search(r"\b(begin|commit|rollback)\b", text)
+    assert not re.search(r"\b(commit|rollback)\b", text)
+    assert not re.search(r"(?m)^\s*begin\s*;", text)
     assert not re.search(r"\bcreate\s+index\s+concurrently\b", text)
+    assert "do $guard$" in text
 
 
 @needs_db
@@ -529,6 +531,7 @@ def test_0021_unifies_topics_to_categories(
             ("topic-2", "도커 질문 2", "docker"),
             ("topic-3", "래그 질문", "rag"),
             ("topic-4", "빈 질문", "testing"),
+            ("topic-5", "미완료 n8n 질문", "n8n"),
             ("docker", "기존 도커 질문", "docker"),
         ]:
             conn.execute(
@@ -540,6 +543,7 @@ def test_0021_unifies_topics_to_categories(
             ("u2", "S02", "2" * 64, "topic-2"),
             ("u3", "S03", "3" * 64, "topic-3"),
             ("u4", "S04", "4" * 64, None),
+            ("u5", "S05", "5" * 64, "topic-5"),
         ]:
             conn.execute(
                 "insert into uploaded_files (upload_id, file_number, file_name, status, sharing,"
@@ -548,13 +552,22 @@ def test_0021_unifies_topics_to_categories(
                 (upload_id, source_id, sha, maybe_topic_id),
             )
         change_ids: dict[str, int] = {}
-        for tid in ("topic-1", "topic-2", "topic-3", "topic-4", "docker"):
+        for tid in ("topic-1", "topic-2", "topic-3", "topic-4", "topic-5", "docker"):
             row = conn.execute(
                 "insert into learning_topic_changes (topic_id) values (%s) returning change_id",
                 (tid,),
             ).fetchone()
             assert row is not None
             change_ids[tid] = int(row[0])
+        for run_id, status in [
+            ("run-1", "PUBLISHED"),
+            ("run-2", "DISCARDED"),
+            ("run-3", "COMPENSATED"),
+        ]:
+            conn.execute(
+                "insert into workflow_runs (run_id, thread_id, status) values (%s, %s, %s)",
+                (run_id, run_id, status),
+            )
         for run_id, topic_id, dedup_key in [
             ("run-1", "topic-1", digest),
             ("run-2", "topic-2", "1" * 64),
@@ -579,6 +592,7 @@ def test_0021_unifies_topics_to_categories(
 
     assert migrate.run() == [new]
     assert migrate.run() == []
+    assert "learning_topic_pending_splits" in tables()
 
     # 8개 고정 대주제만 남고 topic_id = category이며 기존 docker 질문은 보존된다
     topic_rows = rows("select topic_id, question, category from learning_topics order by topic_id")
@@ -605,6 +619,7 @@ def test_0021_unifies_topics_to_categories(
         ("u2", "docker"),
         ("u3", "rag"),
         ("u4", None),
+        ("u5", "n8n"),
     ]
     assert rows("select run_id, topic_id from learning_topic_runs order by run_id") == [
         ("run-1", "docker"),
@@ -621,7 +636,8 @@ def test_0021_unifies_topics_to_categories(
         ("rag", change_ids["topic-3"], t_rag),
     ]
 
-    # 기존 변경 행은 대주제로 옮겨지고, 업로드가 있는 병합 대주제마다 새 변경 행이 1건씩 추가된다
+    # 기존 변경 행은 대주제로 옮겨지고, 병합된 docker와 미완료 n8n만 새 변경 행이 1건씩 추가된다
+    # 단일 완료 주제인 rag는 불필요한 재실행을 유발하지 않도록 새 변경 행을 만들지 않는다
     max_before = max(change_ids.values())
     assert rows(
         "select change_id, topic_id from learning_topic_changes"
@@ -631,11 +647,223 @@ def test_0021_unifies_topics_to_categories(
         (change_ids["topic-2"], "docker"),
         (change_ids["topic-3"], "rag"),
         (change_ids["topic-4"], "testing"),
+        (change_ids["topic-5"], "n8n"),
         (change_ids["docker"], "docker"),
     ]
     fresh = rows(
         "select change_id, topic_id from learning_topic_changes"
         f" where change_id > {max_before} order by change_id"
     )
-    assert [row[1] for row in fresh] == ["docker", "rag"]
+    assert [row[1] for row in fresh] == ["docker", "n8n"]
     assert all(int(str(row[0])) > change_ids["docker"] for row in fresh)
+
+
+@needs_db
+def test_0021_blocks_unfinished_legacy_runs_until_resolved(
+    empty_db: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from typing import Any
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from test_til_pipeline import (  # type: ignore[import-not-found]
+        APPROVED,
+        AUTHOR_DEST,
+        DRAFTS_FOLDER,
+        EVAL_DEST,
+        MemoryFiles,
+        ScriptedLLM,
+        _default_evaluator,
+        _draft_payload,
+    )
+
+    from adapters import uploads, users
+    from reelforge import auth, runs
+    from reelforge.adoption_view import adoption_view_router
+    from reelforge.intake_node import make_dedup_key
+    from reelforge.pipeline import _evidence, til_build
+    from reelforge.til_pipeline import ModelBinding, build_til_nodes
+    from reelforge.topic_discovery import DiscoveryResult, discover_topics
+
+    def record_pre_0021_completion(topic_id: str, change_id: int) -> None:
+        with connect() as conn:
+            conn.execute(
+                "insert into learning_topic_discoveries"
+                " (topic_id, completed_change_id, updated_at)"
+                " values (%s, %s, now())"
+                " on conflict (topic_id) do update"
+                " set completed_change_id = greatest("
+                "     learning_topic_discoveries.completed_change_id,"
+                "     excluded.completed_change_id"
+                " ),"
+                " updated_at = now()",
+                (topic_id, change_id),
+            )
+
+    new = "0021_category_topics.sql"
+    run_before(new, tmp_path, monkeypatch)
+
+    class Quiet:
+        def send(self, text: str) -> None:
+            pass
+
+    admin = users.User("admin-1", "admin@a.test", "ADMIN", verify_code=None, name="관리자")
+    files = MemoryFiles()
+    with connect() as conn:
+        conn.execute(
+            "insert into users (user_id, email, google_sub, role, name)"
+            " values ('admin-1', 'admin@a.test', 'sub-admin', 'ADMIN', '관리자')"
+        )
+        conn.execute(
+            "insert into learning_topics (topic_id, question, category)"
+            " values ('topic-1', '도커 질문', 'docker'), ('topic-2', '래그 질문', 'rag')"
+        )
+        body1 = "# 도커\n\n볼륨 수명\nnamed volume은 남는다.\n".encode()
+        body2 = "# 래그\n\n청크 크기\n문맥을 유지한다.\n".encode()
+        (s1,) = conn.execute(
+            "insert into uploaded_files (upload_id, file_number, file_name, status, sharing,"
+            " sharing_decided_by, sharing_decided_at,"
+            " source_namespace, source_id, revision, sha256, drive_file_id, uploaded_by, topic_id)"
+            " values ('u1', 1, 'd.md', 'SAVED', 'ALLOWED', 'admin-1', now(),"
+            " 'upload', 'S01', 'r1', %s, 'drive-1', 'admin-1', 'topic-1')"
+            " returning source_namespace, source_id, revision, sha256",
+            (uploads.NewFile("d.md", body1, "ALLOWED").sha256,),
+        ).fetchall()
+        (s2,) = conn.execute(
+            "insert into uploaded_files (upload_id, file_number, file_name, status, sharing,"
+            " sharing_decided_by, sharing_decided_at,"
+            " source_namespace, source_id, revision, sha256, drive_file_id, uploaded_by, topic_id)"
+            " values ('u2', 1, 'r.md', 'SAVED', 'ALLOWED', 'admin-1', now(),"
+            " 'upload', 'S02', 'r1', %s, 'drive-2', 'admin-1', 'topic-2')"
+            " returning source_namespace, source_id, revision, sha256",
+            (uploads.NewFile("r.md", body2, "ALLOWED").sha256,),
+        ).fetchall()
+        files.raw_tils["drive-1"] = (body1.decode("utf-8"), s1[3])
+        files.raw_tils["drive-2"] = (body2.decode("utf-8"), s2[3])
+        c1_row = conn.execute(
+            "insert into learning_topic_changes (topic_id) values ('topic-1') returning change_id"
+        ).fetchone()
+        c2_row = conn.execute(
+            "insert into learning_topic_changes (topic_id) values ('topic-2') returning change_id"
+        ).fetchone()
+        assert c1_row is not None and c2_row is not None
+        c1, c2 = int(c1_row[0]), int(c2_row[0])
+
+    attempts = {"fail_once": True}
+
+    def eval_reply(prompt: str) -> str:
+        if "청크 크기" in prompt and attempts["fail_once"]:
+            attempts["fail_once"] = False
+            raise RetryableError("임시 평가 실패")
+        return str(_default_evaluator(prompt))
+
+    author = ScriptedLLM(lambda _: json.dumps(_draft_payload(), ensure_ascii=False))
+    evaluator = ScriptedLLM(eval_reply)
+    topic_categories = {"topic-1": "docker", "topic-2": "rag"}
+    til = build_til_nodes(
+        files=files,
+        drafts_folder_id=DRAFTS_FOLDER,
+        runtime_folder=tmp_path / "runtime",
+        category=topic_categories.__getitem__,
+        author=ModelBinding(author, "tera", *AUTHOR_DEST),
+        evaluator=ModelBinding(evaluator, "sol", *EVAL_DEST),
+        approved_destinations=APPROVED,
+    )
+    build = til_build(til, config_rev="cfg-0021", compare_originals=False)
+
+    ref1 = f"{s1[0]}/{s1[1]}@{s1[2]}"
+    ref2 = f"{s2[0]}/{s2[1]}@{s2[2]}"
+    key1 = make_dedup_key("topic-1", [ref1], "cfg-0021")
+    key2 = make_dedup_key("topic-2", [ref2], "cfg-0021")
+    h00_id = key1[:32]
+    failed_id = key2[:32]
+    with connect() as conn:
+        conn.execute(
+            "insert into learning_topic_runs (run_id, topic_id, dedup_key)"
+            " values (%s, 'topic-1', %s), (%s, 'topic-2', %s)",
+            (h00_id, key1, failed_id, key2),
+        )
+
+    h00_snap = runs.start(
+        {
+            "run_id": h00_id,
+            "dedup_key": key1,
+            "config_rev": "cfg-0021",
+            "topic_id": "topic-1",
+            "source_refs": [ref1],
+        },
+        build,
+        Quiet(),
+    )
+    assert h00_snap.interrupts[0].value["stage"] == "H00"
+
+    with pytest.raises(RetryableError, match="임시 평가 실패"):
+        runs.start(
+            {
+                "run_id": failed_id,
+                "dedup_key": key2,
+                "config_rev": "cfg-0021",
+                "topic_id": "topic-2",
+                "source_refs": [ref2],
+            },
+            build,
+            Quiet(),
+        )
+
+    # 1) H00 대기·재개 가능한 FAILED 실행이 남아 있으면 0021이 데이터를 건드리지 않고 막는다
+    shutil.copy(migrate.FOLDER / new, tmp_path)
+    monkeypatch.setattr(migrate, "FOLDER", tmp_path)
+    monkeypatch.setattr(migrate, "REQUIRED", set())
+    with pytest.raises(FatalError, match="RaiseException"):
+        migrate.run()
+    assert rows("select upload_id, topic_id from uploaded_files order by upload_id") == [
+        ("u1", "topic-1"),
+        ("u2", "topic-2"),
+    ]
+
+    # 2) 차단된 상태에서 기존 H00 본문을 그대로 열어(200) 명시적으로 반려(DISCARDED)할 수 있다
+    app = FastAPI()
+    app.include_router(
+        adoption_view_router(build, _evidence(til, compare_originals=False), til.load)
+    )
+    monkeypatch.setattr(users, "find", {"token": admin}.get)
+    view = TestClient(app, cookies={auth.COOKIE: "token"})
+    texts = view.get(f"/admin/til-adoptions/{h00_id}/texts")
+    assert texts.status_code == 200
+    assert texts.json()["request_id"] == h00_snap.interrupts[0].value["request_id"]
+
+    reject1: dict[str, Any] = {
+        "request_id": h00_snap.interrupts[0].value["request_id"],
+        "decision": "reject",
+        "reviewer_id": "admin-1",
+        "role": "ADMIN",
+        "feedback": "전환 전 종료",
+    }
+    runs.answer(h00_id, reject1, build, Quiet())
+    record_pre_0021_completion("topic-1", c1)
+
+    # 3) 재개 가능한 FAILED 실행이 남아 있으므로 아직 0021은 막혀 있다
+    with pytest.raises(FatalError, match="RaiseException"):
+        migrate.run()
+
+    # 4) FAILED 실행을 재개해 H00에서 명시적으로 종료하면 0021이 통과한다
+    resumed = runs.proceed(failed_id, build, Quiet())
+    assert resumed.interrupts[0].value["stage"] == "H00"
+    reject2: dict[str, Any] = {
+        "request_id": resumed.interrupts[0].value["request_id"],
+        "decision": "reject",
+        "reviewer_id": "admin-1",
+        "role": "ADMIN",
+        "feedback": "전환 전 종료",
+    }
+    runs.answer(failed_id, reject2, build, Quiet())
+    record_pre_0021_completion("topic-2", c2)
+
+    assert migrate.run() == [new]
+    assert rows("select upload_id, topic_id from uploaded_files order by upload_id") == [
+        ("u1", "docker"),
+        ("u2", "rag"),
+    ]
+    # 단일 완료 주제들은 전환 후 불필요한 중복 실행을 만들지 않는다
+    assert discover_topics() == DiscoveryResult((), ())

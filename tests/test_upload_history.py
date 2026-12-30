@@ -67,7 +67,7 @@ def test_admin_sees_each_result_once_even_after_a_retry(
     upload_id = str(uuid4())
 
     def send() -> None:
-        topic = '{"question": "질문", "category": "docker"}'
+        topic = '{"topic_id": "docker"}'
         answer = member.post(
             "/uploads",
             data={"upload_id": upload_id, "sharing": "ALLOWED", "topics": f"[{topic}, {topic}]"},

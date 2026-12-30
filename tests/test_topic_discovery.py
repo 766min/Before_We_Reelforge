@@ -239,10 +239,87 @@ def test_runner_advances_cursor_only_on_terminal_statuses_and_empty_topics() -> 
         ),
         start_run=start,
         complete_topic=record_complete,
+        read_split_refs=lambda *_: (),
     )
     summary2 = runner2()
     assert (summary2.started_count, summary2.skipped_count, summary2.failed_count) == (0, 2, 0)
     assert completed == [("topic-held", 13, "PUBLISHED")]
+
+
+def test_discover_topics_and_runner_queue_pending_splits_without_advancing_cursor() -> None:
+    latest = [_source("S01", topic_id="docker"), _source("S02", topic_id="docker")]
+    filtered = discover_topics(
+        read_changed=lambda: [("docker", 10)],
+        read_latest=lambda _: latest,
+        read_pending_split=lambda tid, cid: (
+            ("upload/S02@r1",) if (tid, cid) == ("docker", 10) else None
+        ),
+    )
+    assert filtered.batches == (TopicBatch("docker", ("upload/S02@r1",)),)
+
+    emptied = discover_topics(
+        read_changed=lambda: [("docker", 10)],
+        read_latest=lambda _: [
+            _source("S01", topic_id="docker"),
+            _source("S02", topic_id="docker", sharing="FORBIDDEN"),
+        ],
+        read_pending_split=lambda *_: ("upload/S02@r1",),
+    )
+    assert emptied.topics == ()
+    assert [e.topic_id for e in emptied.empty_topics] == ["docker"]
+
+    pending: dict[tuple[str, int], tuple[str, ...]] = {}
+    completed: list[tuple[str, int, RunStatus | None]] = []
+    calls: list[list[str]] = []
+
+    def discover() -> DiscoveryResult:
+        return discover_topics(
+            read_changed=lambda: [] if completed else [("docker", 10)],
+            read_latest=lambda _: latest,
+            read_pending_split=lambda tid, cid: pending.get((tid, cid)),
+        )
+
+    def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
+        calls.append(first["source_refs"])
+        config: RunnableConfig = {"configurable": {"thread_id": first["run_id"]}}
+        splits = ["upload/S02@r1"] if len(first["source_refs"]) == 2 else []
+        return StateSnapshot(
+            {**first, "publication": "PUBLISHED", "split_source_refs": splits},
+            (),
+            config,
+            None,
+            None,
+            None,
+            (),
+            (),
+        )
+
+    def queue_split(tid: str, cid: int, parent: str, refs: Sequence[str]) -> bool:
+        pending[(tid, cid)] = tuple(refs)
+        return True
+
+    def complete(tid: str, cid: int, status: RunStatus | None) -> bool:
+        completed.append((tid, cid, status))
+        pending.pop((tid, cid), None)
+        return True
+
+    runner = TopicDiscoveryRunner(
+        build=lambda saver: cast(Graph, Run((80, 59, 58)).app.builder.compile(checkpointer=saver)),
+        notifier=QUIET,
+        config_rev="cfg-split",
+        discover=discover,
+        new_run_id=lambda batch, key, cid: key[:32],
+        find_existing=lambda run_id, build: None,
+        start_run=start,
+        complete_topic=complete,
+        queue_split=queue_split,
+        read_split_refs=lambda *_: (),
+    )
+    summary = runner()
+    assert calls == [["upload/S01@r1", "upload/S02@r1"], ["upload/S02@r1"]]
+    assert summary.started_count == 2
+    assert completed == [("docker", 10, "PUBLISHED")]
+    assert pending == {}
 
 
 def test_mark_topic_completed_rejects_invalid_inputs() -> None:
@@ -364,6 +441,10 @@ def pg_world(monkeypatch: pytest.MonkeyPatch) -> Iterator[PgWorld]:
             with open_run(run_id) as saver:
                 saver.delete_thread(run_id)
         with connect() as conn:
+            conn.execute(
+                "delete from learning_topic_pending_splits where topic_id = any(%s)",
+                (list(learning_topics.CATEGORIES),),
+            )
             if world.created_runs:
                 for table in (
                     "til_adoptions",
@@ -995,3 +1076,142 @@ def test_re_refinement_via_scan_schedule_stops_before_b01_on_pg16(
     assert snap2.interrupts[0].value["stage"] == "H00"
     assert snap2.values["til_adoption"] == "ASK"
     assert len(author.prompts) == 2 and len(evaluator.prompts) == 2
+
+
+@needs_db
+def test_split_pending_sources_run_followup_and_stale_split_is_superseded_on_pg16(
+    pg_world: PgWorld, tmp_path: Path
+) -> None:
+    (topic,) = _topics(pg_world, "docker")
+    s1 = pg_world.upload_saved(
+        1, pg_world.md("질문 1 본문\nnamed volume은 남는다.", topic_id=topic)
+    )
+    s2 = pg_world.upload_saved(
+        2, pg_world.md("질문 2 본문\n바인드 마운트는 호스트 경로를 쓴다.", topic_id=topic)
+    )
+
+    def make_draft(prompt: str) -> str:
+        payload = json.loads(prompt.split("\n\n## 입력\n\n", 1)[1])
+        count = len(payload["originals"])
+        if count == 2:
+            return json.dumps(
+                _draft_payload(
+                    evidence=[
+                        {
+                            "evidence_id": "EV-01",
+                            "source": 1,
+                            "first_line": 3,
+                            "last_line": 4,
+                            "confirmation_types": ["document_study"],
+                            "observation": "named volume은 남는다.",
+                            "supports": "질문 1",
+                        },
+                        {
+                            "evidence_id": "EV-02",
+                            "source": 2,
+                            "first_line": 3,
+                            "last_line": 4,
+                            "confirmation_types": ["document_study"],
+                            "observation": "바인드 마운트는 호스트 경로를 쓴다.",
+                            "supports": "분리할 질문 2",
+                        },
+                    ],
+                    facts=[{"text": "named volume은 남는다.", "evidence": ["EV-01"]}],
+                    changes=[
+                        {
+                            "kind": "분리",
+                            "location": "원문 2",
+                            "before": "바인드 마운트 질문",
+                            "after": "후속 정제 대기",
+                            "evidence": ["EV-02"],
+                        }
+                    ],
+                ),
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            _draft_payload(
+                question="바인드 마운트는 어떤 경로를 쓰나요?",
+                answer="호스트 경로를 쓴다.",
+                facts=[{"text": "바인드 마운트는 호스트 경로를 쓴다.", "evidence": ["EV-01"]}],
+                changes=[],
+            ),
+            ensure_ascii=False,
+        )
+
+    author = ScriptedLLM(make_draft)
+    evaluator = ScriptedLLM(_default_evaluator)
+    til = build_til_nodes(
+        files=pg_world.files,
+        drafts_folder_id=DRAFTS_FOLDER,
+        runtime_folder=tmp_path / "runtime",
+        category=lambda _: "docker",
+        author=ModelBinding(author, "tera", *AUTHOR_DEST),
+        evaluator=ModelBinding(evaluator, "sol", *EVAL_DEST),
+        approved_destinations=APPROVED,
+    )
+    build = til_build(til, config_rev="cfg-pg-split", compare_originals=False)
+    runner = TopicDiscoveryRunner(build=build, notifier=QUIET, config_rev="cfg-pg-split")
+
+    # 1) 첫 실행: S01 정제, S02 분리 대기 기록
+    summary1 = runner()
+    (out1,) = [o for o in summary1.outcomes if o.topic_id == topic]
+    pg_world.created_runs.append(out1.run_id)
+    assert (out1.status, out1.run_status) == ("STARTED", "HELD")
+    assert out1.split_source_refs == (f"upload/{s2.source_id}@r1",)
+    assert _cursor(topic) is None
+
+    # 2) Run 1이 PUBLISHED 되면 커서를 올리지 않고 S02만 즉시 후속 실행(H00 ASK)
+    run_records.set_status(out1.run_id, "PUBLISHED")
+    summary2 = runner()
+    run2_outcomes = [o for o in summary2.outcomes if o.topic_id == topic]
+    assert [(o.status, o.run_status) for o in run2_outcomes] == [
+        ("SKIPPED", "PUBLISHED"),
+        ("STARTED", "HELD"),
+    ]
+    run2_id = run2_outcomes[1].run_id
+    pg_world.created_runs.append(run2_id)
+    assert run2_id != out1.run_id
+    assert _cursor(topic) is None
+    with open_run(run2_id) as saver:
+        snap2 = build(saver).get_state({"configurable": {"thread_id": run2_id}})
+    assert snap2.values["source_refs"] == [f"upload/{s2.source_id}@r1"]
+    assert snap2.interrupts[0].value["stage"] == "H00"
+    assert snap2.values["til_adoption"] == "ASK"
+    assert snap2.values["split_source_refs"] == []
+    with connect() as conn:
+        pending_row = conn.execute(
+            "select source_refs from learning_topic_pending_splits where topic_id = %s",
+            (topic,),
+        ).fetchone()
+    assert pending_row == ([f"upload/{s2.source_id}@r1"],)
+
+    # 3) Run 2가 PUBLISHED 되면 커서가 오르고 분리 대기 큐가 비워진다
+    run_records.set_status(run2_id, "PUBLISHED")
+    runner()
+    assert _cursor(topic) is not None
+    with connect() as conn:
+        assert (
+            conn.execute(
+                "select 1 from learning_topic_pending_splits where topic_id = %s", (topic,)
+            ).fetchone()
+            is None
+        )
+    assert discover_topics().topics == ()
+
+    # 4) 대기 중인 분리 큐가 있을 때 새 원문(S03)이 올라오면 이전 큐는 무시된다
+    s3 = pg_world.upload_saved(3, pg_world.md("질문 3 본문\n새 원문이다.", topic_id=topic))
+    stale_change = _cursor(topic) or 0
+    with connect() as conn:
+        conn.execute(
+            "insert into learning_topic_pending_splits"
+            " (topic_id, change_id, parent_run_id, source_refs)"
+            " values (%s, %s, %s, %s::jsonb)",
+            (topic, stale_change, run2_id, json.dumps([f"upload/{s2.source_id}@r1"])),
+        )
+    (latest_found,) = [item for item in discover_topics().topics if item.batch.topic_id == topic]
+    assert set(latest_found.batch.source_refs) == {
+        f"upload/{s1.source_id}@r1",
+        f"upload/{s2.source_id}@r1",
+        f"upload/{s3.source_id}@r1",
+    }

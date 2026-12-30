@@ -165,8 +165,35 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
 - [`0021_category_topics.sql`](../src/adapters/migrations/0021_category_topics.sql)은 TIL 분류·묶기 단위를 8개 고정 대주제 슬러그(`docker`, `agent-design`, `langgraph`, `rag`, `testing`, `n8n`, `cicd`, `streamlit`)로 통일하며 `topic_id = category`를 강제합니다. 기존 `0001`~`0020` 파일은 그대로 둡니다.
   - `learning_topics`에서 `learning_topics_question_key`와 `learning_topics_question_check` 제약을 지우고 `question`의 `NOT NULL`을 풀어, 8개 고정 행(`topic_id = category`, `question = NULL`)을 삽입(`on conflict (topic_id) do nothing`)합니다.
   - 기존 `topic_id <> category` 행을 가리키던 `uploaded_files`, `learning_topic_changes`, `learning_topic_runs`의 `topic_id`를 해당 `category`로 옮깁니다.
-  - `learning_topic_discoveries`는 `greatest(completed_change_id)`·`greatest(updated_at)`으로 대주제별 커서를 병합한 뒤 기존 질문 기준 행을 삭제하고, 병합된 대주제 중 `uploaded_files`에 행이 남은 대주제마다 `learning_topic_changes`에 새 변경 행을 남깁니다.
+  - `learning_topic_discoveries`는 `greatest(completed_change_id)`·`greatest(updated_at)`으로 대주제별 커서를 병합한 뒤 기존 질문 기준 행을 삭제합니다. 새 `learning_topic_changes` 재탐지 행은 여러 `topic_id`의 업로드가 한 대주제로 병합됐거나 미완료 구 변경(`max(change_id) > coalesce(completed_change_id, 0)`)이 있는 대주제에만 남겨, 이미 끝난 단일 질문 주제가 중복 재실행되지 않게 합니다.
   - `topic_id <> category`인 구 `learning_topics` 행을 삭제한 뒤 `topic_id` 기본값 시퀀스를 제거하고 `learning_topics_topic_id_matches_category check (topic_id = category)`를 추가합니다.
+  - 같은 대주제의 여러 원문 중 한 질문만 정제하고 나머지를 `changes("분리")`로 남긴 경우를 이어서 처리하기 위해 `learning_topic_pending_splits(topic_id, change_id, parent_run_id, source_refs, updated_at)` 표를 추가합니다.
+- **적용 전 미완료 실행 확인(필수):** `0021_category_topics.sql`은 구 `learning_topics` 행(`topic_id <> category`)에 연결된 미완료 실행(`PUBLISHED`, `DISCARDED`, `COMPENSATED` 외 상태)이 `learning_topic_runs`, `til_evaluations`+`document_registry`, `til_adoptions`+`document_registry` 중 하나라도 남아 있으면 표를 바꾸지 않고 예외로 중단합니다. 적용 전에 아래 조회로 대상 실행을 확인하고 기존 코드에서 `H00` 확인·재개·종료를 마친 뒤 `0021`을 적용합니다.
+
+```sql
+select distinct t.topic_id, r.run_id, coalesce(w.status, 'DRAFT') as status
+from learning_topics t
+join learning_topic_runs r on r.topic_id = t.topic_id
+left join workflow_runs w on w.run_id = r.run_id
+where t.topic_id <> t.category
+  and coalesce(w.status, 'DRAFT') not in ('PUBLISHED', 'DISCARDED', 'COMPENSATED')
+union
+select distinct t.topic_id, e.run_id, w.status
+from learning_topics t
+join document_registry dr on dr.topic_id = t.topic_id
+join til_evaluations e on e.document_id = dr.document_id
+join workflow_runs w on w.run_id = e.run_id
+where t.topic_id <> t.category
+  and w.status not in ('PUBLISHED', 'DISCARDED', 'COMPENSATED')
+union
+select distinct t.topic_id, a.run_id, w.status
+from learning_topics t
+join document_registry dr on dr.topic_id = t.topic_id
+join til_adoptions a on a.document_id = dr.document_id
+join workflow_runs w on w.run_id = a.run_id
+where t.topic_id <> t.category
+  and w.status not in ('PUBLISHED', 'DISCARDED', 'COMPENSATED');
+```
 - [`learning_topics.py`](../src/adapters/learning_topics.py)는 `CATEGORY_CODES`와 `CATEGORIES`의 단일 기준(SSOT)입니다. `Topic`은 `(topic_id, category)`만 가지며 `create()`, `validate_new()`, `TopicConflict`는 제거되었습니다. `validate_category()`가 등록된 슬러그를 검사하고, `list_topics()`는 `CATEGORIES` 정의 순서로 8개 행을 돌려줍니다. `uploads.NewFile`에서도 `question`과 `category` 필드를 제거했고, `revises` 업로드 시 원문의 `topic_id`를 이어받으며 `revises`와 `topic_id`를 함께 주면 `InvalidTopic`으로 거절합니다.
 - [`upload_api.py`](../src/reelforge/upload_api.py)의 `GET /uploads/topics`는 정해진 순서의 8개 `{topic_id, category}` 목록(`Cache-Control: no-store`)을 돌려줍니다. `POST /uploads`는 `revises`가 없을 때 `topics` JSON 배열의 각 항목을 `{"topic_id": "<category>"}`만 허용하며, 자유 입력 `question`+`category`나 미등록 슬러그는 `422`로 거절합니다. `POST /uploads/originals/{source_id}/topic`은 소유자나 관리자가 기존 원문(모든 판본과 중복 참조 행 포함)을 등록된 대주제 슬러그에 연결·이동할 때 쓰며, 잘못된 형식·미등록 대주제는 `422`, 없는 원문·주제는 `404`로 답합니다.
 - **되돌리기 주의사항:** `0021_category_topics.sql`은 구 `learning_topics` 행(`topic_id <> category`)과 질문 문구·질문별 매핑을 대주제 단위로 병합한 뒤 삭제하므로, 적용 후에는 SQL 제약만 되돌려도 삭제된 질문 목록과 원문별 구 `topic_id` 매핑을 복원할 수 없습니다. 되돌려야 하면 반드시 적용 전에 [백업](#백업)한 덤프로 복구한 뒤 앱 코드를 이전 판으로 내립니다.

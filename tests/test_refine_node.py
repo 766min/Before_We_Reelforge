@@ -563,6 +563,7 @@ def test_draft_follows_the_template(saved: World, made_runs: list[str]) -> None:
     assert saved.node(state(saved, made_runs[0])) == {
         "draft_ref": key,
         "evidence_refs": ["EV-01", "EV-02"],
+        "split_source_refs": [],
     }
     (file,) = saved.drive.values()
     assert (file["folder_id"], file["name"]) == ("folder", f"TIL-{code}-001-v001.md")
@@ -1069,3 +1070,85 @@ def test_legacy_saved_draft_resumes_and_revises_without_extra_ai_calls(
     )
     assert revised_ref.document_id == ref.document_id and revised_ref.version == 2
     assert len(saved.asked) == 1
+
+
+def test_split_source_refs_only_marks_unused_other_sources() -> None:
+    two = RawTopic(category="docker", sources=(raw(1), raw(2)))
+    split_written = refine_node._Written.model_validate_json(
+        json.dumps(
+            written(
+                evidence=[evidence(1, source=1), evidence(2, source=2)],
+                changes=[
+                    {
+                        "kind": "분리",
+                        "location": "원문 2",
+                        "before": "다른 질문",
+                        "after": "분리 대기",
+                        "evidence": ["EV-02"],
+                    }
+                ],
+            )
+        )
+    )
+    assert refine_node._split_source_refs(two, split_written) == ["원문-2"]
+
+    used_both = refine_node._Written.model_validate_json(
+        json.dumps(
+            written(
+                evidence=[evidence(1, source=1), evidence(2, source=2)],
+                facts=[
+                    {"text": "사실 1", "evidence": ["EV-01"]},
+                    {"text": "사실 2", "evidence": ["EV-02"]},
+                ],
+                changes=[
+                    {
+                        "kind": "분리",
+                        "location": "원문 2",
+                        "before": "일부 질문",
+                        "after": "분리 대기",
+                        "evidence": ["EV-02"],
+                    }
+                ],
+            )
+        )
+    )
+    assert refine_node._split_source_refs(two, used_both) == []
+
+    one = RawTopic(category="docker", sources=(raw(1),))
+    single_split = refine_node._Written.model_validate_json(
+        json.dumps(
+            written(
+                changes=[
+                    {
+                        "kind": "분리",
+                        "location": "원문 1",
+                        "before": "다른 질문",
+                        "after": "분리 대기",
+                        "evidence": ["EV-01"],
+                    }
+                ]
+            )
+        )
+    )
+    assert refine_node._split_source_refs(one, single_split) == []
+
+
+@needs_db
+def test_refine_node_returns_split_source_refs_for_followup(
+    saved: World, made_runs: list[str]
+) -> None:
+    saved.sources = [raw(1), raw(2)]
+    saved.answer = written(
+        evidence=[evidence(1, source=1), evidence(2, source=2)],
+        changes=[
+            {
+                "kind": "분리",
+                "location": "원문 2",
+                "before": "질문 2",
+                "after": "분리 대기",
+                "evidence": ["EV-02"],
+            }
+        ],
+    )
+    update = saved.node(state(saved, made_runs[0]))
+    assert update["split_source_refs"] == ["원문-2"]

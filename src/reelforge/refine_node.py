@@ -313,7 +313,17 @@ class RefineNode:
         return {
             "draft_ref": ref.key,
             "evidence_refs": [e.evidence_id for e in local.written.evidence],
+            "split_source_refs": _split_source_refs(topic, local.written),
         }
+
+    def saved_split_refs(
+        self, s: State, topic: RawTopic, *, revised: _Revised | None = None
+    ) -> list[str]:
+        """저장해 둔 초안에서 분리 대기로만 인용된 원문 참조 목록을 돌려준다."""
+        local = read_private(self._path(s, revised), _Local, "초안")
+        if local is None:
+            return []
+        return _split_source_refs(topic, local.written)
 
     def revise(
         self,
@@ -744,6 +754,30 @@ def _check_evidence(written: _Written, topic: RawTopic) -> _Written:
             ),
         }
     )
+
+
+def _split_source_refs(topic: RawTopic, written: _Written) -> list[str]:
+    """분리로만 인용되고 답·사실에는 쓰이지 않은 원문 참조 목록을 돌려준다."""
+    if len(topic.sources) <= 1:
+        return []
+    evidence_sources = {item.evidence_id: item.source for item in written.evidence}
+    used_evidence = set(written.answer_evidence) | {
+        ev for fact in written.facts for ev in fact.evidence
+    }
+    used_sources = {evidence_sources[ev] for ev in used_evidence if ev in evidence_sources}
+    split_sources = {
+        evidence_sources[ev]
+        for change in written.changes
+        if change.kind == "분리"
+        for ev in change.evidence
+        if ev in evidence_sources
+    }
+    remaining = sorted(
+        raw.requested
+        for index, raw in enumerate(topic.sources, 1)
+        if index in split_sources and index not in used_sources
+    )
+    return remaining if len(remaining) < len(topic.sources) else []
 
 
 def _unmarked(text: str, field: str) -> str:

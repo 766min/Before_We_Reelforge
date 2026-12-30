@@ -96,6 +96,7 @@ class State(Input, total=False):
     intake: Literal["NEW", "SKIP"]
     draft_ref: str
     evidence_refs: list[str]
+    split_source_refs: list[str]
     normalized_ref: str
     review_log: list[str]
     # 자료 판정이다. 채택 결정은 til_adoption에 따로 남긴다
