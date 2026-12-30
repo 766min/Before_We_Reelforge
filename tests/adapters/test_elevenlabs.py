@@ -108,12 +108,19 @@ def test_post_records_only_fixed_outcome_and_elapsed_time(
     asked = serve(monkeypatch, reply)
     clock = iter((10.0, 10.125))
     monkeypatch.setattr(elevenlabs, "monotonic", lambda: next(clock), raising=False)
+    events: list[tuple[str, str, float | None]] = []
+
+    def observe(stage: str, result: str, duration_ms: float | None) -> None:
+        events.append((stage, result, duration_ms))
+
+    tts = ElevenLabs(media_observer=observe)
     if error is None:
-        ElevenLabs().speak(LINE, VOICE)
+        tts.speak(LINE, VOICE)
     else:
         with pytest.raises(error):
-            ElevenLabs().speak(LINE, VOICE)
+            tts.speak(LINE, VOICE)
     assert len(asked) == 1
+    assert events == [("voice-tts-post", outcome, 125.0)]
     assert capsys.readouterr().err == f"voice-tts-post outcome={outcome} duration_ms=125.000\n"
     assert not any(record.name == elevenlabs.__name__ for record in caplog.records)
 
@@ -146,9 +153,48 @@ def test_post_event_respects_info_level(
 ) -> None:
     caplog.set_level(logging.WARNING, logger=elevenlabs.__name__)
     asked = serve(monkeypatch, lambda _: httpx.Response(200, json=body()))
-    assert ElevenLabs().speak(LINE, VOICE).duration == 1
+    events: list[tuple[str, str, float | None]] = []
+
+    def observe(stage: str, outcome: str, duration_ms: float | None) -> None:
+        events.append((stage, outcome, duration_ms))
+
+    tts = ElevenLabs(media_observer=observe)
+    with pytest.raises(FatalError):
+        tts.speak(LINE, "invalid/voice")
+    assert not asked and not events
+    assert tts.speak(LINE, VOICE).duration == 1
+    [(stage, outcome, elapsed)] = events
+    assert (stage, outcome) == ("voice-tts-post", "ok")
+    assert elapsed is not None and elapsed >= 0
     assert len(asked) == 1
     assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("status", [200, 429])
+def test_observer_failure_keeps_result_and_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+) -> None:
+    def observe(stage: str, outcome: str, duration_ms: float | None) -> None:
+        raise OSError("synthetic observer failure")
+
+    asked = serve(
+        monkeypatch, lambda _: httpx.Response(status, json=body(), headers={"Retry-After": "7"})
+    )
+    caplog.set_level(logging.INFO, logger=elevenlabs.__name__)
+    tts = ElevenLabs(media_observer=observe)
+    if status == 200:
+        assert tts.speak(LINE, VOICE).duration == 1
+    else:
+        with pytest.raises(RetryableError, match="HTTP 429") as caught:
+            tts.speak(LINE, VOICE)
+        assert caught.value.retry_after == 7
+    assert len(asked) == 1
+    outcome = "ok" if status == 200 else "rate_limit"
+    assert capsys.readouterr().err.startswith(f"voice-tts-post outcome={outcome} duration_ms=")
+    assert "synthetic observer failure" not in caplog.text
 
 
 @pytest.mark.parametrize(

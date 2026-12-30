@@ -10,7 +10,7 @@ import tempfile
 import wave
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Protocol
@@ -57,6 +57,7 @@ class VoiceNode:
     can_produce, reevaluated: build_graph에 넣는 것과 같다. 멈췄다 이어 가면 CHECK를 거치지 않아,
         앞서 만든 음성이 있어도 시작할 때, 장면마다 부르기 직전, 결과를 돌려주기 직전에 확인한다.
     folder: 영상과 같은 폴더(/app/videos). 서버를 다시 켜도 남아 있어야 한다.
+    media_observer: 검증된 장면 재사용을 받는 선택적 로컬 콜백.
     """
 
     store: StoryboardStore
@@ -67,6 +68,9 @@ class VoiceNode:
     can_produce: Callable[[State], bool]
     reevaluated: Callable[[State], Mapping[str, Result]]
     folder: Path
+    media_observer: Callable[[str, str, float | None], None] | None = field(
+        default=None, kw_only=True
+    )
 
     def __call__(self, s: State) -> Update:
         # 폴더 이름이 된다. Windows와 macOS에서는 대소문자만 다르면 같은 폴더다
@@ -112,6 +116,9 @@ class VoiceNode:
                 with suppress(Exception):
                     if logger.isEnabledFor(logging.INFO):
                         sys.stderr.write("voice-reuse\n")
+                if self.media_observer is not None:
+                    with suppress(Exception):
+                        self.media_observer("voice-reuse", "ok", None)
             scenes.append(
                 {
                     "scene_id": scene.scene_id,

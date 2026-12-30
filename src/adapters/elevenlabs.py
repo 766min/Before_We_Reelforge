@@ -6,6 +6,7 @@ import logging
 import re
 import sys
 import wave
+from collections.abc import Callable
 from contextlib import suppress
 from itertools import pairwise
 from time import monotonic
@@ -60,9 +61,12 @@ class _Answer(BaseModel):
 class ElevenLabs:
     """ports.speech.SpeechMaker를 ElevenLabs로 채운다."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, *, media_observer: Callable[[str, str, float | None], None] | None = None
+    ) -> None:
         self._key = require("TTS_API_KEY")
         self.model = require("TTS_MODEL_ID")
+        self._media_observer = media_observer
 
     def speak(self, text: str, voice_id: str) -> Speech:
         if not _is_voice_id(voice_id):
@@ -115,6 +119,9 @@ class ElevenLabs:
                         sys.stderr.write(
                             f"voice-tts-post outcome={outcome} duration_ms={duration_ms:.3f}\n"
                         )
+                if self._media_observer is not None:
+                    with suppress(Exception):
+                        self._media_observer("voice-tts-post", outcome, duration_ms)
 
 
 def _speech(body: bytes, text: str) -> Speech:
