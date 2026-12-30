@@ -341,7 +341,8 @@ li input {
   overflow-y: auto;
   border-right: 9px solid #e07b46;
   border-radius: 0 28px 28px 0;
-  background: var(--paper);
+  background: #fffdf7b8;
+  backdrop-filter: blur(16px);
   translate: -100%;
 }
 .menu [data-open="true"] {
@@ -358,20 +359,28 @@ li input {
 }
 .menu nav small {
   padding: 0 14px 4px;
+  color: var(--ink);
+  font-size: 17px;
+  font-weight: 750;
 }
 .menu nav button {
   min-height: 44px;
   padding: 0 14px;
   background: none;
   box-shadow: none;
+  font-weight: 400;
   text-align: left;
+}
+/* 묶음 없이 혼자 있는 화면은 묶음 이름처럼 굵게 둔다 */
+.menu nav div:not(:has(small)) button {
+  font-size: 17px;
+  font-weight: 750;
 }
 .menu nav button:is(:hover, [aria-pressed="true"]) {
   background: #fde0cb80;
 }
 .menu nav button[aria-pressed="true"] {
   color: #8f3714;
-  font-weight: 700;
 }
 @media (prefers-reduced-motion: reduce) {
   .scrim,
