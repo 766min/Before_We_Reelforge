@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { beatsOf, isStrong, resultOf, RISE, STEP, titleEnd } from "../src/beats.ts";
+import { amountsOf, beatsOf, isStrong, resultOf, RISE, STEP, titleEnd } from "../src/beats.ts";
 
 // 자막이 짧게 몰려 있거나 단계보다 적은 장면까지 넣는다
 const captionsAt = (starts) => starts.map((from, n) => ({ from, to: 0, text: n % 2 ? "말." : "말," }));
@@ -49,4 +49,19 @@ test("콘티가 강조한 단계와 비교의 한쪽만 강조한다", () => {
   assert.deepEqual([0, 1, 2].map((n) => isStrong(flow, n)), [false, true, false]);
   const pair = (highlight) => [0, 1].map((n) => isStrong({ kind: "comparison", left: "가", right: "나", difference: "차이", highlight }, n));
   assert.deepEqual([pair("left"), pair("right"), pair("both")], [[true, false], [false, true], [true, true]]);
+});
+
+test("비교의 양쪽에서 단위가 같고 값이 다른 수치를 찾는다", () => {
+  const values = (left, right) => amountsOf(left, right)?.map(({ value }) => value) ?? null;
+  assert.deepEqual(values("변경 전: 0.6초", "변경 후: 0.2초"), [0.6, 0.2]);
+  assert.deepEqual(values("전: 1,000건", "후: 500건"), [1000, 500]);
+  assert.deepEqual(values("전: 장소 7곳, 장면 0.6초", "후: 장소 7곳, 장면 0.2초"), [0.6, 0.2]);
+  assert.equal(values("전: 장소 7곳, 장면 0.6초", "후: 장소 3곳, 장면 0.2초"), null);
+  for (const [left, right] of [["-5%", "-10%"], ["1,00건", "1,50건"], ["3만 5,000원", "3만 1,000원"], ["1/3초", "1/5초"], ["10–20%", "10–40%"], ["10—20%", "10—30%"], ["10에서 20%", "10에서 40%"], ["±5%", "±10%"], ["- 5%", "- 10%"]])
+    assert.equal(values(left, right), null, left);
+  assert.deepEqual(values("작업: 13분 40초", "제한: 20분"), [820, 1200]);
+  assert.equal(values("200: 성공", "404: 못 찾음"), null);
+  assert.equal(values("7곳", "3초"), null);
+  // 뜻이 하나로 정해지지 않으면 원문을 글로 보여 준다
+  for (const side of ["-5%", "10~20%", "5% 이하", "3초 5초", "1초 200ms", "1,00건", "아주 긴 비교 대상의 이름: 3%"]) assert.equal(values(side, "40%"), null, side);
 });

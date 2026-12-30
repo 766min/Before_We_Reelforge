@@ -1,0 +1,1299 @@
+{
+ "volume": {
+  "speaker": "doldori",
+  "title": "컨테이너를 지우면 파일은?",
+  "scenes": [
+   {
+    "subtitle": "컨테이너를 지우면 파일은?",
+    "visual": {
+     "kind": "flow",
+     "steps": [
+      "컨테이너 안에 파일",
+      "지우면 파일은?"
+     ],
+     "highlight_steps": [
+      2
+     ]
+    },
+    "narration": "아니 근데, 컨테이너를 지우면 그 안에 있던 파일은 어떻게 되는데?",
+    "captions": [
+     "아니 근데, 컨테이너를 지우면",
+     "그 안에 있던 파일은 어떻게 되는데?"
+    ],
+    "frames": 169,
+    "direction": {
+     "place": "harbor",
+     "props": [
+      {
+       "id": "box",
+       "kind": "container",
+       "label": "컨테이너",
+       "slot": "right"
+      },
+      {
+       "id": "file",
+       "kind": "file",
+       "label": "파일",
+       "slot": null,
+       "in": "box"
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "point",
+       "prop": "box"
+      },
+      {
+       "caption": 1,
+       "do": "think"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "push"
+      },
+      {
+       "caption": 1,
+       "size": "medium",
+       "on": "box",
+       "with": "actor",
+       "move": "push"
+      }
+     ]
+    }
+   },
+   {
+    "subtitle": "컨테이너 안에만 저장하면",
+    "visual": {
+     "kind": "flow",
+     "steps": [
+      "컨테이너 안에만 저장",
+      "컨테이너 삭제: 파일도 사라짐"
+     ],
+     "highlight_steps": [
+      2
+     ]
+    },
+    "narration": "일단 컨테이너 안에만 저장하면, 파일은 그 컨테이너에 딸린 거다. 그래서 컨테이너를 지우면, 파일도 같이 사라진다.",
+    "captions": [
+     "일단 컨테이너 안에만 저장하면,",
+     "파일은 그 컨테이너에 딸린 거다.",
+     "그래서 컨테이너를 지우면,",
+     "파일도 같이 사라진다."
+    ],
+    "frames": 284,
+    "direction": {
+     "place": "harbor",
+     "props": [
+      {
+       "id": "box",
+       "kind": "container",
+       "label": "컨테이너",
+       "slot": "right"
+      },
+      {
+       "id": "file",
+       "kind": "file",
+       "label": "파일",
+       "slot": null
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "hold",
+       "prop": "file"
+      },
+      {
+       "caption": 0,
+       "do": "put",
+       "prop": "file",
+       "to": "box"
+      },
+      {
+       "caption": 1,
+       "do": "point",
+       "prop": "box"
+      },
+      {
+       "caption": 2,
+       "do": "push",
+       "prop": "box",
+       "evidence": "그래서 컨테이너를 지우면,"
+      },
+      {
+       "caption": 3,
+       "do": "gasp"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "push"
+      },
+      {
+       "caption": 1,
+       "size": "medium",
+       "on": "box",
+       "with": "actor",
+       "move": "push"
+      },
+      {
+       "caption": 2,
+       "size": "wide",
+       "on": "all",
+       "move": "still"
+      }
+     ]
+    }
+   },
+   {
+    "subtitle": "볼륨 = 컨테이너 밖 저장 공간",
+    "visual": {},
+    "narration": "그래서 쓰는 게 볼륨이다. 볼륨은 컨테이너 바깥에 따로 두는 저장 공간이다.",
+    "captions": [
+     "그래서 쓰는 게 볼륨이다.",
+     "볼륨은 컨테이너 바깥에",
+     "따로 두는 저장 공간이다."
+    ],
+    "frames": 192,
+    "direction": {
+     "place": "warehouse",
+     "props": [
+      {
+       "id": "vol",
+       "kind": "drum",
+       "label": "볼륨",
+       "slot": "left"
+      },
+      {
+       "id": "box",
+       "kind": "container",
+       "label": "컨테이너",
+       "slot": "right"
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "point",
+       "prop": "vol"
+      },
+      {
+       "caption": 0,
+       "do": "glow",
+       "prop": "vol"
+      },
+      {
+       "caption": 1,
+       "do": "point",
+       "prop": "box"
+      },
+      {
+       "caption": 2,
+       "do": "point",
+       "prop": "vol"
+      },
+      {
+       "caption": 2,
+       "do": "pop",
+       "prop": "vol"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "medium",
+       "on": "vol",
+       "with": "actor",
+       "move": "push"
+      },
+      {
+       "caption": 1,
+       "size": "wide",
+       "on": "all",
+       "move": "pull"
+      }
+     ]
+    }
+   },
+   {
+    "subtitle": "볼륨에 저장하면",
+    "visual": {
+     "kind": "flow",
+     "steps": [
+      "볼륨에 파일 저장",
+      "컨테이너 삭제: 파일은 남음",
+      "새 컨테이너에 볼륨 연결",
+      "파일을 다시 사용"
+     ],
+     "highlight_steps": [
+      2,
+      4
+     ]
+    },
+    "narration": "파일을 볼륨에 저장해 두면, 컨테이너를 지워도 파일은 그대로 남는다. 새 컨테이너에 같은 볼륨을 연결하면, 그 파일을 다시 쓸 수 있다.",
+    "captions": [
+     "파일을 볼륨에 저장해 두면,",
+     "컨테이너를 지워도",
+     "파일은 그대로 남는다.",
+     "새 컨테이너에 같은 볼륨을 연결하면,",
+     "그 파일을 다시 쓸 수 있다."
+    ],
+    "frames": 320,
+    "direction": {
+     "place": "warehouse",
+     "props": [
+      {
+       "id": "vol",
+       "kind": "drum",
+       "label": "볼륨",
+       "slot": "left"
+      },
+      {
+       "id": "box",
+       "kind": "container",
+       "label": "컨테이너",
+       "slot": "right"
+      },
+      {
+       "id": "file",
+       "kind": "file",
+       "label": "파일",
+       "slot": null
+      },
+      {
+       "id": "new",
+       "kind": "container",
+       "label": "새 컨테이너",
+       "slot": "right",
+       "caption": 3
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "hold",
+       "prop": "file"
+      },
+      {
+       "caption": 0,
+       "do": "put",
+       "prop": "file",
+       "to": "vol"
+      },
+      {
+       "caption": 1,
+       "do": "push",
+       "prop": "box",
+       "evidence": "컨테이너를 지워도"
+      },
+      {
+       "caption": 2,
+       "do": "point",
+       "prop": "vol"
+      },
+      {
+       "caption": 2,
+       "do": "glow",
+       "prop": "vol"
+      },
+      {
+       "caption": 3,
+       "do": "link",
+       "prop": "vol",
+       "to": "new"
+      },
+      {
+       "caption": 3,
+       "do": "point",
+       "prop": "new"
+      },
+      {
+       "caption": 4,
+       "do": "cheer"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "push"
+      },
+      {
+       "caption": 2,
+       "size": "medium",
+       "on": "vol",
+       "with": "actor",
+       "move": "push"
+      },
+      {
+       "caption": 3,
+       "size": "wide",
+       "on": "all",
+       "move": "pull"
+      }
+     ]
+    }
+   },
+   {
+    "subtitle": "남길 데이터는 볼륨에",
+    "visual": {
+     "kind": "comparison",
+     "left": "컨테이너 안에만: 사라짐",
+     "right": "볼륨에 저장: 남음",
+     "difference": "컨테이너를 지우면",
+     "highlight": "right"
+    },
+    "narration": "그니깐, 컨테이너는 지워져도 볼륨에 둔 데이터는 남는다, 이 말이제? 즉, 남길 데이터는 볼륨에 두면 된다.",
+    "captions": [
+     "그니깐, 컨테이너는 지워져도",
+     "볼륨에 둔 데이터는 남는다, 이 말이제?",
+     "즉, 남길 데이터는 볼륨에 두면 된다."
+    ],
+    "frames": 300,
+    "direction": {
+     "place": "warehouse",
+     "props": [
+      {
+       "id": "vol",
+       "kind": "drum",
+       "label": "볼륨",
+       "slot": "left"
+      },
+      {
+       "id": "box",
+       "kind": "container",
+       "label": "컨테이너",
+       "slot": "right"
+      },
+      {
+       "id": "file",
+       "kind": "file",
+       "label": "파일",
+       "slot": null,
+       "in": "vol"
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "point",
+       "prop": "box"
+      },
+      {
+       "caption": 0,
+       "do": "vanish",
+       "prop": "box",
+       "evidence": "그니깐, 컨테이너는 지워져도"
+      },
+      {
+       "caption": 1,
+       "do": "point",
+       "prop": "vol"
+      },
+      {
+       "caption": 1,
+       "do": "glow",
+       "prop": "vol"
+      },
+      {
+       "caption": 2,
+       "do": "cheer"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "push"
+      },
+      {
+       "caption": 1,
+       "size": "medium",
+       "on": "vol",
+       "with": "actor",
+       "move": "push"
+      },
+      {
+       "caption": 2,
+       "size": "wide",
+       "on": "all",
+       "move": "pull"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "api": {
+  "speaker": "ieum",
+  "title": "버튼을 누르면 데이터는 어디서?",
+  "scenes": [
+   {
+    "subtitle": "버튼을 누르면 데이터는 어디서?",
+    "visual": {
+     "kind": "flow",
+     "steps": [
+      "앱에서 버튼 클릭",
+      "데이터는 어디서?"
+     ],
+     "highlight_steps": [
+      2
+     ]
+    },
+    "narration": "앱에서 버튼을 누르면, 데이터는 어디서 오는 거예요?",
+    "captions": [
+     "앱에서 버튼을 누르면,",
+     "데이터는 어디서 오는 거예요?"
+    ],
+    "frames": 125,
+    "direction": {
+     "place": "town",
+     "props": [
+      {
+       "id": "app",
+       "kind": "laptop",
+       "label": "앱",
+       "slot": "left"
+      },
+      {
+       "id": "srv",
+       "kind": "server",
+       "label": "서버",
+       "slot": "right"
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "point",
+       "prop": "app"
+      },
+      {
+       "caption": 0,
+       "do": "pop",
+       "prop": "app"
+      },
+      {
+       "caption": 1,
+       "do": "think"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "push"
+      },
+      {
+       "caption": 1,
+       "size": "medium",
+       "on": "actor",
+       "move": "push"
+      }
+     ]
+    }
+   },
+   {
+    "subtitle": "요청",
+    "visual": {
+     "kind": "flow",
+     "steps": [
+      "앱 → 서버",
+      "요청: 주문 목록 주세요"
+     ],
+     "highlight_steps": [
+      2
+     ]
+    },
+    "narration": "앱이 서버에 부탁을 보내요. 이게 요청이에요. 예를 들면, 내 주문 목록을 달라고요.",
+    "captions": [
+     "앱이 서버에 부탁을 보내요.",
+     "이게 요청이에요.",
+     "예를 들면, 내 주문 목록을 달라고요."
+    ],
+    "frames": 231,
+    "direction": {
+     "place": "town",
+     "props": [
+      {
+       "id": "app",
+       "kind": "laptop",
+       "label": "앱",
+       "slot": "left"
+      },
+      {
+       "id": "srv",
+       "kind": "server",
+       "label": "서버",
+       "slot": "right"
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "point",
+       "prop": "srv"
+      },
+      {
+       "caption": 0,
+       "do": "send",
+       "prop": "app",
+       "to": "srv"
+      },
+      {
+       "caption": 1,
+       "do": "send",
+       "prop": "app",
+       "to": "srv"
+      },
+      {
+       "caption": 2,
+       "do": "send",
+       "prop": "app",
+       "to": "srv"
+      },
+      {
+       "caption": 2,
+       "do": "glow",
+       "prop": "srv"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "still"
+      }
+     ]
+    }
+   },
+   {
+    "subtitle": "응답",
+    "visual": {
+     "kind": "flow",
+     "steps": [
+      "서버가 데이터 찾기",
+      "서버 → 앱",
+      "응답: 주문 목록 여기요"
+     ],
+     "highlight_steps": [
+      3
+     ]
+    },
+    "narration": "서버는 데이터를 찾아서 다시 앱으로 돌려줘요. 이게 응답이에요.",
+    "captions": [
+     "서버는 데이터를 찾아서",
+     "다시 앱으로 돌려줘요.",
+     "이게 응답이에요."
+    ],
+    "frames": 166,
+    "direction": {
+     "place": "town",
+     "props": [
+      {
+       "id": "app",
+       "kind": "laptop",
+       "label": "앱",
+       "slot": "left"
+      },
+      {
+       "id": "srv",
+       "kind": "server",
+       "label": "서버",
+       "slot": "right"
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "glow",
+       "prop": "srv"
+      },
+      {
+       "caption": 0,
+       "do": "point",
+       "prop": "srv"
+      },
+      {
+       "caption": 1,
+       "do": "send",
+       "prop": "srv",
+       "to": "app"
+      },
+      {
+       "caption": 1,
+       "do": "point",
+       "prop": "app"
+      },
+      {
+       "caption": 2,
+       "do": "pop",
+       "prop": "app"
+      },
+      {
+       "caption": 2,
+       "do": "cheer"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "still"
+      }
+     ]
+    }
+   },
+   {
+    "subtitle": "상태 코드",
+    "visual": {
+     "kind": "comparison",
+     "left": "200: 성공",
+     "right": "404: 못 찾음",
+     "difference": "응답에 담긴 상태 코드",
+     "highlight": "both"
+    },
+    "narration": "응답에는 상태 코드도 있어요. 200은 성공, 404는 못 찾았다는 뜻이에요.",
+    "captions": [
+     "응답에는 상태 코드도 있어요.",
+     "200은 성공,",
+     "404는 못 찾았다는 뜻이에요."
+    ],
+    "frames": 207,
+    "direction": {
+     "place": "town",
+     "props": [
+      {
+       "id": "ok",
+       "kind": "block",
+       "label": "200",
+       "slot": "left"
+      },
+      {
+       "id": "no",
+       "kind": "block",
+       "label": "404",
+       "slot": "right"
+      },
+      {
+       "id": "bug",
+       "kind": "bug",
+       "label": "오류",
+       "slot": null,
+       "in": "no"
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "look"
+      },
+      {
+       "caption": 1,
+       "do": "point",
+       "prop": "ok"
+      },
+      {
+       "caption": 1,
+       "do": "glow",
+       "prop": "ok"
+      },
+      {
+       "caption": 2,
+       "do": "point",
+       "prop": "no"
+      },
+      {
+       "caption": 2,
+       "do": "shake",
+       "prop": "no"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "push"
+      }
+     ]
+    }
+   },
+   {
+    "subtitle": "API = 요청과 응답의 약속",
+    "visual": {
+     "kind": "flow",
+     "steps": [
+      "API = 요청과 응답의 약속",
+      "안 되면 상태 코드 먼저 확인"
+     ],
+     "highlight_steps": [
+      1
+     ]
+    },
+    "narration": "그러니까 API는 요청과 응답을 주고받는 약속이에요. 안 될 땐 상태 코드부터 같이 봐요.",
+    "captions": [
+     "그러니까 API는",
+     "요청과 응답을 주고받는 약속이에요.",
+     "안 될 땐 상태 코드부터 같이 봐요."
+    ],
+    "frames": 264,
+    "direction": {
+     "place": "town",
+     "props": [
+      {
+       "id": "app",
+       "kind": "laptop",
+       "label": "앱",
+       "slot": "left"
+      },
+      {
+       "id": "srv",
+       "kind": "server",
+       "label": "서버",
+       "slot": "right"
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "nod"
+      },
+      {
+       "caption": 1,
+       "do": "send",
+       "prop": "app",
+       "to": "srv"
+      },
+      {
+       "caption": 1,
+       "do": "send",
+       "prop": "srv",
+       "to": "app"
+      },
+      {
+       "caption": 2,
+       "do": "wave"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "still"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "cache": {
+  "speaker": "suseong",
+  "title": "캐시는 왜 빠를까?",
+  "scenes": [
+   {
+    "subtitle": "캐시는 왜 빠를까?",
+    "visual": {
+     "kind": "flow",
+     "steps": [
+      "매번 처음부터 찾기?",
+      "찾은 건 가까이 두기"
+     ],
+     "highlight_steps": [
+      2
+     ]
+    },
+    "narration": "매번 처음부터 다시 찾는다고요? 저라면 한 번 찾은 건 가까이 둬요.",
+    "captions": [
+     "매번 처음부터 다시 찾는다고요?",
+     "저라면 한 번 찾은 건 가까이 둬요."
+    ],
+    "frames": 159,
+    "direction": {
+     "place": "library",
+     "props": [
+      {
+       "id": "cache",
+       "kind": "shelf",
+       "label": "캐시",
+       "slot": "left"
+      },
+      {
+       "id": "db",
+       "kind": "drum",
+       "label": "DB",
+       "slot": "right"
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "point",
+       "prop": "db"
+      },
+      {
+       "caption": 1,
+       "do": "point",
+       "prop": "cache"
+      },
+      {
+       "caption": 1,
+       "do": "pop",
+       "prop": "cache"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "push"
+      },
+      {
+       "caption": 1,
+       "size": "medium",
+       "on": "cache",
+       "with": "actor",
+       "move": "push"
+      }
+     ]
+    }
+   },
+   {
+    "subtitle": "캐시가 없으면",
+    "visual": {
+     "kind": "flow",
+     "steps": [
+      "캐시가 없으면",
+      "찾을 때마다 DB까지",
+      "같은 질문 100번: DB도 100번"
+     ],
+     "highlight_steps": [
+      3
+     ]
+    },
+    "narration": "앱이 데이터를 찾을 때마다 DB까지 다녀온다고 해 보죠. 같은 걸 100번 물으면, 100번 다녀와요.",
+    "captions": [
+     "앱이 데이터를 찾을 때마다",
+     "DB까지 다녀온다고 해 보죠.",
+     "같은 걸 100번 물으면, 100번 다녀와요."
+    ],
+    "frames": 214,
+    "direction": {
+     "place": "library",
+     "props": [
+      {
+       "id": "app",
+       "kind": "laptop",
+       "label": "앱",
+       "slot": "left"
+      },
+      {
+       "id": "db",
+       "kind": "drum",
+       "label": "DB",
+       "slot": "right"
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "point",
+       "prop": "app"
+      },
+      {
+       "caption": 1,
+       "do": "send",
+       "prop": "app",
+       "to": "db"
+      },
+      {
+       "caption": 1,
+       "do": "send",
+       "prop": "db",
+       "to": "app"
+      },
+      {
+       "caption": 2,
+       "do": "send",
+       "prop": "app",
+       "to": "db"
+      },
+      {
+       "caption": 2,
+       "do": "send",
+       "prop": "db",
+       "to": "app"
+      },
+      {
+       "caption": 2,
+       "do": "send",
+       "prop": "app",
+       "to": "db"
+      },
+      {
+       "caption": 2,
+       "do": "send",
+       "prop": "db",
+       "to": "app"
+      },
+      {
+       "caption": 2,
+       "do": "shrug"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "still"
+      }
+     ]
+    }
+   },
+   {
+    "subtitle": "캐시 = 가까이 둔 복사본",
+    "visual": {},
+    "narration": "그래서 자주 쓰는 결과를 가까운 곳에 복사해 둬요. 이게 캐시예요.",
+    "captions": [
+     "그래서 자주 쓰는 결과를",
+     "가까운 곳에 복사해 둬요.",
+     "이게 캐시예요."
+    ],
+    "frames": 159,
+    "direction": {
+     "place": "library",
+     "props": [
+      {
+       "id": "cache",
+       "kind": "shelf",
+       "label": "캐시",
+       "slot": "left"
+      },
+      {
+       "id": "db",
+       "kind": "drum",
+       "label": "DB",
+       "slot": "right"
+      },
+      {
+       "id": "orig",
+       "kind": "file",
+       "label": "데이터",
+       "slot": null,
+       "in": "db"
+      },
+      {
+       "id": "copy",
+       "kind": "file",
+       "label": "데이터",
+       "slot": null
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "hold",
+       "prop": "copy"
+      },
+      {
+       "caption": 1,
+       "do": "put",
+       "prop": "copy",
+       "to": "cache"
+      },
+      {
+       "caption": 2,
+       "do": "point",
+       "prop": "cache"
+      },
+      {
+       "caption": 2,
+       "do": "glow",
+       "prop": "cache"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "push"
+      },
+      {
+       "caption": 2,
+       "size": "medium",
+       "on": "cache",
+       "with": "actor",
+       "move": "push"
+      }
+     ]
+    }
+   },
+   {
+    "subtitle": "캐시가 있으면",
+    "visual": {
+     "kind": "flow",
+     "steps": [
+      "같은 데이터를 또 찾으면",
+      "캐시에서 바로 꺼냄",
+      "DB까지 안 가서 빠름"
+     ],
+     "highlight_steps": [
+      3
+     ]
+    },
+    "narration": "다음에 또 찾으면, 캐시에서 바로 꺼내요. DB까지 안 가니까 빠르죠.",
+    "captions": [
+     "다음에 또 찾으면,",
+     "캐시에서 바로 꺼내요.",
+     "DB까지 안 가니까 빠르죠."
+    ],
+    "frames": 159,
+    "direction": {
+     "place": "library",
+     "props": [
+      {
+       "id": "app",
+       "kind": "laptop",
+       "label": "앱",
+       "slot": "left"
+      },
+      {
+       "id": "cache",
+       "kind": "shelf",
+       "label": "캐시",
+       "slot": "right"
+      },
+      {
+       "id": "copy",
+       "kind": "file",
+       "label": "데이터",
+       "slot": null,
+       "in": "cache"
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "send",
+       "prop": "app",
+       "to": "cache"
+      },
+      {
+       "caption": 0,
+       "do": "point",
+       "prop": "cache"
+      },
+      {
+       "caption": 1,
+       "do": "send",
+       "prop": "cache",
+       "to": "app"
+      },
+      {
+       "caption": 1,
+       "do": "glow",
+       "prop": "cache"
+      },
+      {
+       "caption": 2,
+       "do": "pop",
+       "prop": "app"
+      },
+      {
+       "caption": 2,
+       "do": "nod"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "still"
+      }
+     ]
+    }
+   },
+   {
+    "subtitle": "원본이 바뀌면",
+    "visual": {
+     "kind": "flow",
+     "steps": [
+      "DB의 원본이 바뀌면",
+      "캐시: 옛날 값일 수 있음"
+     ],
+     "highlight_steps": [
+      2
+     ]
+    },
+    "narration": "자, 조건 하나 바꿔 보죠. 원본이 바뀌면요? 캐시엔 옛날 값이 남아 있을 수 있어요.",
+    "captions": [
+     "자, 조건 하나 바꿔 보죠.",
+     "원본이 바뀌면요?",
+     "캐시엔 옛날 값이 남아 있을 수 있어요."
+    ],
+    "frames": 195,
+    "direction": {
+     "place": "library",
+     "props": [
+      {
+       "id": "cache",
+       "kind": "shelf",
+       "label": "캐시",
+       "slot": "left"
+      },
+      {
+       "id": "db",
+       "kind": "drum",
+       "label": "DB",
+       "slot": "right"
+      },
+      {
+       "id": "copy",
+       "kind": "file",
+       "label": "데이터",
+       "slot": null,
+       "in": "cache"
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "think"
+      },
+      {
+       "caption": 1,
+       "do": "point",
+       "prop": "db"
+      },
+      {
+       "caption": 1,
+       "do": "shake",
+       "prop": "db"
+      },
+      {
+       "caption": 2,
+       "do": "point",
+       "prop": "cache"
+      },
+      {
+       "caption": 2,
+       "do": "shake",
+       "prop": "cache"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "push"
+      },
+      {
+       "caption": 2,
+       "size": "medium",
+       "on": "cache",
+       "with": "actor",
+       "move": "push"
+      }
+     ]
+    }
+   },
+   {
+    "subtitle": "캐시에 둘 데이터",
+    "visual": {
+     "kind": "flow",
+     "steps": [
+      "자주 찾고 잘 안 바뀌면: 캐시",
+      "계좌 잔액이라면?"
+     ],
+     "highlight_steps": [
+      1
+     ]
+    },
+    "narration": "자주 찾고 잘 안 바뀌는 데이터면, 전 캐시에 둬요. 그럼, 계좌 잔액이라면요?",
+    "captions": [
+     "자주 찾고 잘 안 바뀌는 데이터면,",
+     "전 캐시에 둬요.",
+     "그럼, 계좌 잔액이라면요?"
+    ],
+    "frames": 221,
+    "direction": {
+     "place": "library",
+     "props": [
+      {
+       "id": "cache",
+       "kind": "shelf",
+       "label": "캐시",
+       "slot": "left"
+      },
+      {
+       "id": "db",
+       "kind": "drum",
+       "label": "DB",
+       "slot": "right"
+      },
+      {
+       "id": "copy",
+       "kind": "file",
+       "label": "데이터",
+       "slot": null,
+       "in": "cache"
+      }
+     ],
+     "cues": [
+      {
+       "caption": 0,
+       "do": "point",
+       "prop": "cache"
+      },
+      {
+       "caption": 1,
+       "do": "glow",
+       "prop": "cache"
+      },
+      {
+       "caption": 1,
+       "do": "nod"
+      },
+      {
+       "caption": 2,
+       "do": "shrug"
+      }
+     ],
+     "shots": [
+      {
+       "caption": 0,
+       "size": "wide",
+       "on": "all",
+       "move": "push"
+      },
+      {
+       "caption": 2,
+       "size": "medium",
+       "on": "actor",
+       "move": "push"
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

@@ -43,6 +43,28 @@ export const ease = (t: number) => {
 };
 export const mix = (a: number, b: number, t: number) => a + (b - a) * t;
 
+/** 아직 없거나 이미 사라진 소품의 빈자리를 비추지 않게, 그런 동안은 화자를 비춘다. */
+const shown = (cuts: Cut[], plan: Direction, acts: Act[], born: Map<string, number>): Cut[] => {
+  const goneAt = (id: string) => {
+    const act = acts.find((one) => one.prop === id && (one.do === "push" || one.do === "vanish"));
+    if (!act) return Infinity;
+    return Math.round(act.do === "push" ? mix(act.start, act.end, HIT) + 26 : act.start + 10); // propAt에서 크기가 0이 되는 때
+  };
+  // 놓인 자리가 없는 작은 것은 원래 화자를 비춘다
+  const floor = new Set(plan.props.filter(({ at }) => at).map(({ id }) => id));
+  const seen = (id: string | undefined, at: number) => !id || !floor.has(id) || ((born.get(id) ?? 0) <= at + 8 && at < goneAt(id));
+  const left = (id: string | undefined) => (id && floor.has(id) ? goneAt(id) : Infinity);
+  // 도중에 사라지면 SHORT를 채운 뒤에 나눈다. 나눈 뒤쪽에서 남은 것이 또 사라지면 다시 나눈다(대상이 둘이라 두 번까지)
+  const split = (shot: Cut): Cut[] => {
+    const at = Math.max(Math.min(left(shot.on), left(shot.with)), shot.from + SHORT);
+    if (shot.to - at < SHORT) return [shot]; // 사라진 자리를 잠깐 보는 것은 둔다
+    const gone = left(shot.on) <= at;
+    return [{ ...shot, to: at }, ...split({ ...shot, on: gone ? "actor" : shot.on, with: gone || left(shot.with) <= at ? undefined : shot.with, from: at })];
+  };
+  // 컷을 시작할 때 없는 것은 처음부터 뺀다
+  return cuts.flatMap((cut) => split({ ...cut, on: seen(cut.on, cut.from) ? cut.on : "actor", with: seen(cut.on, cut.from) && seen(cut.with, cut.from) ? cut.with : undefined }));
+};
+
 export const resolve = (scene: Scene, plan: Direction): Resolved => {
   const beats = beatsOf(scene);
   const when = ([on, n, part]: At) => {
@@ -108,17 +130,20 @@ export const resolve = (scene: Scene, plan: Direction): Resolved => {
   const arrive = (from: number) => moves.find((move) => move.start <= from + 30 && from < move.end)?.end ?? from;
   const fixed = plan.shots.filter(({ soft }) => !soft).map((shot) => ({ ...shot, from: shot.size === "detail" ? Math.round(arrive(when(shot.at))) : when(shot.at) }));
   const wanted = [...fixed, ...plan.shots.filter(({ soft }) => soft).map((shot) => ({ ...shot, from: when(shot.at) })).filter(({ from }) => fixed.every((one) => Math.abs(one.from - from) >= SHORT))].sort((a, b) => a.from - b.from);
+  // 처음 볼 물건이 아직 나오지 않았으면 그때까지 화자를 비춘다. 없으면 빈 배경만 보인다
+  const [opening] = wanted;
+  if (opening && opening.on !== "all" && opening.from >= SHORT) wanted.unshift({ at: ["step", 0, 0], size: "medium", on: "actor", move: "push", high: 0.15, from: 0 });
   const cuts: Cut[] = [];
   wanted.forEach((shot, n) => {
     const last = cuts.at(-1);
     const from = last ? Math.max(shot.from, last.from + SHORT + 6) : 0;
-    const next = wanted.slice(n + 1).find((one) => one.from > shot.from)?.from ?? scene.frames;
+    const next = wanted.slice(n + 1).find((one) => one.from > shot.from && scene.frames - one.from >= SHORT)?.from ?? scene.frames;
     if (last && next - from < SHORT) return;
     if (last) last.to = from;
     cuts.push({ ...shot, from, to: scene.frames });
   });
   const from = new Map(plan.props.map((prop) => [prop.id, prop.from ? when(prop.from) : -99]));
-  return { plan, frames: scene.frames, acts, moves, turns, cuts, from };
+  return { plan, frames: scene.frames, acts, moves, turns, cuts: shown(cuts, plan, acts, from), from };
 };
 
 export type ActorState = { at: Floor; yaw: number; pace: number; stride: number; act?: Act; since: number; holding?: string };
@@ -196,7 +221,7 @@ export const linesAt = ({ acts, moves }: Resolved, frame: number): Line[] =>
   });
 
 export type Lens = { eye: [number, number, number]; look: [number, number, number] };
-const TAN = Math.tan((21 * Math.PI) / 180) * (1080 / 1920); // 거리 1에서 보이는 폭의 절반
+export const TAN = Math.tan((21 * Math.PI) / 180) * (1080 / 1920); // 거리 1에서 보이는 폭의 절반
 
 /** 컷마다 카메라가 있을 곳과 볼 곳. */
 export const lensAt = (scene: Resolved, frame: number): Lens & { cut: Cut } => {
@@ -229,6 +254,18 @@ export const lensAt = (scene: Resolved, frame: number): Lens & { cut: Cut } => {
   // 놓인 것이 화면보다 넓게 퍼져 있어도 화자는 늘 보인다
   const room = Math.max(0, far * TAN * 0.86 - 0.85);
   if (cut.on === "all" || (cut.with === "actor" && cut.move !== "track")) x = clamp(x, actor[0] - room, actor[0] + room);
+  // 물건만 비추다 화자가 화면 끝에 반쯤 걸리면 함께 담는다. 컷 안에서 튀지 않게 컷이 끝날 때의 자리로 정한다
+  if (cut.on !== "all" && cut.on !== "actor" && !cut.with) {
+    const stands = actorAt(scene, cut.to - 1).at[0];
+    const off = Math.abs(stands - x);
+    if (off > far * TAN - 0.55 && off < far * TAN + 0.6) [x, far] = [(x + stands) / 2, clamp(Math.max(far, (off / 2 + 0.8) / TAN), near, 11)];
+  }
+  // 빨리 건너가는 화자는 평균 위치보다 앞서 화면 끝에 잘린다. 컷 안에서 튀지 않게 컷 전체를 같은 거리만큼 물러선다
+  if (cut.with === "actor" && cut.move !== "track") {
+    let off = 0;
+    for (let at = cut.from; at < cut.to; at += 2) off = Math.max(off, Math.abs(actorAt(scene, at).at[0] - (follow(at)[0] + place(cut.on)[0]) / 2));
+    far = clamp(Math.max(far, (off + 0.75) / TAN), near, 11);
+  }
   // 얼굴이 보이는 쪽에 선다. 걷는 동안 뒤집히지 않게 컷이 끝날 때의 자리로 정한다
   const turned = actorAt(scene, (cut.from + cut.to) / 2).yaw;
   const side = cut.on === "actor" || cut.on === "all" ? (Math.abs(turned) > 0.2 ? Math.sign(turned) : n % 2 ? 1 : -1) : actorAt(scene, cut.to - 1).at[0] < place(cut.on)[0] ? 1 : -1;

@@ -11,7 +11,7 @@ import os
 import re
 import subprocess
 import wave
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,7 +23,7 @@ from common.exceptions import DoesNotFitError, FatalError, ManualRequiredError, 
 from common.private_folder import make_private_folder
 from ports.speech import Word, words_match
 from storyboard.direction import direct
-from storyboard.pilot import validate_saved
+from storyboard.pilot import Scene, validate_saved
 
 # 임시값. 영상 규격은 팀에서 아직 정하지 않았다 (BEF-5)
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
@@ -34,6 +34,8 @@ _LEANS_BACK = re.compile(
     r"(?:것|거|건|게|걸|수|때|줄|뿐|만큼)(?:[은는이가을를도만에로]|$)|것|거[다예야]"
 )
 _LEANS_ON = re.compile(r"[A-Za-z0-9]+|새|예전|이|그|저|더|안|못|잘|한|두|첫|수|그대로")
+# 조사나 어미 없이 끝난 낱말("제한")은 뒷말("시간")과 한 덩어리일 때가 많아 되도록 안 끊는다
+_CLOSED = re.compile(r".*[은는이가을를에서로고며면도와과의다요죠지까만럼해게어아건걸것.,?!]")
 STEP_FRAMES = 23  # 한 단계를 보여 주는 가장 짧은 시간. remotion/src/beats.ts의 STEP과 같다
 BACKGROUNDS = ("room", "office", "warehouse", "cafe")  # remotion/src/Stage.tsx에 있는 배경
 # TIL의 질문에 이 말이 있으면 고르는 배경. 위에 적은 것부터 본다
@@ -53,6 +55,8 @@ _DOES_NOT_FIT = 2  # render.mjs의 종료 코드
 _ENV = ("PATH", "HOME", "SYSTEMROOT", "USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP")
 
 type _Piece = tuple[str, int]  # 글, 나오는 프레임
+# 장면과 자막을 받아 장면마다 연출 계획을 준다. 못 만든 장면은 None이다
+type Stager = Callable[[str, list[Scene], list[list[str]]], list[dict[str, Any] | None]]
 
 
 @dataclass(frozen=True)
@@ -94,12 +98,17 @@ def choose_background(question: str) -> str:
 
 
 def make_timeline(
-    storyboard: dict[str, Any], timings: bytes, timings_sha256: str, background: str
+    storyboard: dict[str, Any],
+    timings: bytes,
+    timings_sha256: str,
+    background: str,
+    stager: Stager | None = None,
 ) -> dict[str, Any]:
     """장면마다 무엇을 몇 프레임 동안 보여 줄지 정한다. 그대로 make_video와 Remotion에 넘긴다.
 
     timings는 M01이 만든 timings.json의 내용, timings_sha256은 M01이 State로 넘긴 해시다.
     background는 장면의 글에 어울리는 장소가 없을 때 쓴다.
+    stager가 없거나 못 만든 장면은 콘티 글의 낱말로 정하는 규칙 연출을 쓴다.
     """
     if background not in BACKGROUNDS:
         raise FatalError(f"없는 배경입니다. 고를 수 있는 배경: {', '.join(BACKGROUNDS)}")
@@ -150,14 +159,20 @@ def make_timeline(
                 "audio_sha256": spoken.audio_sha256,
             }
         )
-    for made, plan in zip(scenes, direct(board.scenes, said, background), strict=True):
-        made["direction"] = plan
+    rules = direct(board.scenes, said, background)
+    staged = stager(board.title, list(board.scenes), said) if stager else [None] * len(rules)
+    for n, (made, rule, plan) in enumerate(zip(scenes, rules, staged, strict=True)):
+        # 앞 장면이 다른 방식의 연출이면 걸어서 이어지지 않으므로 끊는다
+        if plan is None and n and staged[n - 1] is not None and rule["transition"] == "walk":
+            rule = {**rule, "transition": "cut"}
+        made["direction"] = plan or rule
     return {
         # 화면에는 쓰지 않는다. M03이 지금 고른 콘티와 음성의 것인지 확인한다
         "candidate_id": board.candidate_id,
         "version": board.version,
         "timings_sha256": timings_sha256,
         "speaker": board.speaker_id,
+        "title": board.title,
         "background": background,
         "width": WIDTH,
         "height": HEIGHT,
@@ -222,18 +237,20 @@ def _clings(before: str, after: str) -> bool:
 
 def _even(clause: list[_Piece]) -> list[_Piece]:
     """자막 수와 어색하게 끊은 곳이 가장 적은 것 중에서 길이가 가장 고르게 나눈다."""
-    # 자막 수+어색한 곳, 길이 제곱의 합, 자막
-    best: list[tuple[int, int, list[_Piece]]] = [(0, 0, [])]
+    # 자막 수+어색한 곳, 명사에서 끊은 수, 길이 제곱의 합, 자막
+    best: list[tuple[int, int, int, list[_Piece]]] = [(0, 0, 0, [])]
     for end in range(1, len(clause) + 1):
         options = []
-        for begin, (count, squares, parts) in enumerate(best):
+        for begin, (count, bare, squares, parts) in enumerate(best):
             text = " ".join(text for text, _ in clause[begin:end])
             if len(text) <= CAPTION_LENGTH or begin == end - 1:
                 part = (text, clause[begin][1])
                 split = begin > 0 and _clings(clause[begin - 1][0], clause[begin][0])
-                options.append((count + 1 + split, squares + len(text) ** 2, [*parts, part]))
+                noun = begin > 0 and not _CLOSED.fullmatch(clause[begin - 1][0])
+                cost = count + 1 + split + noun
+                options.append((cost, bare + noun, squares + len(text) ** 2, [*parts, part]))
         best.append(min(options))
-    return best[-1][2]
+    return best[-1][3]
 
 
 def make_video(

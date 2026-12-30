@@ -102,14 +102,32 @@ def test_scenes_move_to_the_place_their_words_name() -> None:
     assert [one["transition"] for one in made] == ["cut", "cut", "walk"]
 
 
-def test_unknown_topic_uses_the_chosen_background_and_numbered_blocks() -> None:
+def test_unknown_topic_uses_the_chosen_background_and_labelled_blocks() -> None:
     made = plan("가나다", "라마바")
 
     assert made["place"] == "room"
     assert [(prop["kind"], prop["label"]) for prop in made["props"]] == [
-        ("block", "1"),
-        ("block", "2"),
+        ("block", "가나다"),
+        ("block", "라마바"),
     ]
+
+
+def test_a_comparison_of_unknown_words_still_has_two_sides_to_show() -> None:
+    visual = {
+        "kind": "comparison",
+        "left": "변경 전: 장소 7곳, 장소당 장면 0.6초",
+        "right": "변경 후: 장소 7곳, 장소당 장면 0.2초",
+        "difference": "장면 길이",
+        "highlight": "right",
+    }
+    text = {"narration": "말한다.", "subtitle": "제목", "screen": "화면", "evidence_refs": []}
+    scene = DiagramScene.model_validate({**text, "visual_type": "diagram", "visual": visual})
+
+    made = direct([scene], [["전에는", "이제는"]], "room")[0]
+
+    left, right = made["props"]
+    assert left["at"][0] < 0 < right["at"][0]
+    assert {cue.get("prop") for cue in made["cues"]} >= {left["id"], right["id"]}
 
 
 def test_steps_start_with_the_caption_that_says_them() -> None:
