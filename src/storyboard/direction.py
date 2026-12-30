@@ -332,7 +332,12 @@ def _ops(scene: Scene, starts: Sequence[Sequence[float]]) -> list[_Op]:
 
 def _said(op: _Op) -> tuple[Any, ...]:
     """같은 말인지 견줄 값. 아는 대상이 없으면 단계가 다를 때 다른 말로 본다."""
-    return op.relation, op.holders, op.items, op.holders or op.items or op.at[1]
+    return op.relation, _unsure(op), op.holders, op.items, op.holders or op.items or op.at[1]
+
+
+def _unsure(op: _Op) -> bool:
+    """하지 않았거나 아직 모르는 일인가. 일어난 일로 그리지 않는다."""
+    return (op.relation in _CHANGES and op.doubt) or (op.relation != "show" and op.denied)
 
 
 def _read(text: str, at: _At) -> _Op:
@@ -411,7 +416,7 @@ def _act(stage: _Stage, ops: list[_Op], purpose: str, middle: float) -> None:
     holder = ""  # 바로 앞에서 다룬 곳. "파일 저장"처럼 어디인지 빠진 글에 쓴다
     for op in ops:
         at, relation = op.at, op.relation
-        if (relation in _CHANGES and op.doubt) or (relation != "show" and op.denied):
+        if _unsure(op):
             relation = "doubt"
         elif relation == "remove" and not op.holders:
             # "파일 삭제"는 담긴 곳을 지우는 일이 아니다. "삭제 후:"만 있으면 지우지 않는다

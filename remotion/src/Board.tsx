@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { interpolate, useCurrentFrame } from "remotion";
-import { beatsOf, resultOf, RISE } from "./beats";
+import { beatsOf, isStrong, resultOf, RISE } from "./beats";
 import { Code } from "./Code";
 import { Fit, keepOptions } from "./Fit";
 import type { Scene } from "./props";
@@ -26,11 +26,11 @@ const Line = ({ size, color, width = 940, height = 240, children }: { size: numb
 );
 
 /** 지금 단계 하나만 보여 준다. 결과가 있으면 결과를 더 크게 쓴다. */
-const Flow = ({ steps, on, beats, results, theme }: { steps: string[]; on: number[]; beats: number[]; results: number[]; theme: Theme }) => {
+const Flow = ({ steps, on, beats, results, theme }: { steps: string[]; on: boolean[]; beats: number[]; results: number[]; theme: Theme }) => {
   const frame = useCurrentFrame();
   const now = Math.max(0, beats.findLastIndex((beat) => beat <= frame));
   const { name, result } = split(steps[now]);
-  const strong = on.includes(now + 1) ? theme.accent : theme.ink;
+  const strong = on[now] ? theme.accent : theme.ink;
   return (
     <Rise key={now} from={now ? beats[now] : -RISE}>
       <Line size={result ? 62 : 96} color={result ? theme.ink : strong}>
@@ -82,11 +82,10 @@ export const Board = ({ scene, theme }: { scene: Scene; theme: Theme }) => {
   const { visual } = scene;
   if ("steps" in visual) {
     const results = visual.steps.map((_, n) => resultOf(scene, n));
-    return <Flow steps={visual.steps} on={visual.highlight_steps} beats={beats} results={results} theme={theme} />;
+    return <Flow steps={visual.steps} on={visual.steps.map((_, n) => isStrong(visual, n))} beats={beats} results={results} theme={theme} />;
   }
   if ("left" in visual) {
-    const on = [visual.highlight !== "right", visual.highlight !== "left"];
-    return <Pair sides={[visual.left, visual.right]} on={on} title={visual.difference} beats={beats} theme={theme} />;
+    return <Pair sides={[visual.left, visual.right]} on={[isStrong(visual, 0), isStrong(visual, 1)]} title={visual.difference} beats={beats} theme={theme} />;
   }
   if ("code" in visual) return <Code language={visual.language} code={visual.code} on={visual.highlight_lines} from={beats[1]} />;
   return null;

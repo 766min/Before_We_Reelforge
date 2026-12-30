@@ -36,6 +36,10 @@ export const resultOf = (scene: Scene, step: number): number => {
   return Math.min(Math.max(last, beats[step] + 12), end - STEP);
 };
 
+/** 콘티가 강조하라고 한 단계나 비교의 한쪽인가. */
+export const isStrong = (visual: Scene["visual"], n: number): boolean =>
+  "steps" in visual ? visual.highlight_steps.includes(n + 1) : "left" in visual && visual.highlight !== (n ? "left" : "right");
+
 /** 콘티가 강조하라고 한 일이 벌어지는 때. 카메라와 화자가 여기에 반응한다. */
 export const punchOf = (scene: Scene): number => {
   const beats = beatsOf(scene);

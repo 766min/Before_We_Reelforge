@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { interpolate, useCurrentFrame } from "remotion";
-import { beatsOf, resultOf, RISE, STEP } from "./beats";
+import { beatsOf, isStrong, resultOf, RISE, STEP } from "./beats";
 import { Fit, keepOptions } from "./Fit";
 import type { Scene } from "./props";
 
@@ -14,8 +14,10 @@ const MOVES: Record<string, (t: number) => string> = {
 
 const shown = (frame: number, from: number) => interpolate(frame, [from, from + RISE], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
 
+const ACCENT = "#b23a2a"; // 콘티가 강조한 글자와 바느질. 천 색 위에서 읽힌다
+
 /** 작은 천 이름표. 소품의 이름표와 같은 모양이라 아래의 큰 자막과 헷갈리지 않는다. */
-export const Label = ({ from = -RISE, how = "rise", children }: { from?: number; how?: string; children: ReactNode }) => {
+export const Label = ({ from = -RISE, how = "rise", strong = false, children }: { from?: number; how?: string; strong?: boolean; children: ReactNode }) => {
   const t = shown(useCurrentFrame(), from);
   return (
     <Fit width={940} height={260}>
@@ -27,7 +29,7 @@ export const Label = ({ from = -RISE, how = "rise", children }: { from?: number;
             padding: "30px 60px 32px",
             borderRadius: 22,
             background: "#fff6e2",
-            outline: "2px dashed #dcc49c",
+            outline: strong ? `4px dashed ${ACCENT}` : "2px dashed #dcc49c",
             outlineOffset: -12,
             boxShadow: "0 4px 14px rgba(30,18,10,0.18)",
             color: "#3a2a20",
@@ -68,12 +70,14 @@ export const Caption = ({ scene, how }: { scene: Scene; how: string }) => {
   const cut = part.lastIndexOf(": ");
   // 짧은 결과는 그 말을 할 때 나온다
   const [name, result] = cut < 0 || part.length - cut > 16 ? [part, ""] : [part.slice(0, cut), part.slice(cut + 2)];
+  const strong = isStrong(visual, now);
+  const accent = strong ? { color: ACCENT } : {}; // 결과가 있으면 결과만 강조한다
   const from = now + k ? Math.round(beats[now] + starts[k] * room) : -RISE;
   return (
-    <Label key={`${now}-${k}`} from={from} how={how}>
+    <Label key={`${now}-${k}`} from={from} how={how} strong={strong}>
       {pair && <div style={{ fontSize: 32, opacity: 0.7 }}>{keepOptions(visual.difference)}</div>}
-      {keepOptions(name)}
-      {result && <span style={{ opacity: shown(frame, pair || parts.length > 1 ? from : resultOf(scene, now)) }}>: {keepOptions(result)}</span>}
+      <span style={result ? {} : accent}>{keepOptions(name)}</span>
+      {result && <span style={{ ...accent, opacity: shown(frame, pair || parts.length > 1 ? from : resultOf(scene, now)) }}>: {keepOptions(result)}</span>}
     </Label>
   );
 };

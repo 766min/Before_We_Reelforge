@@ -44,6 +44,18 @@ def test_a_possibility_or_a_question_is_not_shown_as_done() -> None:
         assert done == {"think", "waver"}, text
 
 
+@pytest.mark.parametrize("before", ["컨테이너 삭제하지 않음", "컨테이너를 삭제하면 사라질까?"])
+def test_doing_it_after_not_doing_it_is_still_shown(before: str) -> None:
+    cues = [cue for cue in plan(before, "컨테이너 삭제")["cues"] if cue.get("prop") == "container"]
+
+    assert [(cue["do"], cue["at"][1]) for cue in cues if cue["do"] in ("think", "push")] == [
+        ("think", 0),
+        ("push", 1),
+    ]
+    # 같은 말을 되풀이하면 그대로 한 번만 움직인다
+    assert did(plan("컨테이너 삭제", "컨테이너 삭제")).count(("push", "container")) == 1
+
+
 @pytest.mark.parametrize(
     ("steps", "expected"),
     [
