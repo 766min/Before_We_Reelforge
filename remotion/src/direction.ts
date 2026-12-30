@@ -43,6 +43,25 @@ export const ease = (t: number) => {
 };
 export const mix = (a: number, b: number, t: number) => a + (b - a) * t;
 
+/** 아직 없거나 이미 사라진 소품의 빈자리를 비추지 않게, 그런 동안은 화자를 비춘다. */
+const shown = (cuts: Cut[], plan: Direction, acts: Act[], born: Map<string, number>): Cut[] => {
+  const goneAt = (id: string) => {
+    const act = acts.find((one) => one.prop === id && (one.do === "push" || one.do === "vanish"));
+    if (!act) return Infinity;
+    return Math.round(act.do === "push" ? mix(act.start, act.end, HIT) + 26 : act.start + 10); // propAt에서 크기가 0이 되는 때
+  };
+  // 놓인 자리가 없는 작은 것은 원래 화자를 비춘다
+  const floor = new Set(plan.props.filter(({ at }) => at).map(({ id }) => id));
+  const seen = (id: string | undefined, at: number) => !id || !floor.has(id) || ((born.get(id) ?? 0) <= at + 8 && at < goneAt(id));
+  return cuts.flatMap((cut): Cut[] => {
+    const other = seen(cut.with, cut.from) ? cut.with : undefined;
+    if (!seen(cut.on, cut.from)) return [{ ...cut, on: "actor", with: undefined }];
+    const gone = floor.has(cut.on) ? goneAt(cut.on) : Infinity;
+    if (cut.to - gone < SHORT) return [{ ...cut, with: other }]; // 사라진 자리를 잠깐 보는 것은 둔다
+    return [{ ...cut, with: other, to: gone }, { ...cut, on: "actor", with: undefined, from: gone }];
+  });
+};
+
 export const resolve = (scene: Scene, plan: Direction): Resolved => {
   const beats = beatsOf(scene);
   const when = ([on, n, part]: At) => {
@@ -121,7 +140,7 @@ export const resolve = (scene: Scene, plan: Direction): Resolved => {
     cuts.push({ ...shot, from, to: scene.frames });
   });
   const from = new Map(plan.props.map((prop) => [prop.id, prop.from ? when(prop.from) : -99]));
-  return { plan, frames: scene.frames, acts, moves, turns, cuts, from };
+  return { plan, frames: scene.frames, acts, moves, turns, cuts: shown(cuts, plan, acts, from), from };
 };
 
 export type ActorState = { at: Floor; yaw: number; pace: number; stride: number; act?: Act; since: number; holding?: string };

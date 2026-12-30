@@ -86,7 +86,7 @@ HASHING = {
         {
             "subtitle": "비밀번호를 왜 해시로?",
             "narration": "원문을 적어 두면 바로 읽혀요. 해시로 바꾸면 원문은 지워요. "
-            "백업은 지울 수 있어요.",
+            "원문 백업은 지울 수 있어요.",
             "visual": {
                 "kind": "flow",
                 "steps": ["원문 저장: 바로 읽힘", "해시 저장: 원문 삭제"],
@@ -95,7 +95,7 @@ HASHING = {
             "captions": [
                 "원문을 적어 두면,",
                 "유출될 때 바로 읽혀요.",
-                "해시로 바꾸면 원문은 지워요. 백업은 지울 수 있어요.",
+                "해시로 바꾸면 원문은 지워요. 원문 백업은 지울 수 있어요.",
             ],
         }
     ],
@@ -149,7 +149,14 @@ def broken(change: str) -> dict[str, Any]:
     if change == "removal quoted from nowhere":
         push["evidence"] = "데이터베이스를 삭제해요"
     if change == "removal that only might happen":
-        push["evidence"] = "백업은 지울 수 있어요"
+        push["evidence"] = "원문 백업은 지울 수 있어요"
+    if change == "removal of something else":
+        push["prop"] = "hash"
+    if change == "camera before it appears":
+        made["shots"][0]["on"] = "hash"
+    if change == "camera after removal":
+        made["shots"].append({"caption": 2, "size": "close", "on": "raw", "move": "still"})
+        push["caption"], made["cues"][2]["caption"] = 1, 1
     if change == "no camera":
         made["shots"] = []
     if change == "camera on nothing":
@@ -178,6 +185,9 @@ def broken(change: str) -> dict[str, Any]:
         "removal without a quote",
         "removal quoted from nowhere",
         "removal that only might happen",
+        "removal of something else",
+        "camera before it appears",
+        "camera after removal",
         "no camera",
         "camera on nothing",
         "caption out of range",
@@ -190,6 +200,25 @@ def test_a_direction_that_cannot_be_trusted_is_asked_once_more_then_dropped(chan
 
     assert run(HASHING, generate) == [None]
     assert len(generate.asked) == 2
+
+
+@pytest.mark.parametrize("target, passes", [("box", True), ("vol", False)])
+def test_a_removal_belongs_to_the_thing_named_before_it(target: str, passes: bool) -> None:
+    said = "컨테이너를 지우면 볼륨은 남아요."
+    scene = {"narration": said, "subtitle": "무엇이 남을까?", "visual": {}, "captions": [said]}
+    direction = {
+        "place": "warehouse",
+        "props": [
+            prop("box", "container", "컨테이너", "left"),
+            prop("vol", "drum", "볼륨", "right"),
+        ],
+        "cues": [{"caption": 0, "do": "vanish", "prop": target, "evidence": said}],
+        "shots": [{"caption": 0, "size": "wide", "on": "all", "move": "still"}],
+    }
+
+    made = run({"title": "볼륨", "scenes": [scene]}, Fake([direction], [direction]))
+
+    assert (made[0] is not None) is passes
 
 
 def test_the_second_answer_is_used_when_the_first_is_wrong() -> None:

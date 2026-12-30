@@ -28,7 +28,7 @@ from storyboard.direction import (
 from storyboard.pilot import Scene
 
 # 지시나 검사 기준을 바꾸면 올린다. 저장해 둔 연출을 다시 쓸지 이 값으로 가른다
-VERSION = "stage@1"
+VERSION = "stage@2"
 PLACE_NAMES = (*PLACES, "office", "cafe")
 FLOOR = (
     "container",
@@ -43,6 +43,8 @@ FLOOR = (
     "block",
 )
 HELD = ("file", "letter", "fruit", "key", "bug")  # 들거나 담는 작은 것. 이름표가 없다
+# 이름표가 없는 작은 것을 글에서 부르는 말
+_CALLED = {"file": "파일", "letter": "편지", "fruit": "커밋", "key": "키", "bug": "버그"}
 _SLOTS = {"left": (-0.95, -0.4), "right": (0.95, -0.4), "back": (0.0, -1.6)}
 _START = (0.0, 0.35)
 _TARGETED = {"put", "push", "vanish", "glow", "pop", "shake", "sleep", "waver"}
@@ -66,9 +68,11 @@ JSON 하나만 출력한다: {{"scenes": [장면마다 하나, 순서대로]}}
   do: hold put point look think gasp shrug cheer self sit nod wave push vanish glow pop shake
   sleep waver link send loop. put, link, send는 to가 필요하다. 들고 있지 않은 것은 put할 수 없다.
   push(밀어 없앰)와 vanish(사라짐)는 evidence에 그 장면의 대사나 화면 글에서 지움·사라짐을
-  단정한 구절을 그대로 옮긴다. "사라질 수 있다", "사라질까?"는 waver나 think로 그린다.
+  단정한 구절을 그대로 옮긴다. 그 구절에는 지우는 말 바로 앞에 그 소품의 이름(label)이 있어야 한다.
+  "사라질 수 있다", "사라질까?"는 waver나 think로 그린다.
 - shots: {{"caption", "size", "on", "with", "move"}} 1~4개.
   size: close detail medium wide. on: all, actor 또는 소품 id. with: null, actor 또는 소품 id.
+  아직 나타나지 않았거나 앞 자막에서 사라진 소품은 비추지 않는다.
   move: still push pull orbit crane track.
 """
 
@@ -121,6 +125,20 @@ def _require(ok: object, reason: str) -> None:
         raise ValueError(reason)
 
 
+def _about(quote: str, target: str, props: dict[str, _Prop]) -> bool:
+    """지우거나 사라진다는 말의 대상이 target인지. 그 말 앞의 같은 절에서 마지막에 부른 소품이다."""
+    for gone in re.finditer(f"{_RELATIONS['remove']}|{_RELATIONS['lost']}", quote):
+        before = _plain(re.split(r"[.?!,]", quote[: gone.start()])[-1])
+        named = []
+        for prop in props.values():
+            for name in (_plain(prop.label), _CALLED.get(prop.kind, "")):
+                if name and (at := before.rfind(name)) >= 0:
+                    named.append((at + len(name), len(name), prop.id))
+        if named and max(named)[2] == target:
+            return True
+    return False
+
+
 def check(raw: Any, scene: Scene, captions: int, corpus: str) -> _Scene:
     """장면 하나의 연출이 그릴 수 있고 콘티에 근거가 있는지. 아니면 이유를 담은 ValueError."""
     try:
@@ -160,9 +178,8 @@ def check(raw: Any, scene: Scene, captions: int, corpus: str) -> _Scene:
             inside[cue.prop] = cue.to
         if cue.do in ("push", "vanish") and cue.prop:
             quote = cue.evidence or ""
-            gone = re.search(f"{_RELATIONS['remove']}|{_RELATIONS['lost']}", quote)
             sure = not (_DOUBT.search(quote) or _NOT.search(quote))
-            _require(gone and sure and _plain(quote) in said, "evidence")
+            _require(sure and _about(quote, cue.prop, props) and _plain(quote) in said, "evidence")
             removed[cue.prop] = cue.caption
             removed |= {name: cue.caption for name, where in inside.items() if where == cue.prop}
     for prop in made.props:  # 담기지도 들리지도 않은 작은 것은 화면에 나오지 않는다
@@ -177,6 +194,10 @@ def check(raw: Any, scene: Scene, captions: int, corpus: str) -> _Scene:
     for shot in made.shots:
         _require(shot.on in ("all", "actor") or shot.on in props, "shot")
         _require(shot.other in (None, "actor") or shot.other in props, "shot")
+        for name in (shot.on, shot.other):
+            if prop := props.get(name or ""):  # 빈자리를 비추지 않는다
+                born, gone = prop.caption or 0, removed.get(prop.id, captions)
+                _require(born <= shot.caption <= gone, "hidden")
     return made
 
 

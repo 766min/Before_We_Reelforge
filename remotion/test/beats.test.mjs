@@ -53,8 +53,15 @@ test("콘티가 강조한 단계와 비교의 한쪽만 강조한다", () => {
 
 test("비교의 양쪽에서 단위가 같고 값이 다른 수치를 찾는다", () => {
   const values = (left, right) => amountsOf(left, right)?.map(({ value }) => value) ?? null;
-  assert.deepEqual(values("변경 전: 장소 7곳, 장면 0.6초", "변경 후: 장소 7곳, 장면 0.2초"), [0.6, 0.2]);
+  assert.deepEqual(values("변경 전: 0.6초", "변경 후: 0.2초"), [0.6, 0.2]);
+  assert.deepEqual(values("전: 1,000건", "후: 500건"), [1000, 500]);
+  assert.deepEqual(values("전: 장소 7곳, 장면 0.6초", "후: 장소 7곳, 장면 0.2초"), [0.6, 0.2]);
+  assert.equal(values("전: 장소 7곳, 장면 0.6초", "후: 장소 3곳, 장면 0.2초"), null);
+  assert.equal(values("-5%", "-10%"), null);
+  assert.equal(values("1,00건", "1,50건"), null);
   assert.deepEqual(values("작업: 13분 40초", "제한: 20분"), [820, 1200]);
   assert.equal(values("200: 성공", "404: 못 찾음"), null);
   assert.equal(values("7곳", "3초"), null);
+  // 뜻이 하나로 정해지지 않으면 원문을 글로 보여 준다
+  for (const side of ["-5%", "10~20%", "5% 이하", "3초 5초", "1초 200ms", "1,00건", "아주 긴 비교 대상의 이름: 3%"]) assert.equal(values(side, "40%"), null, side);
 });

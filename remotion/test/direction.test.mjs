@@ -85,3 +85,19 @@ test("물건과 화자를 함께 비추는 컷은 건너가는 화자를 화면 
     before = { cut, x: look[0] };
   }
 });
+
+test("아직 없거나 사라진 소품의 빈자리는 비추지 않는다", () => {
+  const shot = (step, on) => ({ at: ["step", step, 0], size: "close", on, move: "still", high: 0 });
+  const made = {
+    ...plan, props: [box("a", -1), { ...box("b", 1), from: ["step", 1, 0] }],
+    cues: [{ at: ["step", 0, 0.5], do: "vanish", prop: "a" }],
+    shots: [shot(0, "b"), shot(1, "a")],
+  };
+  const scene = resolve({ ...sceneOf(300), direction: made }, made);
+  assert.deepEqual(scene.cuts.map(({ on }) => on), ["actor", "actor"]);
+
+  const stays = { ...made, shots: [shot(0, "a")] };
+  const after = resolve({ ...sceneOf(300), direction: stays }, stays);
+  assert.deepEqual(after.cuts.map(({ on }) => on), ["a", "actor"]);
+  assert.equal(propAt(after, stays.props[0], after.cuts[1].from).size, 0);
+});

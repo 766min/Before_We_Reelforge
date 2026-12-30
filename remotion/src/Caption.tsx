@@ -83,6 +83,7 @@ export const Caption = ({ scene, how }: { scene: Scene; how: string }) => {
     return (
       <Label strong>
         <div style={{ fontSize: 38, opacity: 0.75 }}>{keepOptions(visual.difference)}</div>
+        {measured[0].context && <div style={{ fontSize: 40 }}>{keepOptions(measured[0].context)}</div>}
         <Bars sides={[visual.left, visual.right]} pair={measured} from={beats[1]} frame={frame} />
       </Label>
     );
