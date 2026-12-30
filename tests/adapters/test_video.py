@@ -954,8 +954,16 @@ def test_a_staged_scene_replaces_the_rule_direction() -> None:
 
 @pytest.mark.parametrize("extra", [0, 1])
 def test_final_size_boundary(
-    tools: Tools, audio: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: int
+    tools: Tools,
+    audio: list[Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    extra: int,
 ) -> None:
+    monkeypatch.setattr(video, "monotonic_ns", count(0, 1_000_000).__next__)
+    caplog.set_level(logging.INFO, logger="adapters.video")
     monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 200_000)
     tools.tail = "|" * (200_000 - 64 + extra)
     tools.picture["color_primaries"] = "bt709"
@@ -966,16 +974,36 @@ def test_final_size_boundary(
     if extra:
         command = next(call for call in tools.calls if "libx264" in call)
         assert command[command.index("-color_primaries") + 1] == "bt709"
+    measurements = capsys.readouterr().err.splitlines()
+    assert [line for line in measurements if "stage=compression " in line] == [
+        "video_stage stage=compression duration_ms=1 error_kind=none"
+    ] * extra
+
+    assert make_video(timeline(), audio, "run-1", 1, tmp_path) == made
+    assert "stage=compression " not in capsys.readouterr().err
+    assert sum("libx264" in call for call in tools.calls) == extra
     monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 63)
     with pytest.raises(ManualRequiredError, match="같은 판본"):
         make_video(timeline(), audio, "run-1", 1, tmp_path)
     assert hashlib.sha256(made.path.read_bytes()).hexdigest() == made.sha256
 
 
-@pytest.mark.parametrize("failure", ["size", "codec", "exit"])
+@pytest.mark.parametrize(
+    ("failure", "compression_error_kind"),
+    [("size", "does_not_fit"), ("codec", "none"), ("exit", "retryable")],
+)
 def test_failed_compression_leaves_no_video(
-    tools: Tools, audio: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+    tools: Tools,
+    audio: list[Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+    compression_error_kind: str,
 ) -> None:
+    monkeypatch.setattr(video, "monotonic_ns", count(0, 1_000_000).__next__)
+    caplog.set_level(logging.INFO, logger="adapters.video")
     monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 200_000)
     if failure == "size":
         monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 63)
@@ -988,3 +1016,6 @@ def test_failed_compression_leaves_no_video(
         make_video(timeline(), audio, "run-1", 1, tmp_path)
     assert sum("libx264" in call for call in tools.calls) == 1
     assert files(tmp_path) == sorted(path.name for path in audio)
+    assert [
+        line for line in capsys.readouterr().err.splitlines() if "stage=compression " in line
+    ] == [f"video_stage stage=compression duration_ms=1 error_kind={compression_error_kind}"]

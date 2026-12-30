@@ -75,6 +75,7 @@ class VideoStage(StrEnum):
     TIMELINE = "timeline"
     REMOTION = "remotion"
     FFMPEG_SOUND = "ffmpeg_sound"
+    COMPRESSION = "compression"
     FINAL_QUALITY = "final_quality"
     TILE_CHECK = "tile_check"
     REUSE = "reuse"
@@ -440,41 +441,44 @@ def _fit_upload(path: Path, frames: int, source: str) -> Path:
     ):
         if picture.get(key) and picture[key] != "unknown":
             colors.extend([flag, picture[key]])
-    result = _run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-nostdin",
-            "-i",
-            str(path),
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0",
-            "-c:a",
-            "copy",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-pix_fmt",
-            "yuv420p",
-            "-b:v",
-            str(bitrate),
-            *colors,
-            "-movflags",
-            "+faststart",
-            "-metadata",
-            f"comment={source}",
-            str(output),
-        ],
-        FFMPEG_SECONDS,
-    )
-    if result.returncode or not output.is_file():
-        raise RetryableError("영상 용량을 줄이지 못했습니다. 다시 제작해 주세요.")
-    if output.stat().st_size > MAX_VIDEO_BYTES:
-        raise DoesNotFitError("압축 후에도 100 MB를 초과합니다. 장면을 줄여 다시 제작해 주세요.")
+    with measure_video_stage(VideoStage.COMPRESSION):
+        result = _run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-nostdin",
+                "-i",
+                str(path),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0",
+                "-c:a",
+                "copy",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-pix_fmt",
+                "yuv420p",
+                "-b:v",
+                str(bitrate),
+                *colors,
+                "-movflags",
+                "+faststart",
+                "-metadata",
+                f"comment={source}",
+                str(output),
+            ],
+            FFMPEG_SECONDS,
+        )
+        if result.returncode or not output.is_file():
+            raise RetryableError("영상 용량을 줄이지 못했습니다. 다시 제작해 주세요.")
+        if output.stat().st_size > MAX_VIDEO_BYTES:
+            raise DoesNotFitError(
+                "압축 후에도 100 MB를 초과합니다. 장면을 줄여 다시 제작해 주세요."
+            )
     return output
 
 
