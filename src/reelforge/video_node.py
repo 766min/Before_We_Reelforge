@@ -1,18 +1,23 @@
 """M02와 M03. 고른 콘티와 음성으로 시간표를 쓰고 영상을 만든다. 넘기는 값은 docs/video.md에 있다."""
 
 import json
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 from pydantic import ValidationError
 
 from adapters import videos
 from adapters.buffer import publishing_channel
-from adapters.video import FPS, choose_background, make_timeline, make_video
-from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from adapters.video import FPS, Stager, choose_background, make_timeline, make_video
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
+from ports.llm import TextGenerator
 from ports.storyboards import StoredStoryboard, StoryboardStore
+from storyboard.pilot import Scene
+from storyboard.stage import VERSION, stage
 
 from .contracts.video import RenderOutput, TimelineOutput, VoiceOutput
 from .graph import Node, Update
@@ -43,11 +48,40 @@ class TimelineNode(_Producing):
     """build_graph에 넣는 M02. 시간표를 M01의 timings.json 옆에 쓴다.
 
     find_body, load_til: StoryboardNode에 넣는 것과 같다. 배경은 TIL의 질문으로 고른다.
+    director: 넣으면 AI가 장면별 연출을 제안한다. may_direct가 참인 실행만 콘티를 보낸다.
     """
 
     store: StoryboardStore
     find_body: Callable[[StoredStoryboard], FoundBody | None]
     load_til: Callable[[State], AdoptedTil]
+    director: TextGenerator | None = None
+    may_direct: Callable[[State], bool] = lambda _: False
+
+    def _stager(self, s: State, folder: Path) -> Stager | None:
+        director = self.director
+        if director is None or self.may_direct(s) is not True:
+            return None
+
+        def make(
+            title: str, scenes: list[Scene], captions: list[list[str]]
+        ) -> list[dict[str, Any] | None]:
+            # 콘티와 음성의 해시, 지시 버전이 같으면 다시 부르지 않는다
+            key = json.dumps([VERSION, s["timings_sha256"], captions])
+            saved = folder / f"direction-{sha256(key.encode()).hexdigest()}.json"
+            if saved.exists():
+                kept: list[dict[str, Any] | None] = json.loads(saved.read_bytes())
+                return kept
+            try:
+                plans = stage(title, scenes, captions, director)
+            except ReelforgeError as error:  # 연출 때문에 제작을 멈추지 않는다
+                logging.getLogger(__name__).warning("연출 생성 실패: %s", type(error).__name__)
+                return [None] * len(scenes)
+            partial = saved.with_suffix(".tmp")  # 쓰다 끊긴 파일을 다음에 읽지 않게 한다
+            partial.write_text(json.dumps(plans, ensure_ascii=False), encoding="utf-8")
+            partial.replace(saved)
+            return plans
+
+        return make
 
     def __call__(self, s: State) -> Update:
         self._check_production(s)
@@ -62,7 +96,11 @@ class TimelineNode(_Producing):
         timings = Path(s["timings_ref"])
         # M01이 확인하고 음성을 만든 콘티와 다르면 여기서 멈춘다
         timeline = make_timeline(
-            found.storyboard, _read(timings), s["timings_sha256"], choose_background(til.question)
+            found.storyboard,
+            _read(timings),
+            s["timings_sha256"],
+            choose_background(til.question),
+            self._stager(s, timings.parent),
         )
         content = json.dumps(timeline, ensure_ascii=False).encode()
         # State에 해시를 둘 칸이 없어 이름에 적는다. M03이 쓰기 전에 내용과 비교한다
@@ -156,7 +194,13 @@ class RenderNode(_Producing):
         return output.model_dump()
 
 
-def video_nodes(voice: VoiceNode, *, load_til: Callable[[State], AdoptedTil]) -> dict[str, Node]:
+def video_nodes(
+    voice: VoiceNode,
+    *,
+    load_til: Callable[[State], AdoptedTil],
+    director: TextGenerator | None = None,
+    may_direct: Callable[[State], bool] = lambda _: False,
+) -> dict[str, Node]:
     """build_graph의 nodes에 합칠 제작 단계. 음성과 같은 저장소와 제작 조건을 쓴다."""
     return {
         "M01": voice,
@@ -166,6 +210,8 @@ def video_nodes(voice: VoiceNode, *, load_til: Callable[[State], AdoptedTil]) ->
             store=voice.store,
             find_body=voice.find_body,
             load_til=load_til,
+            director=director,
+            may_direct=may_direct,
         ),
         "M03": RenderNode(
             can_produce=voice.can_produce,

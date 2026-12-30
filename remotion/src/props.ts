@@ -29,6 +29,7 @@ export type Scene = {
 
 export type VideoProps = {
   speaker: string;
+  title?: string; // 첫 화면에 주제를 알려 준다. 예전 시간표에는 없다
   background: "room" | "office" | "warehouse" | "cafe";
   width: number;
   height: number;

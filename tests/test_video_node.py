@@ -577,3 +577,61 @@ def test_channel_changed_during_render_blocks_review(
     assert "preview_ref" not in run.state
     assert not run.app.get_state(run.config).interrupts
     assert "B01" not in run.calls
+
+
+class _Director:
+    def __init__(self, *answers: str | Exception) -> None:
+        self.answers = list(answers)
+        self.calls = 0
+
+    def generate(self, prompt: str) -> str:
+        self.calls += 1
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def _directions(update: dict[str, Any]) -> list[str]:
+    timeline = json.loads(Path(update["visual_refs"][0]).read_bytes())
+    return [scene["direction"]["place"] for scene in timeline["scenes"]]
+
+
+def _staged(studio: Studio) -> str:
+    one = {
+        "place": "library",
+        "props": [],
+        "cues": [],
+        "shots": [{"caption": 0, "size": "wide", "on": "all", "move": "still"}],
+    }
+    return json.dumps({"scenes": [one] * len(LINES)})
+
+
+def test_ai_direction_is_asked_once_and_reused_when_the_step_runs_again(studio: Studio) -> None:
+    director = _Director(_staged(studio))
+    node = replace(studio.timeline, director=director, may_direct=lambda s: True)
+    s = studio.spoken()
+
+    first = node(s)
+
+    assert set(_directions(first)) == {"library"}
+    assert node(s) == first
+    assert director.calls == 1
+
+
+def test_a_failed_ai_call_does_not_stop_production(studio: Studio) -> None:
+    director = _Director(RetryableError("끊김"))
+    node = replace(studio.timeline, director=director, may_direct=lambda s: True)
+    s = studio.spoken()
+
+    assert _directions(node(s)) == _directions(studio.timeline(s))
+    assert not list(Path(s["timings_ref"]).parent.glob("direction-*"))
+
+
+def test_nothing_is_sent_when_the_storyboard_may_not_be_shared(studio: Studio) -> None:
+    director = _Director()
+    node = replace(studio.timeline, director=director, may_direct=lambda s: False)
+
+    node(studio.spoken())
+
+    assert director.calls == 0

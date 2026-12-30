@@ -804,3 +804,25 @@ def test_made_video_is_what_the_drive_adapter_reads(
 
     made: Video = make_video(timeline(), audio, "run-1", 1, tmp_path)
     assert read_approved(made.path, made.sha256)
+
+
+def test_a_noun_is_not_left_at_the_end_of_a_caption() -> None:
+    narration = "CI에서 영상 검사가 제한 시간을 넘길 것 같아요."
+    made = captions(narration, *even_times(8), end=4.0)
+
+    assert not any(text.endswith("제한") for text, _, _ in made)
+
+
+def test_a_staged_scene_replaces_the_rule_direction() -> None:
+    board = storyboard()
+    content = json.dumps(voice(board, 2.0, 3.01, 1.5)).encode()
+    asked: list[str] = []
+
+    def stager(title: str, scenes: list[Any], said: list[list[str]]) -> list[Any]:
+        asked.append(title)
+        return [None, {"place": "town", "transition": "cut"}, None]
+
+    made = make_timeline(board, content, sha256(content), "cafe", stager)
+
+    assert asked == ["제목"] and made["title"] == "제목"
+    assert [scene["direction"]["place"] for scene in made["scenes"]] == ["cafe", "town", "cafe"]

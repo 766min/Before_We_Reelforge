@@ -4,7 +4,7 @@ import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { Cafe } from "./Cafe";
 import type { Lump } from "./cast";
-import { cutout, dye, plank, puff, spun } from "./craft";
+import { cutout, dye, plank, puff } from "./craft";
 import { books, lampPole, parcels, rack } from "./furniture";
 import { Office } from "./Office";
 import { cloth, paint } from "./parts";
@@ -20,8 +20,6 @@ type Open = {
   ambient: [string, number];
   key: [string, number];
   back: (n: number) => THREE.BufferGeometry[]; // 후경
-  front: (n: number) => THREE.BufferGeometry[]; // 전경. 화면 아래 구석에 걸친다
-  sway?: boolean; // 화자가 지나가면 전경이 흔들린다
 };
 const WIDE = 5.2;
 const KINDS = 3;
@@ -60,7 +58,6 @@ const OPEN: Record<string, Open> = {
       ...(n === 1 ? [plank([1.9, 2.3, -6.4], [0.24, 4.6, 0.24], "#d3843e"), plank([0.9, 4.5, -6.4], [3.4, 0.2, 0.22], "#d3843e"), plank([-0.5, 3.6, -6.4], [0.04, 1.8, 0.04], "#59463a")] : []),
       ...(n === 2 ? [cutout([[-1.2, 0.15], [1.2, 0.15], [1.5, 0.75], [-1.5, 0.75]], 0.5, "#f0ebe0").translate(-0.2, 0, -8), plank([-0.4, 1.0, -7.8], [0.8, 0.5, 0.4], "#c65f45")] : []),
     ],
-    front: (n) => [spun([[0, 0], [0.13, 0], [0.12, 0.22], [0.18, 0.27], [0.17, 0.36], [0, 0.38]], "#4d5363").translate(-2.3, 0, 2), ...(n ? [puff([...Array(9)].map((_, k): Lump => ({ at: [-1.75 + 0.17 * Math.cos(k * 0.7), 0.06 + 0.012 * k, 1.9 + 0.17 * Math.sin(k * 0.7)], r: [0.08, 0.05, 0.08], color: "#d9c08c" })))] : [])],
   },
   town: {
     sky: ["#8ec3e6", "#fbe9d2"],
@@ -76,8 +73,6 @@ const OPEN: Record<string, Open> = {
       trunk(-2.5, 0.9, -3.4),
       puff([leafy(-2.5, 1.35, -3.4, 0.55, "#7fae68"), leafy(-2.1, 1.1, -3.4, 0.35, "#6f9f5c")]),
     ],
-    front: (n) => [puff([leafy(-2.35, 0.12, 2, 0.3, "#6f9f5c"), leafy(-2.05, 0.08, 2.05, 0.2, "#86b56e"), ...[0, 1, 2].map((k) => leafy(-2.4 + 0.17 * k, 0.36 - 0.05 * k, 2.2, 0.05, ["#f2a3b5", "#ffe08a", "#ffffff"][(k + n) % 3]))])],
-    sway: true,
   },
   orchard: {
     sky: ["#a7c7df", "#ffe3bd"],
@@ -94,8 +89,6 @@ const OPEN: Record<string, Open> = {
       ...[0.22, 0.45].map((y) => plank([0, y, -2.2], [WIDE + 0.05, 0.07, 0.05], "#d6b88e")),
       puff([{ at: [0, -0.6, -10], r: [4, 2.4, 1], color: "#a9bd82" }]),
     ],
-    front: (n) => [spun([[0, 0], [0.24, 0], [0.3, 0.26], [0.27, 0.28], [0, 0.22]], "#b98a55").translate(-2.3, 0, 2), puff([0, 1, 2, 3].map((k) => leafy(-2.42 + 0.09 * k, 0.29 + 0.03 * (k % 2), 1.95 + 0.06 * ((k + n) % 2), 0.08, "#d9503f")))],
-    sway: true,
   },
   library: {
     wall: "#7d5b4a",
@@ -111,7 +104,6 @@ const OPEN: Record<string, Open> = {
         ...(n === 2 ? [plank([-0.1, 0.5, -1.9], [1.3, 0.09, 0.6], "#a9744f"), ...[-0.65, 0.45].map((x) => plank([x, 0.25, -1.9], [0.09, 0.5, 0.5], "#8c5d3e")), ...["#a8564a", "#5f8576", "#c99a4b"].map((c, k) => plank([0.1, 0.6 + 0.1 * k, -1.9], [0.5 - 0.05 * k, 0.09, 0.36], c))] : []),
       ];
     },
-    front: (n) => ["#5f7396", "#c99a4b", "#a8564a"].slice(0, 2 + (n % 2)).map((color, k) => plank([0, 0, 0], [0.55, 0.11, 0.4], color).rotateY(0.3 * k).translate(-2.3, 0.06 + 0.11 * k, 2)),
   },
   workshop: {
     wall: "#8fa3a0",
@@ -127,7 +119,6 @@ const OPEN: Record<string, Open> = {
       dye(new THREE.TorusGeometry(0.16, 0.07, 8, 7), "#9aa4ae").translate(-0.55 + 0.7 * n, 0.95, -2.1),
       parcels(`shop${n}`, 1.1, 0, ["#7f98a3", "#b58a66"], "#e2d6bd").translate(2, 0, -2.2),
     ],
-    front: () => [plank([-2.3, 0.15, 2], [0.55, 0.3, 0.3], "#c65f45", 0.2), plank([-2.3, 0.36, 2], [0.34, 0.06, 0.06], "#3a3f4a")],
   },
 };
 
@@ -162,8 +153,8 @@ const Sun = ({ x, color, power }: { x: number; color: string; power: number }) =
   );
 };
 
-/** 장소. x는 카메라가 보는 곳, actor는 화자가 있는 곳이다. */
-export const Place = ({ name, time, x, actor, mood, near }: { name: string; time: number; x: number; actor: number; mood: string; near: boolean }) => {
+/** 장소. x는 카메라가 보는 곳이다. */
+export const Place = ({ name, time, x, mood }: { name: string; time: number; x: number; mood: string }) => {
   if (ROOMS[name]) {
     const [Inside, floor] = ROOMS[name];
     return (
@@ -212,19 +203,12 @@ export const Place = ({ name, time, x, actor, mood, near }: { name: string; time
       {cells.map((cell) => {
         const n = ((cell % KINDS) + KINDS) % KINDS;
         const back = once(`${name}-back-${n}`, () => mergeGeometries(open.back(n)));
-        const front = once(`${name}-front-${n}`, () => mergeGeometries(open.front(n)));
-        const [at, close] = [cell * WIDE, cell * WIDE - 2.3 - actor];
-        const stir = open.sway ? 0.02 * Math.sin(time * 1.6 + cell) + 0.1 * Math.exp(-close * close) * Math.sin(time * 9) : 0;
+        const at = cell * WIDE;
         return (
           <group key={cell} position={[at, 0, 0]}>
             <mesh geometry={back} castShadow receiveShadow>
               <meshLambertMaterial vertexColors map={map} side={THREE.DoubleSide} />
             </mesh>
-            {!near && (
-              <mesh geometry={front} rotation={[0, 0, stir]}>
-                <meshLambertMaterial vertexColors map={map} />
-              </mesh>
-            )}
           </group>
         );
       })}

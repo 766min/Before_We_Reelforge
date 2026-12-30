@@ -176,7 +176,7 @@ def direct(
         purpose = "hook" if n == 0 else "wrap" if n == len(scenes) - 1 else "explain"
         if scene.visual_type == "diagram" and scene.visual.kind == "comparison":
             purpose = "compare"
-        _lay(stage, ops, middle, purpose)
+        _lay(stage, ops, middle, purpose, _texts(scene))
         if not same:
             first = min((prop["at"][0] for prop in stage.props.values() if prop["at"]), default=0)
             stage.here = (round(min(middle - 1.5, first - 1.6), 2), 0.95)
@@ -314,7 +314,10 @@ def _ops(scene: Scene, starts: Sequence[Sequence[float]]) -> list[_Op]:
         ]
         for part, when in parts:
             op = _read(part, ("step", n, round(when, 3)))
-            if len(parts) > 1 and not op.holders and not op.items and op.relation == "show":
+            empty = not op.holders and not op.items and op.relation == "show"
+            # 단계마다 하는 일이 하나는 남게 마지막 토막은 버리지 않는다
+            shown = (ops and ops[-1].at[1] == n) or (part, when) != parts[-1]
+            if empty and len(parts) > 1 and shown:
                 continue  # "안쪽:"처럼 가리킬 것이 없는 토막
             if pair:  # 양쪽에 같은 이름이 나와도 다른 물건이다
                 op.side = ("-L", "-R")[n]
@@ -367,15 +370,26 @@ def _read(text: str, at: _At) -> _Op:
     )
 
 
-def _lay(stage: _Stage, ops: list[_Op], middle: float, purpose: str) -> None:
+def _short(text: str) -> str:
+    """덩어리의 이름표. 결과("없어짐")를 뗀 앞말에서 10자까지 낱말 단위로 쓴다."""
+    words = text.split(" → ")[0].rsplit(": ", 1)[0].split()
+    while len(words) > 1 and len(" ".join(words)) > 10:
+        words.pop()
+    return re.sub(r"(?<=..)[을를]$", "", " ".join(words).rstrip(".,?!")[:10])
+
+
+def _lay(stage: _Stage, ops: list[_Op], middle: float, purpose: str, texts: list[str]) -> None:
     """소품을 놓는다. 담는 것은 바닥에 서고, 담기는 것은 화자가 든다."""
     known = {name: (kind, label) for name, _, kind, label, _ in _THINGS}
     names = list(dict.fromkeys(name for op in ops for name in op.holders))
     if not names:  # 모르는 주제는 단계마다 번호를 붙인 덩어리로 보여 준다
         steps = sorted({op.at[1] for op in ops})
-        names = [f"block{n + 1}" for n in steps]
+        # 비교는 두 덩어리를 왼쪽과 오른쪽에 나눠 놓는다
+        sides = ("-L", "-R") if purpose == "compare" else ("", "")
+        names = [f"block{n + 1}{sides[n] if purpose == 'compare' else ''}" for n in steps]
         for op in ops:
-            op.holders = [f"block{op.at[1] + 1}"]
+            op.side = sides[op.at[1]] if purpose == "compare" else ""
+            op.holders = [f"block{op.at[1] + 1}{op.side}"]
     relations = {op.relation for op in ops}
     for n, name in enumerate(names):
         key, _, side = name.partition("-")
@@ -390,7 +404,9 @@ def _lay(stage: _Stage, ops: list[_Op], middle: float, purpose: str) -> None:
             x, z = (n - (len(names) - 1) / 2) * 1.35, -0.7 - 0.35 * (n % 2)
         else:  # 안쪽으로 늘어놓아 깊이를 쓴다
             x, z = (0.95 if n % 2 == 0 else -1.15) + 0.2 * n, -0.35 - 0.7 * n
-        kind, label = known.get(key, ("block", key.removeprefix("block")))
+        number = key.removeprefix("block")
+        said = _short(texts[int(number) - 1]) if number.isdigit() and texts else number
+        kind, label = known.get(key, ("block", said))
         if stage.place == "town" and key in _SERVICES:
             kind = "house"
         first = next(op.at for op in ops if name in op.holders)
