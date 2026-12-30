@@ -1,12 +1,17 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Adoptions } from "./adoptions";
 import { type Account, api, ApiError, type Me, type Notice, ROLES } from "./api";
+import { Bookings } from "./bookings";
 import { Confirmations } from "./confirmations";
+import { Home, type Studio } from "./home";
+import { IconButton } from "./icon-button";
 import { Login } from "./login";
 import { Members } from "./members";
+import { Menu } from "./menu";
 import { AskName } from "./name";
+import { ProgressBoard, useOverview } from "./progress";
 import { Publications } from "./publications";
 import { Recovery } from "./recovery";
 import { Reviews } from "./reviews";
@@ -24,17 +29,25 @@ const GOOGLE_ERRORS: Record<string, string> = {
 };
 
 const TABS = {
+  progress: "진행 상황",
   uploads: "TIL 올리기",
   members: "팀원 관리",
   adoptions: "TIL 확인",
   selections: "콘티 고르기",
   reviews: "영상 확인",
+  bookings: "게시 예약",
   schedule: "자동 실행",
   history: "업로드 기록",
   confirmations: "저장 확인",
   publications: "게시 확인",
   recovery: "실행 복구",
 };
+const MENUS: { label?: string; tabs: (keyof typeof TABS)[] }[] = [
+  { tabs: ["progress"] },
+  { label: "TIL", tabs: ["uploads", "adoptions", "history"] },
+  { label: "릴스", tabs: ["selections", "reviews", "bookings"] },
+  { label: "관리", tabs: ["members", "schedule", "confirmations", "publications", "recovery"] },
+];
 // 권한은 서버가 확인한다
 const ADMIN_ONLY = [
   "members",
@@ -46,6 +59,14 @@ const ADMIN_ONLY = [
   "recovery",
 ];
 
+type Tab = keyof typeof TABS;
+
+/** 새로고침하거나 뒤로 갔을 때 열려 있던 업무 화면. 없으면 메인이다. */
+function opened(): Tab | undefined {
+  const tab = history.state?.work;
+  return Object.hasOwn(TABS, tab ?? "") ? tab : undefined;
+}
+
 export default function Page() {
   // undefined는 아직 확인 중, null은 로그인하지 않은 상태
   const [me, setMe] = useState<Me | null>();
@@ -53,7 +74,11 @@ export default function Page() {
   const [accounts, setAccounts] = useState<Account[]>();
   const [notice, setNotice] = useState<Notice>();
   const [busy, setBusy] = useState(false);
-  const [tab, setTab] = useState<keyof typeof TABS>("members"); // 선택한 화면
+  const [tab, setTab] = useState<Tab>("progress"); // 선택한 화면
+  const [working, setWorking] = useState(false); // 메인 위에 업무 화면을 열었는지
+  const studio = useRef<Studio>(null);
+  const layer = useRef<HTMLDivElement>(null);
+  const from = useRef<Element>(null); // 업무 화면을 닫으면 초점을 돌려줄 곳
   const [runId, setRunId] = useState(""); // 게시 확인에서 진단으로 넘긴 실행
 
   /** 로그인한 사람에게 맞는 화면을 연다. */
@@ -108,6 +133,7 @@ export default function Page() {
         await enter().catch(() => {});
       }
       setNotice({ text: error.message, error: true });
+      setWorking(true); // 알림은 업무 화면에 나온다
     } finally {
       setBusy(false);
     }
@@ -115,131 +141,266 @@ export default function Page() {
 
   useEffect(() => {
     const reason = new URLSearchParams(location.search).get("error") ?? "";
-    history.replaceState(null, "", "/");
+    history.replaceState(reason ? { work: "progress" } : history.state, "", "/");
+    const sync = () => {
+      const tab = opened();
+      if (tab) setTab(tab);
+      setWorking(!!tab);
+    };
+    sync();
+    addEventListener("popstate", sync);
     run(async () => {
       await enter();
       if (Object.hasOwn(GOOGLE_ERRORS, reason)) return { text: GOOGLE_ERRORS[reason], error: true };
     });
+    return () => removeEventListener("popstate", sync);
     // 처음 열 때 한 번만 한다
   }, []);
 
+  /** 업무 화면을 연다. 이미 열려 있으면 화면만 바꾼다. */
+  function open(to: Tab, id = "") {
+    setRunId(id);
+    setTab(to);
+    if (working) return history.replaceState({ work: to }, "");
+    from.current = document.activeElement;
+    history.pushState({ work: to }, "");
+    setWorking(true);
+  }
+
+  /** 메인으로 돌아간다. */
+  function close() {
+    if (opened()) history.back();
+    else setWorking(false);
+  }
+
+  // 아직 업무를 볼 수 없는 사람에게는 먼저 할 일을 보여 준다
+  const ready = !!(me?.name && me.role);
+  const stuck = (!!me && !ready) || (me === undefined && !!notice?.error);
+  const shown = working || stuck;
+
+  // 닫으면 영상과 목록을 내린다. 적던 노트(TIL 올리기)만 남긴다
+  const live = ready && shown;
+
+  // 종이나 휴대폰이 커지며 업무 화면이 되고, 닫으면 다시 작아진다
+  const [closing, setClosing] = useState(false);
+  const before = useRef(shown);
+  useLayoutEffect(() => {
+    if (before.current === shown) return;
+    before.current = shown;
+    studio.current?.dive(shown);
+    const calm = !layer.current?.animate || matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const box = calm ? null : studio.current?.rect();
+    const small =
+      box &&
+      `inset(${box.top}px ${innerWidth - box.right}px ${innerHeight - box.bottom}px ${box.left}px round 14px)`;
+    const grow = calm
+      ? undefined
+      : layer.current!.animate(
+          small
+            ? [
+                { clipPath: small, opacity: 0 },
+                { clipPath: small, opacity: 1, offset: 0.12 },
+                { clipPath: "inset(0 round 0)", opacity: 1 },
+              ]
+            : [{ opacity: 0 }, { opacity: 1 }],
+          {
+            duration: small ? 720 : 160,
+            easing: "cubic-bezier(.7,0,.2,1)",
+            direction: shown ? "normal" : "reverse",
+          },
+        );
+    if (shown) {
+      layer.current!.scrollTop = 0;
+      layer.current!.focus({ preventScroll: true });
+      return () => grow?.cancel();
+    }
+    let live = true;
+    const done = () => {
+      if (!live) return;
+      setClosing(false);
+      if (from.current instanceof HTMLElement) from.current.focus({ preventScroll: true });
+    };
+    if (grow) {
+      setClosing(true);
+      grow.finished.then(done, () => {});
+    } else done();
+    return () => {
+      live = false;
+      setClosing(false);
+      grow?.cancel();
+    };
+  }, [shown]);
+
+  useEffect(() => {
+    if (!working || busy) return;
+    const leave = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.isComposing) close();
+    };
+    addEventListener("keydown", leave);
+    return () => removeEventListener("keydown", leave);
+  }, [working, busy]);
+
+  const [overview, reload] = useOverview(
+    ready && (!working || tab === "progress" || tab === "bookings"),
+    () => run(async () => void (await enter())),
+  );
+  const logout = () =>
+    run(async () => {
+      await api("POST", "/auth/logout");
+      leave();
+    });
   const activeTab = me?.role === "USER" && ADMIN_ONLY.includes(tab) ? "uploads" : tab;
   return (
     <>
-      <header>
-        <div className="brand">
-          <svg viewBox="0 0 36 36" aria-hidden="true">
-            <rect width="36" height="36" rx="11" fill="url(#reel)" />
-            <path fill="white" d="M14 10q0-2 2-1l13 8q2 1 0 2l-13 8q-2 1-2-1Z" />
-            <path stroke="white" strokeWidth="3" strokeLinecap="round" d="M9 13v10" />
-          </svg>
-          Reelforge
-        </div>
+      <Home
+        ref={studio}
+        role={(ready && me?.role) || null}
+        overview={overview}
+        hidden={shown}
+        go={open}
+      />
+      <header className="home-bar" inert={shown} aria-hidden={shown}>
+        <Brand />
         {me && (
-          <div className="row">
-            <small>
-              {me.email} · {me.role ? ROLES[me.role] : "승인 대기"}
-            </small>
-            <button
-              className="quiet"
+          <>
+            <Who me={me} />
+            {ready && (
+              <IconButton
+                label="업무 화면"
+                icon="M8 4H5v17h14V4h-3M8 2.5h8V6H8zM8.5 11.5h7M8.5 16h5"
+                onClick={() => open(tab)} // 마지막에 보던 화면. 적던 노트가 남는다
+              />
+            )}
+            <SignButton out disabled={busy} onClick={logout} />
+          </>
+        )}
+        {me === null && <SignButton onClick={() => open("progress")} />}
+      </header>
+      <div className="work" ref={layer} tabIndex={-1} hidden={!shown && !closing}>
+        <header>
+          {ready && (
+            <Menu
+              groups={MENUS.map(({ label, tabs }) => ({
+                label,
+                tabs: tabs.filter((name) => me.role === "ADMIN" || !ADMIN_ONLY.includes(name)),
+              })).filter(({ tabs }) => tabs.length)}
+              names={TABS}
+              active={activeTab}
+              busy={busy}
+              go={open}
+            />
+          )}
+          <Brand />
+          {me && <Who me={me} />}
+          {!stuck && (
+            <IconButton
+              label="작업실로 돌아가기"
+              icon="M3.5 11.5 12 4l8.5 7.5M6 9.5V20h12V9.5M10 20v-6h4v6"
               disabled={busy}
-              onClick={() =>
+              onClick={close}
+            />
+          )}
+          {me && <SignButton out disabled={busy} onClick={logout} />}
+        </header>
+        <main inert={busy}>
+          <p className="notice" role="status">
+            {!notice?.error && notice?.text}
+          </p>
+          <p className="notice error" role="alert">
+            {notice?.error && notice.text}
+          </p>
+          {me === undefined && !busy && (
+            <section className="panel narrow field center">
+              <h1>로그인 상태를 확인하지 못했어요</h1>
+              <button className="primary" onClick={() => run(async () => void (await enter()))}>
+                다시 확인하기
+              </button>
+            </section>
+          )}
+          {me === null && (
+            <Login
+              run={run}
+              enter={async () => {
+                const found = await enter();
+                if (found?.name && found.role) close(); // 로그인하면 메인에서 시작한다
+              }}
+            />
+          )}
+          {me?.role === null && (
+            <Waiting
+              code={me.verify_code}
+              check={() =>
                 run(async () => {
-                  await api("POST", "/auth/logout");
-                  leave();
+                  if ((await enter())?.role === null) return { text: "아직 승인되지 않았어요." };
                 })
               }
-            >
-              로그아웃
-            </button>
-          </div>
-        )}
-      </header>
-      <main inert={busy}>
-        <p className="notice" role="status">
-          {!notice?.error && notice?.text}
-        </p>
-        <p className="notice error" role="alert">
-          {notice?.error && notice.text}
-        </p>
-        {me === undefined && !busy && (
-          <section className="panel narrow field center">
-            <h1>로그인 상태를 확인하지 못했어요</h1>
-            <button className="primary" onClick={() => run(async () => void (await enter()))}>
-              다시 확인하기
-            </button>
-          </section>
-        )}
-        {me === null && <Login run={run} enter={enter} />}
-        {me?.role === null && (
-          <Waiting
-            code={me.verify_code}
-            check={() =>
-              run(async () => {
-                if ((await enter())?.role === null) return { text: "아직 승인되지 않았어요." };
-              })
-            }
-          />
-        )}
-        {me?.role && !me.name && <AskName run={run} reopen={reopen} />}
-        {me?.name && me.role && (
-          <nav className="row">
-            {(Object.keys(TABS) as (keyof typeof TABS)[])
-              .filter((name) => me.role === "ADMIN" || !ADMIN_ONLY.includes(name))
-              .map((name) => (
-                <button
-                  key={name}
-                  aria-pressed={activeTab === name}
-                  onClick={() => {
-                    setRunId("");
-                    setTab(name);
-                  }}
-                >
-                  {TABS[name]}
-                </button>
-              ))}
-          </nav>
-        )}
-        {me?.name && me.role === "ADMIN" && tab === "members" && (
-          <Members me={me} accounts={accounts} busy={busy} run={run} refresh={refresh} />
-        )}
-        {me?.name && me.role === "ADMIN" && tab === "adoptions" && (
-          <Adoptions busy={busy} run={run} />
-        )}
-        {me?.name && me.role === "ADMIN" && tab === "selections" && (
-          <Selections busy={busy} run={run} />
-        )}
-        {me?.name && me.role === "ADMIN" && tab === "schedule" && (
-          <Schedule busy={busy} run={run} />
-        )}
-        {me?.name && me.role === "ADMIN" && tab === "confirmations" && (
-          <Confirmations busy={busy} run={run} />
-        )}
-        {me?.name && me.role === "ADMIN" && tab === "publications" && (
-          <Publications
-            busy={busy}
-            run={run}
-            diagnose={(id) => {
-              setRunId(id);
-              setTab("recovery");
-            }}
-          />
-        )}
-        {me?.name && me.role === "ADMIN" && tab === "recovery" && (
-          <Recovery initial={runId} busy={busy} run={run} />
-        )}
-        {me?.name && (tab === "reviews" && (me.role === "USER" || me.role === "ADMIN")) && (
-          <Reviews role={me.role} busy={busy} run={run} />
-        )}
-        {me?.name && me.role && activeTab === "uploads" && (
-          <Uploads run={run} />
-        )}
-        {/* 역할이 바뀌면 새로 열어 다른 사람의 기록을 남기지 않는다 */}
-        {me?.name && me.role && activeTab === "history" && (
-          <UploadHistory key={me.role} role={me.role} busy={busy} run={run} />
-        )}
-      </main>
+            />
+          )}
+          {me?.role && !me.name && <AskName run={run} reopen={reopen} />}
+          {live && me.role && activeTab === "progress" && (
+            <ProgressBoard overview={overview} role={me.role} go={open} />
+          )}
+          {live && me.role && activeTab === "bookings" && (
+            <Bookings overview={overview} role={me.role} run={run} reload={reload} />
+          )}
+          {live && me.role === "ADMIN" && tab === "members" && (
+            <Members me={me} accounts={accounts} busy={busy} run={run} refresh={refresh} />
+          )}
+          {live && me.role === "ADMIN" && tab === "adoptions" && (
+            <Adoptions busy={busy} run={run} />
+          )}
+          {live && me.role === "ADMIN" && tab === "selections" && (
+            <Selections busy={busy} run={run} />
+          )}
+          {live && me.role === "ADMIN" && tab === "schedule" && <Schedule busy={busy} run={run} />}
+          {live && me.role === "ADMIN" && tab === "confirmations" && (
+            <Confirmations busy={busy} run={run} />
+          )}
+          {live && me.role === "ADMIN" && tab === "publications" && (
+            <Publications busy={busy} run={run} diagnose={(id) => open("recovery", id)} />
+          )}
+          {live && me.role === "ADMIN" && tab === "recovery" && (
+            <Recovery initial={runId} busy={busy} run={run} />
+          )}
+          {live && tab === "reviews" && (me.role === "USER" || me.role === "ADMIN") && (
+            <Reviews role={me.role} busy={busy} run={run} />
+          )}
+          {ready && activeTab === "uploads" && <Uploads busy={busy} run={run} />}
+          {/* 역할이 바뀌면 새로 열어 다른 사람의 기록을 남기지 않는다 */}
+          {live && activeTab === "history" && (
+            <UploadHistory key={me.role} role={me.role} busy={busy} run={run} />
+          )}
+        </main>
+      </div>
     </>
+  );
+}
+
+function Brand() {
+  return (
+    <div className="brand">
+      <img src="/logo.svg" alt="" />
+      Reelforge
+    </div>
+  );
+}
+
+/** 이름 뱃지. 아직 이름을 정하지 않은 사람은 이메일로 보여 준다. */
+function Who({ me }: { me: Me }) {
+  return (
+    <span className="who">
+      <b>{me.name ?? me.email}</b> {me.role ? ROLES[me.role] : "승인 대기"}
+    </span>
+  );
+}
+
+function SignButton({ out, ...rest }: { out?: boolean; disabled?: boolean; onClick: () => void }) {
+  return (
+    <IconButton
+      {...rest}
+      label={out ? "로그아웃" : "로그인"}
+      icon={out ? "M10 4H5v16h5M10 12h10m-4-4 4 4-4 4" : "M14 4h5v16h-5M4 12h10m-4-4 4 4-4 4"}
+    />
   );
 }
 

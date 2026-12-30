@@ -5,27 +5,42 @@
 ## 지금 있는 화면
 `http://localhost:8080/` 하나로 열고, 로그인한 사람에 따라 다른 화면이 보입니다.
 
+처음에는 3D 작업실([`home.tsx`](../web/app/home.tsx), [`studio/`](../web/app/studio/))이 나옵니다. 위쪽 줄의 단계별 숫자나 앞에 놓인 공책·콘티·휴대폰을 누르면 그 업무 화면이 열리고, `Esc`나 **작업실로 돌아가기**로 돌아옵니다. 숫자는 진행 상황과 같은 답에서 셉니다. 3D를 그릴 수 없는 브라우저에서도 버튼과 업무 화면은 그대로 쓸 수 있습니다. 움직임 줄이기를 켠 컴퓨터에서는 화면이 커지는 움직임을 뺍니다. 오른쪽 위에는 이름과 역할이 적힌 뱃지, 업무 화면과 작업실을 오가는 아이콘, 로그인·로그아웃 아이콘이 있습니다([`icon-button.tsx`](../web/app/icon-button.tsx)). 이름을 정하기 전에는 이메일이 보입니다. 업무 화면 아이콘은 마지막에 보던 화면을 엽니다. 업무 화면의 메뉴는 숨겨 두고, 왼쪽 위 메뉴 아이콘을 누르면 옆에서 나옵니다([`menu.tsx`](../web/app/menu.tsx)). 진행 상황, TIL, 릴스, 관리로 묶여 있습니다. 팀원에게는 쓸 수 있는 메뉴만 보입니다.
+
 | 화면 | 누구에게 보이나 | 할 수 있는 일 |
 |---|---|---|
 | 로그인 | 로그인하지 않은 사람 | 이메일 인증 후 가입, 비밀번호 로그인, 구글 로그인 |
 | 승인 대기 | 가입했지만 역할이 없는 사람 | 확인 코드 보기, 승인됐는지 다시 확인 |
 | 이름 묻기 | 승인됐지만 [이름](login.md#이름별명)이 비어 있는 사람 | 이름이나 별명 저장. 한 번만 정할 수 있음 |
-| TIL 올리기 | 팀원, 팀장 | `.md` 파일 올리기, 외부 AI에 보내도 되는지 확인, 저장 결과와 실패 이유 보기 |
+| 진행 상황 | 팀원, 팀장 | 노트마다 지금 단계, 멈춘 이유, 지나온 단계 보기. 팀원은 본인이 올린 노트와 확인할 영상만 보임 |
+| TIL 올리기 | 팀원, 팀장 | `.md` 파일을 고르거나 끌어 놓기, 글로 붙여 넣기, 외부 AI에 보내도 되는지 확인, 저장 결과와 실패 이유 보기 |
 | 팀원 관리 | 팀장 | 가입 승인, 역할 변경, 승인 취소 |
 | TIL 확인 | 팀장 | 자동으로 채택하지 못한 정제본을 원문과 비교해 승인하거나 반려 |
 | 콘티 고르기 | 팀장 | 자동으로 정하지 못한 콘티 비교, 한 편 고르기, 모두 새로 쓰기, 다시 평가, 폐기 |
 | 영상 확인 | 팀원, 팀장 | 완성된 영상과 게시할 글 보기, 게시 시각을 정해 승인 |
 | 영상 확인 | 팀장 | 이유를 적어 영상만 다시 만들기, 콘티를 고쳐 다시 만들기, 폐기 |
+| 게시 예약 | 팀원, 팀장 | 예약한 릴스를 올라갈 순서로 보기. 팀원은 본인이 올린 노트의 것만 보임 |
+| 게시 예약 | 팀장 | 게시 시각 바꾸기, 예약 취소 |
 | 업로드 기록 | 팀원, 팀장 | 최근 1년 동안 올린 파일의 저장 결과와 실패 이유 보기. 본인 것만 보이고, 서버에서 [설정](database.md#업로드-기록-보기)을 켜면 팀장은 모든 사람의 것도 볼 수 있음 |
 | 자동 실행 | 팀장 | TIL 정제를 시작할 시각과 다음 실행 보기, 0시·6시·12시·18시(한국 시간) 중에서 바꾸기 |
 | 저장 확인 | 팀장 | 외부 저장 결과를 알 수 없어 멈춘 작업에 확인 결과 보내기 |
 | 게시 확인 | 팀장 | 게시 확인이 멈춘 실행 보기 |
 | 실행 복구 | 팀장 | 실행 진단, 콘티·영상 재개, 콘티 수정·폐기, 게시 확인 |
 
-TIL 확인, 콘티 고르기, 영상 확인, 저장 확인, 게시 확인, 실행 복구는 [`REELFORGE_GRAPH_ENABLED=true`](../src/reelforge/server.py)로 [운영 그래프](../src/reelforge/graph_server.py)를 켠 서버에 붙습니다. 끄면 연결되지 않았다는 안내가 나옵니다. 화면은 가짜 서버 답으로만 시험했고, 실제 DB, Drive, Buffer와 함께 확인하지 않았습니다.
+TIL 확인, 콘티 고르기, 영상 확인, 저장 확인, 게시 확인, 실행 복구와 예약을 바꾸는 기능은 [`REELFORGE_GRAPH_ENABLED=true`](../src/reelforge/server.py)로 [운영 그래프](../src/reelforge/graph_server.py)를 켠 서버에 붙습니다. 끄면 연결되지 않았다는 안내가 나옵니다. 화면은 가짜 서버 답으로만 시험했고, 실제 DB, Drive, Buffer와 함께 확인하지 않았습니다.
+
+## 진행 상황
+[`progress_api.py`](../src/reelforge/progress_api.py)의 `GET /progress`를 화면이 열려 있는 동안 10초마다 읽습니다. 실행을 바꾸지 않고, 본문·파일 위치·오류 문구는 보내지 않습니다. 단계 이름은 [graph.py](../src/reelforge/graph.py)의 노드에 맞춰 [`progress.tsx`](../web/app/progress.tsx)가 붙입니다.
+
+| 요청 | 돌려주는 것 |
+|---|---|
+| `GET /progress` | 최근 실행 100개의 상태와 단계, 아직 시작하지 않은 질문과 그 이유, 다음 자동 실행 시각 |
+| `GET /progress/{run_id}` | 그 실행이 지나온 단계. 정제본 평가와 채택 단계에는 걸린 이유(`findings`)를 붙임. 볼 수 없는 실행이면 `404` |
+
+팀원에게는 본인이 올린 원문이 든 실행과 영상 확인을 기다리는 실행만 주고, 오류의 종류는 뺍니다. 역할은 읽기 전과 후에 확인합니다.
 
 ## TIL 올리기
-[`upload_api.py`](../src/reelforge/upload_api.py)의 `POST /uploads`가 받을 수 있는 파일인지 확인하고, [`UploadService`](../src/reelforge/upload_service.py)가 [업로드 기록](database.md#업로드-기록-보기)에 남긴 뒤 Drive에 원문 그대로 저장합니다. 실제 Drive에 올려 보는 것은 아직 확인하지 않았습니다.
+[`upload_api.py`](../src/reelforge/upload_api.py)의 `POST /uploads`가 받을 수 있는 파일인지 확인하고, [`UploadService`](../src/reelforge/upload_service.py)가 [업로드 기록](database.md#업로드-기록-보기)에 남긴 뒤 Drive에 원문 그대로 저장합니다. 2026-12-30에 `.md` 파일 네 개를 이 화면에서 실제 Drive에 저장했습니다.
 
 수정판을 올리려면 먼저 `.md` 파일을 하나 고른 뒤 **수정판으로 올리기**에서 본인 원문을 선택하세요. 파일을 바꾸면 원문을 다시 선택해야 합니다. 여러 파일을 한꺼번에 올리면 각각 새 원문으로 등록합니다.
 
@@ -106,20 +121,39 @@ TIL 확인, 콘티 고르기, 영상 확인, 저장 확인, 게시 확인, 실�
 - 게시 시각은 바로 올리기(약 3분 뒤), 5분 뒤, 10분 뒤 중에서 고르거나 한국 시각(KST)으로 직접 넣습니다([#303](https://github.com/766min/Before_We_Reelforge/pull/303)).
 - 팀원과 팀장이 승인하고 게시 시각을 정할 수 있습니다([권한 표](schema.md#역할과-권한)).
 - 품질 검사를 통과하지 못한 영상은 팀장도 승인할 수 없습니다. 게시 시각은 미래여야 합니다. 이 규칙은 화면이 아니라 그래프의 `review`(H02)가 정합니다.
-- 화면에서 예약 시각을 바꾸거나 취소하는 기능과, 예약한 영상의 목록은 아직 없습니다.
 
-## 만들 화면
-계획이며 아직 구현하지 않았습니다. 완료 기준은 [#45](https://github.com/766min/Before_We_Reelforge/issues/45)와 [#46](https://github.com/766min/Before_We_Reelforge/issues/46)에 있습니다.
+### 예약 바꾸기
+팀장은 **게시 예약**에서 시각을 바꾸거나 취소합니다. [`booking_api.py`](../src/reelforge/booking_api.py)가 실행을 잠근 채 Buffer 상태를 다시 읽고, 아직 예약 상태이며 2분 넘게 남았을 때만 바꿉니다.
 
-| 화면 | 누가 쓰나 | 넣을 기능 | 먼저 필요한 것 |
-|---|---|---|---|
-| 작업 목록 | 팀원, 팀장 | 제목과 상태 | 실행 목록 API |
+| 요청 | 하는 일 |
+|---|---|
+| `POST /admin/bookings/{run_id}/time` | Buffer 예약의 시각을 바꾸고, 다시 읽어 확인한 뒤 노션 카드의 `Scheduled At`을 같은 시각으로 고칩니다. 승인 기록은 처음 승인한 값으로 남습니다. 게시 확인은 바꾼 시각에 합니다 |
+| `POST /admin/bookings/{run_id}/cancel` | Buffer에서 예약을 지우고 게시 원장과 노션 카드를 취소로 바꿉니다. 되돌릴 수 없고 같은 실행을 다시 예약할 수 없습니다 |
 
-### 아직 정하지 않은 것
+시각을 바꾸는 동안 노션 카드의 `Sync Status`는 이렇게 움직입니다.
+
+| 상황 | Buffer | 노션 `Scheduled At` | `Sync Status` | 응답 |
+|---|---|---|---|---|
+| 모두 됨 | 새 시각 | 새 시각 | `PROCESSING` → `SYNCED` | 204 |
+| 먼저 `PROCESSING`을 적지 못함 | 그대로 | 그대로 | 그대로이거나, 쓴 결과를 읽지 못했으면 `PROCESSING` | 503 또는 409 |
+| Buffer가 바꾸지 않은 것을 확인함 | 그대로 | 그대로 | `SYNCED` | 502 |
+| Buffer 결과를 모름 | 모름 | 그대로 | `UNKNOWN` | 오류 |
+| Buffer는 바뀌고 노션에 적지 못함 | 새 시각 | 그대로 | `FAILED`나 `UNKNOWN`. 그것도 적지 못하면 `PROCESSING` | 502. 같은 시각으로 다시 바꾸면 노션에 다시 적습니다 |
+
+- 노션 카드가 이 예약의 것이고(`SCHEDULED`, 같은 Buffer 게시물, 게시 기록 없음) 적힌 시각이 승인했거나 팀장이 옮긴 시각일 때만 고칩니다. 다르면 사람이 고친 것으로 보고 Buffer도 바꾸지 않습니다. [`set_publish_info`의 규칙](notion.md#코드에서-쓰기)은 그대로이고, 이 화면만 [`BookingCards`](../src/adapters/bookings.py)로 따로 씁니다.
+- 취소는 노션이 멈춰 있어도 먼저 합니다. 노션 카드에 취소를 적지 못하면 502로 알립니다. 일시 오류는 게시 확인이 다시 적고, 나머지는 실행 복구에서 확인합니다. 이때 `Sync Status`는 바꾸지 않습니다.
+
+- 누가 언제 무엇을 바꿨는지는 `booking_changes` 표에 남습니다([게시 상태](schema.md#게시-상태)).
+- Buffer의 답을 받지 못해도 게시물을 다시 읽어 결과를 정합니다. 읽지도 못하면 오류를 알리고, 다시 누르면 이어서 끝냅니다.
+- 취소를 요청한 적이 없는데 Buffer에 게시물이 없으면 취소로 보지 않고 거절합니다.
+
+## 아직 정하지 않은 것
 - 원문의 주제(`topic_id`)와 대주제, 학습일을 올리는 사람이 화면에서 고를지, 다른 방법으로 받을지 (#101, #104)
 - 고친 파일을 올릴 때 어느 원문을 고친 것인지 확인하는 방법 (#45)
-- 예약 화면을 직접 만들지, Buffer 화면 링크를 보낼지 (#45, #47). 영상 확인에서 시각을 정하는 방식은 구현돼 머지됐고, 팀 합의 기록은 확인하지 않았습니다
+- 고친 원문으로 만든 정제본을 이전 판과 어떻게 비교할지. 채택은 최초본이 아니면 [이전 판과 비교해 통과한 기록](schema.md)을 요구하는데, P02는 첫 판정이 `READY`면 비교하지 않고 비교는 같은 실행 안의 두 판만 받는다. 그래서 이미 정제본이 있는 문서의 원문을 고쳐 올리면 `READY`를 받아도 채택에서 막힌다
 - 수동 시작 버튼을 둘지 (#46)
+- 취소한 영상을 다시 예약할지. 지금은 [한 실행에 두 번째 예약을 기록하지 않고](database.md), [`CANCELLED`를 `SCHEDULED`로 되돌리지 않으며](schema.md#게시-상태), 게시가 실패한 뒤의 재예약도 [정하지 않았다](storyboard/flow-nodes-state.md#아직-안-정한-것). 허용하려면 새 승인을 받을지, 이전 Buffer 게시물이 없다는 것을 무엇으로 확인할지, 예약 이력을 어떻게 나눌지 먼저 정해야 한다
+- 예약 시각을 바꿀 때 영상 승인을 다시 받을지. [버전 규칙](architecture/data-storage-schema.md#5-버전-및-참조-규칙)은 재승인하라고 하지만, 지금은 팀장이 바꾼 기록(`booking_changes`)으로 대신한다
 
 ## 답을 받는 API
 실행이 멈추고 사람의 답을 기다릴 때 씁니다. [운영 그래프](../src/reelforge/graph_server.py)는 아래 라우터를 `runs.start`에 넣는 것과 같은 `build`(그래프를 만드는 함수)와 `notifier`(알림)로 붙입니다.
@@ -157,7 +191,7 @@ TIL 확인, 콘티 고르기, 영상 확인, 저장 확인, 게시 확인, 실�
 
 처음 빌드하는 명령은 [서버 켜기](login.md#서버-켜기)에 있습니다. 고친 뒤에는 `npm --prefix web run build`를 다시 하고 새로고침합니다. `next dev`에는 로그인 API가 없어서 이 방법으로 확인합니다.
 
-`npm --prefix web test`는 저장한 뒤 다음 요청만 실패했거나 저장됐는지 모를 때 같은 일을 다시 보내지 않는지, 받아들이지 않은 답을 됐다고 알리지 않는지 업로드 재시도를 포함해 확인합니다([uploads.test.tsx](../web/test/uploads.test.tsx), [page.test.tsx](../web/test/page.test.tsx), [reviews.test.tsx](../web/test/reviews.test.tsx)). 내용을 읽지 못한 콘티를 고를 수 없는지도 봅니다([selections.test.tsx](../web/test/selections.test.tsx)). 저장 확인, 게시 확인, 실행 복구는 [recovery.test.tsx](../web/test/recovery.test.tsx)에서 봅니다. 자동 실행과 TIL 확인 메뉴가 팀장에게만 보이는지는 [schedule.test.tsx](../web/test/schedule.test.tsx)에서 봅니다. 서버 답은 가짜이고 색과 배치는 보지 않습니다. CI에서도 돌립니다. 필요한 Node.js 버전은 [package.json](../web/package.json)의 `engines`에 있습니다(22.22.2 이상의 22, 24.15.0 이상의 24, 26 이상). CI는 24를 씁니다.
+`npm --prefix web test`는 저장한 뒤 다음 요청만 실패했거나 저장됐는지 모를 때 같은 일을 다시 보내지 않는지, 받아들이지 않은 답을 됐다고 알리지 않는지 업로드 재시도를 포함해 확인합니다([uploads.test.tsx](../web/test/uploads.test.tsx), [page.test.tsx](../web/test/page.test.tsx), [reviews.test.tsx](../web/test/reviews.test.tsx)). 내용을 읽지 못한 콘티를 고를 수 없는지도 봅니다([selections.test.tsx](../web/test/selections.test.tsx)). 저장 확인, 게시 확인, 실행 복구는 [recovery.test.tsx](../web/test/recovery.test.tsx)에서 봅니다. 자동 실행과 TIL 확인 메뉴가 팀장에게만 보이는지는 [schedule.test.tsx](../web/test/schedule.test.tsx)에서 봅니다. 예약 변경은 [bookings.test.tsx](../web/test/bookings.test.tsx), 메뉴는 [menu.test.tsx](../web/test/menu.test.tsx), 메인과 진행 상황은 [home.test.tsx](../web/test/home.test.tsx)와 [progress.test.tsx](../web/test/progress.test.tsx)에서 봅니다. 서버 답은 가짜이고 색과 배치는 보지 않습니다. CI에서도 돌립니다. 필요한 Node.js 버전은 [package.json](../web/package.json)의 `engines`에 있습니다(22.22.2 이상의 22, 24.15.0 이상의 24, 26 이상). CI는 24를 씁니다.
 
 | 파일 (`web/app/`) | 내용 |
 |---|---|

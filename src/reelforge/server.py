@@ -19,6 +19,7 @@ from ports.notifier import Notifier
 
 from . import auth
 from .adoption_api import adoption_router
+from .progress_api import progress_router
 from .runs import Build
 from .schedule import schedule_router
 from .upload_api import limit_body, upload_router
@@ -88,6 +89,7 @@ def create_app(
     app.middleware("http")(protect)
     app.include_router(auth.router)
     app.include_router(upload_router(files if files is not None else DriveFiles()))
+    app.include_router(progress_router(scheduled=scheduled_run is not None))
     if adoption:
         app.include_router(adoption_router(*adoption))
     # schedule_router는 정제 작업이 생기면 붙인다. 먼저 붙이면 하지 않은 회차도 실행한 것으로 남는다
