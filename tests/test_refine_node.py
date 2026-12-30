@@ -983,6 +983,15 @@ def test_file_marked_lost_by_another_run_is_not_returned(
 
 
 @needs_db
+def test_distinct_upload_gets_own_first_version(saved: World, made_runs: list[str]) -> None:
+    first = saved.node(state(saved, made_runs[0]))["draft_ref"]
+    saved.sources = [raw(2)]
+    second = saved.node(state(saved, made_runs[1]))["draft_ref"]
+    assert first.endswith("@1") and second.endswith("@1") and first != second
+    assert saved.node(state(saved, made_runs[1]))["draft_ref"] == second
+
+
+@needs_db
 def test_changed_content_gets_the_next_version(saved: World, made_runs: list[str]) -> None:
     saved.node(state(saved, made_runs[0]))
     saved.answer = written(answer="고친 답이다.")

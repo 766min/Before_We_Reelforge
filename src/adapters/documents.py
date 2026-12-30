@@ -1,5 +1,7 @@
 """정제 TIL의 문서 ID와 버전을 DB에서 발급한다. 본문은 저장하지 않는다."""
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -26,12 +28,34 @@ class Issued:
     content_sha256: str  # 발급할 때 받은 내용 해시. Drive에 저장한 파일의 해시와 다르다
 
 
-def issue(topic_id: str, category_code: str, content_sha256: str, operation_key: str) -> Issued:
+def _source_key(conn: Connection[tuple[Any, ...]], sources: tuple[tuple[str, int], ...]) -> str:
+    """수정본은 같은 원문 계열의 첫 등록으로 환원한다. 입력 순서는 무시한다."""
+    roots = []
+    for upload_id, number in sources:
+        root = conn.execute(
+            "select origin.upload_id, origin.file_number from uploaded_files f"
+            " join uploaded_files origin on origin.source_namespace = f.source_namespace"
+            " and origin.source_id = f.source_id and origin.revision = 'r1'"
+            " where f.upload_id = %s and f.file_number = %s",
+            (upload_id, number),
+        ).fetchone()
+        roots.append(root or (upload_id, number))
+    return hashlib.sha256(json.dumps(sorted(roots)).encode()).hexdigest()
+
+
+def issue(
+    topic_id: str,
+    category_code: str,
+    content_sha256: str,
+    operation_key: str,
+    sources: tuple[tuple[str, int], ...] = (),
+    draft_operation: str | None = None,
+) -> Issued:
     """문서 ID와 버전을 발급한다. 같은 요청이면 언제 다시 불러도 처음 받은 버전을 돌려준다.
 
     content_sha256은 문서 ID, 버전처럼 발급한 뒤 붙는 값을 넣기 전의 내용으로 계산한다.
     저장됐는지 몰라 ManualRequiredError가 났을 때도 같은 인자로 다시 불러도 된다.
-    이미 있는 주제면 대주제 코드가 달라도 처음 발급한 문서 ID를 그대로 쓴다.
+    같은 주제와 원문 묶음이면 처음 발급한 문서 ID를 그대로 쓴다.
     """
     if (
         not re.fullmatch(TOPIC_ID, topic_id)
@@ -44,11 +68,24 @@ def issue(topic_id: str, category_code: str, content_sha256: str, operation_key:
         conn.execute(LOCK_TIMEOUT)
         # 아직 없는 주제는 행으로 잠글 수 없다. 발급을 한 번에 하나씩만 해서 번호가 겹치지 않게 한다
         conn.execute("lock table document_registry in share row exclusive mode")
-        found = conn.execute(
-            "select document_id, last_issued_version, retired_at from document_registry"
-            " where topic_id = %s",
-            (topic_id,),
-        ).fetchone()
+        source_key = _source_key(conn, sources)
+        # 이관 전 초안의 수정은 이미 발급한 초안 요청을 따라간다.
+        if draft_operation is None:
+            found = conn.execute(
+                "select document_id, last_issued_version, retired_at from document_registry"
+                " where topic_id = %s and source_key = %s",
+                (topic_id, source_key),
+            ).fetchone()
+        else:
+            found = conn.execute(
+                "select document_id, last_issued_version, retired_at from document_registry"
+                " join document_version_requests using (document_id)"
+                " where topic_id = %s and (source_key = %s or source_key is null)"
+                " and operation_key = %s",
+                (topic_id, source_key, draft_operation),
+            ).fetchone()
+            if not found:
+                raise ManualRequiredError("수정할 초안의 발급 기록을 확인하세요.")
         document_id, last, retired_at = found or (None, 0, None)
 
         earlier = conn.execute(
@@ -57,6 +94,13 @@ def issue(topic_id: str, category_code: str, content_sha256: str, operation_key:
         ).fetchone()
         if earlier:
             issued = _version(conn, *earlier)
+            legacy = conn.execute(
+                "select retired_at from document_registry where document_id = %s"
+                " and topic_id = %s and source_key is null",
+                (issued.document_id, topic_id),
+            ).fetchone()
+            if legacy:
+                document_id, retired_at = issued.document_id, legacy[0]
             if (issued.document_id, issued.content_sha256) != (document_id, content_sha256):
                 raise FatalError(f"같은 작업 키를 다른 문서나 내용에 썼습니다: {operation_key}")
         if retired_at:
@@ -68,9 +112,9 @@ def issue(topic_id: str, category_code: str, content_sha256: str, operation_key:
             document_id = _new_id(conn, category_code)
             conn.execute(
                 "insert into document_registry"
-                " (document_id, topic_id, category_code, last_issued_version)"
-                " values (%s, %s, %s, 0)",
-                (document_id, topic_id, category_code),
+                " (document_id, topic_id, category_code, last_issued_version, source_key)"
+                " values (%s, %s, %s, 0, %s)",
+                (document_id, topic_id, category_code, source_key),
             )
         if not last or _version(conn, document_id, last).content_sha256 != content_sha256:
             last += 1

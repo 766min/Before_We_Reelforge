@@ -10,7 +10,7 @@ from dataclasses import replace
 import psycopg
 import pytest
 
-from adapters import learning_topics, migrate
+from adapters import documents, learning_topics, migrate
 from adapters.db import connect
 from adapters.uploads import (
     NOT_MARKDOWN,
@@ -746,3 +746,39 @@ def test_delete_source_marks_revisions_and_duplicates_records_changes_and_blocks
     assert originals(me) == []
     found_s2 = find(s2.source_namespace, s2.source_id, "r1")
     assert found_s2 and found_s2.deleted_at is not None
+
+
+def test_added_source_starts_document_and_revision_continues_it(me: str) -> None:
+    code = "T" + os.urandom(4).hex().upper()
+
+    def refine(number: int, *sources: Source) -> documents.Issued:
+        return documents.issue(
+            "docker",
+            code,
+            str(number) * 64,
+            f"{me}-draft-{number}",
+            tuple((s.upload_id, s.file_number) for s in sources),
+        )
+
+    try:
+        a = upload(me, 1, md(me))
+        saved(a, f"{me}-a")
+        first = refine(1, a)
+        documents.mark_stored(first.document_id, 1, f"{me}-first")
+        b = upload(me, 2, md(me, body="다른 글"))
+        saved(b, f"{me}-b")
+        both = refine(2, a, b)
+        documents.mark_stored(both.document_id, 1, f"{me}-both")
+        changed = upload(me, 3, replace(md(me, body="수정"), revises=b.source_id))
+        saved(changed, f"{me}-changed")
+        revised = refine(3, changed, a)
+        assert first.version == both.version == 1 and first.document_id != both.document_id
+        assert (revised.document_id, revised.version) == (both.document_id, 2)
+        assert refine(3, changed, a) == revised
+        assert documents.previous_stored(revised.document_id, 2) == documents.read(
+            both.document_id, 1
+        )
+    finally:
+        with connect() as conn:
+            for table in ("document_version_requests", "document_versions", "document_registry"):
+                conn.execute(f"delete from {table} where document_id like %s", (f"TIL-{code}-%",))

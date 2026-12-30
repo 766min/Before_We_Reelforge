@@ -931,7 +931,9 @@ def test_improved_draft_points_at_the_one_it_fixed(weak: Review) -> None:
 
 @needs_db
 def test_version_taken_by_another_run_is_not_the_one_we_fixed(weak: Review) -> None:
-    documents.issue(weak.s["topic_id"], "DOC", "0" * 64, "other-run")  # 2판을 먼저 가져간 실행
+    documents.issue(
+        weak.s["topic_id"], "DOC", "0" * 64, "other-run", (("up-1", 1),)
+    )  # 2판을 먼저 가져간 실행
     assert weak.node(weak.s)["normalized_ref"].endswith("@3")
     text = next(f["content"].decode() for f in weak.world.drive.values() if "v003" in f["name"])
     assert f'previous_draft_ref: "{weak.s["topic_id"]}@draft-1"' in text
@@ -939,7 +941,7 @@ def test_version_taken_by_another_run_is_not_the_one_we_fixed(weak: Review) -> N
 
 def take_next(review: Review) -> Callable[[], None]:
     """다른 실행이 다음 판을 가져간다. 돌려준 함수를 부르면 저장까지 마친다."""
-    issued = documents.issue(review.s["topic_id"], "DOC", "0" * 64, "other-run")
+    issued = documents.issue(review.s["topic_id"], "DOC", "0" * 64, "other-run", (("up-1", 1),))
     return lambda: documents.mark_stored(
         issued.document_id, issued.version, f"other-{os.urandom(4).hex()}"
     )
