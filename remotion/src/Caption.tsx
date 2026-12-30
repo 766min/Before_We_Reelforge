@@ -3,7 +3,6 @@ import { interpolate, useCurrentFrame } from "remotion";
 import { beatsOf, resultOf, RISE, STEP } from "./beats";
 import { Fit, keepOptions } from "./Fit";
 import type { Scene } from "./props";
-import { Round } from "./Round";
 
 /** 이름표가 나타나는 모양을 뜻에 맞춘다: 남는 것은 도장처럼, 사라지는 것은 떨어지듯, 오가는 것은 옆에서. */
 const MOVES: Record<string, (t: number) => string> = {
@@ -16,7 +15,7 @@ const MOVES: Record<string, (t: number) => string> = {
 const shown = (frame: number, from: number) => interpolate(frame, [from, from + RISE], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
 
 /** 작은 천 이름표. 소품의 이름표와 같은 모양이라 아래의 큰 자막과 헷갈리지 않는다. */
-export const Label = ({ from = -RISE, how = "rise", note, children }: { from?: number; how?: string; note?: string; children: ReactNode }) => {
+export const Label = ({ from = -RISE, how = "rise", children }: { from?: number; how?: string; children: ReactNode }) => {
   const t = shown(useCurrentFrame(), from);
   return (
     <Fit width={940} height={260}>
@@ -26,20 +25,21 @@ export const Label = ({ from = -RISE, how = "rise", note, children }: { from?: n
             display: "inline-block",
             maxWidth: 800,
             padding: "30px 60px 32px",
-            borderRadius: 44,
+            borderRadius: 22,
             background: "#fff6e2",
             outline: "2px dashed #dcc49c",
             outlineOffset: -12,
             boxShadow: "0 4px 14px rgba(30,18,10,0.18)",
             color: "#3a2a20",
+            textShadow: "none",
+            fontSize: 46,
             lineHeight: 1.35,
             textWrap: "balance",
             opacity: t,
             transform: (MOVES[how] ?? MOVES.rise)(t),
           }}
         >
-          {note && <div style={{ fontSize: 32, color: "#74665b" }}>{note}</div>}
-          <Round size={46}>{children}</Round>
+          {children}
         </div>
       </div>
     </Fit>
@@ -70,7 +70,8 @@ export const Caption = ({ scene, how }: { scene: Scene; how: string }) => {
   const [name, result] = cut < 0 || part.length - cut > 16 ? [part, ""] : [part.slice(0, cut), part.slice(cut + 2)];
   const from = now + k ? Math.round(beats[now] + starts[k] * room) : -RISE;
   return (
-    <Label key={`${now}-${k}`} from={from} how={how} note={pair ? keepOptions(visual.difference) : undefined}>
+    <Label key={`${now}-${k}`} from={from} how={how}>
+      {pair && <div style={{ fontSize: 32, opacity: 0.7 }}>{keepOptions(visual.difference)}</div>}
       {keepOptions(name)}
       {result && <span style={{ opacity: shown(frame, pair || parts.length > 1 ? from : resultOf(scene, now)) }}>: {keepOptions(result)}</span>}
     </Label>

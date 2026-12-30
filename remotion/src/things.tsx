@@ -84,28 +84,20 @@ export const Tag = ({ text }: { text: string }) => {
   const { map, wide } = useMemo(
     () =>
       once(`tag-${text}`, () => {
-        const long = 140 + [...text].reduce((sum, one) => sum + (one.charCodeAt(0) > 255 ? 66 : 40), 0);
+        const long = 150 + [...text].reduce((sum, one) => sum + (one.charCodeAt(0) > 255 ? 78 : 48), 0);
         const map = wool(long, 160, (pen) => {
-          pen.beginPath();
-          pen.roundRect(0, 0, long, 160, 60);
-          pen.clip(); // 둥근 모서리 밖은 비워 둔다
           pen.fillStyle = "#fff6e2";
           pen.fillRect(0, 0, long, 160);
           pen.strokeStyle = "#c9a87a";
           pen.lineWidth = 4;
           pen.setLineDash([18, 12]); // 바느질
-          pen.beginPath();
-          pen.roundRect(13, 13, long - 26, 134, 47);
-          pen.stroke();
+          pen.strokeRect(12, 12, long - 24, 136);
           pen.setLineDash([]);
-          pen.fillStyle = pen.strokeStyle = "#3a2a20";
-          pen.font = `520 70px ${FONT}`;
-          pen.lineWidth = 3.2; // 자막처럼 획의 모서리를 둥글게 한다
-          pen.lineJoin = "round";
+          pen.fillStyle = "#3a2a20";
+          pen.font = `700 84px ${FONT}`;
           pen.textAlign = "center";
           pen.textBaseline = "middle";
           pen.fillText(text, long / 2, 84);
-          pen.strokeText(text, long / 2, 84);
         }, 8, 0.05);
         return { map, wide: long / 160 };
       }),
@@ -114,7 +106,7 @@ export const Tag = ({ text }: { text: string }) => {
   return (
     <mesh castShadow>
       <planeGeometry args={[wide * 0.24, 0.24]} />
-      <meshLambertMaterial map={map} alphaTest={0.5} side={THREE.DoubleSide} />
+      <meshLambertMaterial map={map} side={THREE.DoubleSide} />
     </mesh>
   );
 };

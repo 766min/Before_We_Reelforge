@@ -7,7 +7,6 @@ import { Directed } from "./Directed";
 import { lensAt, resolve } from "./direction";
 import { Fit, keepOptions } from "./Fit";
 import type { Scene, VideoProps } from "./props";
-import { Round } from "./Round";
 import { Stage } from "./Stage";
 import { FONT, THEMES } from "./theme";
 
@@ -17,7 +16,6 @@ const captionAt = (scene: Scene, frame: number) =>
 const Words = ({ scene, first, background }: { scene: Scene; first: boolean; background: string }) => {
   const frame = useCurrentFrame();
   const theme = THEMES[background];
-  const halo = `rgba(${theme.shade},0.8)`;
   const caption = captionAt(scene, frame);
   const empty = Object.keys(scene.visual).length === 0;
   // 첫 화면은 멈춰 있어도 무슨 영상인지 보이게 처음부터 다 나와 있다
@@ -25,11 +23,11 @@ const Words = ({ scene, first, background }: { scene: Scene; first: boolean; bac
   const title = first && frame < end;
   const plain = !scene.direction && empty; // 연출이 없는 영상은 제목을 계속 보여 준다
   return (
-    <AbsoluteFill style={{ color: theme.ink, textShadow: `0 0 5px ${halo}` }}>
+    <AbsoluteFill style={{ color: theme.ink, textShadow: `0 0 5px rgba(${theme.shade},0.8)` }}>
       <div style={{ position: "absolute", left: 70, top: 230, width: 940 }}>
         {title || plain ? (
           <Fit width={940} height={420}>
-            <div style={{ opacity: plain ? 1 : Math.min(1, (end - frame) / RISE), lineHeight: 1.18, textAlign: "center" }}><Round size={132} halo={halo}>{keepOptions(scene.subtitle)}</Round></div>
+            <div style={{ opacity: plain ? 1 : Math.min(1, (end - frame) / RISE), fontSize: 132, lineHeight: 1.18, textAlign: "center" }}>{keepOptions(scene.subtitle)}</div>
           </Fit>
         ) : (
           <>
@@ -41,7 +39,7 @@ const Words = ({ scene, first, background }: { scene: Scene; first: boolean; bac
       <div style={{ position: "absolute", left: 50, bottom: 370 }}>
         {caption && (
           <Fit key={caption.from} width={980} height={250}>
-            <div style={{ lineHeight: 1.25, textAlign: "center", textWrap: "balance" }}><Round size={86} halo={halo}>{keepOptions(caption.text)}</Round></div>
+            <div style={{ fontSize: 86, lineHeight: 1.25, textAlign: "center", textWrap: "balance" }}>{keepOptions(caption.text)}</div>
           </Fit>
         )}
       </div>
