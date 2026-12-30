@@ -58,7 +58,7 @@ test("팀원은 본 영상을 한국 시각으로 승인한다", async () => {
   render(<Page />);
   fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
   await approve();
-  expect((await screen.findByRole("status")).textContent).toMatch(/예약했어요/);
+  expect((await screen.findByRole("status")).textContent).toMatch(/Buffer에 넘겼어요/);
   expect(sent).toEqual([
     { request_id: "q:0", decision: "approve", publish_at: "2099-12-25T09:00:00+09:00" },
   ]);

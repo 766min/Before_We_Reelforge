@@ -490,11 +490,12 @@ def test_an_expired_chosen_time_is_cleared_when_approved_again_as_asap(
     assert flow.shown() is None
 
 
+@pytest.mark.parametrize("booked", [False, True])
 @pytest.mark.parametrize(
     "current", ["2099-12-25T09:00:00+00:00", None, "2099-12-26T09:00:00+00:00"]
 )
 def test_the_notion_adapter_clears_only_the_expected_time(
-    current: str | None, monkeypatch: pytest.MonkeyPatch
+    current: str | None, booked: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     page = "https://www.notion.so/" + "a" * 32
     card: dict[str, Any] = {
@@ -503,6 +504,7 @@ def test_the_notion_adapter_clears_only_the_expected_time(
         "url": page,
         "Publish Status": "NOT_STARTED",
         "date:Scheduled At:start": current,
+        "Buffer Post ID": "post" if booked else None,
     }
     writes: list[dict[str, Any]] = []
     server: FastMCP[Any] = FastMCP("notion")
@@ -534,7 +536,8 @@ def test_the_notion_adapter_clears_only_the_expected_time(
             expected_scheduled_at=datetime.fromisoformat("2099-12-25T09:00:00+00:00"),
         )
 
-    if current and current.startswith("2099-12-26"):
+    # 다른 시각이거나, 지울 시각이 있는데 예약 근거가 있으면 쓰지 않는다
+    if current and (booked or current.startswith("2099-12-26")):
         with pytest.raises(ManualRequiredError):
             clear()
         assert not writes
