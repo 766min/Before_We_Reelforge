@@ -36,6 +36,36 @@ export const resultOf = (scene: Scene, step: number): number => {
   return Math.min(Math.max(last, beats[step] + 12), end - STEP);
 };
 
+const AMOUNT = /(\d+(?:\.\d+)?)\s*(시간|분|초|ms|%|배|GB|MB|KB|개|번|회|건|곳|줄|원|명)/g;
+const SECONDS: Record<string, number> = { 시간: 3600, 분: 60, 초: 1 };
+export type Amount = { value: number; text: string };
+
+/** 글에 적힌 수치를 단위마다 하나씩 읽는다. "13분 40초"처럼 이어 적은 시간은 초로 합친다. */
+const amounts = (text: string) => {
+  const found = new Map<string, Amount>();
+  let end = -1; // 앞 시간 표현이 끝난 곳
+  for (const { 0: said, 1: number, 2: unit, index } of text.matchAll(AMOUNT)) {
+    const time = SECONDS[unit];
+    const key = time ? "초" : unit;
+    const before = found.get(key);
+    if (time && before && text.slice(end, index).trim() === "") {
+      found.set(key, { value: before.value + Number(number) * time, text: `${before.text} ${said}` });
+    } else if (!before) found.set(key, { value: Number(number) * (time ?? 1), text: said });
+    if (time) end = index + said.length;
+  }
+  return found;
+};
+
+/** 비교의 양쪽에서 단위가 같고 값이 다른 첫 수치. 없으면 막대를 그리지 않는다. */
+export const amountsOf = (left: string, right: string): [Amount, Amount] | null => {
+  const other = amounts(right);
+  for (const [unit, one] of amounts(left)) {
+    const two = other.get(unit);
+    if (two && two.value !== one.value) return [one, two];
+  }
+  return null;
+};
+
 /** 콘티가 강조하라고 한 단계나 비교의 한쪽인가. */
 export const isStrong = (visual: Scene["visual"], n: number): boolean =>
   "steps" in visual ? visual.highlight_steps.includes(n + 1) : "left" in visual && visual.highlight !== (n ? "left" : "right");

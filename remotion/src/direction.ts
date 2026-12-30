@@ -199,7 +199,7 @@ export const linesAt = ({ acts, moves }: Resolved, frame: number): Line[] =>
   });
 
 export type Lens = { eye: [number, number, number]; look: [number, number, number] };
-const TAN = Math.tan((21 * Math.PI) / 180) * (1080 / 1920); // 거리 1에서 보이는 폭의 절반
+export const TAN = Math.tan((21 * Math.PI) / 180) * (1080 / 1920); // 거리 1에서 보이는 폭의 절반
 
 /** 컷마다 카메라가 있을 곳과 볼 곳. */
 export const lensAt = (scene: Resolved, frame: number): Lens & { cut: Cut } => {
@@ -232,6 +232,18 @@ export const lensAt = (scene: Resolved, frame: number): Lens & { cut: Cut } => {
   // 놓인 것이 화면보다 넓게 퍼져 있어도 화자는 늘 보인다
   const room = Math.max(0, far * TAN * 0.86 - 0.85);
   if (cut.on === "all" || (cut.with === "actor" && cut.move !== "track")) x = clamp(x, actor[0] - room, actor[0] + room);
+  // 물건만 비추다 화자가 화면 끝에 반쯤 걸리면 함께 담는다. 컷 안에서 튀지 않게 컷이 끝날 때의 자리로 정한다
+  if (cut.on !== "all" && cut.on !== "actor" && !cut.with) {
+    const stands = actorAt(scene, cut.to - 1).at[0];
+    const off = Math.abs(stands - x);
+    if (off > far * TAN - 0.55 && off < far * TAN + 0.6) [x, far] = [(x + stands) / 2, clamp(Math.max(far, (off / 2 + 0.8) / TAN), near, 11)];
+  }
+  // 빨리 건너가는 화자는 평균 위치보다 앞서 화면 끝에 잘린다. 컷 안에서 튀지 않게 컷 전체를 같은 거리만큼 물러선다
+  if (cut.with === "actor" && cut.move !== "track") {
+    let off = 0;
+    for (let at = cut.from; at < cut.to; at += 2) off = Math.max(off, Math.abs(actorAt(scene, at).at[0] - (follow(at)[0] + place(cut.on)[0]) / 2));
+    far = clamp(Math.max(far, (off + 0.75) / TAN), near, 11);
+  }
   // 얼굴이 보이는 쪽에 선다. 걷는 동안 뒤집히지 않게 컷이 끝날 때의 자리로 정한다
   const turned = actorAt(scene, (cut.from + cut.to) / 2).yaw;
   const side = cut.on === "actor" || cut.on === "all" ? (Math.abs(turned) > 0.2 ? Math.sign(turned) : n % 2 ? 1 : -1) : actorAt(scene, cut.to - 1).at[0] < place(cut.on)[0] ? 1 : -1;

@@ -7,7 +7,7 @@ import { perform } from "./actions";
 import { ACTORS } from "./cast";
 import { type Acting, Body as Breath } from "./character";
 import { Felt } from "./craft";
-import { type ActorState, actorAt, crashAt, ease, type Lens, lensAt, type Line, linesAt, mix, type PropPlan, propAt, type Resolved } from "./direction";
+import { type ActorState, actorAt, crashAt, ease, type Lens, lensAt, type Line, linesAt, mix, type PropPlan, propAt, type Resolved, TAN } from "./direction";
 import { Eye } from "./Painted";
 import type { Spot } from "./parts";
 import { Place } from "./places";
@@ -151,14 +151,17 @@ export const Directed = ({ scenes, resolved, now, frame, time, speaker, talking,
   const { plan } = scene;
   const state = actorAt(scene, frame);
   let lens = lensAt(scene, frame) as Lens & { cut: { size: string } };
-  const near = lens.cut.size === "close" || lens.cut.size === "detail";
   const joined = plan.transition === "walk" && now > 0;
   if (joined && frame < 26) {
     // 앞 장면의 카메라에서 끊지 않고 이어서 움직인다
     const last = lensAt(resolved[now - 1], scenes[now - 1].frames - 1);
     const t = ease(frame / 26);
     const blend = (a: Spot, b: Spot) => a.map((one, n) => mix(one, b[n], t)) as Spot;
-    lens = { ...lens, eye: blend(last.eye, lens.eye), look: blend(last.look, lens.look) };
+    const [eye, look] = [blend(last.eye, lens.eye), blend(last.look, lens.look)];
+    // 앞 장면의 카메라에서 이어 오는 동안에도 걷는 화자가 화면 밖으로 나가지 않는다
+    const reach = Math.max(0, Math.hypot(eye[0] - look[0], eye[2] - look[2]) * TAN * 0.86 - 0.85);
+    const shift = Math.min(state.at[0] + reach, Math.max(state.at[0] - reach, look[0])) - look[0];
+    lens = { ...lens, eye: [eye[0] + shift, eye[1], eye[2]], look: [look[0] + shift, look[1], look[2]] };
   }
 
   const actor = ACTORS[speaker];
@@ -178,7 +181,7 @@ export const Directed = ({ scenes, resolved, now, frame, time, speaker, talking,
     <ThreeCanvas width={width} height={height} shadows="percentage" style={{ background: "#0b1020" }}>
       <Camera eye={lens.eye} look={lens.look} />
       <Eye.Provider value={null}>
-        <Place name={plan.place} time={time} x={lens.look[0]} actor={state.at[0]} mood={plan.mood} near={near} />
+        <Place name={plan.place} time={time} x={lens.look[0]} mood={plan.mood} />
       </Eye.Provider>
       {previous?.plan.props.map((prop) => <Thing key={`old-${prop.id}`} scene={previous} prop={prop} actor={actorAt(previous, previous.frames - 1)} frame={previous.frames - 1} />)}
       {plan.props.map((prop) => (

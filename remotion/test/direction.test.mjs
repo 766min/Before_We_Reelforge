@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { actorAt, lensAt, propAt, resolve } from "../src/direction.ts";
+import { actorAt, lensAt, propAt, resolve, TAN } from "../src/direction.ts";
 
 const box = (id, x) => ({ id, kind: "container", label: id, at: [x, -0.4], from: null });
 const plan = {
@@ -67,4 +67,21 @@ test("첫 컷이 볼 물건이 나중에 나오면 그때까지 화자를 비춘
   };
   const { cuts } = resolve(sceneOf(200), late);
   assert.deepEqual(cuts.map(({ on, from, to }) => [on, from, to]), [["actor", 0, 150], ["a", 150, 200]]); // 끝에 남은 15프레임은 컷이 되지 않는다
+});
+
+test("물건과 화자를 함께 비추는 컷은 건너가는 화자를 화면 안에 두고 카메라가 튀지 않는다", () => {
+  const moved = {
+    ...plan, start: [-1.5, 0.2], props: [box("a", -1.5)],
+    cues: [{ at: ["step", 0, 0.5], do: "walk", to: [2.5, 0.2] }],
+    shots: [{ at: ["step", 0, 0], size: "medium", on: "a", with: "actor", move: "still", high: 0 }],
+  };
+  const scene = resolve({ ...sceneOf(150), direction: moved }, moved);
+  let before;
+  for (let frame = 0; frame < 150; frame++) {
+    const { look, eye, cut } = lensAt(scene, frame);
+    const [x] = actorAt(scene, frame).at;
+    assert(Math.abs(x - look[0]) < Math.abs(eye[2] - look[2]) * TAN, `잘림 ${frame}`);
+    if (before?.cut === cut) assert(Math.abs(look[0] - before.x) < 0.15, `튐 ${frame}`);
+    before = { cut, x: look[0] };
+  }
 });

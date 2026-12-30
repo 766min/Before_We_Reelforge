@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { interpolate, useCurrentFrame } from "remotion";
-import { beatsOf, isStrong, resultOf, RISE, STEP } from "./beats";
+import { type Amount, amountsOf, beatsOf, isStrong, resultOf, RISE, STEP } from "./beats";
 import { Fit, keepOptions } from "./Fit";
 import type { Scene } from "./props";
 
@@ -20,7 +20,7 @@ const ACCENT = "#b23a2a"; // 콘티가 강조한 글자와 바느질. 천 색 �
 export const Label = ({ from = -RISE, how = "rise", strong = false, children }: { from?: number; how?: string; strong?: boolean; children: ReactNode }) => {
   const t = shown(useCurrentFrame(), from);
   return (
-    <Fit width={940} height={260}>
+    <Fit width={940} height={440}>
       <div style={{ textAlign: "center" }}>
         <div
           style={{
@@ -48,6 +48,28 @@ export const Label = ({ from = -RISE, how = "rise", strong = false, children }: 
   );
 };
 
+/** 전후 수치를 길이가 다른 막대로 견준다. 뒤의 것은 그 말을 할 때 나온다. */
+const Bars = ({ sides, pair, from, frame }: { sides: string[]; pair: [Amount, Amount]; from: number; frame: number }) => {
+  const most = Math.max(pair[0].value, pair[1].value);
+  return (
+    <div style={{ width: 660 }}>
+      {pair.map((amount, n) => {
+        const t = n ? shown(frame, from) : 1;
+        const name = sides[n].includes(": ") ? sides[n].slice(0, sides[n].indexOf(": ")) : "";
+        return (
+          <div key={n} style={{ marginTop: 14, textAlign: "left", opacity: t }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+              <span style={{ fontSize: 40 }}>{name.length <= 10 ? keepOptions(name) : ""}</span>
+              <span style={{ fontSize: 78, color: n ? ACCENT : undefined }}>{amount.text}</span>
+            </div>
+            <div style={{ height: 30, borderRadius: 15, width: `${Math.max(4, (100 * amount.value) / most) * t}%`, background: n ? ACCENT : "#a58a6b" }} />
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
 /** 콘티의 단계나 비교. 공간에서 벌어지는 일을 가리지 않게 지금 말하는 것 하나만 쓴다. */
 export const Caption = ({ scene, how }: { scene: Scene; how: string }) => {
   const frame = useCurrentFrame();
@@ -56,6 +78,15 @@ export const Caption = ({ scene, how }: { scene: Scene; how: string }) => {
   const now = Math.max(0, beats.findLastIndex((beat) => beat <= frame));
   const pair = "left" in visual;
   if (!pair && !("steps" in visual)) return null;
+  const measured = pair ? amountsOf(visual.left, visual.right) : null;
+  if (measured && "left" in visual) {
+    return (
+      <Label strong>
+        <div style={{ fontSize: 38, opacity: 0.75 }}>{keepOptions(visual.difference)}</div>
+        <Bars sides={[visual.left, visual.right]} pair={measured} from={beats[1]} frame={frame} />
+      </Label>
+    );
+  }
   const text = pair ? [visual.left, visual.right][now] : visual.steps[now];
   // "파일 저장 → 컨테이너 삭제"는 한 토막씩 보여 준다. 읽을 시간이 모자라거나 낱말만 이은 글이면 나누지 않는다
   const room = (beats[now + 1] ?? scene.frames) - beats[now];
@@ -73,11 +104,13 @@ export const Caption = ({ scene, how }: { scene: Scene; how: string }) => {
   const strong = isStrong(visual, now);
   const accent = strong ? { color: ACCENT } : {}; // 결과가 있으면 결과만 강조한다
   const from = now + k ? Math.round(beats[now] + starts[k] * room) : -RISE;
+  const resultAt = pair || parts.length > 1 ? from : resultOf(scene, now);
   return (
     <Label key={`${now}-${k}`} from={from} how={how} strong={strong}>
-      {pair && <div style={{ fontSize: 32, opacity: 0.7 }}>{keepOptions(visual.difference)}</div>}
+      {pair && <div style={{ fontSize: 38, opacity: 0.7 }}>{keepOptions(visual.difference)}</div>}
       <span style={result ? {} : accent}>{keepOptions(name)}</span>
-      {result && <span style={{ ...accent, opacity: shown(frame, pair || parts.length > 1 ? from : resultOf(scene, now)) }}>: {keepOptions(result)}</span>}
+      {/* 결과는 다음 줄에 크게 써서 앞말과 구분한다 */}
+      {result && frame >= resultAt && <div style={{ ...accent, fontSize: 68, opacity: shown(frame, resultAt) }}>{keepOptions(result)}</div>}
     </Label>
   );
 };

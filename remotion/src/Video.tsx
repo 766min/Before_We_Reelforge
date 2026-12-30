@@ -10,10 +10,12 @@ import type { Scene, VideoProps } from "./props";
 import { Stage } from "./Stage";
 import { FONT, THEMES } from "./theme";
 
+const bare = (text: string) => text.replace(/[\s?!.]/g, "");
+
 const captionAt = (scene: Scene, frame: number) =>
   scene.captions.find(({ from, to }) => from <= frame && frame < to);
 
-const Words = ({ scene, first, background }: { scene: Scene; first: boolean; background: string }) => {
+const Words = ({ scene, first, background, topic }: { scene: Scene; first: boolean; background: string; topic?: string }) => {
   const frame = useCurrentFrame();
   const theme = THEMES[background];
   const caption = captionAt(scene, frame);
@@ -26,9 +28,17 @@ const Words = ({ scene, first, background }: { scene: Scene; first: boolean; bac
     <AbsoluteFill style={{ color: theme.ink, textShadow: `0 0 5px rgba(${theme.shade},0.8)` }}>
       <div style={{ position: "absolute", left: 70, top: 230, width: 940 }}>
         {title || plain ? (
-          <Fit width={940} height={420}>
-            <div style={{ opacity: plain ? 1 : Math.min(1, (end - frame) / RISE), fontSize: 132, lineHeight: 1.18, textAlign: "center" }}>{keepOptions(scene.subtitle)}</div>
-          </Fit>
+          <div style={{ opacity: plain ? 1 : Math.min(1, (end - frame) / RISE), textAlign: "center" }}>
+            <Fit width={940} height={420}>
+              <div style={{ fontSize: 132, lineHeight: 1.18, textAlign: "center" }}>{keepOptions(scene.subtitle)}</div>
+            </Fit>
+            {/* 긴 제목은 화면이 넘치지 않게 뺀다 */}
+            {topic && topic.length <= 24 && !bare(topic).startsWith(bare(scene.subtitle)) && (
+              <div style={{ marginTop: 24 }}>
+                <Label>{keepOptions(topic)}</Label>
+              </div>
+            )}
+          </div>
         ) : (
           <>
             {scene.direction && empty ? !first && <Label>{keepOptions(scene.subtitle)}</Label> : scene.direction && !("code" in scene.visual) ? <Caption scene={scene} how={scene.direction.words} /> : <Board scene={scene} theme={theme} />}
@@ -57,7 +67,7 @@ const Change = ({ how, frame, left }: { how?: string; frame: number; left: numbe
   return <AbsoluteFill style={{ background: `radial-gradient(circle at 50% 48%, transparent ${(1 - t) * 72}%, ${cloth} ${(1 - t) * 72 + 0.5}%)` }} />;
 };
 
-export const Video = ({ scenes, speaker, background }: VideoProps) => {
+export const Video = ({ scenes, speaker, background, title }: VideoProps) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const starts = scenes.map((_, n) =>
@@ -108,7 +118,7 @@ export const Video = ({ scenes, speaker, background }: VideoProps) => {
       />
       {scenes.map((scene, n) => (
         <Sequence key={n} from={starts[n]} durationInFrames={scene.frames}>
-          <Words scene={scene} first={n === 0} background={place(n)} />
+          <Words scene={scene} first={n === 0} background={place(n)} topic={n === 0 ? title : undefined} />
         </Sequence>
       ))}
       <Change how={scenes[now].direction?.transition} frame={inside} left={99} />
