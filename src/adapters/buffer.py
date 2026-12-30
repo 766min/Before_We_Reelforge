@@ -66,6 +66,9 @@ class BufferPublisher:
             asset_id = await _upload(client, video.name, content, organization_id)
             await _before_write(client, channel_id, organization_id)
             create_started = False
+            if isinstance(publish_at, Immediately):
+                publish_at.record(asset_id)
+            # 기록이 오래 걸리는 사이의 철회도 막도록 마지막 확인은 요청 바로 앞에 둔다
             if before_create is not None:
                 before_create()
             when: dict[str, str] = {"mode": "shareNow"}
@@ -73,8 +76,6 @@ class BufferPublisher:
                 _require_future(fixed)
                 when = {"mode": "customScheduled", "dueAt": _iso(fixed)}
             try:
-                if isinstance(publish_at, Immediately):
-                    publish_at.record(asset_id)
                 since = datetime.now(UTC)
                 create_started = True
                 post = await call(

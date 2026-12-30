@@ -27,6 +27,7 @@ class Progress:
     video_version: int | None
     caption: str | None  # 승인한 게시 문구의 첫 줄. 대주제가 같은 예약을 구분한다
     publish_at: datetime | None  # 승인한 게시 시각. 팀장이 옮겼으면 옮긴 시각
+    requested_at: datetime | None  # 바로 올리기를 Buffer에 요청한 시각. 게시 확인 시각이 아니다
     cancelled: bool  # 예약을 취소했는가
     published_at: datetime | None
     permalink: str | None
@@ -85,8 +86,8 @@ def runs(user_id: str | None) -> list[Progress]:
             f"select w.run_id, t.category, w.status, {LOCKED.format('w.run_id')},"
             " e.node, e.status, coalesce(e.created_at, w.updated_at), e.error, v.speaker_id,"
             " v.version, case when a.publish_at is not null then s.caption end,"
-            " coalesce(b.publish_at, case when p.status <> 'FAILED' then p.scheduled_at end,"
-            " case when not a.publish_asap then a.publish_at end),"
+            " coalesce(b.publish_at, case when not a.publish_asap then a.publish_at end),"
+            " case when p.status <> 'FAILED' then p.scheduled_at end,"
             " coalesce(p.status = 'CANCELLED', false),"
             " p.published_at, p.permalink, w.updated_at"
             " from workflow_runs w join learning_topic_runs r using (run_id)"

@@ -401,19 +401,19 @@ class PublicationCardNode:
             row.get(column) not in (None, "")
             for column in ("Scheduled At", "date:Scheduled At:start", "date:Scheduled At:end")
         )
-        # 바로 올리기는 예약 시각이 없다. 지정 시각이 지나 다시 승인한 카드만 승인 시각으로 고친다.
+        # 바로 올리기는 예약 시각이 없다. 지정 시각이 지나 다시 승인한 카드는 그 시각을 비운다.
         if s.get("publish_asap") and empty:
             return {"notion_id": page_id}
         if not s.get("notion_id") and empty and self._never_scheduled(s):
             self._write_first_time(s, page_id, self.write_guard(row))
             row = self.check({**s, "notion_id": page_id})
         elif (
-            not _scheduled_at_matches(row, s["publish_at"])
+            not _schedule_holds(row, s)
             and (previous_time := self._reapproved_time(s, row)) is not None
         ):
             self._write_time(s, page_id, previous_time, self.write_guard(row))
             row = self.check({**s, "notion_id": page_id})
-        if not _scheduled_at_matches(row, s["publish_at"]):
+        if not _schedule_holds(row, s):
             raise ManualRequiredError(
                 "Notion 예약 시각이 승인받은 시각과 다릅니다. 값을 유지하고 다시 승인받으세요."
             )
@@ -426,7 +426,11 @@ class PublicationCardNode:
         _write_publication_info(
             self.records,
             key,
-            {"Scheduled At": datetime.fromisoformat(s["publish_at"])},
+            {
+                "Scheduled At": None
+                if s.get("publish_asap")
+                else datetime.fromisoformat(s["publish_at"])
+            },
             page_id=page_id,
             expected_scheduled_at=expected,
             guard=guard,
@@ -609,12 +613,18 @@ class PublicationCardNode:
             raise ManualRequiredError(
                 "Notion 카드에 기존 예약·게시 근거가 있습니다. 새로 예약하지 않고 확인하세요."
             )
-        columns = ("Scheduled At", "date:Scheduled At:start", "date:Scheduled At:end")
-        unset = s.get("publish_asap") and all(row.get(key) in (None, "") for key in columns)
-        if not unset and not _scheduled_at_matches(row, s["publish_at"]):
+        if not _schedule_holds(row, s):
             raise ManualRequiredError(
                 "Notion 예약 시각이 승인받은 시각과 다릅니다. 다시 승인받으세요."
             )
+
+
+def _schedule_holds(row: dict[str, Any], s: State) -> bool:
+    """카드의 예약 시각이 승인과 맞는가. 바로 올리기는 비어 있어야 한다."""
+    if s.get("publish_asap"):
+        columns = ("Scheduled At", "date:Scheduled At:start", "date:Scheduled At:end")
+        return all(row.get(column) in (None, "") for column in columns)
+    return _scheduled_at_matches(row, s["publish_at"])
 
 
 def _scheduled_at_matches(row: dict[str, Any], publish_at: str) -> bool:
@@ -739,7 +749,7 @@ class PublicationNodes:
             resource_type=_SCHEDULED_SYNC,
             target_status="SCHEDULED",
             allowed_from=("NOT_STARTED", "READY_TO_SCHEDULE"),
-            check_scheduled_at=not s.get("publish_asap"),
+            check_scheduled_at=True,
             defer_retry=True,
         )
 
@@ -828,7 +838,7 @@ class PublicationNodes:
                     if (
                         row.get("Publish Status") == target_status
                         and row.get("Buffer Post ID") == post_id
-                        and (not check_scheduled_at or _scheduled_at_matches(row, s["publish_at"]))
+                        and (not check_scheduled_at or _schedule_holds(row, s))
                         and _empty_published_evidence(row)
                     ):
                         resources.done(claim, page_id)
@@ -844,7 +854,7 @@ class PublicationNodes:
                         raise ManualRequiredError("Notion 카드에 다른 Buffer Post ID가 있습니다.")
                     if not _empty_published_evidence(row):
                         raise ManualRequiredError("Notion 카드에 이미 게시 근거가 있습니다.")
-                    if check_scheduled_at and not _scheduled_at_matches(row, s["publish_at"]):
+                    if check_scheduled_at and not _schedule_holds(row, s):
                         raise ManualRequiredError("Notion 예약 시각이 승인받은 시각과 다릅니다.")
                     if row.get("Publish Status") == target_status and bp == post_id:
                         sent = resources.mark_sent(claim)
@@ -868,9 +878,7 @@ class PublicationNodes:
                             )
                         if not _empty_published_evidence(latest):
                             raise ManualRequiredError("Notion 카드에 이미 게시 근거가 있습니다.")
-                        if check_scheduled_at and not _scheduled_at_matches(
-                            latest, s["publish_at"]
-                        ):
+                        if check_scheduled_at and not _schedule_holds(latest, s):
                             raise ManualRequiredError(
                                 "Notion 예약 시각이 승인받은 시각과 다릅니다."
                             )
@@ -892,9 +900,7 @@ class PublicationNodes:
                             )
                         if not _empty_published_evidence(latest):
                             raise ManualRequiredError("Notion 카드에 이미 게시 근거가 있습니다.")
-                        if check_scheduled_at and not _scheduled_at_matches(
-                            latest, s["publish_at"]
-                        ):
+                        if check_scheduled_at and not _schedule_holds(latest, s):
                             raise ManualRequiredError(
                                 "Notion 예약 시각이 승인받은 시각과 다릅니다."
                             )

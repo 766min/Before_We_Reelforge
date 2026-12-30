@@ -34,6 +34,8 @@ export function Bookings({
 }) {
   const [open, setOpen] = useState(""); // 고치고 있는 예약과 하는 일
   const booked = (overview?.runs ?? [])
+    // 바로 올리기는 예약 시각이 없어 요청한 시각의 자리에 둔다
+    .map((work) => ({ ...work, publish_at: work.publish_at ?? work.requested_at }))
     .filter((work): work is Booked => !!work.publish_at)
     .sort((a, b) => a.publish_at.localeCompare(b.publish_at));
   const waiting = booked.filter((work) => work.status === "SCHEDULED" && !work.cancelled);
@@ -118,7 +120,9 @@ function Row({
   const late = new Date(at).getTime() <= Date.now();
   const state = cancelled
     ? "예약을 취소했어요"
-    : late
+    : work.requested_at
+      ? "바로 게시를 요청해 확인 중이에요. 시각은 바꿀 수 없어요"
+      : late
       ? "게시됐는지 확인하고 있어요"
       : `${part(at, { hour: "numeric", minute: "2-digit" })}에 올라가요`;
 
@@ -157,7 +161,7 @@ function Row({
           <small>{label(work)}</small>
         </div>
       </div>
-      {admin && !cancelled && !late && !mode && (
+      {admin && !cancelled && !late && !work.requested_at && !mode && (
         <div className="row">
           <button aria-label={`${name} 시각 바꾸기`} onClick={() => setMode("time")}>
             시각 바꾸기

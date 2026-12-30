@@ -29,6 +29,7 @@ const runs = [
   work("서버가 꺼짐", "RENDERING", "M03", { node_status: "STARTED" }),
   work("평가 탈락", "HELD", "P02", { node_status: "SUCCEEDED" }),
   work("예약됨", "SCHEDULED", "V01", { publish_at: "2026-12-31T09:00:00Z" }),
+  work("즉시", "SCHEDULED", "V01", { requested_at: "2026-12-30T09:00:00Z" }),
 ];
 const open = (role: "USER" | "ADMIN") => {
   const go = vi.fn();
@@ -46,6 +47,7 @@ test("팀장은 멈춘 단계와 할 일을 보고 그 화면으로 간다", () 
   expect(row("영상 대기").getByText("영상").getAttribute("aria-current")).toBe("step");
   fireEvent.click(screen.getByRole("button", { name: "서버가 꺼짐 멈춘 이유 보기" }));
   expect(go).toHaveBeenCalledWith("recovery", "서버가 꺼짐");
+  screen.getByText(/바로 게시를 요청했어요 · 게시 확인 중/);
 });
 
 test("팀원에게는 영상 확인만 할 일로 보인다", () => {

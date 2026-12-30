@@ -66,11 +66,10 @@ def notice_for(snapshot: StateSnapshot) -> Notice | None:
         return notice(Alert.CHECK_VIDEO)
     if status == "SCHEDULED":
         # 게시를 다시 조회할 때마다 체크포인트가 바뀌어 처음 한 번만 보내려면 key가 고정이어야 한다
-        return Notice(
-            Alert.SCHEDULED,
-            "SCHEDULED",
-            {"예약": _korean_time(s.get("scheduled_at") or s["publish_at"])},
-        )
+        if s.get("publish_asap"):
+            requested = _korean_time(s.get("scheduled_at") or s["publish_at"])
+            return Notice(Alert.REQUESTED, "SCHEDULED", {"게시 요청": requested})
+        return Notice(Alert.SCHEDULED, "SCHEDULED", {"예약": _korean_time(s["publish_at"])})
     if status == "PUBLISHED":
         return notice(Alert.PUBLISHED, **_reel(s))
     if status == "HELD":

@@ -30,7 +30,7 @@ SEND_MARGIN = timedelta(minutes=1)
 
 @dataclass(frozen=True)
 class Immediately:
-    """예약 시각 없이 바로 게시한다. 보내기 직전에 영상 자산 ID를 record로 남긴다."""
+    """예약 없이 바로 게시한다. record로 영상 자산 ID를 남긴 뒤 before_create를 부르고 보낸다."""
 
     record: Callable[[str], None]
 

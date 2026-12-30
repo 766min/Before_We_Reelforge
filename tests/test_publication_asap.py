@@ -1,5 +1,6 @@
 """검수 API에서 승인해 게시 요청까지 간다. Buffer는 실제 어댑터에 가짜 도구를 붙인다."""
 
+import json
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
@@ -11,7 +12,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from test_booking_api import Buffer as BookingBuffer  # type: ignore[import-not-found]
 from test_booking_api import CardStore, _notion
 from test_graph import Run  # type: ignore[import-not-found]
@@ -119,9 +120,18 @@ class Service:
         return httpx.Response(200, json={"status": "ready"})
 
 
+class ClearableCards(CardStore):  # type: ignore[misc]
+    """예약 시각을 비우는 쓰기까지 반영하는 카드."""
+
+    def set_publish_info(self, key: object, values: dict[str, Any], **options: Any) -> None:
+        super().set_publish_info(key, values, **options)
+        if "Scheduled At" in values and values["Scheduled At"] is None:
+            self.card["date:Scheduled At:start"] = None
+
+
 class Flow:
     def __init__(self, run_id: str, folder: Path, service: Service) -> None:
-        self.run_id, self.cards, self.moves = run_id, CardStore(run_id), BookingBuffer()
+        self.run_id, self.cards, self.moves = run_id, ClearableCards(run_id), BookingBuffer()
         path = folder / "approved.mp4"
         path.write_bytes(CONTENT)
         assessed = {
@@ -285,7 +295,10 @@ def test_asap_posts_at_once_without_a_time_and_is_followed_until_published(
     assert entry and (entry.status, entry.asset_id) == ("SCHEDULED", "asset")
     assert entry.scheduled_at  # 게시를 요청한 시각
     assert run_status(flow.saved()) == "SCHEDULED" and flow.shown() is None
-    assert _listed(flow).publish_at == entry.scheduled_at
+    listed = _listed(flow)
+    assert (listed.publish_at, listed.requested_at) == (None, entry.scheduled_at)
+    notice = notice_for(flow.saved())
+    assert notice and notice.alert is Alert.REQUESTED and "예약" not in notice.details
 
     # 같은 답이 다시 오거나 체크포인트 전에 멈췄어도 다시 보내지 않는다
     assert flow.approve("asap", request_id) == 409
@@ -372,44 +385,36 @@ def test_a_stop_after_sending_only_looks_the_post_up(
     assert record and record.status == expected and len(service.created) == 1
 
 
-@pytest.mark.parametrize("change", ["sharing", "approval"])
-def test_asap_is_not_sent_when_withdrawn_during_the_last_check(
-    flow: Flow, service: Service, change: str
+@pytest.mark.parametrize(
+    ("change", "ledger"), [("sharing", "FAILED"), ("approval", "FAILED"), ("card", "UNKNOWN")]
+)
+def test_asap_is_not_sent_when_withdrawn_while_the_asset_is_recorded(
+    flow: Flow, service: Service, change: str, ledger: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def withdraw() -> None:
-        # 업로드 뒤의 확인만 바꾼다
-        if not service.searches and not uploaded:
-            return
+    save = videos.save_publication
+
+    def slow_record(*args: Any, **kwargs: Any) -> videos.Publication:
+        entry = save(*args, **kwargs)
+        if not kwargs.get("asset_id"):
+            return entry
         if change == "sharing":
             service.shared = False
-        elif len(videos.reviews(flow.run_id)) == 1:
-            videos.add_review(
-                videos.Review(
-                    flow.run_id,
-                    2,
-                    flow.run_id,
-                    1,
-                    "discard",
-                    flow.run_id,
-                    datetime.now(UTC),
-                    "회수",
-                )
+        elif change == "approval":
+            withdrawn = videos.Review(
+                *(flow.run_id, 2, flow.run_id, 1),
+                *("discard", flow.run_id, datetime.now(UTC), "회수"),
             )
+            videos.add_review(withdrawn)
+        else:
+            flow.cards.card["Buffer Post ID"] = "other"
+        return entry
 
-    uploaded: list[bool] = []
-    put = service.put
-
-    def upload(request: httpx.Request) -> httpx.Response:
-        uploaded.append(True)
-        return put(request)
-
-    service.put = upload  # type: ignore[method-assign]
-    service.on_share = withdraw
+    monkeypatch.setattr(videos, "save_publication", slow_record)
     assert flow.approve("asap") == 200
 
-    assert uploaded and not service.created
+    assert not service.created
     entry = videos.publication(flow.run_id)
-    assert entry and entry.status == "FAILED"
+    assert entry and (entry.status, entry.asset_id) == (ledger, "asset")
 
 
 def test_a_refused_asap_is_failed_not_unknown(flow: Flow, service: Service) -> None:
@@ -417,7 +422,7 @@ def test_a_refused_asap_is_failed_not_unknown(flow: Flow, service: Service) -> N
     assert flow.approve("asap") == 200
 
     entry = videos.publication(flow.run_id)
-    assert entry and entry.status == "FAILED" and _listed(flow).publish_at is None
+    assert entry and entry.status == "FAILED" and _listed(flow).requested_at is None
 
 
 def test_a_time_too_close_is_refused_at_approval(flow: Flow, service: Service) -> None:
@@ -455,7 +460,10 @@ def test_a_fixed_time_is_kept_and_sent_once(flow: Flow, service: Service) -> Non
     assert flow.shown() == datetime.fromisoformat(chosen)
 
 
-def test_an_expired_chosen_time_can_be_approved_again_as_asap(flow: Flow, service: Service) -> None:
+@pytest.mark.parametrize("edited", [False, True])
+def test_an_expired_chosen_time_is_cleared_when_approved_again_as_asap(
+    flow: Flow, service: Service, edited: bool
+) -> None:
     update = flow.cards.set_publish_info
 
     def slow_card(*args: Any, **kwargs: Any) -> None:
@@ -463,14 +471,74 @@ def test_an_expired_chosen_time_can_be_approved_again_as_asap(flow: Flow, servic
         update(*args, **kwargs)
         offset += timedelta(minutes=10)
 
-    flow.cards.set_publish_info = slow_card
+    flow.cards.set_publish_info = slow_card  # type: ignore[method-assign]
     chosen = (datetime.now(UTC) + timedelta(minutes=3)).replace(second=0, microsecond=0)
     assert flow.approve(chosen.isoformat()) == 200
     assert flow.saved().interrupts[0].value["stage"] == "H02" and not service.created
 
-    flow.cards.set_publish_info = update
+    flow.cards.set_publish_info = update  # type: ignore[method-assign]
+    assert flow.shown() == chosen
+    if edited:  # 사람이 고친 시각은 지우지 않는다
+        flow.cards.card["date:Scheduled At:start"] = "2099-12-25T00:00:00+00:00"
     assert flow.approve("asap") == 200
 
+    if edited:
+        assert not service.created and flow.shown() is not None
+        return
     (sent,) = service.created
     assert sent["mode"] == "shareNow" and run_status(flow.saved()) == "SCHEDULED"
-    assert flow.shown() != chosen
+    assert flow.shown() is None
+
+
+@pytest.mark.parametrize(
+    "current", ["2099-12-25T09:00:00+00:00", None, "2099-12-26T09:00:00+00:00"]
+)
+def test_the_notion_adapter_clears_only_the_expected_time(
+    current: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    page = "https://www.notion.so/" + "a" * 32
+    card: dict[str, Any] = {
+        "Video ID": "v",
+        "Video Version": 1,
+        "url": page,
+        "Publish Status": "NOT_STARTED",
+        "date:Scheduled At:start": current,
+    }
+    writes: list[dict[str, Any]] = []
+    server: FastMCP[Any] = FastMCP("notion")
+
+    @server.tool(name="notion-query-data-sources")
+    def query(data: dict[str, Any]) -> dict[str, Any]:
+        return {"results": [card], "has_more": False}
+
+    @server.tool(name="notion-fetch")
+    def fetch(id: str) -> dict[str, Any]:
+        head = f'<page url="{page}"><ancestor-path><parent-data-source url="collection://cards">'
+        body = f"</ancestor-path><properties>{json.dumps(card)}</properties></page>"
+        return {"metadata": {"type": "page"}, "url": page, "text": head + body}
+
+    @server.tool(name="notion-update-page")
+    def update(page_id: str, command: str, properties: dict[str, Any]) -> dict[str, Any]:
+        writes.append(properties)
+        card.update(properties)
+        return {}
+
+    monkeypatch.setattr(notion, "connect", lambda: Client(server))
+    monkeypatch.setattr(notion, "_READ_BACK_WAITS", (0,))
+    monkeypatch.setenv("NOTION_PUBLICATIONS_DATA_SOURCE_ID", "cards")
+
+    def clear() -> None:
+        notion.NotionRecords().set_publish_info(
+            {"Video ID": "v", "Video Version": 1},
+            {"Scheduled At": None},
+            expected_scheduled_at=datetime.fromisoformat("2099-12-25T09:00:00+00:00"),
+        )
+
+    if current and current.startswith("2099-12-26"):
+        with pytest.raises(ManualRequiredError):
+            clear()
+        assert not writes
+    else:
+        clear()
+        assert card["date:Scheduled At:start"] is None
+        assert writes == ([{"date:Scheduled At:start": None}] if current else [])

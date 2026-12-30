@@ -72,6 +72,7 @@ notify(
 | `STORYBOARD_SELECTED` | 제작할 콘티가 자동으로 또는 사람의 선택으로 정해짐 | 제목, 콘티 |
 | `CHECK_VIDEO` | 영상이 완성돼 사람의 승인이 필요함 | 제목, 영상 |
 | `SCHEDULED` | Buffer에 예약된 것을 확인함 | 제목, 예약, 영상 |
+| `REQUESTED` | 바로 올리기를 Buffer에 요청했고 게시는 확인 중임 | 제목, 게시 요청, 영상 |
 | `PUBLISHED` | 게시에 성공함 | 제목, 릴스 |
 | `PUBLISH_CANCELLED` | 예약한 게시가 취소됨 | 제목, 영상 |
 | `PUBLISH_FAILED` | 게시 실패 | 제목, 이유, 영상 |
@@ -100,7 +101,7 @@ notify(
 |---|---|
 | `PENDING_SELECT` | `SELECT_STORYBOARD`. 마스터 콘티도 통과하지 못했으면(`override`가 참) `CHECK_STORYBOARD`. `reason`이 `EDIT_ON_HOLD`(고친 콘티 보류)나 `OVER_LIMIT`(평가 횟수 초과)이면 고를 콘티가 없을 수 있으니 `이유`를 꼭 넣습니다 |
 | `PENDING_APPROVAL` | `CHECK_VIDEO` |
-| `SCHEDULED` | `SCHEDULED`. 예약 상태를 다시 조회할 때마다 이 상태로 멈추니 처음 한 번만 보냅니다 |
+| `SCHEDULED` | `SCHEDULED`. 바로 올리기면 `REQUESTED`. 예약 상태를 다시 조회할 때마다 이 상태로 멈추니 처음 한 번만 보냅니다 |
 | `PUBLISHED` | `PUBLISHED` |
 | `HELD`이고 `production`이 `BLOCK` | `FAILED` |
 | 그 밖의 `HELD` | `CHECK_TIL` |
