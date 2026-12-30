@@ -360,7 +360,9 @@ def test_discarded_and_compensated_runs_preserve_pending_splits(
             return ExistingRun(run_id, terminal)
         return None
 
-    def read_splits(run_id: str, build: Build) -> tuple[str, ...] | None:
+    def read_splits(
+        run_id: str, build: Build, expected_sources: Sequence[str]
+    ) -> tuple[str, ...] | None:
         return ("upload/S02@r1",) if run_id == first_id else ()
 
     def queue_split(tid: str, cid: int, parent: str, refs: Sequence[str]) -> bool:
@@ -405,7 +407,9 @@ def test_missing_checkpoint_on_terminal_run_fails_closed_without_advancing_curso
     queued: list[tuple[str, int, str, tuple[str, ...]]] = []
     completed: list[tuple[str, int, RunStatus | None]] = []
 
-    def read_splits(run_id: str, build: Build) -> tuple[str, ...] | None:
+    def read_splits(
+        run_id: str, build: Build, expected_sources: Sequence[str]
+    ) -> tuple[str, ...] | None:
         if run_id == bad_id:
             if failure_mode == "error":
                 raise RuntimeError("체크포인트 조회 오류")
@@ -413,6 +417,8 @@ def test_missing_checkpoint_on_terminal_run_fails_closed_without_advancing_curso
         return ()
 
     def complete(tid: str, cid: int, status: RunStatus | None) -> bool:
+        if status not in TERMINAL_STATUSES:
+            return False
         completed.append((tid, cid, status))
         return True
 
@@ -451,6 +457,86 @@ def test_missing_checkpoint_on_terminal_run_fails_closed_without_advancing_curso
     ]
     assert queued == []
     assert completed == [("rag", 11, "PUBLISHED")]
+
+
+@pytest.mark.parametrize(
+    "bad_splits",
+    [
+        [123],
+        ["upload/S02@r1", None],
+        [""],
+        ["upload/S99@r1"],
+        ["upload/S01@r1", "upload/S02@r1"],
+    ],
+)
+@pytest.mark.parametrize("path", ["STARTED", "SKIPPED"])
+def test_invalid_split_refs_from_reader_or_started_run_do_not_advance_cursor(
+    bad_splits: list[Any], path: str
+) -> None:
+    refs = ("upload/S01@r1", "upload/S02@r1")
+    run_id = batch_dedup_key("docker", refs, "cfg-bad-split")[:32]
+    queued: list[tuple[str, int, str, tuple[str, ...]]] = []
+    completed: list[tuple[str, int, RunStatus | None]] = []
+
+    def complete(tid: str, cid: int, status: RunStatus | None) -> bool:
+        if status not in TERMINAL_STATUSES:
+            return False
+        completed.append((tid, cid, status))
+        return True
+
+    def queue_split(tid: str, cid: int, parent: str, split_refs: Sequence[str]) -> bool:
+        queued.append((tid, cid, parent, tuple(split_refs)))
+        return True
+
+    def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
+        config: RunnableConfig = {"configurable": {"thread_id": first["run_id"]}}
+        return StateSnapshot(
+            {**first, "publication": "PUBLISHED", "split_source_refs": bad_splits},
+            (),
+            config,
+            None,
+            None,
+            None,
+            (),
+            (),
+        )
+
+    def find_existing(rid: str, build: Build) -> ExistingRun | None:
+        return ExistingRun(rid, "PUBLISHED") if path == "SKIPPED" and rid == run_id else None
+
+    def read_splits(
+        rid: str, build: Build, expected_sources: Sequence[str]
+    ) -> tuple[str, ...] | None:
+        return cast(tuple[str, ...], tuple(bad_splits))
+
+    summary = TopicDiscoveryRunner(
+        build=lambda saver: cast(Graph, Run((80, 59, 58)).app.builder.compile(checkpointer=saver)),
+        notifier=QUIET,
+        config_rev="cfg-bad-split",
+        discover=lambda: DiscoveryResult(
+            topics=(
+                DiscoveredTopic(
+                    TopicBatch("docker", refs),
+                    10,
+                    (_source("S01", "docker"), _source("S02", "docker")),
+                ),
+            ),
+            empty_topics=(),
+        ),
+        new_run_id=lambda batch, key, cid: key[:32],
+        find_existing=find_existing,
+        start_run=start,
+        complete_topic=complete,
+        queue_split=queue_split,
+        read_split_refs=read_splits,
+    )()
+    expected_status = "STARTED" if path == "STARTED" else "FAILED"
+    expected_run_status = None if path == "STARTED" else "PUBLISHED"
+    assert [(o.topic_id, o.status, o.run_status, o.error_type) for o in summary.outcomes] == [
+        ("docker", expected_status, expected_run_status, "ManualRequiredError")
+    ]
+    assert queued == []
+    assert completed == []
 
 
 def test_mark_topic_completed_rejects_invalid_inputs() -> None:
@@ -1549,3 +1635,66 @@ def test_terminal_run_without_checkpoint_fails_closed_on_pg16(
     assert actual == [(topic, run_id, "FAILED", "PUBLISHED", "ManualRequiredError")]
     assert _cursor(topic) is None
     assert [item.batch.topic_id for item in discover_topics().topics] == [topic]
+
+
+@pytest.mark.parametrize(
+    ("case", "terminal"),
+    [
+        ("bad_element", "PUBLISHED"),
+        ("out_of_batch", "PUBLISHED"),
+        ("full_batch", "DISCARDED"),
+        ("source_mismatch", "PUBLISHED"),
+    ],
+)
+@needs_db
+def test_corrupted_terminal_checkpoint_split_refs_do_not_advance_cursor_on_pg16(
+    pg_world: PgWorld, tmp_path: Path, case: str, terminal: RunStatus
+) -> None:
+    (topic,) = _topics(pg_world, "docker")
+    s1 = pg_world.upload_saved(
+        1, pg_world.md("질문 1 본문\nnamed volume은 남는다.", topic_id=topic)
+    )
+    s2 = pg_world.upload_saved(
+        2, pg_world.md("질문 2 본문\n바인드 마운트는 호스트 경로를 쓴다.", topic_id=topic)
+    )
+    til = build_til_nodes(
+        files=pg_world.files,
+        drafts_folder_id=DRAFTS_FOLDER,
+        runtime_folder=tmp_path / "runtime",
+        category=lambda tid: tid,
+        author=ModelBinding(_split_draft_builder(), "tera", *AUTHOR_DEST),
+        evaluator=ModelBinding(ScriptedLLM(_default_evaluator), "sol", *EVAL_DEST),
+        approved_destinations=APPROVED,
+    )
+    config_rev = f"cfg-pg-corrupt-{case}"
+    build = til_build(til, config_rev=config_rev, compare_originals=False)
+    runner = TopicDiscoveryRunner(build=build, notifier=QUIET, config_rev=config_rev)
+    summary1 = runner()
+    (out1,) = [o for o in summary1.outcomes if o.topic_id == topic]
+    pg_world.created_runs.append(out1.run_id)
+    assert out1.status == "STARTED"
+
+    run_records.set_status(out1.run_id, terminal)
+    ref1 = f"upload/{s1.source_id}@r1"
+    ref2 = f"upload/{s2.source_id}@r1"
+    cases: dict[str, dict[str, Any]] = {
+        "bad_element": {"split_source_refs": [123]},
+        "out_of_batch": {"split_source_refs": ["upload/S99@r1"]},
+        "full_batch": {"split_source_refs": [ref1, ref2]},
+        "source_mismatch": {"source_refs": [ref1], "split_source_refs": []},
+    }
+    updates = cases[case]
+    with open_run(out1.run_id) as saver:
+        build(saver).update_state({"configurable": {"thread_id": out1.run_id}}, updates)
+
+    expected_refs = tuple(sorted((ref1, ref2)))
+    assert saved_split_refs(out1.run_id, build, expected_refs) is None
+
+    summary2 = runner()
+    actual = [
+        (o.topic_id, o.run_id, o.status, o.run_status, o.error_type) for o in summary2.outcomes
+    ]
+    assert actual == [(topic, out1.run_id, "FAILED", terminal, "ManualRequiredError")]
+    assert _cursor(topic) is None
+    (remaining_found,) = [item for item in discover_topics().topics if item.batch.topic_id == topic]
+    assert remaining_found.batch.source_refs == expected_refs

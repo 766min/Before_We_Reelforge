@@ -29,7 +29,9 @@ from .til_runner import (
     TilBatchRunner,
     TopicBatch,
     lookup_recorded_run,
+    parse_split_source_refs,
     resume_recorded_run,
+    validate_split_subset,
 )
 from .upload_service import source_ref
 
@@ -146,23 +148,28 @@ def record_pending_split(
         return bool(cursor.rowcount)
 
 
-def saved_split_refs(run_id: str, build: Build) -> tuple[str, ...] | None:
+def saved_split_refs(
+    run_id: str,
+    build: Build,
+    expected_sources: Sequence[str] | None = None,
+) -> tuple[str, ...] | None:
     """완료된 실행의 체크포인트에서 분리 대기 원문 참조 목록을 읽는다.
 
-    체크포인트가 없거나 실행 ID/형식이 맞지 않으면 None을 돌려줘 호출부가 커서를 올리지 않게 한다.
+    체크포인트가 없거나 실행 ID, 원본 배치, 참조 형식이 맞지 않으면 None을 돌려줘
+    호출부가 커서를 올리지 않게 한다.
     """
     if not run_id or not run_id.strip():
         return None
     with run_views.open_to_read() as saver:
         snapshot = build(saver).get_state({"configurable": {"thread_id": run_id}})
-    if not snapshot.values or snapshot.values.get("run_id") != run_id:
+    if not snapshot.values:
         return None
-    raw = snapshot.values.get("split_source_refs")
-    if raw is None:
-        return ()
-    if not isinstance(raw, list | tuple):
-        return None
-    return tuple(sorted(str(ref) for ref in raw))
+    if expected_sources is not None:
+        sources: Sequence[str] = expected_sources
+    else:
+        raw_sources = snapshot.values.get("source_refs")
+        sources = raw_sources if isinstance(raw_sources, list | tuple) else ()
+    return parse_split_source_refs(snapshot.values, sources, run_id=run_id)
 
 
 def discover_topics(
@@ -329,7 +336,9 @@ class TopicDiscoveryRunner:
     start_run: StartRun = runs.start
     complete_topic: Callable[[str, int, RunStatus | None], bool] = mark_topic_completed
     queue_split: Callable[[str, int, str, Sequence[str]], bool] = record_pending_split
-    read_split_refs: Callable[[str, Build], tuple[str, ...] | None] = saved_split_refs
+    read_split_refs: Callable[[str, Build, Sequence[str]], tuple[str, ...] | None] = (
+        saved_split_refs
+    )
 
     def __call__(self) -> BatchSummary:
         seen_batches: set[tuple[str, int, tuple[str, ...]]] = set()
@@ -372,13 +381,14 @@ class TopicDiscoveryRunner:
             queued_any = False
             for outcome in summary.outcomes:
                 item = by_topic[outcome.topic_id]
-                batch_refs = set(item.batch.source_refs)
                 if outcome.run_status in TERMINAL_STATUSES and outcome.run_id:
                     if outcome.status in ("STARTED", "RESUMED"):
                         raw_splits: tuple[str, ...] | None = outcome.split_source_refs
                     else:
                         try:
-                            raw_splits = self.read_split_refs(outcome.run_id, self.build)
+                            raw_splits = self.read_split_refs(
+                                outcome.run_id, self.build, item.batch.source_refs
+                            )
                         except Exception as error:
                             safe_topic = (
                                 outcome.topic_id
@@ -403,7 +413,12 @@ class TopicDiscoveryRunner:
                                 )
                             )
                             continue
-                    if raw_splits is None:
+                    remaining = (
+                        None
+                        if raw_splits is None
+                        else validate_split_subset(raw_splits, item.batch.source_refs)
+                    )
+                    if remaining is None:
                         safe_topic = (
                             outcome.topic_id
                             if re.fullmatch(documents.TOPIC_ID, outcome.topic_id)
@@ -425,8 +440,7 @@ class TopicDiscoveryRunner:
                             )
                         )
                         continue
-                    remaining = tuple(sorted(ref for ref in raw_splits if ref in batch_refs))
-                    if remaining and len(remaining) < len(batch_refs):
+                    if remaining:
                         self.queue_split(
                             outcome.topic_id, item.change_id, outcome.run_id, remaining
                         )

@@ -848,7 +848,11 @@ def test_recoverable_run_reports_needs_recovery_or_resumes() -> None:
         assert build is _unused_build
         assert notifier is QUIET
         proceeded.append(run_id)
-        return _snapshot({"run_id": run_id}, next_nodes=("H02",), stage="H02")
+        return _snapshot(
+            {"run_id": run_id, "source_refs": list(batch.source_refs)},
+            next_nodes=("H02",),
+            stage="H02",
+        )
 
     waiting_summary = TilBatchRunner(
         discover=lambda: (batch,),
@@ -895,6 +899,52 @@ def test_recoverable_run_reports_needs_recovery_or_resumes() -> None:
             status="RESUMED",
             run_status="PENDING_APPROVAL",
             needs_recovery=False,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("saved_sources", "split_refs"),
+    [
+        (["upload/S01@r1", "upload/S02@r1"], [123]),
+        (["upload/S01@r1", "upload/S02@r1"], ["upload/S02@r1", None]),
+        (["upload/S01@r1", "upload/S02@r1"], [""]),
+        (["upload/S01@r1", "upload/S02@r1"], ["upload/S99@r1"]),
+        (["upload/S01@r1", "upload/S02@r1"], ["upload/S01@r1", "upload/S02@r1"]),
+        (["upload/S01@r1", "upload/S02@r1"], "upload/S02@r1"),
+        (["upload/S01@r1"], []),
+    ],
+)
+def test_invalid_split_source_refs_in_started_snapshot_fails_closed(
+    saved_sources: list[str], split_refs: Any
+) -> None:
+    batch = TopicBatch("topic-split", ("upload/S01@r1", "upload/S02@r1"))
+    key = batch_dedup_key(batch.topic_id, batch.source_refs, "cfg-1")
+
+    def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
+        return _snapshot(
+            {
+                **first,
+                "source_refs": saved_sources,
+                "split_source_refs": split_refs,
+            }
+        )
+
+    summary = TilBatchRunner(
+        discover=lambda: (batch,),
+        build=_unused_build,
+        notifier=QUIET,
+        config_rev="cfg-1",
+        start_run=start,
+    )()
+    assert summary.outcomes == (
+        RunOutcome(
+            topic_id="topic-split",
+            run_id=key[:32],
+            dedup_key=key,
+            status="STARTED",
+            run_status=None,
+            error_type="ManualRequiredError",
         ),
     )
 
