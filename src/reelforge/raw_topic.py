@@ -66,23 +66,22 @@ class LoadTopic:
         registered: learning_topics.Topic | None = None
         if any(source.topic_id is not None for source in sources):
             if any(source.topic_id != s["topic_id"] for source in sources):
-                raise ManualRequiredError("원문의 질문 연결이 요청과 다릅니다.")
+                raise ManualRequiredError("원문의 대주제 연결이 요청과 다릅니다.")
             try:
                 registered = topic_lookup(s["topic_id"])
             except learning_topics.TopicNotFound:
-                raise ManualRequiredError("원문의 질문 연결이 요청과 다릅니다.") from None
+                raise ManualRequiredError("원문의 대주제 연결이 요청과 다릅니다.") from None
             if (
                 registered.topic_id != s["topic_id"]
                 or self.category(s["topic_id"]) != registered.category
             ):
-                raise ManualRequiredError("원문의 질문 연결이 요청과 다릅니다.")
+                raise ManualRequiredError("원문의 대주제 연결이 요청과 다릅니다.")
         names = [_safe_contributor(self.contributor(source.uploaded_by)) for source in sources]
         topic = RawTopic(
             category=self.category(s["topic_id"]),
             sources=tuple(map(self._read, requested, sources, names)),
-            question=registered.question if registered else None,
         )
-        # 본문을 읽는 사이에 공유가 금지되거나 질문 연결·최신 판본이 바뀌었을 수 있다
+        # 본문을 읽는 사이에 공유가 금지되거나 대주제 연결·최신 판본이 바뀌었을 수 있다
         after = [_shareable(ref, s["topic_id"], source_lookup, latest_lookup) for ref in requested]
         if after != sources:
             raise ManualRequiredError("원문을 읽는 사이에 업로드 기록이 바뀌었습니다.")

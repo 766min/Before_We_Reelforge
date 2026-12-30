@@ -49,6 +49,7 @@ from .refine_node import (
     _basis,
     _hash,
     _Json,
+    _Revised,
     _table,
     batch_passed,
     check_passed,
@@ -328,7 +329,20 @@ class ReviewNode:
         status = second.found.decision
         if status == "READY" and accepted != "ACCEPT":
             status = accepted
-        return _result(second, status, [*log, *_comparison_log(compared)])
+        split_refs = (
+            self.refine.saved_split_refs(
+                s,
+                self.refine.read(s),
+                revised=_Revised(
+                    version=first.ref.version, evaluation_id=first.event.evaluation_id
+                ),
+            )
+            if status == "READY" and second.found.release == "CLEAR"
+            else None
+        )
+        return _result(
+            second, status, [*log, *_comparison_log(compared)], split_source_refs=split_refs
+        )
 
     def _judge(self, s: State, ref: DocumentRef) -> _Judgement:
         topic, stored, content = self._read(s, ref)
@@ -510,18 +524,27 @@ def _save(conn: _Conn, seen: _Judgement, **compared: Any) -> None:
     til_evaluations.save(conn, record)
 
 
-def _result(seen: _Judgement, status: str, log: list[str]) -> Update:
+def _result(
+    seen: _Judgement,
+    status: str,
+    log: list[str],
+    *,
+    split_source_refs: list[str] | None = None,
+) -> Update:
     if status != "READY":
         return {"til_status": status, "review_log": log}
     if seen.found.release != "CLEAR":
         return {"til_status": "HOLD", "review_log": [*log, "공유 제한으로 넘기지 않음"]}
-    return {
+    update: Update = {
         "til_status": "READY",
         "review_log": log,
         "normalized_ref": seen.ref.key,
         "til_sha256": seen.stored.sha256,
         "til_evaluation_id": seen.event.evaluation_id,
     }
+    if split_source_refs is not None:
+        update["split_source_refs"] = split_source_refs
+    return update
 
 
 def _cleared(

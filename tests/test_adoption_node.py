@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
@@ -624,3 +624,80 @@ def test_basis_follows_the_document() -> None:
     previous = PreviousTil(evaluation_id="ev-0", release="CLEAR")
     value["previous_evaluation_id"] = "ev-0"
     assert basis_sha256(replace(evidence, comparison=None, previous=previous)) == digest()
+
+
+def _cross_run_v2(
+    document_id: str,
+    *,
+    previous_run_id: str | None = "run-0",
+    previous_release: Literal["CLEAR", "BLOCK"] = "CLEAR",
+    earlier_clear: bool = True,
+    comparison: OriginalComparison | None = None,
+) -> Evidence:
+    base = normal(document_id)
+    key = f"{document_id}@2"
+    return replace(
+        base,
+        assessment=assess(key, run_id="run-1"),
+        current=stored(document_id, 2),
+        written_refs=(key, f"{key}#1"),
+        previous=PreviousTil(
+            evaluation_id="ev-0",
+            release=previous_release,
+            run_id=previous_run_id,
+        ),
+        revision=None,
+        earlier_clear=earlier_clear,
+        comparison=comparison,
+    )
+
+
+@needs_db
+@pytest.mark.parametrize("with_comparison", [False, True])
+def test_cross_run_v2_asks_admin_even_with_passing_comparison(
+    doc: Til, with_comparison: bool
+) -> None:
+    doc.ref = DocumentRef(document_id=doc.ref.document_id, version=2)
+    comparison = compared(doc.ref.document_id, passed=True) if with_comparison else None
+    doc.now = _cross_run_v2(doc.ref.document_id, comparison=comparison)
+
+    run = doc.run().start()
+    assert (run.status, run.waiting["stage"], run.state["til_adoption"]) == ("HELD", "H00", "ASK")
+    assert (
+        run.waiting["reason"]
+        == "새 실행에서 다시 정제한 판본이라 관리자가 원문과 대조해 확인해야 합니다."
+    )
+    assert doc.saved() == []
+
+    run.resume(run.answer(decision="approve"))
+    assert run.state["til_adoption"] == "ADOPTED" and run.calls.count("P04") == 1
+    (record,) = doc.saved()
+    assert (record.actor, record.decision, record.version) == ("ADMIN", "APPROVED", 2)
+
+
+@pytest.mark.parametrize(
+    ("previous_run_id", "previous_release", "earlier_clear"),
+    [
+        ("run-0", "BLOCK", True),
+        ("run-0", "CLEAR", False),
+        ("run-1", "CLEAR", True),
+        (None, "CLEAR", True),
+    ],
+    ids=["이전 판 공유 금지", "초기 판본 공유 미확인", "같은 실행 revision 없음", "이전 실행 불명"],
+)
+def test_invalid_cross_run_or_same_run_v2_without_revision_blocks(
+    previous_run_id: str | None,
+    previous_release: Literal["CLEAR", "BLOCK"],
+    earlier_clear: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(adoption_node, "connect", lambda: pytest.fail("DB를 읽으면 안 된다"))
+    evidence = _cross_run_v2(
+        "TIL-DOC-001",
+        previous_run_id=previous_run_id,
+        previous_release=previous_release,
+        earlier_clear=earlier_clear,
+    )
+    node = AdoptionNode(lambda run_id, ref: evidence)
+    found = node.check(state(evidence))
+    assert found["result"] == "BLOCK" and found["reason"]

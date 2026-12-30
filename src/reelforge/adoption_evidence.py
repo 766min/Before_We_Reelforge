@@ -228,7 +228,9 @@ class AdoptionEvidenceReader:
                 if prev_eval.sha256 != stored.sha256:
                     raise ManualRequiredError(f"평가한 이전 판의 파일이 다릅니다: {prev_ref.key}")
                 previous = PreviousTil(
-                    evaluation_id=prev_eval.evaluation_id, release=prev_eval.release
+                    evaluation_id=prev_eval.evaluation_id,
+                    release=prev_eval.release,
+                    run_id=prev_eval.run_id,
                 )
         revision = (
             RevisionComparison(

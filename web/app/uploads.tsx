@@ -8,24 +8,14 @@ export type Result = {
   failure_reason: string | null;
 };
 type Picked = { id: string; files: File[] };
-type Topic = { topic_id: string; question: string; category: string };
+type Topic = { topic_id: string; category: string };
 type Original = {
   source_id: string;
   file_name: string;
   revision: string;
   topic_id: string | null;
 };
-type Choice = { topic_id?: string; question?: string; category?: string };
-const categories = [
-  "docker",
-  "agent-design",
-  "langgraph",
-  "rag",
-  "testing",
-  "n8n",
-  "cicd",
-  "streamlit",
-];
+type Choice = { topic_id?: string };
 
 export function Uploads({ run }: { run: Run }) {
   // 같은 파일을 다시 보낼 때는 같은 id를 쓴다. 서버가 두 번 저장하지 않는다
@@ -63,7 +53,7 @@ export function Uploads({ run }: { run: Run }) {
       setOriginals((before) =>
         before?.map((one) => (one.source_id === sourceId ? { ...one, topic_id: topicId } : one)),
       );
-      return { text: "원문에 질문을 연결했어요." };
+      return { text: "원문에 대주제를 연결했어요." };
     });
   }
 
@@ -77,11 +67,7 @@ export function Uploads({ run }: { run: Run }) {
     for (const file of picked.files) body.append("file", file);
     if (revises) body.set("revises", revises);
     else {
-      const payload = choices.map((choice) =>
-        choice.topic_id
-          ? { topic_id: choice.topic_id }
-          : { question: choice.question?.trim() ?? "", category: choice.category ?? "" },
-      );
+      const payload = choices.map((choice) => ({ topic_id: choice.topic_id ?? "" }));
       body.set("topics", JSON.stringify(payload));
     }
     run(async () => {
@@ -89,11 +75,8 @@ export function Uploads({ run }: { run: Run }) {
       if (picked.files.length > 20 || picked.files.some((file) => file.size > 1_000_000)) {
         throw new ApiError(413, "한 번에 20개, 파일마다 1MB까지 올릴 수 있어요.");
       }
-      if (
-        !revises &&
-        choices.some((choice) => !choice.topic_id && (!choice.question?.trim() || !choice.category))
-      ) {
-        throw new ApiError(422, "파일마다 기존 질문을 고르거나 새 질문과 대주제를 입력해 주세요.");
+      if (!revises && choices.some((choice) => !choice.topic_id)) {
+        throw new ApiError(422, "파일마다 대주제를 선택해 주세요.");
       }
       try {
         setResults(await api<Result[]>("POST", "/uploads", body));
@@ -208,15 +191,15 @@ export function Uploads({ run }: { run: Run }) {
               </option>
             ))}
           </select>
-          <small>파일을 하나만 고른 뒤 원문을 선택하세요. 수정판은 원문의 질문과 공유 제한을 이어받아요.</small>
+          <small>파일을 하나만 고른 뒤 원문을 선택하세요. 수정판은 원문의 대주제와 공유 제한을 이어받아요.</small>
         </div>
         {!revises &&
           picked?.files.map((file, index) => (
             <fieldset className="field" key={`${picked.id}-${index}`}>
               <legend>
-                {index + 1}. {file.name}의 학습 질문
+                {index + 1}. {file.name}의 대주제
               </legend>
-              <label htmlFor={`topic-${index}`}>기존 질문</label>
+              <label htmlFor={`topic-${index}`}>대주제</label>
               <select
                 id={`topic-${index}`}
                 value={choices[index]?.topic_id ?? ""}
@@ -224,41 +207,13 @@ export function Uploads({ run }: { run: Run }) {
                   choose(index, event.target.value ? { topic_id: event.target.value } : {})
                 }
               >
-                <option value="">새 질문 입력</option>
+                <option value="">대주제 선택</option>
                 {topics?.map((one) => (
                   <option key={one.topic_id} value={one.topic_id}>
-                    {one.question} ({one.category})
+                    {one.category}
                   </option>
                 ))}
               </select>
-              {!choices[index]?.topic_id && (
-                <>
-                  <label htmlFor={`question-${index}`}>새 질문</label>
-                  <input
-                    id={`question-${index}`}
-                    maxLength={500}
-                    value={choices[index]?.question ?? ""}
-                    onChange={(event) =>
-                      choose(index, { ...choices[index], question: event.target.value })
-                    }
-                  />
-                  <label htmlFor={`category-${index}`}>등록 대주제</label>
-                  <select
-                    id={`category-${index}`}
-                    value={choices[index]?.category ?? ""}
-                    onChange={(event) =>
-                      choose(index, { ...choices[index], category: event.target.value })
-                    }
-                  >
-                    <option value="">대주제 선택</option>
-                    {categories.map((category) => (
-                      <option key={category} value={category}>
-                        {category}
-                      </option>
-                    ))}
-                  </select>
-                </>
-              )}
             </fieldset>
           ))}
         <fieldset className="field">
@@ -304,8 +259,8 @@ export function Uploads({ run }: { run: Run }) {
       </form>
       <section className="panel stack">
         <div className="field">
-          <h2>질문이 없는 기존 원문</h2>
-          <p>파일을 다시 올리지 않고 본인 원문에 기존 질문을 연결할 수 있어요.</p>
+          <h2>대주제가 없는 기존 원문</h2>
+          <p>파일을 다시 올리지 않고 본인 원문에 대주제를 연결할 수 있어요.</p>
         </div>
         {originals === undefined || topics === undefined ? (
           <button type="button" onClick={refresh}>
@@ -325,10 +280,10 @@ export function Uploads({ run }: { run: Run }) {
                   value=""
                   onChange={(event) => event.target.value && assign(one.source_id, event.target.value)}
                 >
-                  <option value="">질문 선택</option>
+                  <option value="">대주제 선택</option>
                   {topics.map((topic) => (
                     <option key={topic.topic_id} value={topic.topic_id}>
-                      {topic.question} ({topic.category})
+                      {topic.category}
                     </option>
                   ))}
                 </select>
