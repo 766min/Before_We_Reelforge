@@ -27,6 +27,7 @@ from storyboard.pilot import Scene, validate_saved
 
 # 임시값. 영상 규격은 팀에서 아직 정하지 않았다 (BEF-5)
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
+MAX_VIDEO_BYTES = 100_000_000
 PAUSE = 0.4  # 장면이 바뀌기 전에 쉬는 시간(초)
 CAPTION_LENGTH = 15  # 자막 하나에 넣는 최대 글자 수
 # 앞말에 붙여 읽는 말의 앞, 뒷말을 꾸미는 말의 뒤에서는 자막을 나누지 않는다
@@ -293,6 +294,7 @@ def make_video(
         for path, voice in zip(checked, voices, strict=True):
             path.write_bytes(voice)
         _add_sound(silent, checked, frames, source, done)
+        done = _fit_upload(done, sum(frames), source)
         if problem := _problem(done, sum(frames), source):
             raise RetryableError(problem)
         sha256, note = _hash(done), work / "sha256"
@@ -363,6 +365,62 @@ def _add_sound(
     )
     if done.returncode:
         raise RetryableError(f"소리를 합치지 못했습니다 (종료 코드 {done.returncode}).")
+
+
+def _fit_upload(path: Path, frames: int, source: str) -> Path:
+    if path.stat().st_size <= MAX_VIDEO_BYTES:
+        return path
+
+    # 컨테이너 여유 5%와 AAC 160kbps를 빼고 화면에 남은 비트율을 배정한다.
+    bitrate = MAX_VIDEO_BYTES * 95 * 8 * FPS // (100 * frames) - 160_000
+    output = path.with_name("compressed.mp4")
+    streams = _probe(path).get("streams", [])
+    picture: dict[str, Any] = next((s for s in streams if s.get("codec_type") == "video"), {})
+    colors = []
+    for key, flag in (
+        ("color_space", "-colorspace"),
+        ("color_transfer", "-color_trc"),
+        ("color_primaries", "-color_primaries"),
+        ("color_range", "-color_range"),
+    ):
+        if picture.get(key) and picture[key] != "unknown":
+            colors.extend([flag, picture[key]])
+    result = _run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-i",
+            str(path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-c:a",
+            "copy",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-b:v",
+            str(bitrate),
+            *colors,
+            "-movflags",
+            "+faststart",
+            "-metadata",
+            f"comment={source}",
+            str(output),
+        ],
+        FFMPEG_SECONDS,
+    )
+    if result.returncode or not output.is_file():
+        raise RetryableError("영상 용량을 줄이지 못했습니다. 다시 제작해 주세요.")
+    if output.stat().st_size > MAX_VIDEO_BYTES:
+        raise DoesNotFitError("압축 후에도 100 MB를 초과합니다. 장면을 줄여 다시 제작해 주세요.")
+    return output
 
 
 def _problem(path: Path, frames: int, source: str) -> str:
@@ -441,6 +499,11 @@ def _made_before(target: Path, frames: int, source: str) -> Video:
     note, sha256 = target.with_suffix(".sha256"), _hash(target)
     if not note.exists() or note.read_text(encoding="ascii") != sha256:
         raise ManualRequiredError(f"{target.name}이 만든 뒤에 바뀌었는지 사람이 확인해야 합니다.")
+    if target.stat().st_size > MAX_VIDEO_BYTES:
+        raise ManualRequiredError(
+            "저장 영상이 100 MB를 초과합니다. 기존 파일을 보존하고 관리자에게 문의하세요. "
+            "같은 판본은 재개할 수 없습니다."
+        )
     if _problem(target, frames, source):
         raise FatalError(
             f"{target.name}이 이미 있는데 내용이 다릅니다. 영상 버전을 올려 다시 만드세요."
