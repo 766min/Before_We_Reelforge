@@ -36,6 +36,7 @@ class PreviousTil(Contract):
 
     evaluation_id: Identifier
     release: Literal["CLEAR", "BLOCK"]
+    run_id: Identifier | None = None
 
 
 class RevisionComparison(Contract):
@@ -198,18 +199,28 @@ def _blocked(run_id: str, ref: DocumentRef, evidence: Evidence) -> str:
         return "파일에 적힌 문서 번호나 버전이 평가한 정제본과 다릅니다."
     if first.document_id != ref.document_id or first.version > ref.version:
         return "최초 정제본을 확인할 수 없습니다."
+    cross_run_first = (
+        first.version < ref.version
+        and evidence.previous is not None
+        and evidence.previous.run_id is not None
+        and evidence.previous.run_id != run_id
+        and evidence.revision is None
+    )
     if first.version == ref.version:
         if first.sha256 != current.sha256 or evidence.previous:
             return "최초 정제본의 기록이 서로 다릅니다."
-    elif not evidence.previous or not evidence.revision or not evidence.revision.adopted:
+    elif not evidence.previous:
         return "이전 판과 비교해 통과한 기록이 없습니다."
-    elif (evidence.revision.evaluation_id, evidence.revision.compared_evaluation_id) != (
-        event.evaluation_id,
-        evidence.previous.evaluation_id,
-    ):
-        return "비교한 뒤 이 판이나 이전 판을 다시 평가했습니다."
     elif evidence.previous.release != "CLEAR":
         return "이전 판의 공유가 금지됐습니다."
+    elif not cross_run_first:
+        if not evidence.revision or not evidence.revision.adopted:
+            return "이전 판과 비교해 통과한 기록이 없습니다."
+        if (evidence.revision.evaluation_id, evidence.revision.compared_evaluation_id) != (
+            event.evaluation_id,
+            evidence.previous.evaluation_id,
+        ):
+            return "비교한 뒤 이 판이나 이전 판을 다시 평가했습니다."
     if not evidence.earlier_clear:
         return "최초본 또는 이전 판의 공유 허용을 확인할 수 없습니다."
     if comparison and (
@@ -228,6 +239,8 @@ def _question(target: AdoptionTarget, ref: DocumentRef, evidence: Evidence) -> s
     latest = adoptions.newest(history)
     approval, own = target["approval"], _adoption_id(target, ref)
     if not approval:
+        if evidence.first.version < ref.version and evidence.revision is None:
+            return "새 실행에서 다시 정제한 판본이라 관리자가 원문과 대조해 확인해야 합니다."
         if evidence.comparison is None:
             return "원문과 비교한 결과가 없습니다."
         if evidence.comparison.comparison_passed is not True:

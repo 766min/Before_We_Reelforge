@@ -884,7 +884,9 @@ def test_missing_fixed_once_adopts_v2(ledger: InMemoryLedger, comparison_mode: s
     ev = reader("run-1", DocumentRef(document_id=doc_id, version=2))
     assert ev is not None
     assert (ev.first.version, ev.current.version) == (1, 2)
-    assert ev.previous == PreviousTil(evaluation_id=v1_eval.evaluation_id, release="CLEAR")
+    assert ev.previous == PreviousTil(
+        evaluation_id=v1_eval.evaluation_id, release="CLEAR", run_id=v1_eval.run_id
+    )
     assert ev.revision == RevisionComparison(
         evaluation_id=v2_eval.evaluation_id,
         compared_evaluation_id=v1_eval.evaluation_id,

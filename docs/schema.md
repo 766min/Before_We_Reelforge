@@ -241,7 +241,7 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 | `source_namespace`, `source_id`, `revision` | "원문 참조"와 같다 | 원문으로 새로 등록했을 때. 셋을 묶어 중복 불가 | PostgreSQL | 원문 조회 키 |
 | `original_upload_id`, `original_file_number` | 문자열, 1 이상의 정수 | 이미 등록한 원문을 다시 올렸을 때 | PostgreSQL | 처음 등록한 행을 참조 |
 | `revises_source_id` | 빈 문자열이 아닌 문자열 또는 `null` | 새 `r1` 원문 행은 `null`, 새 `r2` 이상 원문 행은 자신의 `source_id`와 같아야 함 | PostgreSQL | [`0014`](https://github.com/766min/Before_We_Reelforge/blob/b9ffb58313071cee9c8bc94ede39d56eecd00694/src/adapters/migrations/0014_upload_revises.sql). 최초 요청의 `NewFile.revises`를 보존. 중복 참조 행과 비 Markdown 실패 행에도 요청한 대상 또는 `null`을 남김 |
-| `topic_id` | 문자열 또는 `null` | 아니요 | PostgreSQL | [`0015`](../src/adapters/migrations/0015_learning_topics.sql). `learning_topics.topic_id` 참조. 기존 업로드 행은 `null`로 보존 |
+| `topic_id` | 문자열 또는 `null` | 아니요 | PostgreSQL | [`0015`](../src/adapters/migrations/0015_learning_topics.sql)에서 추가, [`0021`](../src/adapters/migrations/0021_category_topics.sql)에서 8개 고정 대주제 슬러그(`topic_id = category`)로 통일. `learning_topics.topic_id` 참조. 미연결 행은 `null` |
 | `sha256` | 소문자 16진수 64자 | `.md` 파일일 때 | PostgreSQL | 업로드 파일 바이트의 해시 |
 | `drive_file_id` | 문자열 | `SAVED`일 때 | Drive | 확인된 저장 파일의 ID |
 | `uploaded_by`, `uploaded_at` | 문자열, 시각 | 예 | PostgreSQL | 업로더와 업로드 시각. `uploaded_by`는 `users.user_id` 참조 |
@@ -249,8 +249,9 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 
 `.md`가 아닌 파일은 `FAILED`로 남기고 이유를 적는다.
 
-- [`0015`](../src/adapters/migrations/0015_learning_topics.sql)는 학습 질문 표 `learning_topics(topic_id, question, category, created_at)`와 변경 이력 표 `learning_topic_changes(change_id, topic_id, changed_at)`를 추가한다. 기존 `uploaded_files` 행은 `topic_id = null`로 남기며, 소유자나 관리자가 모든 판본의 `topic_id`를 함께 연결·변경할 수 있다.
-- [`0016`](../src/adapters/migrations/0016_topic_discovery.sql)은 `uploaded_files.deleted_at`과 탐지 완료 커서 표 `learning_topic_discoveries(topic_id, completed_change_id, updated_at)`, 자동 실행의 질문과 원문 구성을 적는 표 `learning_topic_runs(run_id, topic_id, dedup_key)`를 추가한다. 마지막으로 끝난 실행의 원문 구성이 지금과 다르면 예전에 끝난 구성이라도 새로 실행한다. 삭제·공유 철회·미저장으로 최신 판본이 제외된 원문은 과거 허용 판본으로 대체하지 않는다.
+- [`0015`](../src/adapters/migrations/0015_learning_topics.sql)는 당시 학습 질문 표 `learning_topics(topic_id, question, category, created_at)`와 변경 이력 표 `learning_topic_changes(change_id, topic_id, changed_at)`를 추가했다(아래 `0021`에서 대주제 단일 체계로 대체됨). 기존 `uploaded_files` 행은 `topic_id = null`로 남기며, 소유자나 관리자가 모든 판본의 `topic_id`를 함께 연결·변경할 수 있다.
+- [`0016`](../src/adapters/migrations/0016_topic_discovery.sql)은 `uploaded_files.deleted_at`과 탐지 완료 커서 표 `learning_topic_discoveries(topic_id, completed_change_id, updated_at)`, 자동 실행의 주제와 원문 구성을 적는 표 `learning_topic_runs(run_id, topic_id, dedup_key)`를 추가한다. 마지막으로 끝난 실행의 원문 구성이 지금과 다르면 예전에 끝난 구성이라도 새로 실행한다. 삭제·공유 철회·미저장으로 최신 판본이 제외된 원문은 과거 허용 판본으로 대체하지 않는다.
+- [`0021`](../src/adapters/migrations/0021_category_topics.sql)은 `learning_topics`를 8개 고정 대주제 슬러그(`docker`, `agent-design`, `langgraph`, `rag`, `testing`, `n8n`, `cicd`, `streamlit`, `topic_id = category`, `question = null`)로 통일한다. `question`의 `NOT NULL`·고유·길이 제약과 `topic_id` 기본값 시퀀스를 제거하고 `topic_id = category` 제약을 걸며, 미완료 구 실행이 있으면 전환을 중단한다. 기존 `topic_id <> category` 참조를 대주제 슬러그로 병합한 뒤 구 질문 행을 지우고, 여러 원문 중 `changes` `"분리"`로만 인용된 남은 원문을 이어서 처리하도록 `learning_topic_pending_splits` 표를 추가한다. P01([정제 노드](../src/reelforge/refine_node.py), [원문 적재](../src/reelforge/raw_topic.py))은 `RawTopic.question` 없이 원문에서 단일 학습 질문을 도출해 분리 대상 원문에 `EV-xx` 근거를 남기고, 실행이 `PUBLISHED`되면 분리 대기 원문(`split_source_refs`)이 없을 때만 `completed_change_id`를 올린다. 단일 `.md` 파일 안에 여러 질문이 섞인 경우는 원문을 쪼개지 않고 `changes` `"분리"` 기록으로만 남긴다.
 
 - `uploads.find()`는 원문 참조 세 값으로 처음 등록한 행을 찾아 `drive_file_id`, `sha256`, 현재 `sharing` 등을 돌려준다. Notion의 숫자 `Version`으로는 `r2` 같은 `revision`을 되찾을 수 없다.
 - 사용자용 업로드 결과를 연결할 때는 로그인한 사용자의 ID를 `uploads.results()`에 넘긴다. 이 함수는 그 사용자가 올린 해당 `upload_id`의 파일 순번·이름·상태·실패 사유만 돌려준다.
@@ -375,10 +376,10 @@ PostgreSQL의 중복 불가 조건은 DB 행만 막는다. Drive 파일과 Notio
 
 1. 자동 검사를 먼저 한다. 아래 조건 중 하나라도 맞지 않으면 관리자도 승인할 수 없다.
    - 가장 최근 평가가 `READY`와 `CLEAR`이고, 평가한 파일의 `sha256`이 지금 파일과 같다.
-   - 그 문서의 최초본이 아니면 이전 판과 비교한 평가여야 한다. 실행이 달라도 `document_versions`에 `STORED`인 더 낮은 버전이 있으면 최초본이 아니다. `adopted`가 참이고, 비교한 이전 판의 가장 최근 `release`도 `CLEAR`여야 한다.
+   - 그 문서의 최초본이 아니면(`document_versions`에 `STORED`인 더 낮은 버전이 있으면 실행이 달라도 최초본이 아니다) 직전 판본(`previous`)의 가장 최근 `release`가 `CLEAR`여야 하고, 최초본과 이전 판의 공유 허용(`earlier_clear`)도 확인되어야 한다. 같은 실행 내 수정판은 이전 판과 비교한 평가(`adopted`가 참이고 비교 평가 ID 일치)여야 한다. 다만 다른 실행(`previous.run_id != run_id`)에서 다시 정제해 `v2` 이상을 만들었고 같은 실행 내 이전 판 비교(`revision`)가 없으면 영구 차단(`BLOCK`)하지 않고 아래 2번에서 관리자 확인(`H00`, `"새 실행에서 다시 정제한 판본이라 관리자가 원문과 대조해 확인해야 합니다."`)으로 보낸다.
    - 모든 원문의 `sharing`이 `ALLOWED`다.
    - 파일에 적힌 문서 ID와 버전, `til_version`, 사실의 `ref`가 평가한 문서 ID와 버전을 가리킨다.
-2. 최초 정제에서 원문의 사실이나 조건이 빠지거나 새 오류가 생겼는지 비교한다. 비교 결과가 명확하게 통과이면 기존 반려가 없는 경우 시스템 채택을 기록하고 넘긴다. 반려 이력이 있으면 자동으로 넘기지 않는다. 그 외에는 관리자가 원문과 최종본을 대조한다.
+2. 최초 정제(`first.version == ref.version`)에서 원문의 사실이나 조건이 빠지거나 새 오류가 생겼는지 비교한다. 비교 결과가 명확하게 통과이면 기존 반려가 없는 경우 시스템 채택을 기록하고 넘긴다. 반려 이력이 있으면 자동으로 넘기지 않는다. 새 실행에서 다시 정제한 `v2` 이상 판본(`revision` 없음)은 이전 실행의 `OriginalComparison`이 통과였더라도 자동 채택하지 않고 항상 관리자 확인(`H00`)을 거친다. 그 외에 비교 결과가 없거나 불확실한 경우에도 관리자가 원문과 최종본을 대조한다.
 3. 사람의 확인이 필요한 경우 가장 최근 결정이 `APPROVED`여야 넘긴다. `REJECTED`면 사유를 남기고 멈춘다. 1번의 공유·무결성·평가 조건은 사람이 우회할 수 없다.
 
 - PR #53의 정제본 간 비교와 원문 대조는 별개다. 정제본끼리만 비교하면 최초 정제에서 빠진 내용을 찾기 어렵다.
@@ -854,7 +855,8 @@ AI는 같은 입력에도 다른 글을 쓸 수 있다. 그래서 1절의 콘티
 | TIL 전달 | v2를 평가한 뒤 v1이 재평가에서 `BLOCK`이 됨 | v2도 콘티로 넘기지 않는다 |
 | TIL 전달 | 관리자가 승인했다가 반려로 바꿈 | 콘티로 넘기지 않는다 |
 | TIL 전달 | 승인한 뒤 원문의 `sharing`이 `FORBIDDEN`으로 바뀜 | 콘티로 넘기지 않는다 |
-| TIL 전달 | v1에 있던 관찰이 v2에서 빠졌는데, 새 실행에서 비교 없이 v2를 평가해 `READY`만 받음 | 승인할 수 없다 |
+| TIL 전달 | v1에 있던 관찰이 v2에서 빠졌는데, 같은 실행에서 비교 없이 v2를 평가해 `READY`만 받음 | 승인할 수 없다(`BLOCK`) |
+| TIL 전달 | 새 실행에서 다시 정제해 비교(`revision`)가 없는 `v2` 이상(`previous.release == CLEAR`, `earlier_clear == True`) | 이전 실행의 원문 비교로 자동 채택하지 않고 관리자 확인(`H00`)으로 보낸다 |
 | TIL 전달 | 이용자 권한으로 승인 | 거절한다 |
 | 콘티 이후 | 콘티를 만든 뒤 원문의 `sharing`이 `FORBIDDEN`이 되거나 TIL이 `BLOCK`이 됨. 콘티의 `release`는 `CLEAR` | 콘티 수정과 평가, 마스터 작성, 영상 제작, 게시 예약을 각각 막는다. 멈춘 제작을 이어 할 때도 막는다 |
 | 콘티 평가 | 금지 표시는 없지만 두 수신처 모두 권한·필드 범위·비밀정보 제거 중 하나가 미확인 | 외부 AI와 Langfuse에 본문을 보내지 않는다. 자동 추적과 오류 로그에도 남지 않는다 |

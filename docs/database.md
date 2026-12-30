@@ -130,31 +130,73 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
 | `results` | 결과만 다시 볼 때. `upload_id`와 로그인한 사용자 ID가 모두 맞는 행의 파일 순번·이름·상태·실패 사유만 돌려줍니다. 다른 사용자의 업로드는 빈 목록입니다. 지난 업로드를 보는 화면은 `upload_history.py`를 쓰므로, 이 함수는 테스트에서만 부릅니다 |
 | `find` | 원문 번호로 파일과 지금의 공유 여부를 찾을 때. 공유 여부는 바뀔 수 있으므로 외부로 보내기 전에 매번 다시 부릅니다 |
 | `originals` | 고친 파일을 올릴 때 고를 본인 원문 목록을 최근 것부터 보여 줄 때. 이름·판본과 연결된 `topic_id`는 가장 최근 판본의 값이며, 삭제된 원문(`deleted_at`)은 제외하고, 같은 시각이면 원문 번호가 큰 것부터 돌려줍니다 |
-| `latest_for_topic` | 학습 질문(`topic_id`)에 속한 원문별 최신 판본 목록을 읽을 때. 삭제·금지·실패·대기 행도 포함하므로 호출부가 이후 조건을 확인합니다 |
+| `latest_for_topic` | 대주제(`topic_id`)에 속한 원문별 최신 판본 목록을 읽을 때. 삭제·금지·실패·대기 행도 포함하므로 호출부가 이후 조건을 확인합니다 |
 | `latest_for_source` | 원문 하나의 최신 판본을 찾을 때 |
 | `topic_changes` | `change_id` 이후에 추가·공유 변경·저장 상태 변경·연결 변경·삭제가 일어난 `topic_id`를 순서대로 읽을 때. `learning_topic_changes` 기록은 트랜잭션의 마지막 쓰기에서 표 잠금(`SHARE ROW EXCLUSIVE`)으로 직렬화하므로 높은 `change_id`가 낮은 ID보다 먼저 커밋되지 않습니다 |
-| `assign_topic` | 기존 원문의 모든 판본과 같은 바이트를 가리키는 중복 참조 행에 등록된 학습 질문을 연결하거나 다른 질문으로 옮길 때. 소유자 또는 관리자(`is_admin=True`)만 허용하며 변경 전·후 `topic_id`를 `learning_topic_changes`에 남깁니다 |
+| `assign_topic` | 기존 원문의 모든 판본과 같은 바이트를 가리키는 중복 참조 행에 등록된 대주제를 연결하거나 다른 대주제로 옮길 때. 소유자 또는 관리자(`is_admin=True`)만 허용하며 변경 전·후 `topic_id`를 `learning_topic_changes`에 남깁니다 |
 | `delete_source` | 소유자 또는 관리자(`is_admin=True`)가 원문의 모든 판본과 같은 바이트를 가리키는 중복 참조 행에 `deleted_at = now()`를 기록해 논리 삭제할 때. 영향받은 `topic_id`를 `learning_topic_changes`에 남깁니다 |
 
 - 원문 번호는 `upload`, `S01`, `r1` 모양으로 발급합니다. 내용이 같은 파일을 다시 올리면 새 번호를 만들지 않고 처음 줄을 가리킵니다.
-- 응답을 받지 못해 다시 부를 때는 같은 `upload_id`를 씁니다. 줄이 늘지 않습니다. 다른 사람이나 다른 파일, 다른 수정 대상, 다른 질문에 쓰면 거절합니다. 이미 다른 원문으로 등록한 내용을 수정본으로 올리거나 같은 바이트를 다른 질문으로 올려도 거절합니다. 모두 `UploadConflict`이고 새 줄이 남지 않으며, `POST /uploads`는 저장 장애(500)와 구분해 409로 답합니다.
+- 응답을 받지 못해 다시 부를 때는 같은 `upload_id`를 씁니다. 줄이 늘지 않습니다. 다른 사람이나 다른 파일, 다른 수정 대상, 다른 대주제에 쓰면 거절합니다. 이미 다른 원문으로 등록한 내용을 수정본으로 올리거나 같은 바이트를 다른 대주제로 올려도 거절합니다. 모두 `UploadConflict`이고 새 줄이 남지 않으며, `POST /uploads`는 저장 장애(500)와 구분해 409로 답합니다.
 - `user_id`는 로그인한 사용자의 서버 측 인증 정보에서 가져옵니다. `uploaded_by`와 `sharing_decided_by`는 `users.user_id`를 참조합니다. 공유 여부는 올린 사람이 직접 확인했을 때만 `ALLOWED`나 `FORBIDDEN`으로 넘기고, 아니면 `UNKNOWN`입니다.
 
-### 학습 질문 등록과 원문 연결 (`0015_learning_topics.sql`)
+### 학습 질문 등록과 원문 연결 (`0015_learning_topics.sql`, 이후 `0021`로 대체)
 
-- [`learning_topics.py`](../src/adapters/learning_topics.py)는 공개 학습 질문(`learning_topics`)을 조회(`list_topics`, `find`, `get`)하고 동시 호출에 안전하게 등록(`create`)합니다. 질문은 앞뒤 공백을 제거한 1~500자이며, 대주제는 `docker`, `agent-design`, `langgraph`, `rag`, `testing`, `n8n`, `cicd`, `streamlit`만 허용합니다. 같은 질문이 다른 대주제로 이미 등록돼 있으면 `TopicConflict`(409)를 냅니다.
-- `0015_learning_topics.sql`을 적용하면 기존 `uploaded_files` 행은 모두 `topic_id = NULL`로 보존됩니다. `.md`가 아닌 파일은 질문 입력 형식과 존재 여부만 확인하고 새 질문을 만들지 않으며 `topic_id = NULL`로 남깁니다.
-- API는 `GET /uploads/topics`(공개 질문 목록, `Cache-Control: no-store`), `POST /uploads/originals/{source_id}/topic`(본인·관리자 기존 원문 연결), `POST /uploads`의 `topics`(수정판이 아닐 때 파일별 기존 `topic_id` 또는 새 `question`+`category` JSON 목록)를 제공합니다.
-- 되돌려야 할 때는 앱 코드를 이전 판으로 내린 뒤 `learning_topic_changes`, `uploaded_files_topic_id`, `uploaded_files.topic_id`, `learning_topics`, `learning_topic_ids` 순서로 제거합니다. `uploaded_files`의 기존 행과 다른 컬럼은 그대로 남지만, 이미 등록된 질문 매핑과 변경 이력은 사라지므로 먼저 [백업](#백업)합니다.
+> 이 절은 `0015_learning_topics.sql` 도입 당시의 자유 입력 질문 모델을 기록한 이력입니다. 현재 운영 구조는 [대주제 단일 체계 통일 (`0021_category_topics.sql`)](#대주제-단일-체계-통일-0021_category_topicssql)이 대체하며, `create`, `validate_new`, `TopicConflict`와 `question` 필수·고유 제약은 제거되었습니다.
+
+- 당시 [`learning_topics.py`](../src/adapters/learning_topics.py)는 공개 학습 질문(`learning_topics`)을 조회(`list_topics`, `find`, `get`)하고 동시 호출에 안전하게 등록(`create`)했습니다. 질문은 앞뒤 공백을 제거한 1~500자이며, 대주제는 `docker`, `agent-design`, `langgraph`, `rag`, `testing`, `n8n`, `cicd`, `streamlit`만 허용했습니다. 같은 질문이 다른 대주제로 이미 등록돼 있으면 `TopicConflict`(409)를 냈습니다.
+- `0015_learning_topics.sql`을 적용하면 기존 `uploaded_files` 행은 모두 `topic_id = NULL`로 보존됩니다. `.md`가 아닌 파일은 입력 형식과 존재 여부만 확인하고 새 행을 만들지 않으며 `topic_id = NULL`로 남겼습니다.
+- 도입 당시 API는 `GET /uploads/topics`(공개 질문 목록, `Cache-Control: no-store`), `POST /uploads/originals/{source_id}/topic`(본인·관리자 기존 원문 연결), `POST /uploads`의 `topics`(수정판이 아닐 때 파일별 기존 `topic_id` 또는 새 `question`+`category` JSON 목록)를 제공했습니다.
+- `0015`만 단독으로 되돌릴 때는 앱 코드를 이전 판으로 내린 뒤 `learning_topic_changes`, `uploaded_files_topic_id`, `uploaded_files.topic_id`, `learning_topics`, `learning_topic_ids` 순서로 제거하는 절차를 썼습니다. `uploaded_files`의 기존 행과 다른 컬럼은 그대로 남지만, 매핑과 변경 이력은 사라지므로 먼저 [백업](#백업)합니다.
 
 ### 변경 질문 탐지와 완료 커서 (`0016_topic_discovery.sql`)
 
+> `0021_category_topics.sql` 적용 이후 [`topic_discovery.py`](../src/reelforge/topic_discovery.py)는 자유 입력 질문이 아니라 8개 고정 대주제 슬러그(`topic_id = category`) 단위로 변경을 탐지합니다.
+
 - `0016_topic_discovery.sql`은 `uploaded_files.deleted_at`(nullable `timestamptz`, 기존 행은 `NULL` 보존)과 `learning_topic_discoveries(topic_id, completed_change_id, updated_at)`, `learning_topic_runs(run_id, topic_id, dedup_key)`를 추가합니다.
-- [`topic_discovery.py`](../src/reelforge/topic_discovery.py)는 `learning_topic_changes`에서 `max(change_id) > coalesce(completed_change_id, 0)`인 질문만 골라 `latest_for_topic`으로 원문별 최신 판본을 읽습니다. 최신 판본이 삭제(`deleted_at`)·공유 금지(`FORBIDDEN`/`UNKNOWN`)·저장 실패/대기(`status <> 'SAVED'`)·Drive ID 누락이면 과거 허용 판본으로 대체하지 않고 제외하며, 남은 유효 원문이 없는 빈 주제는 빈 배치를 만들지 않습니다.
+- [`topic_discovery.py`](../src/reelforge/topic_discovery.py)는 `learning_topic_changes`에서 `max(change_id) > coalesce(completed_change_id, 0)`인 대주제만 골라 `latest_for_topic`으로 원문별 최신 판본을 읽습니다. 최신 판본이 삭제(`deleted_at`)·공유 금지(`FORBIDDEN`/`UNKNOWN`)·저장 실패/대기(`status <> 'SAVED'`)·Drive ID 누락이면 과거 허용 판본으로 대체하지 않고 제외하며, 남은 유효 원문이 없는 빈 주제는 빈 배치를 만들지 않습니다.
 - `completed_change_id`는 `mark_topic_completed()`가 `greatest(...)`로 단조 증가시키되 실제 종료 상태(`PUBLISHED`, `DISCARDED`, `COMPENSATED`)일 때만 올립니다. `FAILED`나 대기 상태(`HELD`, `PENDING_APPROVAL` 등)에서는 커서를 올리지 않습니다.
 - `topic_run_id()`는 시작하기 전에 실행 ID와 원문 구성을 `learning_topic_runs`에 적습니다. 같은 구성의 끝나지 않은 실행이 있거나 마지막으로 끝난 실행의 구성이 같으면 그 실행을 다시 써서 중복 시작을 막습니다. 마지막으로 끝난 실행과 구성이 다르면 예전에 끝난 구성이라도 새로 실행합니다.
 - 일시 오류로 `FAILED`가 된 실행은 다음 회차에 이어 갑니다. 사람의 확인이나 승인을 기다리는 실행은 자동으로 잇지 않습니다.
 - 되돌려야 할 때는 앱 코드를 내린 뒤 `learning_topic_runs`, `learning_topic_discoveries`와 `uploaded_files.deleted_at`을 제거합니다. 완료 커서와 논리 삭제 시각이 사라지므로 필요하면 먼저 [백업](#백업)합니다.
+
+### 대주제 단일 체계 통일 (`0021_category_topics.sql`)
+
+- [`0021_category_topics.sql`](../src/adapters/migrations/0021_category_topics.sql)은 TIL 분류·묶기 단위를 8개 고정 대주제 슬러그(`docker`, `agent-design`, `langgraph`, `rag`, `testing`, `n8n`, `cicd`, `streamlit`)로 통일하며 `topic_id = category`를 강제합니다. 기존 `0001`~`0020` 파일은 그대로 둡니다.
+  - `learning_topics`에서 `learning_topics_question_key`와 `learning_topics_question_check` 제약을 지우고 `question`의 `NOT NULL`을 풀어, 8개 고정 행(`topic_id = category`, `question = NULL`)을 삽입(`on conflict (topic_id) do nothing`)합니다.
+  - 기존 `topic_id <> category` 행을 가리키던 `uploaded_files`, `learning_topic_changes`, `learning_topic_runs`의 `topic_id`를 해당 `category`로 옮깁니다.
+  - `learning_topic_discoveries`는 `greatest(completed_change_id)`·`greatest(updated_at)`으로 대주제별 커서를 병합한 뒤 기존 질문 기준 행을 삭제합니다. 새 `learning_topic_changes` 재탐지 행은 여러 `topic_id`의 업로드가 한 대주제로 병합됐거나 미완료 구 변경(`max(change_id) > coalesce(completed_change_id, 0)`)이 있는 대주제에만 남겨, 이미 끝난 단일 질문 주제가 중복 재실행되지 않게 합니다.
+  - `topic_id <> category`인 구 `learning_topics` 행을 삭제한 뒤 `topic_id` 기본값 시퀀스를 제거하고 `learning_topics_topic_id_matches_category check (topic_id = category)`를 추가합니다.
+  - 같은 대주제의 여러 원문 중 한 질문만 정제하고 나머지를 `changes("분리")`로 남긴 경우를 이어서 처리하기 위해 `learning_topic_pending_splits(topic_id, change_id, parent_run_id, source_refs, updated_at)` 표를 추가합니다.
+- **적용 전 미완료 실행 확인(필수):** `0021_category_topics.sql`은 구 `learning_topics` 행(`topic_id <> category`)에 연결된 미완료 실행(`PUBLISHED`, `DISCARDED`, `COMPENSATED` 외 상태)이 `learning_topic_runs`, `til_evaluations`+`document_registry`, `til_adoptions`+`document_registry` 중 하나라도 남아 있으면 표를 바꾸지 않고 예외로 중단합니다. 적용 전에 아래 조회로 대상 실행을 확인하고 기존 코드에서 `H00` 확인·재개·종료를 마친 뒤 `0021`을 적용합니다.
+
+```sql
+select distinct t.topic_id, r.run_id, coalesce(w.status, 'DRAFT') as status
+from learning_topics t
+join learning_topic_runs r on r.topic_id = t.topic_id
+left join workflow_runs w on w.run_id = r.run_id
+where t.topic_id <> t.category
+  and coalesce(w.status, 'DRAFT') not in ('PUBLISHED', 'DISCARDED', 'COMPENSATED')
+union
+select distinct t.topic_id, e.run_id, w.status
+from learning_topics t
+join document_registry dr on dr.topic_id = t.topic_id
+join til_evaluations e on e.document_id = dr.document_id
+join workflow_runs w on w.run_id = e.run_id
+where t.topic_id <> t.category
+  and w.status not in ('PUBLISHED', 'DISCARDED', 'COMPENSATED')
+union
+select distinct t.topic_id, a.run_id, w.status
+from learning_topics t
+join document_registry dr on dr.topic_id = t.topic_id
+join til_adoptions a on a.document_id = dr.document_id
+join workflow_runs w on w.run_id = a.run_id
+where t.topic_id <> t.category
+  and w.status not in ('PUBLISHED', 'DISCARDED', 'COMPENSATED');
+```
+- [`learning_topics.py`](../src/adapters/learning_topics.py)는 `CATEGORY_CODES`와 `CATEGORIES`의 단일 기준(SSOT)입니다. `Topic`은 `(topic_id, category)`만 가지며 `create()`, `validate_new()`, `TopicConflict`는 제거되었습니다. `validate_category()`가 등록된 슬러그를 검사하고, `list_topics()`는 `CATEGORIES` 정의 순서로 8개 행을 돌려줍니다. `uploads.NewFile`에서도 `question`과 `category` 필드를 제거했고, `revises` 업로드 시 원문의 `topic_id`를 이어받으며 `revises`와 `topic_id`를 함께 주면 `InvalidTopic`으로 거절합니다.
+- [`upload_api.py`](../src/reelforge/upload_api.py)의 `GET /uploads/topics`는 정해진 순서의 8개 `{topic_id, category}` 목록(`Cache-Control: no-store`)을 돌려줍니다. `POST /uploads`는 `revises`가 없을 때 `topics` JSON 배열의 각 항목을 `{"topic_id": "<category>"}`만 허용하며, 자유 입력 `question`+`category`나 미등록 슬러그는 `422`로 거절합니다. `POST /uploads/originals/{source_id}/topic`은 소유자나 관리자가 기존 원문(모든 판본과 중복 참조 행 포함)을 등록된 대주제 슬러그에 연결·이동할 때 쓰며, 잘못된 형식·미등록 대주제는 `422`, 없는 원문·주제는 `404`로 답합니다.
+- **되돌리기 주의사항:** `0021_category_topics.sql`은 구 `learning_topics` 행(`topic_id <> category`)과 질문 문구·질문별 매핑을 대주제 단위로 병합한 뒤 삭제하므로, 적용 후에는 SQL 제약만 되돌려도 삭제된 질문 목록과 원문별 구 `topic_id` 매핑을 복원할 수 없습니다. 되돌려야 하면 반드시 적용 전에 [백업](#백업)한 덤프로 복구한 뒤 앱 코드를 이전 판으로 내립니다.
 
 화면, API, Drive 저장은 [TIL 올리기](screens.md#til-올리기)에 있습니다. 고친 파일은 `NewFile.revises`에 본인이 처음 등록한 원문 ID를 넣어 올리면 같은 `source_id`의 다음 판본(`r2`, `r3`, …)으로 등록합니다. 기존 판본의 파일 ID와 해시는 바꾸지 않고, 앞선 판본 중 하나라도 `FORBIDDEN`이면 새 판본과 뒤 판본도 `FORBIDDEN`을 이어받습니다(뒤 판본을 금지해도 앞선 판본은 바꾸지 않습니다). API는 `GET /uploads/originals`로 고를 원문을 돌려주고 `POST /uploads`의 `revises`로 받습니다. 화면에서 고르는 연결은 #45에서 이어서 합니다. 등록한 뒤 공유 여부만 따로 바꾸는 기능도 없습니다. 확인하지 않은(`UNKNOWN`) 원문은 같은 파일을 다시 올린 다른 사람도 `ALLOWED`로 바꿀 수 있습니다. 그 뒤 처음 올린 사람이 직접 허용하면 확인한 사람이 그 사람으로 바뀝니다. 이 경우 P01을 연결하기 전에 확인할 전송 권한은 [공통 스키마의 공유 여부 확인](schema.md#업로드한-파일)에 정리했습니다.
 

@@ -53,7 +53,7 @@ def upload_router(files: FileStore) -> APIRouter:
         user: Annotated[User, Depends(current_user)],
         response: Response,
     ) -> list[learning_topics.Topic]:
-        """등록된 학습 질문 목록. 질문과 대주제는 공개 메타데이터다."""
+        """등록된 대주제 목록. 대주제는 공개 메타데이터다."""
         if not user.name:
             raise HTTPException(403, "이름을 먼저 정해 주세요.")
         response.headers["Cache-Control"] = "no-store"
@@ -66,22 +66,20 @@ def upload_router(files: FileStore) -> APIRouter:
         response: Response,
         topic_id: Annotated[str, Form()],
     ) -> dict[str, str]:
-        """기존 원문의 모든 판본에 등록된 학습 질문을 연결하거나 바꾼다."""
+        """기존 원문의 모든 판본에 등록된 대주제를 연결하거나 바꾼다."""
         if not user.name:
             raise HTTPException(403, "이름을 먼저 정해 주세요.")
         if not _SOURCE_ID.fullmatch(source_id):
             raise HTTPException(422, "원문 번호를 확인해 주세요.")
         cleaned = topic_id.strip()
         if not cleaned or "\x00" in topic_id:
-            raise HTTPException(422, "등록된 질문 번호를 확인해 주세요.")
+            raise HTTPException(422, "등록된 대주제를 확인해 주세요.")
         try:
             uploads.assign_topic(user.user_id, source_id, cleaned, is_admin=user.role == "ADMIN")
         except (uploads.SourceNotFound, learning_topics.TopicNotFound) as error:
             raise HTTPException(404, str(error)) from None
         except learning_topics.InvalidTopic as error:
             raise HTTPException(422, str(error)) from None
-        except learning_topics.TopicConflict as error:
-            raise HTTPException(409, str(error)) from None
         response.headers["Cache-Control"] = "no-store"
         return {"topic_id": cleaned}
 
@@ -114,7 +112,7 @@ def upload_router(files: FileStore) -> APIRouter:
             raise HTTPException(403, "이름을 먼저 정해 주세요.")
         if revises is not None:
             if topics is not None:
-                raise HTTPException(422, "수정판은 원문의 질문을 이어받습니다.")
+                raise HTTPException(422, "수정판은 원문의 대주제를 이어받습니다.")
             if not _SOURCE_ID.fullmatch(revises):
                 raise HTTPException(422, "고칠 원문 번호를 확인해 주세요.")
             if len(file) != 1:
@@ -146,8 +144,6 @@ def upload_router(files: FileStore) -> APIRouter:
             outcome = UploadService(files, folder_id).upload(str(upload_id), user.user_id, received)
         except (learning_topics.InvalidTopic, learning_topics.TopicNotFound) as error:
             raise HTTPException(422, str(error)) from None
-        except learning_topics.TopicConflict as error:
-            raise HTTPException(409, str(error)) from None
         except uploads.UploadConflict:
             raise HTTPException(409, CONFLICT) from None
         except uploads.SourceNotFound:
@@ -173,9 +169,9 @@ async def _check_raw_form(request: Request, user: Annotated[User, Depends(curren
         raise HTTPException(422, "고칠 원문 번호를 확인해 주세요.")
     topic_values = form.getlist("topics")
     if topic_values and (len(topic_values) != 1 or not isinstance(topic_values[0], str)):
-        raise HTTPException(422, "파일별 질문을 확인해 주세요.")
+        raise HTTPException(422, "파일별 대주제를 확인해 주세요.")
     if revises_values and topic_values:
-        raise HTTPException(422, "수정판은 원문의 질문을 이어받습니다.")
+        raise HTTPException(422, "수정판은 원문의 대주제를 이어받습니다.")
 
 
 async def _check_raw_topic(request: Request, user: Annotated[User, Depends(current_user)]) -> None:
@@ -188,41 +184,32 @@ async def _check_raw_topic(request: Request, user: Annotated[User, Depends(curre
         or not values[0].strip()
         or "\x00" in values[0]
     ):
-        raise HTTPException(422, "등록된 질문 번호를 확인해 주세요.")
+        raise HTTPException(422, "등록된 대주제를 확인해 주세요.")
 
 
 def _parse_topics(topics: str | None, revises: str | None, file_count: int) -> list[dict[str, str]]:
     if revises is not None:
         return [{} for _ in range(file_count)]
     if topics is None:
-        raise HTTPException(422, "파일마다 등록된 질문을 고르거나 새 질문을 입력해 주세요.")
+        raise HTTPException(422, "파일마다 등록된 대주제를 골라 주세요.")
     try:
         raw = json.loads(topics)
     except (ValueError, TypeError):
-        raise HTTPException(422, "파일별 질문을 확인해 주세요.") from None
+        raise HTTPException(422, "파일별 대주제를 확인해 주세요.") from None
     if not isinstance(raw, list) or len(raw) != file_count:
-        raise HTTPException(422, "파일별 질문을 확인해 주세요.")
+        raise HTTPException(422, "파일별 대주제를 확인해 주세요.")
     choices: list[dict[str, str]] = []
     for item in raw:
-        if not isinstance(item, dict):
-            raise HTTPException(422, "파일별 질문을 확인해 주세요.")
-        keys = set(item)
-        if keys == {"topic_id"}:
-            topic_id = item["topic_id"]
-            if not isinstance(topic_id, str) or "\x00" in topic_id or not topic_id.strip():
-                raise HTTPException(422, "파일별 질문을 확인해 주세요.")
-            choices.append({"topic_id": topic_id.strip()})
-        elif keys == {"question", "category"}:
-            question, category = item["question"], item["category"]
-            if not isinstance(question, str) or not isinstance(category, str):
-                raise HTTPException(422, "파일별 질문을 확인해 주세요.")
-            try:
-                cleaned, valid_category = learning_topics.validate_new(question, category)
-            except learning_topics.InvalidTopic:
-                raise HTTPException(422, "파일별 질문과 등록 대주제를 확인해 주세요.") from None
-            choices.append({"question": cleaned, "category": valid_category})
-        else:
-            raise HTTPException(422, "파일마다 등록된 질문을 고르거나 새 질문을 입력해 주세요.")
+        if not isinstance(item, dict) or set(item) != {"topic_id"}:
+            raise HTTPException(422, "파일별 대주제를 확인해 주세요.")
+        topic_id = item["topic_id"]
+        if not isinstance(topic_id, str):
+            raise HTTPException(422, "파일별 대주제를 확인해 주세요.")
+        try:
+            valid_category = learning_topics.validate_category(topic_id)
+        except learning_topics.InvalidTopic:
+            raise HTTPException(422, "파일별 대주제를 확인해 주세요.") from None
+        choices.append({"topic_id": valid_category})
     return choices
 
 

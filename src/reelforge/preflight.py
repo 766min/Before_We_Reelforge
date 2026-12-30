@@ -78,29 +78,11 @@ _REFINE_PAYLOAD_FIELDS: dict[frozenset[str], tuple[str, ...]] = {
         "draft",
         "requests",
     ),
-    frozenset({"topic_id", "category", "question", "originals"}): (
-        "topic_id",
-        "category",
-        "question",
-        "original",
-    ),
-    frozenset({"topic_id", "category", "question", "originals", "draft", "requests"}): (
-        "topic_id",
-        "category",
-        "question",
-        "original",
-        "draft",
-        "requests",
-    ),
 }
 
 _REVIEW_PAYLOAD_FIELDS: dict[frozenset[str], tuple[tuple[str, ...], tuple[str, ...]]] = {
     frozenset({"originals", "draft", "items"}): (("originals",), ("draft", "items")),
     frozenset({"topic_id", "category", "originals", "draft", "requests"}): (
-        ("originals",),
-        ("draft", "requests"),
-    ),
-    frozenset({"topic_id", "category", "question", "originals", "draft", "requests"}): (
         ("originals",),
         ("draft", "requests"),
     ),

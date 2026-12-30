@@ -527,9 +527,8 @@ def test_review_payload_extra_field_blocks() -> None:
 # ---- 실제 RefineNode / ReviewNode 통합 시험 (Postgres 없음) ----
 
 
-@pytest.mark.parametrize("question", [None, written()["question"]])
 def test_real_refine_and_review_rewrite_and_compare_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, question: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     revised = written(
         answer="이름을 붙인 볼륨의 파일은 남는다.",
@@ -547,7 +546,6 @@ def test_real_refine_and_review_rewrite_and_compare_pass(
         revised_answer=revised,
         judge_answer=judge_answer,
     )
-    world.question = question
     p01_out = world.node(state(world, "run-1"))
     assert p01_out["draft_ref"] == "TIL-DOC-001@1"
     assert len(world.asked) == 1 and len(world.drive) == 1 and len(world.inspected) == 1
@@ -808,7 +806,7 @@ def test_preflight_module_exports_may_save() -> None:
     assert preflight.may_save is may_save
 
 
-def test_preflight_checks_question_payload_topic_match_and_latest_revision() -> None:
+def test_preflight_checks_payload_topic_match_and_latest_revision() -> None:
     src = raw()
     linked = _make_source(src.ref, topic_id="topic-1")
     newer = _make_source(src.ref.model_copy(update={"revision": "r2"}), topic_id="topic-1")
@@ -816,7 +814,6 @@ def test_preflight_checks_question_payload_topic_match_and_latest_revision() -> 
     base_payload: dict[str, object] = {
         "topic_id": "topic-1",
         "category": "docker",
-        "question": "등록된 질문?",
         "originals": originals,
     }
     revise_payload: dict[str, object] = {**base_payload, "draft": {}, "requests": []}
@@ -828,13 +825,29 @@ def test_preflight_checks_question_payload_topic_match_and_latest_revision() -> 
     )
     ok = guard.refine(_prompt(base_payload), sources=(src.ref,), service=DEST[0], project=DEST[1])
     assert ok.allowed
-    assert set(ok.checks[0].allowed_fields) == refine_node.QUESTION_FIELDS
+    assert set(ok.checks[0].allowed_fields) == refine_node.FIELDS
 
     ok_rev = guard.refine(
         _prompt(revise_payload), sources=(src.ref,), service=DEST[0], project=DEST[1]
     )
     assert ok_rev.allowed
-    assert set(ok_rev.checks[0].allowed_fields) == refine_node.REVISE_FIELDS | {"question"}
+    assert set(ok_rev.checks[0].allowed_fields) == refine_node.REVISE_FIELDS
+
+    # question 필드는 더 이상 허용하지 않는다
+    rejected_q = guard.refine(
+        _prompt({**base_payload, "question": "등록된 질문?"}),
+        sources=(src.ref,),
+        service=DEST[0],
+        project=DEST[1],
+    )
+    assert not rejected_q.allowed and rejected_q.checks[0].fields_ok is False
+    rejected_q_rev = guard.refine(
+        _prompt({**revise_payload, "question": "등록된 질문?"}),
+        sources=(src.ref,),
+        service=DEST[0],
+        project=DEST[1],
+    )
+    assert not rejected_q_rev.allowed and rejected_q_rev.checks[0].fields_ok is False
 
     # topic_id 불일치
     wrong_topic = guard.refine(
@@ -900,7 +913,8 @@ def test_preflight_checks_question_payload_topic_match_and_latest_revision() -> 
     [
         ({}, {}, "ai", None),
         ({"unexpected": True}, {}, "ai", "fields_ok"),
-        ({"question": "문의 alice@example.com"}, {}, "ai", "redaction_ok"),
+        ({"question": "등록된 질문?"}, {}, "ai", "fields_ok"),
+        ({"category": "문의 alice@example.com"}, {}, "ai", "redaction_ok"),
         ({"draft": {"answer": "이 문서는 공유 금지 대상입니다."}}, {}, "ai", "redaction_ok"),
         ({"topic_id": "topic-2"}, {}, "ai", "sharing_ok"),
         ({}, {"sharing": "DENIED"}, "ai", "sharing_ok"),
@@ -908,7 +922,7 @@ def test_preflight_checks_question_payload_topic_match_and_latest_revision() -> 
         ({}, {}, "other", "sharing_ok"),
     ],
 )
-def test_review_checks_rewrite_payload_with_question(
+def test_review_checks_rewrite_payload(
     payload: dict[str, object], source: dict[str, Any], service: str, blocked_by: str | None
 ) -> None:
     src = raw()
@@ -926,7 +940,6 @@ def test_review_checks_rewrite_payload_with_question(
     base: dict[str, object] = {
         "topic_id": "topic-1",
         "category": "docker",
-        "question": "등록된 질문?",
         "originals": [{"source": 1, "lines": ["1: ok"]}],
         "draft": {},
         "requests": [],

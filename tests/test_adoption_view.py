@@ -109,7 +109,7 @@ def _two_originals(
     uploads.saved(extra, f"{name}-raw2")
     world.files.raw_tils[f"{name}-raw2"] = (raw.content.decode(), raw.sha256)
     refs = [*world.first["source_refs"], f"upload/{extra.source_id}@{extra.revision}"]
-    key = make_dedup_key(name, refs, "1")
+    key = make_dedup_key(world.first["topic_id"], refs, "1")
     first = {**world.first, "source_refs": refs, "dedup_key": key}
     first_evidence = _draft_payload()["evidence"][0]
     second = {"evidence_id": "EV-02", "source": 2, "first_line": 1, "last_line": 1}
@@ -347,21 +347,23 @@ def _on_call(nth: int, change: Callable[[], None], then: Callable[..., Any]) -> 
 
 @pytest.fixture
 def linked(opened: Opened) -> Any:
-    """원문을 실행의 질문에 연결한다. 두 번째 질문은 옮길 곳이다."""
-    topics = (opened.run_id, f"{opened.run_id}-moved")
+    """원문을 실행의 대주제에 연결한다. 두 번째 대주제는 옮길 곳이다."""
+    topic = opened.world.first["topic_id"]
+    moved = "rag"
     with connect() as conn:
-        for topic in topics:
-            conn.execute(
-                "insert into learning_topics (topic_id, question, category)"
-                " values (%s, %s, 'docker')",
-                (topic, topic),
-            )
-    opened.source(f"topic_id = '{opened.run_id}'")
+        before = conn.execute(
+            "select coalesce(max(change_id), 0) from learning_topic_changes"
+        ).fetchone()
+        assert before is not None
+        max_change_id = int(before[0])
+    opened.source(f"topic_id = '{topic}'")
     yield opened
     opened.source("topic_id = null")
     with connect() as conn:
-        for table in ("learning_topic_changes", "learning_topics"):
-            conn.execute(f"delete from {table} where topic_id in (%s, %s)", topics)
+        conn.execute(
+            "delete from learning_topic_changes where change_id > %s and topic_id in (%s, %s)",
+            (max_change_id, topic, moved),
+        )
 
 
 def _revise(opened: Opened) -> None:
@@ -372,7 +374,7 @@ def _revise(opened: Opened) -> None:
 
 def _move(opened: Opened) -> None:
     source_id = opened.world.first["source_refs"][0].removeprefix("upload/").partition("@")[0]
-    uploads.assign_topic(opened.run_id, source_id, f"{opened.run_id}-moved")
+    uploads.assign_topic(opened.run_id, source_id, "rag")
 
 
 def _reject(opened: Opened) -> None:

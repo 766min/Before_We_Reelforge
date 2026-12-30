@@ -171,6 +171,11 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
     body = f"# 볼륨 {name}\n\n컨테이너를 지우면 내부 파일도 사라진다.\nnamed volume은 남는다.\n"
     raw = NewFile("til.md", body.encode(), "ALLOWED")
     with connect() as conn:
+        before_change = conn.execute(
+            "select coalesce(max(change_id), 0) from learning_topic_changes"
+        ).fetchone()
+        assert before_change is not None
+        max_change_id = int(before_change[0])
         conn.execute(
             "insert into users (user_id, email, google_sub) values (%s, %s, %s)",
             (name, f"{name}@example.com", name),
@@ -183,9 +188,9 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
         yield World(
             first={
                 "run_id": name,
-                "dedup_key": make_dedup_key(name, refs, "1"),
+                "dedup_key": make_dedup_key("docker", refs, "1"),
                 "config_rev": "1",
-                "topic_id": name,
+                "topic_id": "docker",
                 "source_refs": refs,
             },
             files=MemoryFiles(raw_tils={f"{name}-raw": (body, raw.sha256)}),
@@ -210,8 +215,11 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
             for table in ("document_version_requests", "document_versions", "document_registry"):
                 conn.execute(f"delete from {table} where document_id like %s", (f"TIL-{code}%",))
             conn.execute("delete from uploaded_files where uploaded_by = %s", (name,))
-            conn.execute("delete from learning_topic_changes where topic_id like %s", (f"{name}%",))
-            conn.execute("delete from learning_topics where topic_id like %s", (f"{name}%",))
+            conn.execute(
+                "delete from learning_topic_changes where change_id > %s"
+                " and topic_id in ('docker', 'rag')",
+                (max_change_id,),
+            )
             conn.execute("delete from users where user_id = %s", (name,))
 
 
@@ -258,16 +266,9 @@ def test_approval_cannot_pass_a_source_forbidden_while_waiting(world: World) -> 
 
 
 def link(world: World) -> None:
-    """원문을 실행의 학습 질문에 연결한다. 옮길 다른 질문도 만든다."""
+    """원문을 실행의 대주제에 연결한다. 옮길 다른 대주제는 rag를 쓴다."""
     name = world.first["run_id"]
-    with connect() as conn:
-        for topic_id in (name, f"{name}-other"):
-            conn.execute(
-                "insert into learning_topics (topic_id, question, category)"
-                " values (%s, %s, 'docker')",
-                (topic_id, f"{topic_id} 질문"),
-            )
-    uploads.assign_topic(name, source_id(world), name)
+    uploads.assign_topic(name, source_id(world), world.first["topic_id"])
     world.author = ScriptedLLM(
         lambda _: json.dumps(_draft_payload(question=f"{name} 질문"), ensure_ascii=False)
     )
@@ -287,7 +288,7 @@ def revise(world: World) -> None:
 
 def move(world: World) -> None:
     name = world.first["run_id"]
-    uploads.assign_topic(name, source_id(world), f"{name}-other")
+    uploads.assign_topic(name, source_id(world), "rag")
 
 
 @pytest.mark.parametrize("change", [revise, move])
