@@ -6,11 +6,13 @@ from collections.abc import Iterator
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from langgraph.graph import START, StateGraph
 from psycopg.conninfo import make_conninfo
 
 from adapters import checkpoint, migrate, progress, run_records, users
 from adapters.db import connect
 from reelforge import auth, server
+from reelforge.state import Input
 
 pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 
@@ -40,16 +42,18 @@ def _join(name: str, role: users.Role) -> tuple[str, TestClient]:
     return user.user_id, client
 
 
-def _note(number: int, owner: str, sharing: str = "ALLOWED") -> str:
-    """노트 하나를 새 질문에 올린 것으로 적고 질문 ID를 돌려준다."""
+def _note(number: int, owner: str, sharing: str = "ALLOWED", topic: str = "") -> str:
+    """노트 하나를 올린 것으로 적고 질문 ID를 돌려준다. topic을 주지 않으면 새 질문이다."""
     decided = None if sharing == "UNKNOWN" else owner
     with connect() as conn:
-        row = conn.execute(
-            "insert into learning_topics (question, category) values (%s, 'docker')"
-            " returning topic_id",
-            (f"질문 {number}",),
-        ).fetchone()
-        assert row
+        if not topic:
+            row = conn.execute(
+                "insert into learning_topics (question, category) values (%s, 'docker')"
+                " returning topic_id",
+                (f"질문 {number}",),
+            ).fetchone()
+            assert row
+            topic = str(row[0])
         conn.execute(
             "insert into uploaded_files (upload_id, file_number, file_name, status, sharing,"
             " sharing_decided_by, sharing_decided_at, source_namespace, source_id, revision,"
@@ -58,14 +62,25 @@ def _note(number: int, owner: str, sharing: str = "ALLOWED") -> str:
             " %s, %s, %s)",
             (
                 *(f"up-{number}", sharing, decided, decided, f"S0{number}", f"{number}" * 64),
-                *(f"drive-{number}", owner, row[0]),
+                *(f"drive-{number}", owner, topic),
             ),
         )
-        conn.execute("insert into learning_topic_changes (topic_id) values (%s)", row)
-    return str(row[0])
+        conn.execute("insert into learning_topic_changes (topic_id) values (%s)", (topic,))
+    return topic
 
 
-def _run(run_id: str, topic_id: str) -> None:
+def _run(run_id: str, topic_id: str, *notes: int) -> None:
+    """이 노트들로 시작한 실행. 원문 목록은 운영처럼 체크포인트에 저장한다."""
+    first: Input = {
+        "run_id": run_id,
+        "dedup_key": "a" * 64,
+        "config_rev": "1",
+        "topic_id": topic_id,
+        "source_refs": [f"upload/S0{number}@r1" for number in notes],
+    }
+    with checkpoint.open_run(run_id) as saver:
+        graph = StateGraph(Input).add_node("A01", lambda _: None).add_edge(START, "A01")
+        graph.compile(checkpointer=saver).invoke(first, {"configurable": {"thread_id": run_id}})
     with connect() as conn:
         conn.execute(
             "insert into learning_topic_runs (run_id, topic_id, dedup_key) values (%s, %s, %s)",
@@ -76,9 +91,9 @@ def _run(run_id: str, topic_id: str) -> None:
 def test_shows_the_current_step_and_hides_other_peoples_notes_from_members() -> None:
     mine, member = _join("member", "USER")
     other, lead = _join("lead", "ADMIN")
-    _run("run-mine", _note(1, mine))
-    _run("run-other", _note(2, other))
-    _run("run-review", _note(3, other))
+    _run("run-mine", _note(1, mine), 1)
+    _run("run-other", _note(2, other), 2)
+    _run("run-review", _note(3, other), 3)
     _note(4, mine, "UNKNOWN")
     run_records.started("run-mine", "P01", "DRAFT")
     run_records.claim_notice("run-mine", "P01", "알림은 단계가 아니다")
@@ -105,11 +120,50 @@ def test_shows_the_current_step_and_hides_other_peoples_notes_from_members() -> 
     assert not runs["run-mine"]["working"]
 
 
+def test_a_run_belongs_to_the_people_whose_notes_it_used() -> None:
+    mine, member = _join("member", "USER")
+    other, teammate = _join("teammate", "USER")
+    topic = _note(1, other)
+    _run("run-before", topic, 1)
+    _note(2, mine, topic=topic)
+    _run("run-together", topic, 1, 2)
+    for run_id in ("run-before", "run-together"):
+        run_records.started(run_id, "P01", "DRAFT")
+
+    def seen(client: TestClient) -> set[str]:
+        return {run["run_id"] for run in client.get("/progress").json()["runs"]}
+
+    # 같은 질문이어도 내 노트를 올리기 전에 시작한 실행은 내 것이 아니다
+    assert seen(member) == {"run-together"}
+    assert member.get("/progress/run-before").status_code == 404
+    assert member.get("/progress/run-together").status_code == 200
+    assert seen(teammate) == {"run-before", "run-together"}
+
+    waiting = _note(3, other)
+    with connect() as conn:  # 실행한 뒤 내 노트를 다른 질문으로 옮겼다
+        conn.execute("update uploaded_files set topic_id = %s where source_id = 'S02'", (waiting,))
+    _run("run-moved", waiting, 3)
+    run_records.started("run-moved", "P01", "DRAFT")
+    assert seen(member) == {"run-together"}
+
+
+def test_a_waiting_note_shows_its_own_state_not_a_teammates() -> None:
+    mine, member = _join("member", "USER")
+    other, teammate = _join("teammate", "USER")
+    topic = _note(1, other)
+    _note(2, mine, "UNKNOWN", topic)
+
+    def waiting(client: TestClient) -> list[str]:
+        return [one["state"] for one in client.get("/progress").json()["queued"]]
+
+    assert (waiting(member), waiting(teammate)) == (["UNKNOWN"], ["READY"])
+
+
 def test_steps_carry_why_the_last_draft_failed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owner, member = _join("member", "USER")
-    _run("run-1", _note(1, owner))
+    _run("run-1", _note(1, owner), 1)
     for node in ("P01", "P02", "ADOPT"):
         run_records.started("run-1", node, "DRAFT")
         run_records.finished("run-1", node, "SUCCEEDED")
@@ -134,7 +188,7 @@ def test_a_note_waits_for_the_next_run_until_a_run_starts_or_after_it_changes() 
         return [one["state"] for one in member.get("/progress").json()["queued"]]
 
     assert waiting() == ["READY"]
-    _run("run-1", topic)
+    _run("run-1", topic, 1)
     run_records.started("run-1", "A01", "DRAFT")
     assert waiting() == []
     with connect() as conn:  # 수정판을 올렸다

@@ -2,7 +2,10 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
+
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from psycopg import Connection
 
 from .db import connect
 from .run_views import LOCKED, open_to_read
@@ -49,16 +52,35 @@ class Step:
     findings: list[str] = field(default_factory=list)  # 정제본 평가와 채택에서 걸린 점
 
 
-# 본인이 올린 원문이 든 질문만 고른다. 모든 사람의 것을 읽을 때만 None을 넣는다
-_MINE = (
-    "(%s::text is null or exists (select 1 from uploaded_files u"
-    " where u.topic_id = t.topic_id and u.uploaded_by = %s))"
-)
+def _my_runs(conn: Connection[tuple[Any, ...]], user_id: str | None) -> list[str] | None:
+    """본인이 올린 원문을 넣고 시작한 실행. 모든 사람의 것을 읽을 때만 None이다.
+
+    한 질문에는 여러 사람의 원문이 있고 실행한 뒤에도 바뀌므로, 지금의 질문 연결이 아니라 실행을
+    시작할 때 체크포인트에 저장한 source_refs로 가린다.
+    """
+    if user_id is None:
+        return None
+    mine = {
+        row[0]
+        for row in conn.execute(
+            "select source_namespace || '/' || source_id || '@' || revision from uploaded_files"
+            " where uploaded_by = %s and source_id is not null",
+            (user_id,),
+        )
+    }
+    saved = conn.execute(
+        "select b.thread_id, b.type, b.blob from checkpoint_blobs b"
+        " join learning_topic_runs r on r.run_id = b.thread_id"
+        " where b.checkpoint_ns = '' and b.channel = 'source_refs' and b.blob is not null"
+    )
+    read = JsonPlusSerializer().loads_typed
+    return [run_id for run_id, kind, blob in saved if not mine.isdisjoint(read((kind, blob)))]
 
 
 def runs(user_id: str | None) -> list[Progress]:
     """최근에 바뀐 실행부터 준다. 영상 확인은 팀원도 남의 것까지 하므로 모두에게 준다."""
     with connect() as conn:
+        mine = _my_runs(conn, user_id)
         rows = conn.execute(
             f"select w.run_id, t.question, t.category, w.status, {LOCKED.format('w.run_id')},"
             " e.node, e.status, coalesce(e.created_at, w.updated_at), e.error, v.speaker_id,"
@@ -79,9 +101,9 @@ def runs(user_id: str | None) -> list[Progress]:
             " and action = 'MOVE' and done_at is not null"
             " order by change_id desc limit 1) b on true"
             " left join publications p on p.run_id = w.run_id"
-            f" where w.status = 'PENDING_APPROVAL' or {_MINE}"
+            " where w.status = 'PENDING_APPROVAL' or %s::text[] is null or w.run_id = any(%s)"
             " order by w.updated_at desc, w.run_id limit %s",
-            (user_id, user_id, LIMIT),
+            (mine, mine, LIMIT),
         ).fetchall()
     return [Progress(*row) for row in rows]
 
@@ -89,13 +111,14 @@ def runs(user_id: str | None) -> list[Progress]:
 def steps(run_id: str, user_id: str | None) -> list[Step]:
     """실행 하나가 지나온 단계를 차례로 준다. 볼 수 없는 실행이면 비어 있다."""
     with connect() as conn:
+        mine = _my_runs(conn, user_id)
         rows = conn.execute(
             "select e.node, e.status, e.created_at from execution_events e"
             " join workflow_runs w using (run_id) join learning_topic_runs r using (run_id)"
-            " join learning_topics t using (topic_id)"
             " where e.run_id = %s and e.status <> 'NOTIFIED'"
-            f" and (w.status = 'PENDING_APPROVAL' or {_MINE}) order by e.event_log_id",
-            (run_id, user_id, user_id),
+            " and (w.status = 'PENDING_APPROVAL' or %s::text[] is null or w.run_id = any(%s))"
+            " order by e.event_log_id",
+            (run_id, mine, mine),
         ).fetchall()
     return [Step(*row) for row in rows]
 
@@ -109,10 +132,14 @@ def reasons(run_id: str) -> tuple[list[str], str]:
 
 
 def queued(user_id: str | None) -> list[Queued]:
-    """마지막 실행을 만든 뒤 원문이 바뀐 질문. 고른 원문의 조건은 topic_discovery.py를 따른다."""
+    """마지막 실행을 만든 뒤 원문이 바뀐 질문. 고른 원문의 조건은 topic_discovery.py를 따른다.
+
+    user_id를 주면 그 사람의 원문이 있는 질문만, 그 원문의 상태로 준다.
+    """
     with connect() as conn:
         rows = conn.execute(
-            "with latest as (select distinct on (source_id) topic_id, sharing, status, deleted_at"
+            "with latest as (select distinct on (source_id) topic_id, sharing, status, deleted_at,"
+            " uploaded_by"
             " from uploaded_files where source_id is not null"
             " order by source_id, substr(revision, 2)::integer desc)"
             " select t.topic_id, t.question, t.category, c.changed_at, case"
@@ -127,7 +154,7 @@ def queued(user_id: str | None) -> list[Queued]:
             " where c.change_id > coalesce(d.completed_change_id, 0)"
             " and not exists (select 1 from learning_topic_runs r join workflow_runs w"
             " using (run_id) where r.topic_id = t.topic_id and w.created_at >= c.changed_at)"
-            f" and {_MINE}"
+            " and (%s::text is null or l.uploaded_by = %s)"
             " group by t.topic_id, t.question, t.category, c.changed_at"
             " order by c.changed_at desc, t.topic_id",
             (user_id, user_id),
