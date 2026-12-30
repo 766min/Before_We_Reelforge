@@ -3,7 +3,7 @@
 import logging
 import traceback
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from datetime import datetime, timedelta
 from threading import Event, Lock
 from typing import Annotated, Any
@@ -75,7 +75,8 @@ def next_run() -> datetime | None:
 class ScanSchedule:
     """DB에 저장한 시각이 기준이고, 스케줄러는 1분마다 그 값에 맞춘다."""
 
-    def __init__(self, run: Callable[[], object]) -> None:
+    def __init__(self, run: Callable[[], object], *, shared: bool = False) -> None:
+        self._shared = shared
         self._run = run
         self._lock = Lock()  # 저장과 적용 사이에 옛 값이 끼어들지 못하게 한다
         self._stopping = Event()
@@ -139,11 +140,21 @@ class ScanSchedule:
         slot = _slot(cron, datetime.now(KST))
         try:
             # 실행하기 전에 기록한다. 중간에 실패해도 같은 시각에 두 번 실행하지 않는다
-            if slot and self._claim(cron, slot):
-                logger.info("TIL 정제 자동 실행 시작: %s", slot)
-                self._run()
-            else:
-                logger.info("시각이 바뀌었거나 이미 맡은 회차라 건너뜁니다: %s", slot)
+            with ExitStack() as stack:
+                while self._shared and slot:
+                    try:
+                        stack.enter_context(open_locked("til:refinement", "정제가 진행 중입니다."))
+                        break
+                    except RetryableError as error:
+                        if str(error) != "정제가 진행 중입니다.":
+                            raise
+                        if self._stopping.wait(2):
+                            return
+                if slot and self._claim(cron, slot):
+                    logger.info("TIL 정제 자동 실행 시작: %s", slot)
+                    self._run()
+                else:
+                    logger.info("시각이 바뀌었거나 이미 맡은 회차라 건너뜁니다: %s", slot)
         except Exception as error:
             # 예외 문구에는 비공개 자료가 섞일 수 있어 종류와 코드 위치만 남긴다
             where = "".join(traceback.format_tb(error.__traceback__))
@@ -186,7 +197,7 @@ def schedule_router(
         with open_locked("til:refinement", "정제가 진행 중입니다."):
             return run()
 
-    schedule = ScanSchedule(execute)
+    schedule = ScanSchedule(run, shared=True)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -223,6 +234,8 @@ def schedule_router(
             if result.failed_count or any(item.error_type for item in result.outcomes):
                 raise HTTPException(500, "일부 정제 작업에 실패했습니다.")
             if not (result.started_count or result.resumed_count):
+                if result.skipped_count:
+                    return {"status": "skipped"}
                 return {"status": "empty"}
         return {"status": "started"}
 

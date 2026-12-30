@@ -313,6 +313,27 @@ def test_manual_start_during_schedule(
             worker.join()
         assert calls == [1]
         assert client.post(URL + "/run", json={}).json() == {"status": "empty"}
+        db.clear()
+        entered.clear()
+        release.clear()
+        manual = Thread(target=lambda: client.post(URL + "/run", json={}))
+        manual.start()
+        try:
+            assert entered.wait(5)
+
+            def finish_manual(seconds: float) -> bool:
+                assert schedule.LAST_RUN_KEY not in db
+                release.set()
+                manual.join()
+                return False
+
+            monkeypatch.setattr(scans[0]._stopping, "wait", finish_manual)
+            scans[0]._fire("0 0 * * *")
+            assert schedule.LAST_RUN_KEY in db
+            assert len(calls) == 4
+        finally:
+            release.set()
+            manual.join()
 
 
 def test_manual_requires_login_and_json() -> None:

@@ -29,6 +29,7 @@ export function Schedule({ busy, run }: { busy: boolean; run: Run }) {
     try {
       const { status } = await api<{ status: string }>("POST", PATH + "/run", {});
       if (status === "busy") return { text: "이미 정제 중이에요." };
+      if (status === "skipped") return { text: "기존 실행 상태를 확인해 주세요." };
       if (status === "empty") return { text: "지금 정제할 TIL이 없어요." };
       if (status === "started") return { text: "정제를 시작했어요." };
       return { text: "정제 결과를 확인할 수 없어요.", error: true };
