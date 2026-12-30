@@ -315,3 +315,35 @@ def test_published_reel_claimed_once(monkeypatch: pytest.MonkeyPatch) -> None:
     assert claim.call_args_list[0] == claim.call_args_list[1]
     fake.send.assert_called_once()
     assert fake.send.call_args.args[0].count(REEL) == 1
+
+
+@pytest.mark.parametrize("case", ["timeout", "old", "wrong_post", "invalid", "missing"])
+def test_sharing_evidence_must_match(case: str) -> None:
+    from dataclasses import replace
+
+    from reelforge.notices import PublishedPost
+
+    def check(post: PublishedPost) -> SharingCheck | None:
+        if case == "timeout":
+            raise TimeoutError
+        if case == "missing":
+            return None
+        if case == "old":
+            post = replace(post, approval_digest="previous")
+        if case == "wrong_post":
+            post = replace(post, buffer_post_id="other")
+        return SharingCheck(post, True, True, "영상 제목")
+
+    url = REEL + "?token=secret" if case == "invalid" else REEL
+    run = stopped(
+        answers=1,
+        V01=gives(
+            publication="PUBLISHED",
+            permalink=url,
+            approval_digest="current",
+            buffer_post_id="post",
+            channel_id="channel",
+        ),
+    )
+    found = notice_for(run.app.get_state(run.config), check_sharing=check)
+    assert found and found.alert.name == "PUBLISHED" and found.details == {}
