@@ -146,6 +146,7 @@ function openPage(answer: [status: number, body?: object], ...roles: (string | n
   const sent: string[] = [];
   vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
     sent.push(`${init.method} ${path}`);
+    if (path === "/admin/schedule/run") return Response.json({ status: "started" });
     if (path === "/auth/me") {
       const role = roles.shift();
       return Response.json({ user_id: "u", email: "me@b.test", role, verify_code: "C", name: "나" });
@@ -161,6 +162,14 @@ function openPage(answer: [status: number, body?: object], ...roles: (string | n
 const menu = () => screen.queryByRole("button", { name: "자동 실행" });
 const openMenu = async () =>
   fireEvent.click(await screen.findByRole("button", { name: "자동 실행" }));
+
+test("팀장이 자동 실행 메뉴에서 정제를 시작한다", async () => {
+  const sent = openPage([200, MIDNIGHT], "ADMIN");
+  await openMenu();
+  fireEvent.click(await screen.findByRole("button", { name: "지금 정제 시작" }));
+  await screen.findByText("정제를 시작했어요.");
+  expect(sent).toContain("POST /admin/schedule/run");
+});
 
 test("팀장은 메뉴에서 자동 실행 시각을 연다", async () => {
   openPage([200, MIDNIGHT], "ADMIN");
