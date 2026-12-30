@@ -11,7 +11,7 @@ import { Login } from "./login";
 import { Members } from "./members";
 import { Menu } from "./menu";
 import { AskName } from "./name";
-import { ProgressBoard, useOverview } from "./progress";
+import { place, ProgressBoard, useOverview } from "./progress";
 import { Publications } from "./publications";
 import { Recovery } from "./recovery";
 import { Reviews } from "./reviews";
@@ -41,6 +41,20 @@ const TABS = {
   confirmations: "저장 확인",
   publications: "게시 확인",
   recovery: "실행 복구",
+};
+const HINTS: Record<keyof typeof TABS, string> = {
+  progress: "노트가 어디까지 왔는지 보기",
+  uploads: "배운 걸 새로 올리기",
+  adoptions: "자동으로 못 정한 정제본 쓸지 정하기",
+  history: "올린 파일이 저장됐는지 보기",
+  selections: "영상으로 만들 콘티 정하기",
+  reviews: "완성된 영상 보고 승인하기",
+  bookings: "릴스가 언제 올라가는지 보기",
+  members: "가입 승인하고 역할 바꾸기",
+  schedule: "정제를 시작할 시각 정하기",
+  confirmations: "저장됐는지 모르는 작업에 답하기",
+  publications: "게시 확인이 멈춘 릴스 보기",
+  recovery: "멈춘 작업 살펴보고 다시 시작하기",
 };
 const MENUS: { label?: string; tabs: (keyof typeof TABS)[] }[] = [
   { tabs: ["progress"] },
@@ -76,6 +90,7 @@ export default function Page() {
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<Tab>("progress"); // 선택한 화면
   const [working, setWorking] = useState(false); // 메인 위에 업무 화면을 열었는지
+  const [menu, setMenu] = useState(false); // 업무 메뉴가 나와 있는지
   const studio = useRef<Studio>(null);
   const layer = useRef<HTMLDivElement>(null);
   const from = useRef<Element>(null); // 업무 화면을 닫으면 초점을 돌려줄 곳
@@ -241,7 +256,7 @@ export default function Page() {
   }, [working, busy]);
 
   const [overview, reload] = useOverview(
-    ready && (!working || tab === "progress" || tab === "bookings"),
+    ready && (!working || menu || tab === "progress" || tab === "bookings"),
     () => run(async () => void (await enter())),
   );
   const logout = () =>
@@ -249,6 +264,14 @@ export default function Page() {
       await api("POST", "/auth/logout");
       leave();
     });
+  // 메뉴에 붙이는 할 일의 수. 진행 상황의 버튼과 같은 기준이다
+  const counts: Partial<Record<Tab, number>> = {
+    members: accounts?.filter(({ role }) => !role).length,
+  };
+  for (const work of overview?.runs ?? []) {
+    const to = place(work);
+    if (to) counts[to] = (counts[to] ?? 0) + 1;
+  }
   const activeTab = me?.role === "USER" && ADMIN_ONLY.includes(tab) ? "uploads" : tab;
   return (
     <>
@@ -285,6 +308,11 @@ export default function Page() {
                 tabs: tabs.filter((name) => me.role === "ADMIN" || !ADMIN_ONLY.includes(name)),
               })).filter(({ tabs }) => tabs.length)}
               names={TABS}
+              hints={HINTS}
+              counts={counts}
+              note={overview === null ? "할 일 수를 불러오지 못했어요" : undefined}
+              open={menu}
+              setOpen={setMenu}
               active={activeTab}
               busy={busy}
               go={open}

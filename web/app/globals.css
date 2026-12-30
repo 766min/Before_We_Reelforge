@@ -335,13 +335,13 @@ li input {
   right: auto;
   display: grid;
   align-content: start;
-  gap: 18px;
-  width: min(270px, 82vw);
-  padding: 88px 18px 28px;
+  gap: 12px;
+  width: min(290px, 86vw);
+  padding: 80px 16px 24px;
   overflow-y: auto;
-  border-right: 9px solid #e07b46;
   border-radius: 0 28px 28px 0;
   background: #fffdf7b8;
+  box-shadow: 0 0 44px #47210f33;
   backdrop-filter: blur(16px);
   translate: -100%;
 }
@@ -351,28 +351,58 @@ li input {
   translate: none;
 }
 .menu > .icon {
+  display: flex;
+  gap: 6px;
+  width: auto;
+  font-size: 16px;
   position: relative;
   z-index: 7; /* 메뉴가 나와도 같은 자리에서 닫는다 */
 }
 .menu nav div {
   display: grid;
 }
-.menu nav small {
-  padding: 0 14px 4px;
+.menu nav p {
+  padding: 0 14px;
+  font-size: 14px;
+}
+.menu nav strong {
+  padding: 0 14px 2px;
   color: var(--ink);
   font-size: 17px;
   font-weight: 750;
 }
 .menu nav button {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
   min-height: 44px;
-  padding: 0 14px;
+  padding: 4px 14px;
   background: none;
   box-shadow: none;
+  font-size: 16px;
   font-weight: 400;
+  line-height: 1.25;
   text-align: left;
 }
+.menu nav button small {
+  grid-column: 1;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.3;
+}
+.menu nav button b {
+  grid-area: 1 / 2 / 3;
+  min-width: 26px;
+  padding: 3px 8px;
+  border-radius: 99px;
+  background: var(--brand);
+  color: #fff;
+  font-size: 14px;
+  text-align: center;
+}
 /* 묶음 없이 혼자 있는 화면은 묶음 이름처럼 굵게 둔다 */
-.menu nav div:not(:has(small)) button {
+.menu nav div:not(:has(strong)) button {
   font-size: 17px;
   font-weight: 750;
 }

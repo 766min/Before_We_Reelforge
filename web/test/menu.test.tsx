@@ -1,18 +1,34 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { useState } from "react";
 import { Menu } from "../app/menu";
 
 const go = vi.fn();
 const closeWork = vi.fn();
-const button = () => screen.getByRole("button", { name: "메뉴" });
+const button = () => screen.getByRole("button", { name: /^(메뉴|닫기)$/ });
 const shown = () => button().getAttribute("aria-expanded") === "true";
+
+function Shell() {
+  const [open, setOpen] = useState(false);
+  return (
+    <Menu
+      groups={[{ tabs: ["one" as const] }, { label: "묶음", tabs: ["two" as const] }]}
+      names={{ one: "하나", two: "둘" }}
+      hints={{ one: "", two: "" }}
+      counts={{}}
+      active="one"
+      busy={false}
+      open={open}
+      setOpen={setOpen}
+      go={go}
+    />
+  );
+}
 
 beforeEach(() => {
   addEventListener("keydown", closeWork);
-  const names = { one: "하나", two: "둘" };
-  const groups = [{ tabs: ["one" as const] }, { label: "묶음", tabs: ["two" as const] }];
-  render(<Menu groups={groups} names={names} active="one" busy={false} go={go} />);
+  render(<Shell />);
   fireEvent.click(button());
 });
 afterEach(() => {

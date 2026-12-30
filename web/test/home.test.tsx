@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { tally, week } from "../app/home";
 import Page from "../app/page";
-import type { Work } from "../app/progress";
+import { place, type Work } from "../app/progress";
 
 beforeEach(() => history.replaceState(null, "", "/"));
 afterEach(cleanup);
@@ -99,4 +99,16 @@ test("적던 노트는 메인에 다녀와도 남는다", async () => {
   await waitFor(() =>
     expect((screen.getByLabelText("노트 내용") as HTMLTextAreaElement).value).toBe("# 적던 노트"),
   );
+});
+
+test("메뉴에는 진행 상황과 같은 기준으로 할 일의 수를 붙인다", async () => {
+  server("ADMIN");
+  await fetch("/auth/login", { method: "POST" });
+  render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "업무 화면" }));
+  await screen.findByRole("button", { name: "영상 확인, 할 일 1개" });
+  const todo = screen.getAllByRole("button", { name: /할 일/ });
+  const counted = todo.reduce((sum, one) => sum + Number(one.querySelector("b")!.textContent), 0);
+  expect(counted).toBe(runs.filter((work) => place(work)).length);
+  screen.getByRole("button", { name: "게시 예약" }); // 예약은 기다리면 되는 일이라 세지 않는다
 });
