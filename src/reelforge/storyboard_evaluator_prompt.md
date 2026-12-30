@@ -27,6 +27,20 @@ Return only a JSON object with these required fields.
   correction supported by the material. Supply at least one actionable finding
   when a revision is needed. Use `[]` for either array if empty.
 
+Check every citation before returning JSON:
+
+- Copy the entire string exactly, including whitespace and punctuation. For
+  sources pair context.sources[].ref with its full text. For storyboard evidence
+  use board:title, board:caption, board:hook_type or board:<scene_id>.<field>
+  with an actual scene_id and a string field such as narration, subtitle or
+  screen. Never include scenes, array brackets or a scene index in the path.
+  For visual.steps only, use one-based numbers (e.g. board:s2.visual.steps.1
+  if s2 has a flow diagram). Never cite an object or array as text.
+- For a scene finding set scene_id and use a relative field such as narration
+  without the scene prefix. For a board finding set scene_id to null and field
+  to title, caption, hook_type or $. Each finding must cite at least one
+  evidence_refs entry exactly as listed in evidence, without duplicates.
+
 | Gate | Check |
 | --- | --- |
 | `Q1` | Title, caption, subtitles, speech and screen stay within the facts and their conditions. |

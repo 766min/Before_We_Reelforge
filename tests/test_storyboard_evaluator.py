@@ -371,6 +371,26 @@ def test_reevaluation_counts_cannot_hide_a_changed_score(case: Case) -> None:
     assert len(judge.calls) == 1
 
 
+def test_invalid_board_path_resumes_with_the_exact_scene_quote(case: Case) -> None:
+    node, state, judge, ledger = case
+    answer = judge.answer
+    assert isinstance(answer, dict)
+    citation = {"ref": "board:scenes[0].screen", "text": "File remains"}
+    answer["evidence"] = [citation]
+    with pytest.raises(RetryableError, match=r"evidence\[\].ref") as error:
+        node(state)
+    assert not ledger.saved
+    assert "scenes[0]" not in str(error.value)
+    assert "File remains" not in str(error.value)
+    instructions = judge.calls[0].split("\n\n## 입력", 1)[0]
+    assert "board:<scene_id>.<field>" in instructions
+    assert "one-based" in instructions
+    citation["ref"] = "board:s1.screen"
+    result = node(state)
+    assert result["results"]["run-ieum@1"]["verdict"] == "SCORED"
+    assert len(ledger.requests) == len(ledger.saved) == 1
+
+
 def test_duplicate_score_fields_are_a_retryable_reply_error(case: Case) -> None:
     node, state, judge, ledger = case
     judge.answer = json.dumps(judge.answer).replace('"facts": 35', '"facts": 10, "facts": 35')
