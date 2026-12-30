@@ -502,6 +502,24 @@ def test_a_guess_is_not_a_fact(world: World, kind: str, where: str) -> None:
         world.node(state(world))
 
 
+@pytest.mark.parametrize("where", ["facts", "answer_evidence"])
+def test_mixed_confirmation_is_refused_and_retried_with_the_rule(world: World, where: str) -> None:
+    mixed = evidence(2, confirmation_types=["document_study", "unverified"])
+    weak: dict[str, Any] = {
+        "facts": [{"text": "PRIVATE_OUTPUT", "evidence": ["EV-02"]}],
+        "answer_evidence": ["EV-02"],
+    }
+    world.answer = written(evidence=[evidence(), mixed], **{where: weak[where]})
+    for _ in range(2):
+        with pytest.raises(RetryableError):
+            world.node(state(world))
+    hint = f"이전 응답 검증 오류: unconfirmed {where}\n{refine_node.UNCONFIRMED_HINT}\n\n## 입력"
+    assert hint in world.asked[1] and "PRIVATE_OUTPUT" not in world.asked[1]
+    assert not world.drive
+    for path in world.folder.iterdir():
+        assert "PRIVATE_OUTPUT" not in path.read_text(encoding="utf-8")
+
+
 def test_not_json_is_retryable_without_the_text(world: World) -> None:
     world.answer = "비밀문장이 든 답"
     with pytest.raises(RetryableError) as caught:

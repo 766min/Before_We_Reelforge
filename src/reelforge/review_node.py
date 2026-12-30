@@ -80,6 +80,12 @@ LABELS = {
     "MISSING": "자료 부족",
     "CONFLICT": "자료끼리 충돌",
 }
+BASES = {
+    "DOCUMENT": "문서 설명",
+    "EXECUTION": "실행 명령과 결과 기록",
+    "EXPERIENCE": "직접 겪은 일",
+    "INFERENCE": "추론",
+}
 ONE_QUESTION = "질문 하나에 맞게 답하지 않음"
 ADVICE = {
     "UNSUPPORTED": "원문이 말한 범위로 고친다. 뒷받침할 원문이 없으면 뺀다.",
@@ -698,7 +704,7 @@ def _assess(
     )
     # 고칠 점은 판정에서만 만들고 AI가 쓴 말은 넣지 않는다. 순서가 같아 다시 실행해도 번호가 같다
     wrong = [
-        (where, LABELS[c.support], text, ADVICE[c.support], claim.refs)
+        (where, LABELS[c.support], text, _advice(c), claim.refs)
         for (where, text, c), claim in zip(everything, claims, strict=True)
         if c.support != "SUPPORTED"
     ]
@@ -722,6 +728,12 @@ def _assess(
         answers_one_question=verdict.answers_one_question,
         sharing_allowed=all(raw.sharing == "ALLOWED" for raw in topic.sources),
     )
+
+
+def _advice(found: _Finding) -> str:
+    """인용한 줄이 있을 때만 평가가 본 근거의 종류를 함께 전한다."""
+    seen = f" 평가가 본 원문 근거의 종류: {BASES[found.basis]}." if found.cited else ""
+    return ADVICE[found.support] + seen
 
 
 def _log(verdict: _Verdict) -> list[str]:
