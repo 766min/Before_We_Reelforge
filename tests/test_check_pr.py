@@ -365,6 +365,8 @@ def run(tmp_path: Path, api: str, **changes: object) -> subprocess.CompletedProc
     event.write_text(json.dumps({"pull_request": pull | changes}), encoding="utf-8")
     env = {
         "PATH": os.environ["PATH"],
+        # Windows는 이 값이 없으면 SSL을 켜지 못한다
+        "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
         "GITHUB_EVENT_PATH": str(event),
         "GITHUB_REPOSITORY": REPO,
         "GITHUB_API_URL": api,

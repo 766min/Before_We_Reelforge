@@ -22,12 +22,18 @@ from pydantic import BaseModel, FiniteFloat
 from common.exceptions import DoesNotFitError, FatalError, ManualRequiredError, RetryableError
 from common.private_folder import make_private_folder
 from ports.speech import Word, words_match
+from storyboard.direction import direct
 from storyboard.pilot import validate_saved
 
 # 임시값. 영상 규격은 팀에서 아직 정하지 않았다 (BEF-5)
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
 PAUSE = 0.4  # 장면이 바뀌기 전에 쉬는 시간(초)
 CAPTION_LENGTH = 15  # 자막 하나에 넣는 최대 글자 수
+# 앞말에 붙여 읽는 말의 앞, 뒷말을 꾸미는 말의 뒤에서는 자막을 나누지 않는다
+_LEANS_BACK = re.compile(
+    r"(?:것|거|건|게|걸|수|때|줄|뿐|만큼)(?:[은는이가을를도만에로]|$)|것|거[다예야]"
+)
+_LEANS_ON = re.compile(r"[A-Za-z0-9]+|새|예전|이|그|저|더|안|못|잘|한|두|첫|수|그대로")
 STEP_FRAMES = 23  # 한 단계를 보여 주는 가장 짧은 시간. remotion/src/beats.ts의 STEP과 같다
 BACKGROUNDS = ("room", "office", "warehouse", "cafe")  # remotion/src/Stage.tsx에 있는 배경
 # TIL의 질문에 이 말이 있으면 고르는 배경. 위에 적은 것부터 본다
@@ -39,7 +45,7 @@ _TOPICS = {
 }
 
 RENDER_SECONDS = 180  # 그리기를 준비하는 시간. render.mjs가 첫 화면을 기다리는 120초보다 길다
-FRAME_SECONDS = 1  # 한 장을 그리는 시간. CPU 4개로 잰 값의 두 배쯤이다
+FRAME_SECONDS = 1  # 한 장을 그리는 시간. CPU 4개로 재면 0.65~0.96초다
 FFMPEG_SECONDS = 300
 _REMOTION = Path(__file__).parents[2] / "remotion"
 _DOES_NOT_FIT = 2  # render.mjs의 종료 코드
@@ -93,6 +99,7 @@ def make_timeline(
     """장면마다 무엇을 몇 프레임 동안 보여 줄지 정한다. 그대로 make_video와 Remotion에 넘긴다.
 
     timings는 M01이 만든 timings.json의 내용, timings_sha256은 M01이 State로 넘긴 해시다.
+    background는 장면의 글에 어울리는 장소가 없을 때 쓴다.
     """
     if background not in BACKGROUNDS:
         raise FatalError(f"없는 배경입니다. 고를 수 있는 배경: {', '.join(BACKGROUNDS)}")
@@ -114,6 +121,7 @@ def make_timeline(
         raise FatalError("음성 시간표가 이 콘티로 만든 것이 아닙니다.")
 
     scenes = []
+    said = []
     before = 0.0
     for n, (scene, spoken) in enumerate(zip(board.scenes, voice.scenes, strict=True), start=1):
         if abs(spoken.start - before) > 0.001:  # M01은 소수 셋째 자리에서 반올림한다
@@ -131,15 +139,19 @@ def make_timeline(
             raise FatalError(
                 f"{n}번째 장면이 짧아 {steps}단계를 다 보여 줄 수 없습니다. 콘티를 고쳐야 합니다."
             )
+        captions = _captions(spoken, round(seconds * FPS))
+        said.append([caption["text"] for caption in captions])
         scenes.append(
             {
                 "subtitle": scene.subtitle,
                 "visual": visual,
                 "frames": frames,
-                "captions": _captions(spoken, round(seconds * FPS)),
+                "captions": captions,
                 "audio_sha256": spoken.audio_sha256,
             }
         )
+    for made, plan in zip(scenes, direct(board.scenes, said, background), strict=True):
+        made["direction"] = plan
     return {
         # 화면에는 쓰지 않는다. M03이 지금 고른 콘티와 음성의 것인지 확인한다
         "candidate_id": board.candidate_id,
@@ -203,16 +215,23 @@ def _join(pieces: list[_Piece]) -> list[_Piece]:
     return done
 
 
+def _clings(before: str, after: str) -> bool:
+    """붙여 읽는 두 말인가. "API 키를", "올라가는 건" 같은 것이다."""
+    return bool(_LEANS_ON.fullmatch(before) or _LEANS_BACK.match(after))
+
+
 def _even(clause: list[_Piece]) -> list[_Piece]:
-    """자막 수가 가장 적은 것 중에서 길이가 가장 고르게 나눈다."""
-    best: list[tuple[int, int, list[_Piece]]] = [(0, 0, [])]  # 자막 수, 길이 제곱의 합, 자막
+    """자막 수와 어색하게 끊은 곳이 가장 적은 것 중에서 길이가 가장 고르게 나눈다."""
+    # 자막 수+어색한 곳, 길이 제곱의 합, 자막
+    best: list[tuple[int, int, list[_Piece]]] = [(0, 0, [])]
     for end in range(1, len(clause) + 1):
         options = []
         for begin, (count, squares, parts) in enumerate(best):
             text = " ".join(text for text, _ in clause[begin:end])
             if len(text) <= CAPTION_LENGTH or begin == end - 1:
                 part = (text, clause[begin][1])
-                options.append((count + 1, squares + len(text) ** 2, [*parts, part]))
+                split = begin > 0 and _clings(clause[begin - 1][0], clause[begin][0])
+                options.append((count + 1 + split, squares + len(text) ** 2, [*parts, part]))
         best.append(min(options))
     return best[-1][2]
 

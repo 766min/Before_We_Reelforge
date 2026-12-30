@@ -12,7 +12,8 @@ export const beatsOf = (scene: Scene): number[] => {
   return missed ? beats.map((_, n) => Math.floor((n * scene.frames) / beats.length)) : beats;
 };
 
-const beatsInSpeech = ({ visual, captions }: Scene): number[] => {
+const beatsInSpeech = ({ visual, captions, direction }: Scene): number[] => {
+  if (direction?.beats.length) return direction.beats.map((n) => captions[n].from); // 말의 내용에 맞춰 둔 때
   const count = "steps" in visual ? visual.steps.length : "left" in visual ? 2 : "code" in visual ? 2 : 1;
   const even = Array.from({ length: count }, (_, n) => captions[Math.floor((n * captions.length) / count)].from);
   // 단계는 말이 끊긴 곳에서 바꾼다. 그러지 않으면 앞말이 끝나기 전에 다음 단계가 나온다
@@ -34,6 +35,10 @@ export const resultOf = (scene: Scene, step: number): number => {
   const last = scene.captions.findLast(({ from }) => from < end)?.from ?? 0;
   return Math.min(Math.max(last, beats[step] + 12), end - STEP);
 };
+
+/** 콘티가 강조하라고 한 단계나 비교의 한쪽인가. */
+export const isStrong = (visual: Scene["visual"], n: number): boolean =>
+  "steps" in visual ? visual.highlight_steps.includes(n + 1) : "left" in visual && visual.highlight !== (n ? "left" : "right");
 
 /** 콘티가 강조하라고 한 일이 벌어지는 때. 카메라와 화자가 여기에 반응한다. */
 export const punchOf = (scene: Scene): number => {

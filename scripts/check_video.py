@@ -30,6 +30,16 @@ SCREENS: list[tuple[str, dict[str, Any]]] = [
         },
     ),
 ]
+# 장소마다 하나씩 나오게 하는 제목. 소품도 되도록 다르게 넣는다
+PLACES = [
+    "localhost 내 컴퓨터 코드",
+    "git 커밋 브랜치",
+    "인덱스 검색 조회 캐시",
+    "버그 테스트 디버깅",
+    "네트워크 주소 포트 서버",
+    "볼륨 백업 보관",
+    "도커 배포 이미지 컨테이너",
+]
 # 긴 낱말이 이어져 줄이 자주 바뀌는 대사
 NARRATION = "컨테이너에서도 데이터베이스는 애플리케이션은 쿠버네티스에서"
 # 마지막 자막이 '?'로 끝나야 질문 표정이 나온다. 평서문과 질문을 한 번에 본다
@@ -38,10 +48,18 @@ TOO_LONG = {"language": "text", "code": "긴 줄\n" * 100, "highlight_lines": [1
 
 
 def board(
-    screens: list[tuple[str, dict[str, Any]]], speaker: str = "doldori", narration: str = NARRATION
+    screens: list[tuple[str, dict[str, Any]]],
+    speaker: str = "doldori",
+    narration: str = NARRATION,
+    subtitles: list[str] | None = None,
 ) -> dict[str, Any]:
-    text = {"narration": narration, "subtitle": "시험", "screen": "시험", "evidence_refs": []}
-    scenes = [{**text, "visual_type": kind, "visual": visual} for kind, visual in screens]
+    text = {"narration": narration, "screen": "시험", "evidence_refs": []}
+    scenes = [
+        {**text, "subtitle": subtitle, "visual_type": kind, "visual": visual}
+        for (kind, visual), subtitle in zip(
+            screens, subtitles or ["시험"] * len(screens), strict=True
+        )
+    ]
     head = {"status": "OK", "hook_type": "question", "title": "시험", "caption": "시험"}
     return to_saved(
         Storyboard.model_validate({**head, "scenes": scenes}),
@@ -94,8 +112,14 @@ def main() -> None:
             # 흐름도와 비교는 두 단계를 다 읽을 시간이 있어야 한다
             screens, seconds = (SCREENS, 1.2) if version == 1 else (SCREENS[:1], 0.6)
             sound = say(seconds)
+            # 장소를 고를 말이 없어야 이 배경에서 그린다
+            plan = timeline(
+                board(screens, narration="긴 낱말이 이어지는 시험"), sound, background, seconds
+            )
+            if plan["scenes"][0]["direction"]["place"] != background:
+                raise SystemExit(f"{background} 배경이 다른 장소로 바뀌었습니다.")
             made = make_video(
-                timeline(board(screens), sound, background, seconds),
+                plan,
                 [sound] * len(screens),
                 "check",
                 version,
@@ -103,6 +127,15 @@ def main() -> None:
             )
             size = made.path.stat().st_size
             print(f"{background} 배경으로 영상을 만들고 규격을 확인했습니다: {size}바이트")
+        # 글에 맞춰 고르는 장소와 소품을 짧게 한 번씩 그려 본다
+        beep = say(0.2)
+        plan = timeline(board(SCREENS[:1] * len(PLACES), subtitles=PLACES), beep, "room", 0.2)
+        found = [scene["direction"]["place"] for scene in plan["scenes"]]
+        if len(set(found)) != len(PLACES):
+            raise SystemExit(f"장소가 겹칩니다: {found}")
+        made = make_video(plan, [beep] * len(PLACES), "check-places", 1, folder)
+        size = made.path.stat().st_size
+        print(f"{', '.join(found)}에서 영상을 만들고 규격을 확인했습니다: {size}바이트")
         # 마스터 캐릭터는 돌돌이 배경 시험과 별도로 한 번만 그려 본다
         master = say(1.2)
         plan = timeline(board(SCREENS[:1], "master", MASTER_NARRATION), master, BACKGROUNDS[0], 1.2)

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { beatsOf, resultOf, RISE, STEP, titleEnd } from "../src/beats.ts";
+import { beatsOf, isStrong, resultOf, RISE, STEP, titleEnd } from "../src/beats.ts";
 
 // 자막이 짧게 몰려 있거나 단계보다 적은 장면까지 넣는다
 const captionsAt = (starts) => starts.map((from, n) => ({ from, to: 0, text: n % 2 ? "말." : "말," }));
@@ -42,4 +42,11 @@ test("비교에서도 양쪽의 결과를 읽을 수 있다", () => {
     const [left, right] = beatsOf(scene);
     assert(right - Math.max(left + RISE, titleEnd(scene)) >= READ && scene.frames - (right + RISE) >= READ, JSON.stringify(starts));
   }
+});
+
+test("콘티가 강조한 단계와 비교의 한쪽만 강조한다", () => {
+  const flow = { kind: "flow", steps: ["가", "나", "다"], highlight_steps: [2] };
+  assert.deepEqual([0, 1, 2].map((n) => isStrong(flow, n)), [false, true, false]);
+  const pair = (highlight) => [0, 1].map((n) => isStrong({ kind: "comparison", left: "가", right: "나", difference: "차이", highlight }, n));
+  assert.deepEqual([pair("left"), pair("right"), pair("both")], [[true, false], [false, true], [true, true]]);
 });
