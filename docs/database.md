@@ -346,7 +346,7 @@ docker compose exec db psql -U postgres -d reelforge -c "select status, buffer_p
 | `FAILED` | 게시되지 않음 |
 | `UNKNOWN` | 예약이나 게시가 됐는지 몰라 사람이 확인해야 함 |
 
-지정한 시각으로 승인하면 예약 시각은 `review_records.publish_at`입니다. 바로 올리기(`review_records.publish_asap`이 참)면 `publish_at`은 승인한 때이고, 예약 시각은 영상 전송 뒤에 정해 `publications.scheduled_at`에 적습니다([`0024_publication_time.sql`](../src/adapters/migrations/0024_publication_time.sql)).
+지정한 시각으로 승인하면 예약 시각은 `review_records.publish_at`입니다. 바로 올리기(`review_records.publish_asap`이 참)면 `publish_at`은 승인한 때이고 예약 시각은 없습니다. `publications.scheduled_at`에는 Buffer에 게시를 요청한 시각을, `publications.asset_id`에는 올린 영상 자산 ID를 요청 직전에 적습니다. 응답을 잃으면 이 자산 ID로 게시물을 다시 찾습니다([`0024_publication_time.sql`](../src/adapters/migrations/0024_publication_time.sql)).
 
 팀장이 화면에서 예약을 취소하거나 시각을 옮기면 `booking_changes`에 한 줄씩 남습니다([`0022_booking_changes.sql`](../src/adapters/migrations/0022_booking_changes.sql)). 옮긴 시각은 여기와 노션 카드에 있고, `review_records.publish_at`은 승인한 시각 그대로입니다. 컬럼의 뜻은 [게시 상태](schema.md#게시-상태), 처리 순서는 [예약 바꾸기](screens.md#예약-바꾸기)에 있습니다. 읽고 쓰는 코드는 [`bookings.py`](../src/adapters/bookings.py)입니다.
 

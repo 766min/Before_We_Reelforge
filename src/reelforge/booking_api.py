@@ -176,6 +176,8 @@ def booking_router(
 
         def act(state: State, request: PublicationRequest, entry: videos.Publication) -> None:
             nonlocal unwritten
+            if request.publish_asap:
+                raise HTTPException(409, "바로 올리기는 게시 시각을 바꿀 수 없어요.")
             before = scheduled(entry)
             if before is None:
                 raise HTTPException(409, "Buffer에 이 예약이 없어요. Buffer를 직접 확인해 주세요.")
@@ -188,8 +190,7 @@ def booking_router(
                 state["notion_id"],
                 post_id,
             )
-            approved = entry.scheduled_at or datetime.fromisoformat(request.publish_at)
-            known = [approved, *bookings.moves(run_id)]
+            known = [datetime.fromisoformat(request.publish_at), *bookings.moves(run_id)]
 
             def note(sync: Literal["SYNCED", "FAILED", "UNKNOWN"]) -> None:
                 """적지 못해도 카드는 PROCESSING으로 남아 맞는 것처럼 보이지 않는다."""

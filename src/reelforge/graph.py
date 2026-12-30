@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
 from itertools import pairwise
@@ -15,6 +15,7 @@ from langgraph.types import Command, StateSnapshot, interrupt
 from pydantic import TypeAdapter, ValidationError
 
 from common.exceptions import DoesNotFitError, ManualRequiredError, RetryableError
+from ports.publisher import SEND_MARGIN
 
 from . import adoption_ids
 from .contracts.base import Sha256
@@ -477,16 +478,16 @@ def review(s: State) -> Update:
         if answer.get("role") not in (("USER", "ADMIN") if approves else ("ADMIN",)):
             error = "영상을 승인하거나 반려할 권한이 없습니다."
         elif approves:
-            # 즉시 승인에는 서버의 승인 기준 시각만 남긴다. 실제 예약은 전송 뒤 결정한다.
+            # 바로 올리기는 예약 시각 없이 게시한다. 승인 해시에는 승인한 때를 남긴다.
             publish_at = (
                 datetime.now(UTC).replace(microsecond=0).isoformat()
                 if asap
-                else _future(answer.get("publish_at", s["publish_at"]))
+                else _future(answer.get("publish_at", s["publish_at"]), SEND_MARGIN)
             )
             if s["qc"] is not True:
                 error = "품질 검사를 통과하지 못한 영상은 승인할 수 없습니다."
             elif not publish_at:
-                error = "게시 시각은 시간대가 있는 미래 시각이어야 합니다."
+                error = "게시 시각은 시간대가 있는 1분 뒤 이후의 미래 시각이어야 합니다."
         elif not _filled(answer.get("feedback")):
             error = "반려 이유가 필요합니다."
     # 이전 승인이 남아 있으면 반려하거나 잘못 답해도 예약될 수 있다
@@ -753,15 +754,18 @@ def _is_sha256(value: object) -> bool:
     return True
 
 
-def _future(value: object) -> str:
-    """미래 시각을 UTC 초 단위로 맞춘다. 표기만 달라도 승인 해시가 바뀐다. 미래가 아니면 빈 값."""
+def _future(value: object, margin: timedelta = timedelta()) -> str:
+    """미래 시각을 UTC 초 단위로 맞춘다. 표기만 달라도 승인 해시가 바뀐다.
+
+    margin보다 뒤가 아니면 빈 값.
+    """
     try:
         time = datetime.fromisoformat(value) if isinstance(value, str) else None
         if time is None or time.tzinfo is None:
             return ""
         # 소수초를 버리면 이미 지난 시각이 될 수 있어 버린 뒤에 비교한다
         time = time.astimezone(UTC).replace(microsecond=0)
-        return time.isoformat() if time > datetime.now(UTC) else ""
+        return time.isoformat() if time > datetime.now(UTC) + margin else ""
     except (ValueError, OverflowError):
         return ""
 

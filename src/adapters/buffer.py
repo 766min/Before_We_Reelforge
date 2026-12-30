@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,10 +16,18 @@ from fastmcp.client.auth import BearerAuth
 from adapters.mcp_call import call, is_id, read_approved, run
 from common.config import require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
-from ports.publisher import AfterUpload, BeforeCreate, PostResult, ScheduleExpired
+from ports.publisher import (
+    SEND_MARGIN,
+    BeforeCreate,
+    Immediately,
+    PostResult,
+    ScheduleExpired,
+)
 
 # 계정 전체 권한의 키를 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://mcp.buffer.com/mcp"
+# 만든 게시물이 목록에 늦게 보일 수 있어 몇 번 조회한다
+FIND_TRIES, FIND_WAIT_SECONDS = 3, 2.0
 
 
 def connect() -> Client[Any]:
@@ -34,7 +43,7 @@ class BufferPublisher:
         sha256: str,
         caption: str,
         channel_id: str,
-        publish_at: datetime | AfterUpload,
+        publish_at: datetime | Immediately,
         *,
         before_create: BeforeCreate | None = None,
     ) -> str:
@@ -59,14 +68,14 @@ class BufferPublisher:
             create_started = False
             if before_create is not None:
                 before_create()
-            # 바로 올리기의 시각은 오래 걸릴 수 있는 전송과 확인이 끝난 뒤에 정한다
-            due = fixed or _soonest()
+            when: dict[str, str] = {"mode": "shareNow"}
+            if fixed:
+                _require_future(fixed)
+                when = {"mode": "customScheduled", "dueAt": _iso(fixed)}
             try:
-                if isinstance(publish_at, AfterUpload):
-                    if other := await _find_post(client, channel_id, caption, due):
-                        raise ManualRequiredError(f"같은 문구와 시각의 예약이 있습니다: {other}")
-                    publish_at.confirm(due)
-                _require_future(due)
+                if isinstance(publish_at, Immediately):
+                    publish_at.record(asset_id)
+                since = datetime.now(UTC)
                 create_started = True
                 post = await call(
                     client,
@@ -74,8 +83,7 @@ class BufferPublisher:
                     {
                         "channelId": channel_id,
                         "schedulingType": "automatic",
-                        "mode": "customScheduled",
-                        "dueAt": _iso(due),
+                        **when,
                         "text": caption,
                         "assets": [{"video": {"id": asset_id}}],
                         "metadata": {"instagram": {"type": "reel", "shouldShareToFeed": True}},
@@ -89,17 +97,27 @@ class BufferPublisher:
                     raise
             # 다시 보내지 않고 조회만 한다. 그사이 다른 실행이 같은 예약을 만들었을 수 있어,
             # 이번에 올린 영상(자산 ID)이 붙은 게시물만 내 예약으로 본다
-            try:
-                found = await _find_post(client, channel_id, caption, due, asset_id)
-            except ReelforgeError:
-                found = None
-            if found:
-                return found
+            found = None
+            for attempt in range(FIND_TRIES):
+                if attempt:
+                    await asyncio.sleep(FIND_WAIT_SECONDS)
+                try:
+                    if fixed:
+                        found = await _find_post(client, channel_id, caption, fixed, asset_id)
+                    else:
+                        found = await _find_asset(client, channel_id, asset_id, since)
+                except ReelforgeError:
+                    continue
+                if found:
+                    return found
             raise ManualRequiredError(
                 f"예약됐는지 알 수 없습니다. Buffer에서 확인하세요. 영상 자산 ID: {asset_id}"
             )
 
         return run(connect, work)
+
+    def find(self, asset_id: str, channel_id: str, since: datetime) -> str | None:
+        return run(connect, lambda client: _find_asset(client, channel_id, asset_id, since))
 
     def result(self, post_id: str) -> PostResult:
         post = run(connect, lambda client: call(client, "get_post", {"postId": post_id}))
@@ -119,17 +137,9 @@ class BufferPublisher:
         return PostResult("UNKNOWN", None)
 
 
-def _soonest() -> datetime:
-    # Notion은 분 단위로 대조한다. 중복 조회, 원장·카드 저장과 예약 요청에 최소 2분을 남긴다.
-    now = datetime.now(UTC)
-    due = now + timedelta(minutes=2)
-    if due.second or due.microsecond:
-        due += timedelta(minutes=1)
-    return due.replace(second=0, microsecond=0)
-
-
 def _require_future(due: datetime) -> None:
-    if due <= datetime.now(UTC):
+    # 요청이 늦게 닿아 결과를 모르게 되지 않게 여유를 남긴다
+    if due <= datetime.now(UTC) + SEND_MARGIN:
         raise ScheduleExpired(
             "영상 전송과 확인 중 게시 시각이 지났습니다. 새 시각으로 다시 승인해 주세요."
         )
@@ -156,26 +166,53 @@ async def _find_post(
     asset_id: str | None = None,
 ) -> str | None:
     minute = timedelta(minutes=1)
+
+    def same(post: dict[str, Any]) -> bool:
+        return (
+            post["text"].strip() == caption.strip()
+            and datetime.fromisoformat(post["dueAt"]).replace(microsecond=0) == due
+            and (asset_id is None or asset_id in [asset["id"] for asset in post["assets"]])
+        )
+
+    window = {"dueAt": {"start": _iso(due - minute), "end": _iso(due + minute)}}
+    return await _only_post(client, channel_id, window, same)
+
+
+async def _find_asset(
+    client: Client[Any], channel_id: str, asset_id: str, since: datetime
+) -> str | None:
+    """바로 게시는 예약 시각이 없어 만든 시각과 영상 자산 ID로 찾는다."""
+    # 우리 서버와 Buffer의 시계 차이를 감안한다
+    at = since.astimezone(UTC)
+    window = {"start": _iso(at - timedelta(minutes=5)), "end": _iso(at + timedelta(hours=1))}
+    return await _only_post(
+        client,
+        channel_id,
+        {"createdAt": window},
+        lambda post: asset_id in [asset["id"] for asset in post["assets"]],
+    )
+
+
+async def _only_post(
+    client: Client[Any],
+    channel_id: str,
+    window: dict[str, Any],
+    match: Callable[[dict[str, Any]], bool],
+) -> str | None:
     data = await call(
         client,
         "list_posts",
         {
             "organizationId": require("BUFFER_ORGANIZATION_ID"),
             "channelIds": [channel_id],
-            "dueAt": {"start": _iso(due - minute), "end": _iso(due + minute)},
+            **window,
             "first": 100,
         },
     )
     try:
         posts = [edge["node"] for edge in data["edges"]]
         complete = data["pageInfo"]["hasNextPage"] is False
-        found = [
-            post.get("id")
-            for post in posts
-            if post["text"].strip() == caption.strip()
-            and datetime.fromisoformat(post["dueAt"]).replace(microsecond=0) == due
-            and (asset_id is None or asset_id in [asset["id"] for asset in post["assets"]])
-        ]
+        found = [post.get("id") for post in posts if match(post)]
     except (AttributeError, KeyError, TypeError, ValueError):
         raise FatalError("Buffer 게시물 목록 형식이 예상과 다릅니다.") from None
     if not complete or len(found) > 1:

@@ -1,7 +1,7 @@
-"""검수 API에서 승인해 예약까지 간다. Buffer는 실제 어댑터에 가짜 도구를 붙인다."""
+"""검수 API에서 승인해 게시 요청까지 간다. Buffer는 실제 어댑터에 가짜 도구를 붙인다."""
 
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -26,12 +26,12 @@ from test_publication_nodes import (  # type: ignore[import-not-found]
 )
 from test_publication_nodes import run_id as run_id  # noqa: PLC0414
 
-from adapters import buffer, notion, progress, users, videos
+from adapters import buffer, notion, progress, resources, users, videos
 from adapters.approved_video import ApprovedVideos
 from adapters.bookings import BookingCards, Post
 from adapters.checkpoint import open_run
 from adapters.db import connect
-from common.exceptions import ManualRequiredError, RetryableError
+from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from common.notifications import Alert
 from ports.records import RecordStore
 from reelforge import auth, graph, runs
@@ -67,14 +67,21 @@ class Service:
         self.upload = timedelta()
         self.gate = timedelta()  # 예약 직전 공유 확인에 걸리는 시간
         self.shared = True
-        self.lost = False
-        self.created: list[datetime] = []
+        self.on_share: Callable[[], None] = lambda: None
+        self.error: Exception | None = None  # create_post가 낼 오류
+        self.listed = True  # 만든 게시물이 목록에 보이는지
+        self.status = "sending"
+        self.created: list[dict[str, Any]] = []
+        self.searches: list[dict[str, Any]] = []
 
     async def call(
         self, client: Any, tool: str, arguments: dict[str, Any], **options: Any
     ) -> dict[str, Any]:
         if tool == "list_posts":
-            return {"edges": [], "pageInfo": {"hasNextPage": False}}
+            self.searches.append(arguments)
+            posts = [{"node": {"id": "post", "assets": [{"id": "asset"}]}}]
+            found = posts if self.listed and self.created else []
+            return {"edges": found, "pageInfo": {"hasNextPage": False}}
         if tool == "get_channel":
             return {
                 "id": "channel",
@@ -87,16 +94,23 @@ class Service:
         if tool == "upload_asset":
             return {"id": "asset", "upload": {"url": "https://uploads.buffer.com/fake"}}
         if tool == "create_post":
-            self.created.append(datetime.fromisoformat(arguments["dueAt"]))
-            if self.lost:
-                raise ManualRequiredError("create_post 응답을 받지 못했습니다.")
+            self.created.append(arguments)
+            if self.error:
+                raise self.error
             return {"id": "post"}
         assert tool == "get_post", tool
-        return {"id": "post", "status": "scheduled", "dueAt": self.created[-1].isoformat()}
+        sent = self.status == "sent"
+        return {
+            "id": "post",
+            "status": self.status,
+            "externalLink": "https://www.instagram.com/reel/abc/" if sent else None,
+            "sentAt": datetime.now(UTC).isoformat() if sent else None,
+        }
 
     def can_share(self, state: object) -> bool:
         global offset
         offset += self.gate
+        self.on_share()
         return self.shared
 
     def put(self, request: httpx.Request) -> httpx.Response:
@@ -215,6 +229,7 @@ def service(monkeypatch: pytest.MonkeyPatch) -> Service:
     monkeypatch.setenv("BUFFER_CHANNEL_ID", "channel")
     monkeypatch.setenv("BUFFER_ORGANIZATION_ID", "organization-fake")
     monkeypatch.setattr(buffer, "connect", fake_connect)
+    monkeypatch.setattr(buffer, "FIND_WAIT_SECONDS", 0)
     monkeypatch.setattr(buffer, "call", service.call)
     monkeypatch.setattr(buffer, "datetime", Clock)
     monkeypatch.setattr(graph, "datetime", Clock)
@@ -245,42 +260,173 @@ def flow(
         conn.execute("delete from login_sessions where user_id = %s", (run_id,))
 
 
-def test_asap_books_after_a_slow_upload_at_one_time_everywhere(
+def _listed(flow: Flow) -> progress.Progress:
+    (row,) = [row for row in progress.runs(None) if row.run_id == flow.run_id]
+    return row
+
+
+def _book(flow: Flow) -> Any:
+    """B01을 체크포인트를 남기기 전 상태로 다시 돌린다."""
+    node = BookingNode(buffer.BufferPublisher(), lambda _: CONTENT, lambda _: True)
+    state = flow.saved().values
+    return node(cast(State, {**state, "buffer_post_id": "", "scheduled_at": ""}))
+
+
+def test_asap_posts_at_once_without_a_time_and_is_followed_until_published(
     flow: Flow, service: Service
 ) -> None:
     service.upload = timedelta(minutes=4)
     request_id = flow.request_id()
     assert flow.approve("asap", request_id) == 200
 
-    (due,) = service.created
-    wait = due - Clock.now(UTC)
-    assert timedelta(seconds=110) < wait <= timedelta(minutes=3) and due.second == 0
+    (sent,) = service.created
+    assert sent["mode"] == "shareNow" and "dueAt" not in sent
     entry = videos.publication(flow.run_id)
-    assert entry and (entry.status, entry.scheduled_at) == ("SCHEDULED", due)
-    state = flow.saved()
-    assert run_status(state) == "SCHEDULED" and flow.shown() == due
-    assert datetime.fromisoformat(state.values["scheduled_at"]) == due
-    (listed,) = [row for row in progress.runs(None) if row.run_id == flow.run_id]
-    assert listed.publish_at == due
+    assert entry and (entry.status, entry.asset_id) == ("SCHEDULED", "asset")
+    assert entry.scheduled_at  # 게시를 요청한 시각
+    assert run_status(flow.saved()) == "SCHEDULED" and flow.shown() is None
+    assert _listed(flow).publish_at == entry.scheduled_at
 
-    # 같은 답이 다시 와도 새 예약을 만들지 않는다
+    # 같은 답이 다시 오거나 체크포인트 전에 멈췄어도 다시 보내지 않는다
     assert flow.approve("asap", request_id) == 409
+    resumed = _book(flow)
+    assert datetime.fromisoformat(resumed["scheduled_at"]) == entry.scheduled_at
     assert len(service.created) == 1
 
-    # 예약한 뒤 체크포인트를 남기기 전에 멈춰도 정한 시각을 되찾고 다시 보내지 않는다
-    node = BookingNode(buffer.BufferPublisher(), lambda _: CONTENT, lambda _: True)
-    before = cast(State, {**state.values, "buffer_post_id": "", "scheduled_at": ""})
-    resumed = node(before)
-    assert datetime.fromisoformat(resumed["scheduled_at"]) == due and len(service.created) == 1
+    flow.moves.saved = Post("scheduled", entry.scheduled_at, ("문구", ("v",)))
+    later = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    response = flow.client.post(f"/admin/bookings/{flow.run_id}/time", json={"publish_at": later})
+    assert response.status_code == 409 and "바로 올리기" in response.text
 
-    # 전송 뒤에 정한 시각의 예약도 팀장이 옮길 수 있다
-    flow.moves.saved = Post("scheduled", due, ("문구", ("v",)))
-    later = due + timedelta(days=1)
-    response = flow.client.post(
-        f"/admin/bookings/{flow.run_id}/time", json={"publish_at": later.isoformat()}
-    )
-    assert response.status_code == 204, response.text
-    assert flow.shown() == later
+    service.status = "sent"
+    runs.proceed(flow.run_id, flow.build, flow)
+    assert run_status(flow.saved()) == "PUBLISHED"
+    assert flow.cards.card["Publish Status"] == "PUBLISHED"
+
+
+def test_a_lost_answer_is_found_by_the_uploaded_asset(flow: Flow, service: Service) -> None:
+    service.error = ManualRequiredError("create_post 응답을 받지 못했습니다.")
+    assert flow.approve("asap") == 200
+
+    entry = videos.publication(flow.run_id)
+    assert entry and (entry.status, entry.buffer_post_id) == ("SCHEDULED", "post")
+    assert len(service.created) == 1
+    assert set(service.searches[-1]["createdAt"]) == {"start", "end"}
+
+
+def test_a_lost_answer_not_found_is_unknown_and_never_sent_again(
+    flow: Flow, service: Service
+) -> None:
+    service.error = ManualRequiredError("create_post 응답을 받지 못했습니다.")
+    service.listed = False
+    assert flow.approve("asap") == 200
+
+    entry = videos.publication(flow.run_id)
+    assert entry and (entry.status, entry.asset_id) == ("UNKNOWN", "asset")
+    assert run_status(flow.saved()) == "MANUAL_REQUIRED"
+    assert len(service.searches) == buffer.FIND_TRIES
+    runs.proceed(flow.run_id, flow.build, flow)
+    assert len(service.created) == 1
+
+
+@pytest.mark.parametrize("answer", ["found", "missing", "unreachable"])
+def test_a_stop_after_sending_only_looks_the_post_up(
+    flow: Flow, service: Service, answer: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert flow.approve("asap") == 200
+    # 게시를 요청한 직후 프로세스가 꺼진 때의 기록
+    with connect() as conn:
+        row = conn.execute(
+            "select operation_key from external_resources"
+            " where run_id = %s and provider = 'buffer'",
+            (flow.run_id,),
+        ).fetchone()
+        assert row
+        key = row[0]
+        conn.execute(
+            "update external_resources set status = 'SENT', external_id = null,"
+            " claimed_by = 'stopped', claim_expires_at = clock_timestamp()"
+            " where operation_key = %s",
+            (key,),
+        )
+        conn.execute(
+            "update publications set status = 'UNKNOWN', buffer_post_id = null where run_id = %s",
+            (flow.run_id,),
+        )
+    if answer == "found":
+        assert _book(flow)["buffer_post_id"] == "post"
+    elif answer == "missing":
+        service.listed = False
+        with pytest.raises(ManualRequiredError):
+            _book(flow)
+    else:
+
+        def down(*args: object) -> None:
+            raise RetryableError("Buffer에 연결하지 못했습니다.")
+
+        monkeypatch.setattr(buffer.BufferPublisher, "find", down)
+        with pytest.raises(RetryableError):
+            _book(flow)
+    record = resources.read(key)
+    expected = {"found": "DONE", "missing": "UNKNOWN", "unreachable": "SENT"}[answer]
+    assert record and record.status == expected and len(service.created) == 1
+
+
+@pytest.mark.parametrize("change", ["sharing", "approval"])
+def test_asap_is_not_sent_when_withdrawn_during_the_last_check(
+    flow: Flow, service: Service, change: str
+) -> None:
+    def withdraw() -> None:
+        # 업로드 뒤의 확인만 바꾼다
+        if not service.searches and not uploaded:
+            return
+        if change == "sharing":
+            service.shared = False
+        elif len(videos.reviews(flow.run_id)) == 1:
+            videos.add_review(
+                videos.Review(
+                    flow.run_id,
+                    2,
+                    flow.run_id,
+                    1,
+                    "discard",
+                    flow.run_id,
+                    datetime.now(UTC),
+                    "회수",
+                )
+            )
+
+    uploaded: list[bool] = []
+    put = service.put
+
+    def upload(request: httpx.Request) -> httpx.Response:
+        uploaded.append(True)
+        return put(request)
+
+    service.put = upload  # type: ignore[method-assign]
+    service.on_share = withdraw
+    assert flow.approve("asap") == 200
+
+    assert uploaded and not service.created
+    entry = videos.publication(flow.run_id)
+    assert entry and entry.status == "FAILED"
+
+
+def test_a_refused_asap_is_failed_not_unknown(flow: Flow, service: Service) -> None:
+    service.error = FatalError("Buffer가 거절했습니다.")
+    assert flow.approve("asap") == 200
+
+    entry = videos.publication(flow.run_id)
+    assert entry and entry.status == "FAILED" and _listed(flow).publish_at is None
+
+
+def test_a_time_too_close_is_refused_at_approval(flow: Flow, service: Service) -> None:
+    soon = (datetime.now(UTC) + timedelta(seconds=30)).isoformat()
+    flow.approve(soon)
+
+    waiting = flow.saved().interrupts[0].value
+    assert waiting["stage"] == "H02" and "1분 뒤 이후" in waiting["error"]
+    assert not service.created and videos.publication(flow.run_id) is None
 
 
 def test_a_chosen_time_that_passes_during_upload_is_not_moved(flow: Flow, service: Service) -> None:
@@ -293,96 +439,20 @@ def test_a_chosen_time_that_passes_during_upload_is_not_moved(flow: Flow, servic
     assert entry and (entry.status, entry.scheduled_at) == ("FAILED", None)
     state = flow.saved()
     assert run_status(state) == "FAILED" and state.next == ("B01",)
-    assert state.values["publish_at"] == chosen.isoformat()
     notice = notice_for(state)
     assert notice and notice.alert is Alert.FAILED
     assert "게시 시각이 지나" in notice.details["이유"] and "주의" not in notice.details
-    (listed,) = [row for row in progress.runs(None) if row.run_id == flow.run_id]
-    assert listed.error == "ScheduleExpired"
+    assert _listed(flow).error == "ScheduleExpired"
 
 
-def test_asap_picks_the_time_after_a_slow_check(flow: Flow, service: Service) -> None:
-    service.gate = timedelta(minutes=5)
-    update = flow.cards.set_publish_info
-
-    def saved(*args: Any, **kwargs: Any) -> None:
-        service.gate = timedelta()  # 시각을 정한 뒤의 마지막 확인은 여유 안에 끝난다
-        update(*args, **kwargs)
-
-    flow.cards.set_publish_info = saved
-    assert flow.approve("asap") == 200
-
-    (due,) = service.created
-    assert due > Clock.now(UTC) and run_status(flow.saved()) == "SCHEDULED"
-
-
-def test_asap_does_not_book_when_saving_the_time_outlasts_the_margin(
-    flow: Flow, service: Service
-) -> None:
-    update = flow.cards.set_publish_info
-
-    def slow_card(*args: Any, **kwargs: Any) -> None:
-        global offset
-        update(*args, **kwargs)
-        offset += timedelta(minutes=10)
-
-    flow.cards.set_publish_info = slow_card
-    assert flow.approve("asap") == 200
-
-    assert not service.created
-    entry = videos.publication(flow.run_id)
-    assert entry and entry.status == "FAILED"
-    (listed,) = [row for row in progress.runs(None) if row.run_id == flow.run_id]
-    assert (listed.error, listed.publish_at) == ("ScheduleExpired", None)
-
-
-@pytest.mark.parametrize(
-    ("change", "ledger"),
-    [("sharing", "FAILED"), ("approval", "FAILED"), ("time", "UNKNOWN"), ("post", "UNKNOWN")],
-)
-def test_asap_checks_again_after_the_time_is_saved(
-    flow: Flow, service: Service, change: str, ledger: str
-) -> None:
-    update = flow.cards.set_publish_info
-
-    def changed_while_saving(*args: Any, **kwargs: Any) -> None:
-        update(*args, **kwargs)
-        if change == "sharing":
-            service.shared = False
-        elif change == "approval":
-            withdrawn = videos.Review(
-                flow.run_id, 2, flow.run_id, 1, "discard", flow.run_id, datetime.now(UTC), "회수"
-            )
-            videos.add_review(withdrawn)
-        elif change == "time":
-            flow.cards.card["date:Scheduled At:start"] = "2099-12-25T00:00:00+00:00"
-        else:
-            flow.cards.card["Buffer Post ID"] = "other"
-
-    flow.cards.set_publish_info = changed_while_saving
-    assert flow.approve("asap") == 200
-
-    assert not service.created
-    entry = videos.publication(flow.run_id)
-    assert entry and entry.status == ledger
-
-
-def test_a_fixed_approval_sent_again_is_rejected(flow: Flow, service: Service) -> None:
+def test_a_fixed_time_is_kept_and_sent_once(flow: Flow, service: Service) -> None:
     request_id, chosen = flow.request_id(), "2099-12-25T00:00:00+00:00"
     assert flow.approve(chosen, request_id) == 200
     assert flow.approve(chosen, request_id) == 409
-    assert len(service.created) == 1
 
-
-def test_a_lost_answer_is_unknown_and_never_sent_again(flow: Flow, service: Service) -> None:
-    service.lost = True
-    assert flow.approve("asap") == 200
-
-    entry = videos.publication(flow.run_id)
-    assert entry and entry.status == "UNKNOWN" and entry.scheduled_at == service.created[0]
-    assert run_status(flow.saved()) == "MANUAL_REQUIRED"
-    runs.proceed(flow.run_id, flow.build, flow)
-    assert len(service.created) == 1
+    (sent,) = service.created
+    assert (sent["mode"], sent["dueAt"]) == ("customScheduled", "2099-12-25T00:00:00Z")
+    assert flow.shown() == datetime.fromisoformat(chosen)
 
 
 def test_an_expired_chosen_time_can_be_approved_again_as_asap(flow: Flow, service: Service) -> None:
@@ -395,12 +465,12 @@ def test_an_expired_chosen_time_can_be_approved_again_as_asap(flow: Flow, servic
 
     flow.cards.set_publish_info = slow_card
     chosen = (datetime.now(UTC) + timedelta(minutes=3)).replace(second=0, microsecond=0)
-    server_time = chosen.isoformat()
-    assert flow.approve(server_time) == 200
+    assert flow.approve(chosen.isoformat()) == 200
     assert flow.saved().interrupts[0].value["stage"] == "H02" and not service.created
 
     flow.cards.set_publish_info = update
     assert flow.approve("asap") == 200
 
-    (due,) = service.created
-    assert run_status(flow.saved()) == "SCHEDULED" and due != chosen and flow.shown() == due
+    (sent,) = service.created
+    assert sent["mode"] == "shareNow" and run_status(flow.saved()) == "SCHEDULED"
+    assert flow.shown() != chosen

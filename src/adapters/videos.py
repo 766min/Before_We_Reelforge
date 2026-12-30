@@ -56,6 +56,7 @@ class Publication:
     published_at: datetime | None = None
     permalink: str | None = None
     scheduled_at: datetime | None = None
+    asset_id: str | None = None
 
 
 def add_video(video: Video) -> None:
@@ -145,6 +146,7 @@ def save_publication(
     published_at: datetime | None = None,
     permalink: str | None = None,
     scheduled_at: datetime | None = None,
+    asset_id: str | None = None,
 ) -> Publication:
     """예약하거나 조회한 결과를 적는다. 모르는 값은 None으로 넘기면 이미 적은 값을 지우지 않는다.
 
@@ -158,6 +160,7 @@ def save_publication(
         published_at,
         permalink,
         scheduled_at,
+        asset_id,
     )
     with connect() as conn:
         _lock(conn, request.run_id)
@@ -170,8 +173,8 @@ def save_publication(
                 )
             conn.execute(
                 "insert into publications (run_id, approval_digest, status, buffer_post_id,"
-                " published_at, permalink, scheduled_at, review_round)"
-                " values (%s, %s, %s, %s, %s, %s, %s, %s)",
+                " published_at, permalink, scheduled_at, asset_id, review_round)"
+                " values (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (*_values(new), review_round),
             )
             return new
@@ -181,7 +184,7 @@ def save_publication(
             raise FatalError("이미 게시된 기록은 되돌리지 않습니다.")
         if old.status == "CANCELLED" and status not in ("CANCELLED", "PUBLISHED"):
             raise FatalError("취소된 예약은 다시 예약 상태로 되돌리지 않습니다.")
-        for name in ("buffer_post_id", "published_at", "permalink", "scheduled_at"):
+        for name in ("buffer_post_id", "published_at", "permalink", "scheduled_at", "asset_id"):
             before, after = getattr(old, name), getattr(new, name)
             if after is None:
                 new = replace(new, **{name: before})
@@ -189,8 +192,8 @@ def save_publication(
                 raise FatalError(f"이미 적힌 게시 기록과 다릅니다: {name}")
         conn.execute(
             "update publications set"
-            " (status, buffer_post_id, published_at, permalink, scheduled_at)"
-            " = (%s, %s, %s, %s, %s) where run_id = %s",
+            " (status, buffer_post_id, published_at, permalink, scheduled_at, asset_id)"
+            " = (%s, %s, %s, %s, %s, %s) where run_id = %s",
             (*_values(new)[2:], new.run_id),
         )
         return new
@@ -281,7 +284,7 @@ def _approved_round(conn: Connection[tuple[Any, ...]], request: PublicationReque
 def _publication(conn: Connection[tuple[Any, ...]], run_id: str) -> Publication | None:
     row = conn.execute(
         "select run_id, approval_digest, status, buffer_post_id, published_at, permalink,"
-        " scheduled_at"
+        " scheduled_at, asset_id"
         " from publications where run_id = %s",
         (run_id,),
     ).fetchone()

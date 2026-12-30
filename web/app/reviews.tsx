@@ -22,7 +22,7 @@ const DECISIONS: Record<Decision, string> = {
 };
 const SOON = [
   ["", "직접 정하기"],
-  ["asap", "바로 올리기 (영상 전송 후 가장 빠른 시각)"],
+  ["asap", "바로 올리기 (승인하면 바로 게시)"],
   ["5", "5분 뒤"],
   ["10", "10분 뒤"],
 ];

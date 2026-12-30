@@ -25,7 +25,7 @@ from adapters import buffer, migrate, run_records, videos
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
-from ports.publisher import AfterUpload, PostResult
+from ports.publisher import Immediately, PostResult
 from ports.records import RecordStore
 from reelforge.contracts.publication import PublicationRequest, VideoRef
 from reelforge.graph import Update, approval_digest
@@ -61,7 +61,7 @@ class Publisher:
         sha256: str,
         caption: str,
         channel_id: str,
-        publish_at: datetime | AfterUpload,
+        publish_at: datetime | Immediately,
         *,
         before_create: Callable[[], None] | None = None,
     ) -> str:
@@ -81,6 +81,9 @@ class Publisher:
         if self.error:
             raise self.error
         return self.booking_id
+
+    def find(self, asset_id: str, channel_id: str, since: datetime) -> str | None:
+        raise AssertionError
 
     def result(self, post_id: str) -> PostResult:
         self.lookups.append(post_id)
