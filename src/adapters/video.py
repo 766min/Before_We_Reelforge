@@ -29,6 +29,11 @@ from storyboard.pilot import validate_saved
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
 PAUSE = 0.4  # 장면이 바뀌기 전에 쉬는 시간(초)
 CAPTION_LENGTH = 15  # 자막 하나에 넣는 최대 글자 수
+# 앞말에 붙여 읽는 말의 앞, 뒷말을 꾸미는 말의 뒤에서는 자막을 나누지 않는다
+_LEANS_BACK = re.compile(
+    r"(?:것|거|건|게|걸|수|때|줄|뿐|만큼)(?:[은는이가을를도만에로]|$)|것|거[다예야]"
+)
+_LEANS_ON = re.compile(r"[A-Za-z0-9]+|새|예전|이|그|저|또|더|안|못|잘|한|두|첫|수|그대로")
 STEP_FRAMES = 23  # 한 단계를 보여 주는 가장 짧은 시간. remotion/src/beats.ts의 STEP과 같다
 BACKGROUNDS = ("room", "office", "warehouse", "cafe")  # remotion/src/Stage.tsx에 있는 배경
 # TIL의 질문에 이 말이 있으면 고르는 배경. 위에 적은 것부터 본다
@@ -210,16 +215,23 @@ def _join(pieces: list[_Piece]) -> list[_Piece]:
     return done
 
 
+def _clings(before: str, after: str) -> bool:
+    """붙여 읽는 두 말인가. "API 키를", "올라가는 건" 같은 것이다."""
+    return bool(_LEANS_ON.fullmatch(before) or _LEANS_BACK.match(after))
+
+
 def _even(clause: list[_Piece]) -> list[_Piece]:
-    """자막 수가 가장 적은 것 중에서 길이가 가장 고르게 나눈다."""
-    best: list[tuple[int, int, list[_Piece]]] = [(0, 0, [])]  # 자막 수, 길이 제곱의 합, 자막
+    """자막 수와 어색하게 끊은 곳이 가장 적은 것 중에서 길이가 가장 고르게 나눈다."""
+    # 자막 수+어색한 곳, 길이 제곱의 합, 자막
+    best: list[tuple[int, int, list[_Piece]]] = [(0, 0, [])]
     for end in range(1, len(clause) + 1):
         options = []
         for begin, (count, squares, parts) in enumerate(best):
             text = " ".join(text for text, _ in clause[begin:end])
             if len(text) <= CAPTION_LENGTH or begin == end - 1:
                 part = (text, clause[begin][1])
-                options.append((count + 1, squares + len(text) ** 2, [*parts, part]))
+                split = begin > 0 and _clings(clause[begin - 1][0], clause[begin][0])
+                options.append((count + 1 + split, squares + len(text) ** 2, [*parts, part]))
         best.append(min(options))
     return best[-1][2]
 

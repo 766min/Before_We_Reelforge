@@ -162,10 +162,6 @@ export const Directed = ({ scenes, resolved, now, frame, time, speaker, talking,
     const blend = (a: Spot, b: Spot) => a.map((one, n) => mix(one, b[n], t)) as Spot;
     lens = { ...lens, eye: blend(last.eye, lens.eye), look: blend(last.look, lens.look) };
   }
-  if (plan.transition === "whip" && frame < 9) {
-    const off = 5 * (1 - ease(frame / 9));
-    lens = { ...lens, look: [lens.look[0] + off, lens.look[1], lens.look[2]] };
-  }
 
   const actor = ACTORS[speaker];
   const { captions } = scenes[now];

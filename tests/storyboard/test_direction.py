@@ -87,7 +87,7 @@ def test_scenes_move_to_the_place_their_words_name() -> None:
 
     assert [one["place"] for one in made] == ["harbor", "orchard", "orchard"]
     assert made[2]["start"] == [cue["to"] for cue in made[1]["cues"] if cue["do"] == "walk"][-1]
-    assert [one["transition"] for one in made] == ["cut", "wipe", "walk"]
+    assert [one["transition"] for one in made] == ["cut", "cut", "walk"]
 
 
 def test_unknown_topic_uses_the_chosen_background_and_numbered_blocks() -> None:

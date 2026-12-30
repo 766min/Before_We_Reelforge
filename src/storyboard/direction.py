@@ -203,7 +203,7 @@ def direct(
                 "cues": stage.cues,
                 "shots": stage.shots,
                 "words": words[-1] if words else "rise",
-                "transition": _transition(n, same, places, scene.narration),
+                "transition": _transition(n, same, places),
             }
         )
         end = stage.here
@@ -586,12 +586,10 @@ def _mood(ops: list[_Op], captions: Sequence[str], purpose: str) -> str:
     return "calm"
 
 
-def _transition(n: int, same: bool, places: list[str], narration: str) -> str:
+def _transition(n: int, same: bool, places: list[str]) -> str:
     if n == 0:
         return "cut"
-    if re.match(r"그런데|하지만|잠깐|아니", narration):
-        return "whip"
     if same:
         return "cut" if places[n] in _NARROW else "walk"
-    # 벽이 있는 곳으로 들어갈 때는 문이 열리듯, 밖으로 나올 때는 막을 걷듯 바꾼다
-    return "iris" if places[n] in _NARROW else "wipe"
+    # 벽이 있는 곳으로 들어갈 때는 문이 열리듯 바꾼다. 화면을 옆으로 미는 전환은 쓰지 않는다
+    return "iris" if places[n] in _NARROW else "cut"
