@@ -11,14 +11,16 @@ from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from fastapi import APIRouter, Depends, FastAPI
+from fastapi import APIRouter, Depends, FastAPI, HTTPException
 from pydantic import AfterValidator, BaseModel
 
 from adapters import settings
+from adapters.checkpoint import open_locked
 from common.config import optional
 from common.exceptions import FatalError, RetryableError
 
 from .auth import current_admin
+from .til_runner import BatchSummary
 
 logger = logging.getLogger(__name__)
 # 1분마다 도는 확인 작업이 INFO 로그를 채우지 않게 한다
@@ -178,7 +180,13 @@ def schedule_router(
 
     admin은 요청한 관리자의 ID를 돌려주고, 관리자가 아니면 HTTPException을 내야 한다.
     """
-    schedule = ScanSchedule(run)
+
+    def execute() -> object:
+        # 예약 회차 기록과 별개로 서버 간 동시 진입을 막는다.
+        with open_locked("til:refinement", "정제가 진행 중입니다."):
+            return run()
+
+    schedule = ScanSchedule(execute)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -198,5 +206,24 @@ def schedule_router(
     def change(body: ScheduleChange, admin_id: Annotated[str, Depends(admin)]) -> dict[str, Any]:
         schedule.change(body.scan_cron, admin_id)
         return schedule.status()
+
+    @router.post("/run", dependencies=[Depends(admin)])
+    def start_now(body: dict[str, Any]) -> dict[str, str]:
+        if body:
+            raise HTTPException(422, "실행 설정은 받지 않습니다.")
+        try:
+            result = execute()
+        except RetryableError as error:
+            if str(error) == "정제가 진행 중입니다.":
+                return {"status": "busy"}
+            raise HTTPException(503, "정제 상태를 확인할 수 없습니다.") from None
+        except Exception:
+            raise HTTPException(500, "정제 중 오류가 발생했습니다.") from None
+        if isinstance(result, BatchSummary):
+            if result.failed_count or any(item.error_type for item in result.outcomes):
+                raise HTTPException(500, "일부 정제 작업에 실패했습니다.")
+            if not (result.started_count or result.resumed_count):
+                return {"status": "empty"}
+        return {"status": "started"}
 
     return router

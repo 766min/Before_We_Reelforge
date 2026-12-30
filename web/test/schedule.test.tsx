@@ -64,6 +64,13 @@ async function change(cron: string) {
   fireEvent.click(screen.getByRole("button", { name: "바꾸기" }));
 }
 
+test("지금 정제 시작은 예약 시각을 저장하지 않는다", async () => {
+  const sent = open([200, MIDNIGHT], [200, { status: "empty" }]);
+  fireEvent.click(await screen.findByRole("button", { name: "지금 정제 시작" }));
+  await screen.findByText("지금 정제할 TIL이 없어요.");
+  expect(sent).toEqual(["GET /admin/schedule", "POST /admin/schedule/run {}"]);
+});
+
 test("서버가 준 선택지로 바꾸고 다음 실행을 보여 준다", async () => {
   const sent = open([200, MIDNIGHT], [200, SIX]);
   await screen.findByText(/다음 실행: 2026년 12월 30일.* 00:00$/);

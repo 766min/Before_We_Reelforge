@@ -13,6 +13,7 @@ from adapters import settings
 from common.exception_handlers import register_exception_handlers
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge import schedule
+from reelforge.auth import current_admin
 from reelforge.schedule import KST, ScanSchedule, schedule_router
 
 URL = "/admin/schedule"
@@ -262,3 +263,60 @@ def test_midnight_is_korean_time() -> None:
     # 늦게 시작해도 예정 시각은 같다
     for late in (fire, fire.replace(minute=20, second=3)):
         assert schedule._slot("0 0 * * *", late) == "2026-12-26T00:00:00+09:00"
+
+
+def test_manual_start_during_schedule(
+    midnight: None, db: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+    from threading import Lock, Thread
+
+    from reelforge.til_runner import BatchSummary
+
+    entered = Event()
+    release = Event()
+    calls: list[int] = []
+    lock = Lock()
+
+    @contextmanager
+    def acquire(name: str, busy: str) -> Iterator[None]:
+        if not lock.acquire(blocking=False):
+            raise RetryableError(busy)
+        try:
+            yield
+        finally:
+            lock.release()
+
+    monkeypatch.setattr(schedule, "open_locked", acquire)
+    scans: list[ScanSchedule] = []
+    monkeypatch.setattr(ScanSchedule, "start", lambda self: scans.append(self))
+    monkeypatch.setattr(ScanSchedule, "stop", lambda self: None)
+
+    def work() -> BatchSummary:
+        calls.append(1)
+        entered.set()
+        assert release.wait(5)
+        return BatchSummary(config_rev="test", outcomes=())
+
+    app = FastAPI()
+    app.include_router(schedule_router(work, _admin))
+    with TestClient(app) as client:
+        worker = Thread(target=scans[0]._fire, args=("0 0 * * *",))
+        worker.start()
+        try:
+            assert entered.wait(5)
+            assert client.post(URL + "/run", json={}).json() == {"status": "busy"}
+            assert schedule.LAST_RUN_KEY in db
+        finally:
+            release.set()
+            worker.join()
+        assert calls == [1]
+        assert client.post(URL + "/run", json={}).json() == {"status": "empty"}
+
+
+def test_manual_requires_login_and_json() -> None:
+    with _client() as client:
+        assert client.post(URL + "/run").status_code == 422
+    with _client(current_admin) as client:
+        assert client.post(URL + "/run", json={}).status_code == 401
