@@ -2,15 +2,19 @@
 
 import gzip
 import json
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 from typing import Any, TypedDict
 from uuid import uuid4
 
 import pytest
+from fastapi import FastAPI
 from fastmcp import Client, FastMCP
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -27,6 +31,12 @@ from opentelemetry.sdk.trace import TracerProvider
 from adapters.llm import LangChainGenerator
 from adapters.mcp_call import call, run
 from common.exceptions import FatalError
+from ports.llm import TextGenerator
+from ports.tracing import TraceScope, generate_with_trace
+from reelforge import graph_server
+from reelforge.contracts.documents import SourceRef
+from reelforge.contracts.preflight import TRACE_FIELDS, TransmissionCheck
+from reelforge.til_pipeline import build_til_nodes_from_env
 
 PROVIDER_MESSAGE = "provider-echoed-request-detail"
 ANSWER = "가짜 답"
@@ -41,6 +51,11 @@ class Server:
     spans: list[dict[str, str]] = field(default_factory=list)
     raw: list[bytes] = field(default_factory=list)
     ambient_headers: list[str] = field(default_factory=list)
+    model_calls: int = 0
+    trace_status: int = 200
+    drop_trace_response: bool = False
+    lost_trace_responses: int = 0
+    received_span_ids: list[bytes] = field(default_factory=list)
 
     def received(self) -> list[dict[str, str]]:
         """쌓아 둔 기록을 마저 보낸 뒤 돌려준다."""
@@ -63,6 +78,7 @@ def _serve() -> Iterator[Server]:
             if self.headers.get("Content-Encoding") == "gzip":
                 body = gzip.decompress(body)
             if self.path.endswith("/chat/completions"):
+                state.model_calls += 1
                 self._answer_model()
                 return
             if ambient := self.headers.get("x-ambient-key"):
@@ -74,7 +90,13 @@ def _serve() -> Iterator[Server]:
                     for span in scope.spans:
                         attributes = {a.key: _value(a.value) for a in span.attributes}
                         state.spans.append({"name": span.name, **attributes})
-            self._send(200, b"", "application/x-protobuf")
+                        state.received_span_ids.append(span.span_id)
+            if state.drop_trace_response:
+                state.drop_trace_response = False
+                state.lost_trace_responses += 1
+                self.close_connection = True
+                return
+            self._send(state.trace_status, b"", "application/x-protobuf")
 
         def _answer_model(self) -> None:
             if state.answer_status != 200:
@@ -145,6 +167,8 @@ def langfuse(server: Server, monkeypatch: pytest.MonkeyPatch) -> Server:
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("LANGFUSE_TRACING_ENABLED", "true")
+    # 배포 환경에서 가져온 값에 따라 정상 수신 시험의 결과가 바뀌지 않게 한다.
+    monkeypatch.setenv("LANGFUSE_RELEASE", "a" * 40)
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", uuid4().hex)
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "fake-secret-value")
     monkeypatch.setenv("LANGFUSE_BASE_URL", server.url)
@@ -156,6 +180,191 @@ def _sent(server: Server) -> str:
     raw = b"".join(server.raw).decode("utf-8", "ignore")
     values = [value for span in server.received() for value in span.values()]
     return raw + "".join(v.encode().decode("unicode_escape", "ignore") for v in values)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "allowed",
+        "revoked",
+        "off",
+        "receiver-error",
+        "no-policy",
+        "wrong-source",
+        "wrong-receiver",
+        "unexpected-release",
+        "response-lost",
+        "scoped-new-step",
+        "revoked-after-model",
+        "stale-at-export",
+        "revoked-on-retry",
+        "unverified-at-export",
+        "mixed-after-model",
+        "ambient-auth",
+    ],
+)
+def test_server_policy_reaches_the_model_and_fake_receiver(
+    langfuse: Server, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+) -> None:
+    """실제 환경 조립으로 만든 모델에 B가 넘길 호출 범위를 적용한다."""
+    from adapters.tracing import TraceApproval
+
+    for name in (*graph_server.SETTINGS, *graph_server.ACCESS):
+        monkeypatch.setenv(name, f"fake-{name.lower()}")
+    for index, name in enumerate(n for n in graph_server.SETTINGS if n.startswith("TTS_VOICE_")):
+        monkeypatch.setenv(name, f"V{index:019d}")
+    monkeypatch.setenv("APPROVED_DESTINATIONS", "openai/ai-project,elevenlabs/voice-project")
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("LLM_PROJECT_ID", "ai-project")
+    monkeypatch.setenv("TTS_WORKSPACE", "voice-project")
+    monkeypatch.setenv("APP_ENV", "PILOT")
+    monkeypatch.setenv("REELFORGE_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv(graph_server.PROMPT_LABEL, raising=False)
+    monkeypatch.delenv(graph_server.CLEANUP_ENABLED, raising=False)
+    monkeypatch.setattr("adapters.llm.OPENAI_URL", f"{langfuse.url}/v1")
+    if mode == "off":
+        monkeypatch.setenv("LANGFUSE_TRACING_ENABLED", "false")
+    if mode == "receiver-error":
+        langfuse.trace_status = 400
+    if mode == "unexpected-release":
+        monkeypatch.setenv("LANGFUSE_RELEASE", "private-release-marker")
+    if mode in ("response-lost", "revoked-on-retry"):
+        langfuse.drop_trace_response = True
+    if mode == "mixed-after-model":
+        monkeypatch.setenv("LANGFUSE_FLUSH_INTERVAL", "60")
+    if mode == "ambient-auth":
+        monkeypatch.setattr("requests.sessions.get_netrc_auth", lambda _: ("fake-other-key", "x"))
+
+    checked: list[TraceScope] = []
+    checked_at: list[str] = []
+    models: list[TextGenerator] = []
+    source = SourceRef(
+        source_namespace="private-namespace",
+        source_id="S01",
+        revision="private-revision",
+        location="private-location",
+    )
+
+    def take_model(**kwargs: Any) -> Any:
+        til = build_til_nodes_from_env(**kwargs)
+        models.append(til.refine.model.llm)
+        return til
+
+    monkeypatch.setattr(graph_server, "build_til_nodes_from_env", take_model)
+    monkeypatch.setattr(graph_server, "create_graph_app", lambda _: FastAPI())
+
+    def approve(scope: TraceScope) -> tuple[TransmissionCheck, ...]:
+        checked.append(scope)
+        checked_at.append(datetime.now(UTC).isoformat())
+        sharing_ok = (
+            mode != "revoked"
+            and not (mode == "revoked-after-model" and langfuse.model_calls)
+            and not (mode == "revoked-on-retry" and langfuse.lost_trace_responses)
+            and not (
+                mode == "mixed-after-model" and langfuse.model_calls and scope.step == "refine-til"
+            )
+        )
+        return (
+            TransmissionCheck(
+                source=source.model_copy(update={"revision": "older"})
+                if mode == "wrong-source"
+                else (source if scope.sources else None),
+                target_id=scope.target_id,
+                version=scope.version,
+                purpose="LANGFUSE",
+                service="langfuse",
+                project="trace-project",
+                checked_at=checked_at[0] if mode == "stale-at-export" else checked_at[-1],
+                allowed_fields=tuple(sorted(TRACE_FIELDS)),
+                sharing_ok=sharing_ok,
+                fields_ok=None if mode == "unverified-at-export" and langfuse.model_calls else True,
+                redaction_ok=True,
+            ),
+        )
+
+    policy = TraceApproval(
+        project="trace-project",
+        base_url="http://127.0.0.1:1" if mode == "wrong-receiver" else langfuse.url,
+        public_key=os.environ["LANGFUSE_PUBLIC_KEY"],
+        approved_environments=frozenset({"pilot"}),
+        check=approve,
+    )
+    graph_server.graph_app_from_env(trace_approval=None if mode == "no-policy" else policy)
+    [model] = models
+    scope = (
+        TraceScope(step="evaluate-til", target_id="TIL-PRIVATE-001", version=2)
+        if mode == "scoped-new-step"
+        else TraceScope(step="refine-til", sources=(source,))
+    )
+
+    class Watcher(BaseCallbackHandler):
+        calls = 0
+
+        def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+            self.calls += 1
+
+    def write(state: _State) -> _State:
+        return {"answer": generate_with_trace(model, "private-prompt-marker", scope)}
+
+    graph = StateGraph(_State)
+    graph.add_node("write", write)
+    graph.add_edge(START, "write")
+    watcher = Watcher()
+    app = graph.compile()
+    with propagate_attributes(user_id="private-parent-marker"):
+        assert app.invoke({"answer": ""}, {"callbacks": [watcher]})["answer"] == ANSWER
+        if mode == "mixed-after-model":
+            scope = TraceScope(step="evaluate-til", target_id="TIL-PRIVATE-001", version=2)
+            assert app.invoke({"answer": ""}, {"callbacks": [watcher]})["answer"] == ANSWER
+    assert langfuse.model_calls == (2 if mode == "mixed-after-model" else 1)
+    assert watcher.calls == langfuse.model_calls
+    spans = langfuse.received()
+    if mode == "mixed-after-model":
+        assert [item.step for item in checked].count("refine-til") == 2
+        assert checked.count(scope) == 2
+    else:
+        assert all(item == scope for item in checked)
+    if mode in ("off", "no-policy", "wrong-receiver"):
+        assert not checked
+    elif mode in ("revoked", "wrong-source", "unexpected-release", "ambient-auth"):
+        assert len(checked) == 1
+    elif mode in (
+        "allowed",
+        "scoped-new-step",
+        "revoked-after-model",
+        "stale-at-export",
+        "unverified-at-export",
+    ):
+        assert len(checked) == 2
+    elif mode == "revoked-on-retry":
+        assert len(checked) >= 3
+    if mode in ("allowed", "receiver-error", "scoped-new-step", "mixed-after-model"):
+        [span] = spans
+        assert span["name"] == scope.step
+        assert span["langfuse.observation.type"] == "generation"
+        assert span["langfuse.environment"] == "pilot"
+        sent = _sent(langfuse)
+        assert all(
+            marker not in sent
+            for marker in (
+                "private-prompt-marker",
+                "private-parent-marker",
+                "private-revision",
+                "TIL-PRIVATE-001",
+            )
+        )
+    elif mode == "response-lost":
+        assert langfuse.lost_trace_responses == 1
+        assert len(spans) >= 1
+        assert len(set(langfuse.received_span_ids)) == 1
+        assert len(checked) == 1 + len(spans)
+        assert all(span["name"] == "refine-til" for span in spans)
+        print(f"Loopback trace receipts: {len(spans)}; model calls: {langfuse.model_calls}")
+    elif mode == "revoked-on-retry":
+        assert langfuse.lost_trace_responses == 1
+        assert len(spans) == 1
+    else:
+        assert spans == []
 
 
 def test_records_model_tokens_and_tier(langfuse: Server) -> None:
@@ -326,9 +535,12 @@ def test_only_runs_allowed_by_the_caller_are_recorded(langfuse: Server) -> None:
     assert [span["name"] for span in langfuse.received()] == ["refine-til"]
 
 
-def test_unlisted_step_is_not_recorded(langfuse: Server, caplog: pytest.LogCaptureFixture) -> None:
-    step: Any = "비공개문구"
-
+@pytest.mark.parametrize(
+    "step", ["비공개문구", "evaluate-til", "compare-original", "revise-storyboard"]
+)
+def test_unlisted_step_is_not_recorded(
+    langfuse: Server, caplog: pytest.LogCaptureFixture, step: Any
+) -> None:
     assert LangChainGenerator(trace=step).generate("질문") == ANSWER
 
     assert langfuse.received() == []
