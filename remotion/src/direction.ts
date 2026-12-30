@@ -108,11 +108,14 @@ export const resolve = (scene: Scene, plan: Direction): Resolved => {
   const arrive = (from: number) => moves.find((move) => move.start <= from + 30 && from < move.end)?.end ?? from;
   const fixed = plan.shots.filter(({ soft }) => !soft).map((shot) => ({ ...shot, from: shot.size === "detail" ? Math.round(arrive(when(shot.at))) : when(shot.at) }));
   const wanted = [...fixed, ...plan.shots.filter(({ soft }) => soft).map((shot) => ({ ...shot, from: when(shot.at) })).filter(({ from }) => fixed.every((one) => Math.abs(one.from - from) >= SHORT))].sort((a, b) => a.from - b.from);
+  // 처음 볼 물건이 아직 나오지 않았으면 그때까지 화자를 비춘다. 없으면 빈 배경만 보인다
+  const [opening] = wanted;
+  if (opening && opening.on !== "all" && opening.from >= SHORT) wanted.unshift({ at: ["step", 0, 0], size: "medium", on: "actor", move: "push", high: 0.15, from: 0 });
   const cuts: Cut[] = [];
   wanted.forEach((shot, n) => {
     const last = cuts.at(-1);
     const from = last ? Math.max(shot.from, last.from + SHORT + 6) : 0;
-    const next = wanted.slice(n + 1).find((one) => one.from > shot.from)?.from ?? scene.frames;
+    const next = wanted.slice(n + 1).find((one) => one.from > shot.from && scene.frames - one.from >= SHORT)?.from ?? scene.frames;
     if (last && next - from < SHORT) return;
     if (last) last.to = from;
     cuts.push({ ...shot, from, to: scene.frames });

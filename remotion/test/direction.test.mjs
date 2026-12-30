@@ -58,3 +58,13 @@ test("처음부터 들어 있던 물건은 지울 때까지 담긴 곳에 보인
   assert.deepEqual([before.on, before.drop, before.size > 0.9], ["a", 1, true]);
   assert.equal(propAt(scene, file, start + 20).size, 0);
 });
+
+test("첫 컷이 볼 물건이 나중에 나오면 그때까지 화자를 비춘다", () => {
+  const late = {
+    ...plan, start: [-4, 0.9], cues: [],
+    props: [{ ...box("a", 1), from: ["step", 1, 0.5] }],
+    shots: [{ at: ["step", 1, 0.5], size: "detail", on: "a", move: "still", high: 0 }, { at: ["step", 1, 0.85], size: "wide", on: "all", move: "pull", high: 0.5 }],
+  };
+  const { cuts } = resolve(sceneOf(200), late);
+  assert.deepEqual(cuts.map(({ on, from, to }) => [on, from, to]), [["actor", 0, 150], ["a", 150, 200]]); // 끝에 남은 15프레임은 컷이 되지 않는다
+});
