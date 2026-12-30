@@ -156,7 +156,7 @@ def test_too_long_board_is_edited_evaluated_and_rendered_again(
 
                 def encode(args: list[str], seconds: int) -> Any:
                     Path(args[-1]).write_bytes(b"large")
-                    return MagicMock(returncode=0)
+                    return MagicMock(returncode=0, stdout=b"{}")
 
                 monkeypatch.setattr(video, "_run", encode)
                 monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 4)

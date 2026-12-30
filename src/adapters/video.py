@@ -374,6 +374,17 @@ def _fit_upload(path: Path, frames: int, source: str) -> Path:
     # 컨테이너 여유 5%와 AAC 160kbps를 빼고 화면에 남은 비트율을 배정한다.
     bitrate = MAX_VIDEO_BYTES * 95 * 8 * FPS // (100 * frames) - 160_000
     output = path.with_name("compressed.mp4")
+    streams = _probe(path).get("streams", [])
+    picture: dict[str, Any] = next((s for s in streams if s.get("codec_type") == "video"), {})
+    colors = []
+    for key, flag in (
+        ("color_space", "-colorspace"),
+        ("color_transfer", "-color_trc"),
+        ("color_primaries", "-color_primaries"),
+        ("color_range", "-color_range"),
+    ):
+        if picture.get(key) and picture[key] != "unknown":
+            colors.extend([flag, picture[key]])
     result = _run(
         [
             "ffmpeg",
@@ -394,6 +405,7 @@ def _fit_upload(path: Path, frames: int, source: str) -> Path:
             "yuv420p",
             "-b:v",
             str(bitrate),
+            *colors,
             "-movflags",
             "+faststart",
             "-metadata",

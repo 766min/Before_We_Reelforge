@@ -839,10 +839,14 @@ def test_final_size_boundary(
 ) -> None:
     monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 200_000)
     tools.tail = "|" * (200_000 - 64 + extra)
+    tools.picture["color_primaries"] = "bt709"
     made = make_video(timeline(), audio, "run-1", 1, tmp_path)
     assert made.path.stat().st_size == (64 if extra else 200_000)
     assert made.sha256 == hashlib.sha256(made.path.read_bytes()).hexdigest()
     assert sum("libx264" in call for call in tools.calls) == extra
+    if extra:
+        command = next(call for call in tools.calls if "libx264" in call)
+        assert command[command.index("-color_primaries") + 1] == "bt709"
     monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 63)
     with pytest.raises(ManualRequiredError, match="같은 판본"):
         make_video(timeline(), audio, "run-1", 1, tmp_path)
