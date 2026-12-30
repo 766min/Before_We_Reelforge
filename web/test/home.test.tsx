@@ -77,8 +77,11 @@ test("메인에서 로그인하면 메인으로 돌아오고, 숫자를 눌러 �
   fireEvent.click(screen.getByRole("button", { name: "로그인" }));
   fireEvent.click(await screen.findByRole("button", { name: "확인할 영상 1" }));
   await screen.findByText("확인할 영상이 없어요.");
-  fireEvent.keyDown(window, { key: "Escape" });
-  await screen.findByRole("button", { name: "업무 화면" });
+  // 목록이 보인 직후에는 아직 처리 중이라 Esc를 받지 않을 수 있다
+  await waitFor(() => {
+    fireEvent.keyDown(window, { key: "Escape" });
+    screen.getByRole("button", { name: "업무 화면" });
+  });
   expect(screen.queryByText("확인할 영상이 없어요.")).toBeNull();
 });
 
