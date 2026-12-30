@@ -33,7 +33,7 @@ CAPTION_LENGTH = 15  # 자막 하나에 넣는 최대 글자 수
 _LEANS_BACK = re.compile(
     r"(?:것|거|건|게|걸|수|때|줄|뿐|만큼)(?:[은는이가을를도만에로]|$)|것|거[다예야]"
 )
-_LEANS_ON = re.compile(r"[A-Za-z0-9]+|새|예전|이|그|저|또|더|안|못|잘|한|두|첫|수|그대로")
+_LEANS_ON = re.compile(r"[A-Za-z0-9]+|새|예전|이|그|저|더|안|못|잘|한|두|첫|수|그대로")
 STEP_FRAMES = 23  # 한 단계를 보여 주는 가장 짧은 시간. remotion/src/beats.ts의 STEP과 같다
 BACKGROUNDS = ("room", "office", "warehouse", "cafe")  # remotion/src/Stage.tsx에 있는 배경
 # TIL의 질문에 이 말이 있으면 고르는 배경. 위에 적은 것부터 본다
