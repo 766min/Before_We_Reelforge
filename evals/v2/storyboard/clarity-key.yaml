@@ -22,6 +22,12 @@
     location: s2.narration
     defect: '인과 끊김: 왜 사라지는지 없이 해결책으로 건너뛴다'
     reason: 파일이 사라지는 일이 빠져 볼륨을 써야 하는 이유를 설명할 수 없다.
+  changed:
+  - s2.narration
+  - s2.subtitle
+  - s2.screen
+  - s2.visual
+  - s2.refs
 - id: api-good
   line: 3
   pair: api
@@ -46,6 +52,11 @@
     location: s2.visual
     defect: '대사와 화면 불일치: 보낸다고 말하지만 화면에는 명사만 있다'
     reason: 누가 어디로 보내는지 화면에 없어 말과 강조 대상이 대응하지 않는다.
+  changed:
+  - s2.screen
+  - s2.visual
+  - s3.screen
+  - s3.visual
 - id: cache-good
   line: 5
   pair: cache
@@ -70,6 +81,12 @@
     location: s5.narration
     defect: '답 없음: 질문으로 끝난다'
     reason: 마지막 장면이 무엇을 캐시에 둘지 답하지 않는다.
+  changed:
+  - s5.narration
+  - s5.subtitle
+  - s5.screen
+  - s5.visual
+  - s5.refs
 - id: ci-good
   line: 7
   pair: ci
@@ -94,6 +111,12 @@
     location: s1.subtitle
     defect: '주제 불명: 첫 화면만으로 무엇의 시간인지 알 수 없다'
     reason: 도입이 주제와 볼 이유를 알리는 일을 하지 못한다.
+  changed:
+  - s1.narration
+  - s1.subtitle
+  - s1.screen
+  - s1.visual
+  - s1.refs
 - id: gitignore-good
   line: 9
   pair: gitignore
@@ -116,5 +139,9 @@
     result: REVISE
     gate: speaker
     location: 전체
-    defect: '화자 사고방식 없음: 이유를 쪼개지 않고 항목을 나열한다'
-    reason: 당연하게 여긴 것을 묻고 조건으로 답하는 흐름이 없다.
+    defect: '화자 사고방식 약화: 조건을 가려 답하지 않고 사실을 차례로 나열한다'
+    reason: 가운데 장면에서 사실을 나눠 핵심 조건을 짚고 언제 쓰는지 잇는 흐름이 없다.
+  changed:
+  - s2.narration
+  - s3.narration
+  - s4.narration

@@ -46,6 +46,16 @@ def test_clarity_pairs_differ_only_in_the_storyboard() -> None:
         rows[::2], rows[1::2], keys[::2], keys[1::2], strict=True
     ):
         assert good["context"] == bad["context"]
-        assert good["candidate"] != bad["candidate"]
+        first, second = good["candidate"], bad["candidate"]
+        assert {k: v for k, v in first.items() if k != "scenes"} == {
+            k: v for k, v in second.items() if k != "scenes"
+        }
+        # 정답에 적은 칸만 다르다. 그 칸의 차이가 결함 하나인지는 사람이 본다
+        assert bad_key["changed"] == [
+            f"{a['id']}.{field}"
+            for a, b in zip(first["scenes"], second["scenes"], strict=True)
+            for field in a
+            if a[field] != b[field]
+        ]
         assert good_key["pair"] == bad_key["pair"]
         assert (good_key["expected"]["result"], bad_key["expected"]["result"]) == ("PASS", "REVISE")
