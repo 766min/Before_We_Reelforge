@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jsonschema  # type: ignore[import-untyped]
 import pytest
@@ -34,6 +34,9 @@ from reelforge.evaluation.domain import (
 )
 from reelforge.refine_node import CATEGORIES, RawSource, RawTopic, RefineModel, RefineNode
 from reelforge.state import State
+
+if TYPE_CHECKING:
+    from ports.tracing import TraceScope
 
 needs_db = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 posix = pytest.mark.skipif(sys.platform == "win32", reason="macOS와 Linux 권한 전용")
@@ -119,6 +122,7 @@ class World:
     sources: list[RawSource] = field(default_factory=lambda: [raw()])
     answer: dict[str, Any] | str = field(default_factory=written)
     asked: list[str] = field(default_factory=list)
+    scopes: list["TraceScope"] = field(default_factory=list)
     drive: dict[str, dict[str, Any]] = field(default_factory=dict)
     after_ask: Callable[[], None] = lambda: None
     check: Callable[..., RefinementBatch] | None = None
@@ -145,6 +149,10 @@ class World:
         self.after_ask()
         answer = self.revised if self.revised and refine_node.REVISE in prompt else self.answer
         return answer if isinstance(answer, str) else json.dumps(answer)
+
+    def generate_traced(self, prompt: str, scope: "TraceScope") -> str:
+        self.scopes.append(scope)
+        return self.generate(prompt)
 
     def may_save(self, text: str) -> Any:
         self.inspected.append(text)
@@ -244,11 +252,39 @@ def refused(world: World, error: type[Exception] = ManualRequiredError, **change
     """AI를 한 번도 부르지 않고 멈춘다. 오류에 원문이 없다."""
     with pytest.raises(error) as caught:
         world.node({**state(world), **change})  # type: ignore[typeddict-item]
-    assert not world.asked and not world.drive
+    assert not world.asked and not world.scopes and not world.drive
     assert "비밀문장" not in str(caught.value)
 
 
 # ---- AI를 부르기 전 ----
+
+
+def test_refine_attempt_uses_the_complete_current_source_scope(world: World) -> None:
+    world.sources = [raw(1), raw(2)]
+    world.answer = "invalid JSON"
+
+    with pytest.raises(RetryableError):
+        world.node(state(world))
+
+    assert len(world.asked) == 1
+    (scope,) = world.scopes
+    assert scope.step == "refine-til"
+    assert scope.sources == tuple(source.ref for source in world.sources)
+
+
+def test_refine_resumes_from_the_saved_answer_without_a_new_trace_scope(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def stop_before_issuing_version(*args: object, **kwargs: object) -> None:
+        raise Killed
+
+    monkeypatch.setattr(documents, "issue", stop_before_issuing_version)
+    s = state(world)
+    for _ in range(2):
+        with pytest.raises(Killed):
+            world.node(s)
+
+    assert len(world.asked) == len(world.scopes) == 1
 
 
 @pytest.mark.parametrize("sharing", ["FORBIDDEN", "UNKNOWN"])
@@ -453,7 +489,7 @@ def test_retry_feedback_is_bound_to_input_and_checked_again(world: World) -> Non
         world.sources = [raw(body=body)]
         with pytest.raises(ManualRequiredError):
             world.node(state(world))
-    assert len(world.asked) == 1
+    assert len(world.asked) == len(world.scopes) == 1
     assert "이전 응답 검증 오류: extra_forbidden output" in checked_texts[0]
     assert "PRIVATE" not in checked_texts[0]
     assert "이전 응답 검증 오류" not in checked_texts[1]
@@ -656,6 +692,7 @@ def test_restart_keeps_one_answer_version_and_file(
         first = saved.node(s)
     assert saved.node(s) == first
     assert len(saved.asked) == len(saved.drive) == versions(made_runs[0]) == 1
+    assert len(saved.scopes) == 1
 
 
 @needs_db
