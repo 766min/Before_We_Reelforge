@@ -332,8 +332,15 @@ class InMemoryLedger:
     # ---- adapters 대역 ----
 
     def doc_issue(
-        self, topic_id: str, category_code: str, content_sha256: str, operation_key: str
+        self,
+        topic_id: str,
+        category_code: str,
+        content_sha256: str,
+        operation_key: str,
+        sources: tuple[tuple[str, int], ...] = (),
+        draft_operation: str | None = None,
     ) -> Issued:
+        topic_id = f"{topic_id}:{sorted(sources)}"
         if operation_key in self.version_requests:
             return self.versions[self.version_requests[operation_key]]
         doc_id = self.topic_docs.get(topic_id)

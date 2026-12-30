@@ -284,8 +284,15 @@ class MemoryLedger:
         return self.sources.get((namespace, source_id, revision))
 
     def issue(
-        self, topic_id: str, category_code: str, content_sha256: str, operation_key: str
+        self,
+        topic_id: str,
+        category_code: str,
+        content_sha256: str,
+        operation_key: str,
+        sources: tuple[tuple[str, int], ...] = (),
+        draft_operation: str | None = None,
     ) -> Issued:
+        topic_id = f"{topic_id}:{sorted(sources)}"
         if operation_key in self.doc_requests:
             return self.docs[self.doc_requests[operation_key]]
         doc_id = self.topic_to_doc.get(topic_id)
