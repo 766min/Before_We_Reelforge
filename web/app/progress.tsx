@@ -4,7 +4,6 @@ import { api, ApiError, type Role } from "./api";
 // 서버가 주는 값 (progress_api.py)
 export type Work = {
   run_id: string;
-  question: string;
   category: string;
   status: string;
   working: boolean;
@@ -21,7 +20,6 @@ export type Work = {
 };
 type Queued = {
   topic_id: string;
-  question: string;
   category: string;
   changed_at: string;
   state: "READY" | "UNKNOWN" | "FORBIDDEN" | "UNSAVED";
@@ -109,7 +107,7 @@ function describe(work: Work) {
     return `${at(work.published_at ?? work.updated_at)}에 올라갔어요`;
   if (work.cancelled) return "예약을 취소해서 올라가지 않아요";
   if (work.node === "P02" && !work.working && ["DISCARDED", "HELD"].includes(work.status))
-    return "정제본이 평가를 통과하지 못했어요. 지나온 단계에서 이유를 보고, 고친 노트를 새 질문으로 올려 주세요";
+    return "정제본이 평가를 통과하지 못했어요. 지나온 단계에서 이유를 보고, 고친 노트를 새 원문으로 올려 주세요";
   if (work.status === "DISCARDED") return "폐기했어요";
   if (work.status === "COMPENSATED") return "예약을 취소하고 정리했어요";
   if (work.working) return `${doing ?? "시작"} 중 · ${at(work.since)}부터`;
@@ -202,7 +200,7 @@ export function ProgressBoard({
           <ul>
             {overview.queued.map((one) => (
               <li key={one.topic_id} className="row">
-                <span className="email">{one.question}</span>
+                <span className="email">{one.category}</span>
                 <small>{QUEUED[one.state]}</small>
               </li>
             ))}
@@ -245,14 +243,14 @@ function Row({
   return (
     <li className="field">
       <div className="row">
-        <span className="email">{work.question}</span>
+        <span className="email">{work.category}</span>
         {work.permalink && (
           <a href={work.permalink} target="_blank" rel="noreferrer">
             릴스 보기
           </a>
         )}
         {todo && (
-          <button aria-label={`${work.question} ${DO[todo]}`} onClick={() => go(todo, work.run_id)}>
+          <button aria-label={`${work.category} ${DO[todo]}`} onClick={() => go(todo, work.run_id)}>
             {DO[todo]}
           </button>
         )}

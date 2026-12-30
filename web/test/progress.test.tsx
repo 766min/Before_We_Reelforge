@@ -5,10 +5,9 @@ import { ProgressBoard, type Work } from "../app/progress";
 
 afterEach(cleanup);
 
-const work = (question: string, status: string, node: string, more = {}): Work => ({
-  run_id: question,
-  question,
-  category: "docker",
+const work = (category: string, status: string, node: string, more = {}): Work => ({
+  run_id: category,
+  category,
   status,
   working: false,
   node,
@@ -36,7 +35,7 @@ const open = (role: "USER" | "ADMIN") => {
   render(<ProgressBoard overview={{ runs, queued: [], next_run_at: null }} role={role} go={go} />);
   return go;
 };
-const row = (question: string) => within(screen.getByText(question).closest<HTMLElement>("li")!);
+const row = (category: string) => within(screen.getByText(category).closest<HTMLElement>("li")!);
 
 test("팀장은 멈춘 단계와 할 일을 보고 그 화면으로 간다", () => {
   const go = open("ADMIN");

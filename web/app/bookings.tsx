@@ -110,7 +110,7 @@ function Row({
   setMode: (mode: string) => void;
   send: (what: "cancel" | "time", done: string, body?: object) => void;
 }) {
-  const { question, publish_at: at, cancelled } = work;
+  const { category, publish_at: at, cancelled } = work;
   const late = new Date(at).getTime() <= Date.now();
   const state = cancelled
     ? "예약을 취소했어요"
@@ -121,7 +121,7 @@ function Row({
   function move(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const publish_at = `${new FormData(event.currentTarget).get("at")}:00+09:00`;
-    send("time", `“${question}” 릴스를 ${spoken(publish_at)}에 올려요.`, { publish_at });
+    send("time", `“${category}” 릴스를 ${spoken(publish_at)}에 올려요.`, { publish_at });
   }
 
   const keep = (
@@ -137,7 +137,7 @@ function Row({
         <small>{part(at, { weekday: "long" })}</small>
       </div>
       <div>
-        <h3>{question}</h3>
+        <h3>{category}</h3>
         <p>
           {work.speaker && `${NAMES[work.speaker] ?? "마스터"} · `}
           {state}
@@ -145,10 +145,10 @@ function Row({
       </div>
       {admin && !cancelled && !late && !mode && (
         <div className="row">
-          <button aria-label={`${question} 시각 바꾸기`} onClick={() => setMode("time")}>
+          <button aria-label={`${category} 시각 바꾸기`} onClick={() => setMode("time")}>
             시각 바꾸기
           </button>
-          <button aria-label={`${question} 예약 취소`} onClick={() => setMode("cancel")}>
+          <button aria-label={`${category} 예약 취소`} onClick={() => setMode("cancel")}>
             예약 취소
           </button>
         </div>
@@ -183,7 +183,7 @@ function Row({
             {keep}
             <button
               className="primary"
-              onClick={() => send("cancel", `“${question}” 예약을 취소했어요.`)}
+              onClick={() => send("cancel", `“${category}” 예약을 취소했어요.`)}
             >
               예약 취소하기
             </button>

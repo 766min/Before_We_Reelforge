@@ -7,9 +7,9 @@ import type { Work } from "../app/progress";
 
 afterEach(cleanup);
 
-const work = (question: string, more = {}) =>
+const work = (category: string, more = {}) =>
   ({
-    ...{ run_id: question, question, category: "docker", status: "SCHEDULED", working: false },
+    ...{ run_id: category, category, status: "SCHEDULED", working: false },
     ...{ speaker: "ieum", publish_at: "2099-12-25T09:30:00Z", cancelled: false },
     ...more,
   }) as Work;

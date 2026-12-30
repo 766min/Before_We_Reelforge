@@ -3,7 +3,10 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import Page from "../app/page";
 
-let topicRows = [{ topic_id: "topic-1", question: "Docker 질문", category: "docker" }];
+let topicRows = [
+  { topic_id: "docker", category: "docker" },
+  { topic_id: "testing", category: "testing" },
+];
 let originalRows: {
   source_id: string;
   file_name: string;
@@ -12,7 +15,10 @@ let originalRows: {
 }[] = [];
 afterEach(() => {
   cleanup();
-  topicRows = [{ topic_id: "topic-1", question: "Docker 질문", category: "docker" }];
+  topicRows = [
+    { topic_id: "docker", category: "docker" },
+    { topic_id: "testing", category: "testing" },
+  ];
   originalRows = [];
 });
 
@@ -35,8 +41,8 @@ function open(role: string, ...answers: [status: number, body?: unknown][]) {
     if (path === "/uploads/originals") return Response.json(originalRows);
     if (path === "/uploads/originals/S01/topic") {
       expect(init.method).toBe("POST");
-      expect((init.body as FormData).get("topic_id")).toBe("topic-1");
-      return Response.json({ topic_id: "topic-1" });
+      expect((init.body as FormData).get("topic_id")).toBe("docker");
+      return Response.json({ topic_id: "docker" });
     }
     expect(`${init.method} ${path}`).toBe("POST /uploads");
     expect(init.headers).toBeUndefined(); // 직접 적으면 서버가 파일을 나누지 못한다
@@ -53,12 +59,12 @@ const press = async (name: string) => fireEvent.click(await screen.findByRole("b
 async function pick(...names: string[]) {
   const files = names.map((name) => new File(["글"], name));
   fireEvent.change(await screen.findByLabelText("TIL 파일"), { target: { files } });
-  await screen.findAllByRole("option", { name: /Docker 질문/ });
+  await screen.findAllByRole("option", { name: "docker" });
   await vi.waitFor(() => expect(screen.getByRole("main").inert).toBeFalsy());
   for (let index = 0; index < names.length; index++) {
-    const select = screen.getAllByLabelText("기존 질문")[index] as HTMLSelectElement;
-    fireEvent.change(select, { target: { value: "topic-1" } });
-    expect(select.value).toBe("topic-1");
+    const select = screen.getAllByLabelText("대주제")[index] as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "docker" } });
+    expect(select.value).toBe("docker");
   }
 }
 // jsdom은 시험에서 넣은 파일을 필수 칸 검사에서 보지 못해 버튼 대신 폼을 바로 보낸다
@@ -177,33 +183,40 @@ test("팀장도 TIL을 올릴 수 있다", async () => {
   await screen.findByLabelText("TIL 파일");
 });
 
-test("파일마다 기존 질문 또는 새 질문과 등록 대주제를 보낸다", async () => {
+test("파일마다 서버에서 받은 영어 대주제만 보여 주고 선택 값을 보낸다", async () => {
   const sent = open("USER", [200, [row(1, "a.md", "SAVED"), row(2, "b.md", "SAVED")]]);
   await pick("a.md", "b.md");
   expect(screen.getByLabelText<HTMLSelectElement>("수정판으로 올리기").disabled).toBe(true);
-  fireEvent.change(screen.getAllByLabelText("기존 질문")[1], { target: { value: "" } });
-  fireEvent.change(screen.getByLabelText("새 질문"), { target: { value: " 새 질문 " } });
-  fireEvent.change(screen.getByLabelText("등록 대주제"), { target: { value: "testing" } });
+  expect(screen.queryByLabelText("기존 질문")).toBeNull();
+  expect(screen.queryByLabelText("새 질문")).toBeNull();
+  expect(screen.queryByLabelText("등록 대주제")).toBeNull();
+  const selects = screen.getAllByLabelText<HTMLSelectElement>("대주제");
+  expect(Array.from(selects[0].options).map((option) => option.textContent)).toEqual([
+    "대주제 선택",
+    "docker",
+    "testing",
+  ]);
+  fireEvent.change(selects[1], { target: { value: "testing" } });
   await upload();
   await screen.findByText("2개 중 2개를 저장했어요");
   expect(JSON.parse(sent[0].get("topics") as string)).toEqual([
-    { topic_id: "topic-1" },
-    { question: "새 질문", category: "testing" },
+    { topic_id: "docker" },
+    { topic_id: "testing" },
   ]);
   expect(sent[0].has("revises")).toBe(false);
 });
 
-test("질문이 없는 파일은 보내지 않는다", async () => {
+test("대주제를 고르지 않은 파일은 보내지 않는다", async () => {
   const sent = open("USER");
   await pick("a.md");
-  fireEvent.change(screen.getByLabelText("기존 질문"), { target: { value: "" } });
+  fireEvent.change(screen.getByLabelText("대주제"), { target: { value: "" } });
   await upload();
-  await screen.findByText(/파일마다 기존 질문을/);
+  await screen.findByText("파일마다 대주제를 선택해 주세요.");
   expect(sent).toHaveLength(0);
 });
 
-test("파일 하나를 먼저 고르면 수정할 원문을 선택해 질문 없이 보낼 수 있다", async () => {
-  originalRows = [{ source_id: "S01", file_name: "mine.md", revision: "r1", topic_id: "topic-1" }];
+test("파일 하나를 먼저 고르면 수정할 원문을 선택해 대주제 없이 보낼 수 있다", async () => {
+  originalRows = [{ source_id: "S01", file_name: "mine.md", revision: "r1", topic_id: "docker" }];
   const sent = open("USER", [200, [row(1, "revised.md", "SAVED")]]);
   await screen.findByRole("option", { name: /S01 · mine\.md/ });
   const original = screen.getByLabelText<HTMLSelectElement>("수정판으로 올리기");
@@ -211,21 +224,26 @@ test("파일 하나를 먼저 고르면 수정할 원문을 선택해 질문 없
   await pick("revised.md");
   expect(original.disabled).toBe(false);
   fireEvent.change(original, { target: { value: "S01" } });
-  expect(screen.queryByLabelText("기존 질문")).toBeNull();
+  expect(screen.queryByLabelText("대주제")).toBeNull();
   await upload();
   await screen.findByText("1개 중 1개를 저장했어요");
   expect(sent[0].get("revises")).toBe("S01");
   expect(sent[0].has("topics")).toBe(false);
 });
 
-test("미연결 원문은 다시 올리지 않고 본인 목록에서 질문만 연결한다", async () => {
+test("미연결 원문은 다시 올리지 않고 본인 목록에서 대주제만 연결한다", async () => {
   originalRows = [{ source_id: "S01", file_name: "mine.md", revision: "r1", topic_id: null }];
   const sent = open("USER");
-  const select = await screen.findByLabelText("S01 · mine.md");
-  await screen.findByRole("option", { name: /Docker 질문/ });
+  const select = (await screen.findByLabelText("S01 · mine.md")) as HTMLSelectElement;
+  await screen.findByRole("option", { name: "docker" });
   await vi.waitFor(() => expect(screen.getByRole("main").inert).toBeFalsy());
-  fireEvent.change(select, { target: { value: "topic-1" } });
-  await screen.findByText("원문에 질문을 연결했어요.");
+  expect(Array.from(select.options).map((option) => option.textContent)).toEqual([
+    "대주제 선택",
+    "docker",
+    "testing",
+  ]);
+  fireEvent.change(select, { target: { value: "docker" } });
+  await screen.findByText("원문에 대주제를 연결했어요.");
   expect(screen.queryByLabelText("S01 · mine.md")).toBeNull();
   expect(sent).toHaveLength(0);
 });
@@ -245,20 +263,19 @@ test("붙여 넣은 글과 끌어다 놓은 파일도 같은 방법으로 올린
   await press("글로 붙여 넣기");
   fireEvent.change(screen.getByLabelText("노트 내용"), { target: { value: "# 볼륨은 왜?\n본문" } });
   await press("공책에 끼우기");
-  const question = await screen.findByLabelText<HTMLInputElement>("새 질문");
-  expect(question.value).toBe("볼륨은 왜?");
+  const topic = await screen.findByLabelText("대주제");
   confirm();
-  fireEvent.drop(question, { dataTransfer: { files: [new File(["# 둘째"], "b.md")] } });
+  fireEvent.drop(topic, { dataTransfer: { files: [new File(["# 둘째"], "b.md")] } });
   await screen.findByRole("button", { name: "b.md 빼기" });
   expect(screen.getByRole<HTMLInputElement>("checkbox").checked).toBe(false);
-  for (const select of screen.getAllByLabelText("등록 대주제")) {
+  for (const select of screen.getAllByLabelText("대주제")) {
     fireEvent.change(select, { target: { value: "docker" } });
   }
   await upload();
   await screen.findByText("2개 중 2개를 저장했어요");
   expect(sent[0].getAll("file").map((file) => (file as File).name)).toEqual(["볼륨은 왜.md", "b.md"]);
   expect(JSON.parse(sent[0].get("topics") as string)).toEqual([
-    { question: "볼륨은 왜?", category: "docker" },
-    { question: "둘째", category: "docker" },
+    { topic_id: "docker" },
+    { topic_id: "docker" },
   ]);
 });

@@ -16,7 +16,6 @@ LIMIT = 100  # 임시값. 이보다 오래 바뀌지 않은 실행은 보여 주
 @dataclass(frozen=True)
 class Progress:
     run_id: str
-    question: str
     category: str
     status: str  # workflow_runs.status
     working: bool  # 지금 서버가 돌리고 있는가
@@ -34,10 +33,9 @@ class Progress:
 
 @dataclass(frozen=True)
 class Queued:
-    """아직 실행을 시작하지 않은 질문."""
+    """아직 실행을 시작하지 않은 대주제."""
 
     topic_id: str
-    question: str
     category: str
     changed_at: datetime
     # READY면 다음 자동 실행 때 시작한다. 나머지는 시작하지 못하는 이유다
@@ -55,8 +53,8 @@ class Step:
 def _my_runs(conn: Connection[tuple[Any, ...]], user_id: str | None) -> list[str] | None:
     """본인이 올린 원문을 넣고 시작한 실행. 모든 사람의 것을 읽을 때만 None이다.
 
-    한 질문에는 여러 사람의 원문이 있고 실행한 뒤에도 바뀌므로, 지금의 질문 연결이 아니라 실행을
-    시작할 때 체크포인트에 저장한 source_refs로 가린다.
+    한 대주제에는 여러 사람의 원문이 있고 실행한 뒤에도 바뀌므로, 지금의 대주제 연결이 아니라
+    실행을 시작할 때 체크포인트에 저장한 source_refs로 가린다.
     """
     if user_id is None:
         return None
@@ -82,7 +80,7 @@ def runs(user_id: str | None) -> list[Progress]:
     with connect() as conn:
         mine = _my_runs(conn, user_id)
         rows = conn.execute(
-            f"select w.run_id, t.question, t.category, w.status, {LOCKED.format('w.run_id')},"
+            f"select w.run_id, t.category, w.status, {LOCKED.format('w.run_id')},"
             " e.node, e.status, coalesce(e.created_at, w.updated_at), e.error, v.speaker_id,"
             " coalesce(b.publish_at, a.publish_at), coalesce(p.status = 'CANCELLED', false),"
             " p.published_at, p.permalink, w.updated_at"
@@ -132,9 +130,9 @@ def reasons(run_id: str) -> tuple[list[str], str]:
 
 
 def queued(user_id: str | None) -> list[Queued]:
-    """마지막 실행을 만든 뒤 원문이 바뀐 질문. 고른 원문의 조건은 topic_discovery.py를 따른다.
+    """마지막 실행을 만든 뒤 원문이 바뀐 대주제. 고른 원문의 조건은 topic_discovery.py를 따른다.
 
-    user_id를 주면 그 사람의 원문이 있는 질문만, 그 원문의 상태로 준다.
+    user_id를 주면 그 사람의 원문이 있는 대주제만, 그 원문의 상태로 준다.
     """
     with connect() as conn:
         rows = conn.execute(
@@ -142,7 +140,7 @@ def queued(user_id: str | None) -> list[Queued]:
             " uploaded_by"
             " from uploaded_files where source_id is not null"
             " order by source_id, substr(revision, 2)::integer desc)"
-            " select t.topic_id, t.question, t.category, c.changed_at, case"
+            " select t.topic_id, t.category, c.changed_at, case"
             " when bool_or(l.status = 'SAVED' and l.sharing = 'ALLOWED') then 'READY'"
             " when bool_or(l.status = 'SAVED' and l.sharing = 'UNKNOWN') then 'UNKNOWN'"
             " when bool_or(l.status = 'SAVED') then 'FORBIDDEN' else 'UNSAVED' end"
@@ -155,7 +153,7 @@ def queued(user_id: str | None) -> list[Queued]:
             " and not exists (select 1 from learning_topic_runs r join workflow_runs w"
             " using (run_id) where r.topic_id = t.topic_id and w.created_at >= c.changed_at)"
             " and (%s::text is null or l.uploaded_by = %s)"
-            " group by t.topic_id, t.question, t.category, c.changed_at"
+            " group by t.topic_id, t.category, c.changed_at"
             " order by c.changed_at desc, t.topic_id",
             (user_id, user_id),
         ).fetchall()

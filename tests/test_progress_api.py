@@ -11,6 +11,7 @@ from psycopg.conninfo import make_conninfo
 
 from adapters import checkpoint, migrate, progress, run_records, users
 from adapters.db import connect
+from adapters.learning_topics import CATEGORIES
 from reelforge import auth, server
 from reelforge.state import Input
 
@@ -43,17 +44,10 @@ def _join(name: str, role: users.Role) -> tuple[str, TestClient]:
 
 
 def _note(number: int, owner: str, sharing: str = "ALLOWED", topic: str = "") -> str:
-    """노트 하나를 올린 것으로 적고 질문 ID를 돌려준다. topic을 주지 않으면 새 질문이다."""
+    """노트 하나를 올린 것으로 적고 대주제를 돌려준다. topic을 안 주면 번호마다 다른 대주제다."""
+    topic = topic or CATEGORIES[number]
     decided = None if sharing == "UNKNOWN" else owner
     with connect() as conn:
-        if not topic:
-            row = conn.execute(
-                "insert into learning_topics (question, category) values (%s, 'docker')"
-                " returning topic_id",
-                (f"질문 {number}",),
-            ).fetchone()
-            assert row
-            topic = str(row[0])
         conn.execute(
             "insert into uploaded_files (upload_id, file_number, file_name, status, sharing,"
             " sharing_decided_by, sharing_decided_at, source_namespace, source_id, revision,"
@@ -111,7 +105,9 @@ def test_shows_the_current_step_and_hides_other_peoples_notes_from_members() -> 
     assert [step["node"] for step in member.get("/progress/run-mine").json()] == ["P01"]
     assert member.get("/progress/run-other").status_code == 404
     assert runs["run-mine"]["working"] and not runs["run-review"]["working"]
-    assert [(one["question"], one["state"]) for one in seen["queued"]] == [("질문 4", "UNKNOWN")]
+    assert [(one["category"], one["state"]) for one in seen["queued"]] == [
+        (CATEGORIES[4], "UNKNOWN")
+    ]
     assert seen["next_run_at"] is None  # 자동 실행을 켜지 않은 서버다
 
     runs = {run["run_id"]: run for run in lead.get("/progress").json()["runs"]}
@@ -133,14 +129,14 @@ def test_a_run_belongs_to_the_people_whose_notes_it_used() -> None:
     def seen(client: TestClient) -> set[str]:
         return {run["run_id"] for run in client.get("/progress").json()["runs"]}
 
-    # 같은 질문이어도 내 노트를 올리기 전에 시작한 실행은 내 것이 아니다
+    # 같은 대주제여도 내 노트를 올리기 전에 시작한 실행은 내 것이 아니다
     assert seen(member) == {"run-together"}
     assert member.get("/progress/run-before").status_code == 404
     assert member.get("/progress/run-together").status_code == 200
     assert seen(teammate) == {"run-before", "run-together"}
 
     waiting = _note(3, other)
-    with connect() as conn:  # 실행한 뒤 내 노트를 다른 질문으로 옮겼다
+    with connect() as conn:  # 실행한 뒤 내 노트를 다른 대주제로 옮겼다
         conn.execute("update uploaded_files set topic_id = %s where source_id = 'S02'", (waiting,))
     _run("run-moved", waiting, 3)
     run_records.started("run-moved", "P01", "DRAFT")

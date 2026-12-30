@@ -10,7 +10,6 @@ afterEach(cleanup);
 
 const work = (status: string, node: string, more = {}): Work => ({
   run_id: `${status}-${node}`,
-  question: "Docker 볼륨은 왜 필요할까?",
   category: "docker",
   status,
   working: false,

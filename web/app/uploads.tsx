@@ -8,27 +8,17 @@ export type Result = {
   failure_reason: string | null;
 };
 type Picked = { id: string; files: File[] };
-type Topic = { topic_id: string; question: string; category: string };
+type Topic = { topic_id: string; category: string };
 type Original = {
   source_id: string;
   file_name: string;
   revision: string;
   topic_id: string | null;
 };
-type Choice = { topic_id?: string; question?: string; category?: string };
+type Choice = { topic_id?: string };
 const MAX_BYTES = 1_000_000;
-const categories = [
-  "docker",
-  "agent-design",
-  "langgraph",
-  "rag",
-  "testing",
-  "n8n",
-  "cicd",
-  "streamlit",
-];
 
-/** 노트의 첫 큰제목. 새 질문 칸에 미리 넣어 준다. */
+/** 노트의 첫 큰제목. 붙여 넣은 글의 파일 이름으로 쓴다. */
 const heading = (text: string) =>
   /^#[ \t]+(.+)$/m
     .exec(text.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n/, ""))?.[1]
@@ -60,12 +50,9 @@ export function Uploads({ busy, run }: { busy: boolean; run: Run }) {
     setConfirmed(false);
   }
 
-  async function add(files: File[]) {
-    const found = await Promise.all(
-      files.map(async (file) => (file.size > MAX_BYTES ? "" : heading(await file.text()))),
-    );
+  function add(files: File[]) {
     change((before) => [...before, ...files]);
-    setChoices((before) => [...before, ...found.map((question) => ({ question }))]);
+    setChoices((before) => [...before, ...files.map(() => ({}))]);
   }
 
   function remove(index: number) {
@@ -114,7 +101,7 @@ export function Uploads({ busy, run }: { busy: boolean; run: Run }) {
       setOriginals((before) =>
         before?.map((one) => (one.source_id === sourceId ? { ...one, topic_id: topicId } : one)),
       );
-      return { text: "원문에 질문을 연결했어요." };
+      return { text: "원문에 대주제를 연결했어요." };
     });
   }
 
@@ -128,11 +115,7 @@ export function Uploads({ busy, run }: { busy: boolean; run: Run }) {
     for (const file of picked.files) body.append("file", file);
     if (revises) body.set("revises", revises);
     else {
-      const payload = choices.map((choice) =>
-        choice.topic_id
-          ? { topic_id: choice.topic_id }
-          : { question: choice.question?.trim() ?? "", category: choice.category ?? "" },
-      );
+      const payload = choices.map((choice) => ({ topic_id: choice.topic_id ?? "" }));
       body.set("topics", JSON.stringify(payload));
     }
     run(async () => {
@@ -140,11 +123,8 @@ export function Uploads({ busy, run }: { busy: boolean; run: Run }) {
       if (picked.files.length > 20 || picked.files.some((file) => file.size > MAX_BYTES)) {
         throw new ApiError(413, "한 번에 20개, 파일마다 1MB까지 올릴 수 있어요.");
       }
-      if (
-        !revises &&
-        choices.some((choice) => !choice.topic_id && (!choice.question?.trim() || !choice.category))
-      ) {
-        throw new ApiError(422, "파일마다 기존 질문을 고르거나 새 질문과 대주제를 입력해 주세요.");
+      if (!revises && choices.some((choice) => !choice.topic_id)) {
+        throw new ApiError(422, "파일마다 대주제를 선택해 주세요.");
       }
       try {
         setResults(await api<Result[]>("POST", "/uploads", body));
@@ -289,7 +269,7 @@ export function Uploads({ busy, run }: { busy: boolean; run: Run }) {
         {!revises &&
           picked?.files.map((file, index) => (
             <fieldset className="note field" key={index}>
-              <legend className="off-screen">{file.name}의 학습 질문</legend>
+              <legend className="off-screen">{file.name}의 대주제</legend>
               <div className="row">
                 <strong className="email">{file.name}</strong>
                 <button
@@ -300,7 +280,7 @@ export function Uploads({ busy, run }: { busy: boolean; run: Run }) {
                   빼기
                 </button>
               </div>
-              <label htmlFor={`topic-${index}`}>기존 질문</label>
+              <label htmlFor={`topic-${index}`}>대주제</label>
               <select
                 id={`topic-${index}`}
                 value={choices[index]?.topic_id ?? ""}
@@ -308,45 +288,13 @@ export function Uploads({ busy, run }: { busy: boolean; run: Run }) {
                   choose(index, event.target.value ? { topic_id: event.target.value } : {})
                 }
               >
-                <option value="">새 질문 입력</option>
+                <option value="">대주제 선택</option>
                 {topics?.map((one) => (
                   <option key={one.topic_id} value={one.topic_id}>
-                    {one.question} ({one.category})
+                    {one.category}
                   </option>
                 ))}
               </select>
-              {!choices[index]?.topic_id && (
-                <div className="pair">
-                  <div className="field">
-                    <label htmlFor={`question-${index}`}>새 질문</label>
-                    <input
-                      id={`question-${index}`}
-                      maxLength={500}
-                      value={choices[index]?.question ?? ""}
-                      onChange={(event) =>
-                        choose(index, { ...choices[index], question: event.target.value })
-                      }
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor={`category-${index}`}>등록 대주제</label>
-                    <select
-                      id={`category-${index}`}
-                      value={choices[index]?.category ?? ""}
-                      onChange={(event) =>
-                        choose(index, { ...choices[index], category: event.target.value })
-                      }
-                    >
-                      <option value="">대주제 선택</option>
-                      {categories.map((category) => (
-                        <option key={category} value={category}>
-                          {category}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-              )}
             </fieldset>
           ))}
         {/* 수정판은 한 번에 하나만 받는다 */}
@@ -368,7 +316,7 @@ export function Uploads({ busy, run }: { busy: boolean; run: Run }) {
               ))}
             </select>
             <small>
-              파일을 하나만 고른 뒤 원문을 선택하세요. 수정판은 원문의 질문과 공유 제한을
+              파일을 하나만 고른 뒤 원문을 선택하세요. 수정판은 원문의 대주제와 공유 제한을
               이어받아요.
             </small>
           </div>
@@ -423,8 +371,8 @@ export function Uploads({ busy, run }: { busy: boolean; run: Run }) {
       {(unlinked.length > 0 || (!busy && !(originals && topics))) && (
         <section className="panel stack">
           <div className="field">
-            <h2>질문이 없는 기존 원문</h2>
-            <p>파일을 다시 올리지 않고 본인 원문에 기존 질문을 연결할 수 있어요.</p>
+            <h2>대주제가 없는 기존 원문</h2>
+            <p>파일을 다시 올리지 않고 본인 원문에 대주제를 연결할 수 있어요.</p>
           </div>
           {originals === undefined || topics === undefined ? (
             <button type="button" onClick={refresh}>
@@ -444,10 +392,10 @@ export function Uploads({ busy, run }: { busy: boolean; run: Run }) {
                       event.target.value && assign(one.source_id, event.target.value)
                     }
                   >
-                    <option value="">질문 선택</option>
+                    <option value="">대주제 선택</option>
                     {topics.map((topic) => (
                       <option key={topic.topic_id} value={topic.topic_id}>
-                        {topic.question} ({topic.category})
+                        {topic.category}
                       </option>
                     ))}
                   </select>
