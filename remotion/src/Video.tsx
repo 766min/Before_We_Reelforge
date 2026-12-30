@@ -23,7 +23,7 @@ const Words = ({ scene, first, background }: { scene: Scene; first: boolean; bac
   const title = first && frame < end;
   const plain = !scene.direction && empty; // 연출이 없는 영상은 제목을 계속 보여 준다
   return (
-    <AbsoluteFill style={{ color: theme.ink, textShadow: `0 0 26px rgba(${theme.shade},0.75), 0 2px 8px rgba(${theme.shade},0.6)` }}>
+    <AbsoluteFill style={{ color: theme.ink, textShadow: `0 0 5px rgba(${theme.shade},0.8)` }}>
       <div style={{ position: "absolute", left: 70, top: 230, width: 940 }}>
         {title || plain ? (
           <Fit width={940} height={420}>

@@ -84,17 +84,17 @@ export const Tag = ({ text }: { text: string }) => {
   const { map, wide } = useMemo(
     () =>
       once(`tag-${text}`, () => {
-        const long = 90 + [...text].reduce((sum, one) => sum + (one.charCodeAt(0) > 255 ? 92 : 56), 0);
+        const long = 150 + [...text].reduce((sum, one) => sum + (one.charCodeAt(0) > 255 ? 78 : 48), 0);
         const map = wool(long, 160, (pen) => {
           pen.fillStyle = "#fff6e2";
           pen.fillRect(0, 0, long, 160);
           pen.strokeStyle = "#c9a87a";
-          pen.lineWidth = 7;
+          pen.lineWidth = 4;
           pen.setLineDash([18, 12]); // 바느질
           pen.strokeRect(12, 12, long - 24, 136);
           pen.setLineDash([]);
           pen.fillStyle = "#3a2a20";
-          pen.font = `700 98px ${FONT}`;
+          pen.font = `700 84px ${FONT}`;
           pen.textAlign = "center";
           pen.textBaseline = "middle";
           pen.fillText(text, long / 2, 84);
