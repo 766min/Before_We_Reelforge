@@ -283,6 +283,16 @@ def test_sharing_is_unknown_until_the_person_confirms(world: World) -> None:
     first = world.send(("a.md", "글"), sharing="UNKNOWN").json()[0]
     assert first["sharing"] == "UNKNOWN" and not first["uploader_confirmed"]
     assert world.rows("sharing, sharing_decided_by") == [("UNKNOWN", None)]
+    other = world.send(("b.md", "글"), client=world.client("other"), sharing="ALLOWED").json()[0]
+    assert other["sharing"] == "ALLOWED" and not other["uploader_confirmed"]
+    assert set(other) == {
+        "file_number",
+        "file_name",
+        "status",
+        "failure_reason",
+        "sharing",
+        "uploader_confirmed",
+    }
     again = world.send(("a.md", "글"), sharing="ALLOWED").json()[0]
     assert again["sharing"] == "ALLOWED" and again["uploader_confirmed"]
     assert len(world.drive.stored) == 1

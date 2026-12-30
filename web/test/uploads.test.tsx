@@ -72,7 +72,7 @@ const upload = async () => fireEvent.submit((await screen.findByRole("button", {
 const confirm = () => fireEvent.click(screen.getByRole("checkbox"));
 
 test.each([
-  [false, "UNKNOWN", /동의 미확인.*같은 파일/],
+  [false, "UNKNOWN", /동의 미확인.*처음 올린 분이.*같은 파일/],
   [true, "ALLOWED", /동의 완료.*정제 대상이에요/],
   [true, "FORBIDDEN", /공유 금지.*정제 대상이 아니에요/],
   [true, null, /정제 대상 여부를 확인할 수 없어요/],
@@ -84,6 +84,24 @@ test.each([
   await screen.findByText(message);
   expect(sent).toHaveLength(1);
   expect(sent[0].get("sharing")).toBe(checked ? "ALLOWED" : "UNKNOWN");
+});
+
+test("같은 내용은 다른 팀원이 허용한 뒤 최초 업로더가 확인해야 정제 대상이다", async () => {
+  const saved = { ...row(1, "a.md", "SAVED"), sharing: "ALLOWED" };
+  const sent = open("USER",
+    [200, [{ ...saved, uploader_confirmed: false }]],
+    [200, [{ ...saved, uploader_confirmed: true }]],
+  );
+  await pick("a.md");
+  confirm();
+  await upload();
+  await screen.findByText(/최초 업로더의 확인/);
+  await press("다른 파일 올리기");
+  await pick("a.md");
+  confirm();
+  await upload();
+  await screen.findByText(/동의 완료.*정제 대상이에요/);
+  expect(sent.map((form) => form.get("sharing"))).toEqual(["ALLOWED", "ALLOWED"]);
 });
 
 test("파일마다 결과와 이유를 보여 준다", async () => {
