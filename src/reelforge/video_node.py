@@ -3,7 +3,7 @@
 import json
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -14,6 +14,7 @@ from adapters import videos
 from adapters.buffer import publishing_channel
 from adapters.video import (
     FPS,
+    MediaObserver,
     Stager,
     VideoStage,
     choose_background,
@@ -64,6 +65,7 @@ class TimelineNode(_Producing):
     load_til: Callable[[State], AdoptedTil]
     director: TextGenerator | None = None
     may_direct: Callable[[State], bool] = lambda _: False
+    media_observer: MediaObserver | None = field(default=None, kw_only=True)
 
     def _stager(self, s: State, folder: Path) -> Stager | None:
         director = self.director
@@ -103,7 +105,7 @@ class TimelineNode(_Producing):
             raise ManualRequiredError(f"제작할 수 있는 콘티 원문이 없습니다: {s['selected_id']}")
         timings = Path(s["timings_ref"])
         # M01이 확인하고 음성을 만든 콘티와 다르면 여기서 멈춘다
-        with measure_video_stage(VideoStage.TIMELINE):
+        with measure_video_stage(VideoStage.TIMELINE, media_observer=self.media_observer):
             timeline = make_timeline(
                 found.storyboard,
                 _read(timings),
@@ -130,6 +132,7 @@ class RenderNode(_Producing):
 
     check_channel: Callable[[], str]
     folder: Path
+    media_observer: MediaObserver | None = field(default=None, kw_only=True)
 
     def __call__(self, s: State) -> Update:
         self._check_production(s)
@@ -167,7 +170,17 @@ class RenderNode(_Producing):
         )
         audio = [Path(name) for name in voice.audio_refs]
         channel_id = self.check_channel()
-        made = make_video(timeline, audio, s["run_id"], version, self.folder)
+        if self.media_observer is None:
+            made = make_video(timeline, audio, s["run_id"], version, self.folder)
+        else:
+            made = make_video(
+                timeline,
+                audio,
+                s["run_id"],
+                version,
+                self.folder,
+                media_observer=self.media_observer,
+            )
         self._check_production(s)  # 그리는 사이에 금지됐을 수 있다
         if self.check_channel() != channel_id:
             raise ManualRequiredError("렌더링 중 게시 채널이 변경됐습니다. 다시 확인하세요.")

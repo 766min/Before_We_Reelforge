@@ -13,11 +13,12 @@ import shutil
 import subprocess
 import sys
 import wave
+from asyncio import CancelledError
 from collections.abc import Callable
 from itertools import count
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any
+from typing import Any, Never
 
 import pytest
 
@@ -377,6 +378,10 @@ def test_logging_failure_preserves_the_render_result(
     ffmpeg_exit: int,
 ) -> None:
     attempts = 0
+    seen: list[str] = []
+
+    def observe(stage: str, outcome: str, duration: float | None) -> None:
+        seen.append(stage)
 
     class BrokenStream(io.StringIO):
         def write(self, text: str) -> int:
@@ -389,10 +394,15 @@ def test_logging_failure_preserves_the_render_result(
     tools.exits["ffmpeg"] = ffmpeg_exit
     if ffmpeg_exit:
         with pytest.raises(RetryableError, match="소리를 합치지 못했습니다"):
-            make_video(timeline(), audio, "run-1", 1, tmp_path)
+            make_video(timeline(), audio, "run-1", 1, tmp_path, media_observer=observe)
     else:
-        assert make_video(timeline(), audio, "run-1", 1, tmp_path).path.is_file()
+        assert make_video(
+            timeline(), audio, "run-1", 1, tmp_path, media_observer=observe
+        ).path.is_file()
     assert attempts == (2 if ffmpeg_exit else 4)
+    assert seen == ["remotion", "ffmpeg_sound"] + (
+        [] if ffmpeg_exit else ["final_quality", "tile_check"]
+    )
     assert tools.count("node") == 1
 
 
@@ -1019,3 +1029,94 @@ def test_failed_compression_leaves_no_video(
     assert [
         line for line in capsys.readouterr().err.splitlines() if "stage=compression " in line
     ] == [f"video_stage stage=compression duration_ms=1 error_kind={compression_error_kind}"]
+
+
+def test_video_observer_reports_only_work_performed(
+    tools: Tools,
+    audio: list[Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(video, "monotonic_ns", count(0, 1_500_000).__next__)
+    monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 200_000)
+    tools.tail = "|" * 200_000
+    caplog.set_level(logging.INFO, logger="adapters.video")
+    seen: list[tuple[str, str, float | None]] = []
+    seen_types: list[type[str]] = []
+
+    def observe(stage: str, outcome: str, duration: float | None) -> None:
+        seen.append((stage, outcome, duration))
+        seen_types.append(type(stage))
+
+    made = make_video(timeline(), audio, "run-1", 1, tmp_path, media_observer=observe)
+    stages = ["remotion", "ffmpeg_sound", "compression", "final_quality", "tile_check"]
+    assert seen == [(stage, "none", 1.5) for stage in stages]
+    assert seen_types == [str] * len(stages)
+    assert capsys.readouterr().err.splitlines() == [
+        f"video_stage stage={stage} duration_ms=1 error_kind=none" for stage in stages
+    ]
+
+    caplog.set_level(logging.WARNING, logger="adapters.video")
+    seen.clear()
+    tools.calls.clear()
+    assert make_video(timeline(), audio, "run-1", 1, tmp_path, media_observer=observe) == made
+    assert seen == [
+        ("final_quality", "none", 1.5),
+        ("tile_check", "none", 1.5),
+        ("reuse", "none", 7.5),
+    ]
+    assert tools.count("node") == 0
+    assert capsys.readouterr().err == ""
+
+    seen.clear()
+    tools.picture["codec_name"] = "vp9"
+    with pytest.raises(FatalError, match="내용이 다릅니다"):
+        make_video(timeline(), audio, "run-1", 1, tmp_path, media_observer=observe)
+    assert seen == [("final_quality", "rejected", 1.5), ("reuse", "fatal", 4.5)]
+
+
+@pytest.mark.parametrize("failure", ["log_level", "clock"])
+def test_measurement_failure_preserves_business_error(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    original = RetryableError("synthetic render failure")
+    seen: list[tuple[str, str, float | None]] = []
+
+    def fail(*args: object) -> Never:
+        raise OSError("synthetic instrumentation failure")
+
+    if failure == "log_level":
+        monkeypatch.setattr(logging.getLogger("adapters.video"), "isEnabledFor", fail)
+        monkeypatch.setattr(video, "monotonic_ns", count(0, 1_500_000).__next__)
+    else:
+
+        def broken_end_clock() -> int:
+            if next(reads):
+                fail()
+            return 0
+
+        reads = count()
+        monkeypatch.setattr(video, "monotonic_ns", broken_end_clock)
+
+    def observe(stage: str, outcome: str, duration: float | None) -> None:
+        seen.append((stage, outcome, duration))
+
+    with pytest.raises(RetryableError) as raised:
+        with video.measure_video_stage(video.VideoStage.REMOTION, media_observer=observe):
+            raise original
+    assert raised.value is original
+    assert seen == ([("remotion", "retryable", 1.5)] if failure == "log_level" else [])
+
+
+def test_video_observer_propagates_cancellation() -> None:
+    cancelled = CancelledError()
+
+    def observe(stage: str, outcome: str, duration: float | None) -> None:
+        raise cancelled
+
+    with pytest.raises(CancelledError) as raised:
+        with video.measure_video_stage(video.VideoStage.REMOTION, media_observer=observe):
+            pass
+    assert raised.value is cancelled

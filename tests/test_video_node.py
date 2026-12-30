@@ -28,7 +28,7 @@ from test_voice_node import (  # type: ignore[import-not-found]
     state,
 )
 
-from adapters import migrate, videos
+from adapters import migrate, video, videos
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from adapters.video import Video, make_timeline
@@ -162,6 +162,40 @@ def test_video_gets_the_timeline_and_voice_of_this_run(studio: Studio) -> None:
         "channel_id": "channel-1",
         "publish_at": "",
     }
+
+
+def test_node_observer_preserves_original_render_error(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: list[tuple[str, str, float | None]] = []
+    original = RetryableError("synthetic private render detail")
+    attempts = 0
+
+    def observe(stage: str, outcome: str, duration: float | None) -> None:
+        seen.append((stage, outcome, duration))
+        raise RuntimeError("synthetic private observer detail")
+
+    def fail_render(*args: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise original
+
+    timeline = replace(studio.timeline, media_observer=observe)
+    render = replace(studio.render, media_observer=observe)
+    monkeypatch.setattr(video_node, "make_video", video.make_video)
+    monkeypatch.setattr(video, "_render", fail_render)
+    spoken = studio.spoken()
+    timed = cast(State, {**spoken, **timeline(spoken)})
+    with pytest.raises(RetryableError) as raised:
+        render(timed)
+    assert raised.value is original
+    assert attempts == 1
+    assert [(stage, outcome) for stage, outcome, _ in seen] == [
+        ("timeline", "none"),
+        ("remotion", "retryable"),
+    ]
+    assert all(duration is not None and duration >= 0 for _, _, duration in seen)
+    assert "synthetic private" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
