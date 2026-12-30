@@ -731,6 +731,7 @@ input.wide {
     display: contents;
   }
   .leaf + div h3,
+  .which,
   .bookings li > .row {
     grid-column: 1 / -1;
     order: 1;

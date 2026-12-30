@@ -11,6 +11,9 @@ const part = (at: string, options: Intl.DateTimeFormatOptions) =>
   new Date(at).toLocaleString("ko-KR", { timeZone: "Asia/Seoul", ...options });
 const spoken = (at: string) =>
   part(at, { month: "long", day: "numeric", weekday: "short", hour: "numeric", minute: "2-digit" });
+/** 대주제가 같은 예약을 구분한다. 실행 번호는 앞 8자만 보여 준다. */
+const label = (work: Work) =>
+  `${work.video_version ? `영상 ${work.video_version}판 · ` : ""}실행 ${work.run_id.slice(0, 8)}`;
 /** 한국 날짜로 그 주를 적는다. */
 const weekOf = (at: string | Date) => {
   const [year, month, day] = toKorean(new Date(at).toISOString()).slice(0, 10).split("-");
@@ -110,7 +113,8 @@ function Row({
   setMode: (mode: string) => void;
   send: (what: "cancel" | "time", done: string, body?: object) => void;
 }) {
-  const { category, publish_at: at, cancelled } = work;
+  const { category, caption, publish_at: at, cancelled } = work;
+  const name = `${category} (${label(work)})`;
   const late = new Date(at).getTime() <= Date.now();
   const state = cancelled
     ? "예약을 취소했어요"
@@ -121,9 +125,15 @@ function Row({
   function move(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const publish_at = `${new FormData(event.currentTarget).get("at")}:00+09:00`;
-    send("time", `“${category}” 릴스를 ${spoken(publish_at)}에 올려요.`, { publish_at });
+    send("time", `“${name}” 릴스를 ${spoken(publish_at)}에 올려요.`, { publish_at });
   }
 
+  const target = (
+    <p>
+      <b>{name}</b> · {spoken(at)}
+      {caption && ` · ${caption}`}
+    </p>
+  );
   const keep = (
     <button type="button" onClick={() => setMode("")}>
       그대로 두기
@@ -142,19 +152,24 @@ function Row({
           {work.speaker && `${NAMES[work.speaker] ?? "마스터"} · `}
           {state}
         </p>
+        <div className="which">
+          {caption && <p>{caption}</p>}
+          <small>{label(work)}</small>
+        </div>
       </div>
       {admin && !cancelled && !late && !mode && (
         <div className="row">
-          <button aria-label={`${category} 시각 바꾸기`} onClick={() => setMode("time")}>
+          <button aria-label={`${name} 시각 바꾸기`} onClick={() => setMode("time")}>
             시각 바꾸기
           </button>
-          <button aria-label={`${category} 예약 취소`} onClick={() => setMode("cancel")}>
+          <button aria-label={`${name} 예약 취소`} onClick={() => setMode("cancel")}>
             예약 취소
           </button>
         </div>
       )}
       {mode === "time" && (
         <form className="edit field" onSubmit={move}>
+          {target}
           <label className="field">
             새 게시 시각 (한국 시각)
             <input
@@ -175,6 +190,7 @@ function Row({
       {mode === "cancel" && (
         <div className="edit field">
           <h3>이 릴스를 올리지 않을까요?</h3>
+          {target}
           <p>
             Buffer에서 예약을 지워요. 되돌릴 수 없고, 이 영상을 다시 예약하는 방법은 아직 없어요.
             시각만 바꾸려면 “시각 바꾸기”를 써 주세요. 만든 영상은 Drive에 남아요.
@@ -183,7 +199,7 @@ function Row({
             {keep}
             <button
               className="primary"
-              onClick={() => send("cancel", `“${category}” 예약을 취소했어요.`)}
+              onClick={() => send("cancel", `“${name}” 예약을 취소했어요.`)}
             >
               예약 취소하기
             </button>

@@ -12,6 +12,8 @@ export type Work = {
   since: string;
   error: string | null;
   speaker: string | null;
+  video_version: number | null;
+  caption: string | null; // 승인한 게시 문구의 첫 줄
   publish_at: string | null;
   cancelled: boolean;
   published_at: string | null;

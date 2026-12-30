@@ -10,7 +10,7 @@ afterEach(cleanup);
 const work = (category: string, more = {}) =>
   ({
     ...{ run_id: category, category, status: "SCHEDULED", working: false },
-    ...{ speaker: "ieum", publish_at: "2099-12-25T09:30:00Z", cancelled: false },
+    ...{ speaker: "ieum", video_version: 1, caption: null, publish_at: "2099-12-25T09:30:00Z", cancelled: false },
     ...more,
   }) as Work;
 const runs = [
@@ -20,14 +20,18 @@ const runs = [
   work("승인 전", { status: "PENDING_APPROVAL", publish_at: null }),
 ];
 
-function open(role: "USER" | "ADMIN", answer = () => new Response(null, { status: 204 })) {
+function open(
+  role: "USER" | "ADMIN",
+  answer = () => new Response(null, { status: 204 }),
+  shown = runs,
+) {
   const calls: string[] = [];
   vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
     calls.push(`${init.method} ${decodeURIComponent(path)} ${init.body ?? ""}`.trim());
     return answer();
   });
   const reload = vi.fn(async () => {});
-  const overview = { runs, queued: [], next_run_at: null };
+  const overview = { runs: shown, queued: [], next_run_at: null };
   const said: string[] = [];
   const run: Run = (go) =>
     void go().then(
@@ -41,13 +45,13 @@ function open(role: "USER" | "ADMIN", answer = () => new Response(null, { status
 test("팀장은 한국 시각으로 옮기고, 한 번 더 물은 뒤 취소한다", async () => {
   const { calls, reload } = open("ADMIN");
   screen.getByText(/오후 6:30에 올라가요/);
-  fireEvent.click(screen.getByRole("button", { name: "예약 시각 바꾸기" }));
+  fireEvent.click(screen.getByRole("button", { name: /^예약 \(.*시각 바꾸기$/ }));
   const at = screen.getByLabelText<HTMLInputElement>(/새 게시 시각/);
   expect(at.value).toBe("2099-12-25T18:30");
   fireEvent.change(at, { target: { value: "2099-12-26T08:00" } });
   fireEvent.click(screen.getByRole("button", { name: "이 시각으로 바꾸기" }));
   await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
-  fireEvent.click(await screen.findByRole("button", { name: "예약 예약 취소" }));
+  fireEvent.click(await screen.findByRole("button", { name: /^예약 \(.*예약 취소$/ }));
   expect(calls).toEqual([
     'POST /admin/bookings/예약/time {"publish_at":"2099-12-26T08:00:00+09:00"}',
   ]);
@@ -61,11 +65,31 @@ test("노션에 적지 못했으면 됐다고 하지 않고 다시 누를 수 �
   const { reload, said } = open("ADMIN", () =>
     Response.json({ detail: "노션 카드에는 적지 못했어요." }, { status: 502 }),
   );
-  fireEvent.click(screen.getByRole("button", { name: "예약 시각 바꾸기" }));
+  fireEvent.click(screen.getByRole("button", { name: /^예약 \(.*시각 바꾸기$/ }));
   fireEvent.click(screen.getByRole("button", { name: "이 시각으로 바꾸기" }));
   await waitFor(() => expect(said).toEqual(["노션 카드에는 적지 못했어요."]));
   expect(reload).toHaveBeenCalledTimes(1);
   screen.getByRole("button", { name: "이 시각으로 바꾸기" });
+});
+
+test("대주제, 화자, 시각이 모두 같아도 고른 실행만 취소한다", async () => {
+  const same = (run_id: string, video_version: number, caption: string) =>
+    work("docker", { run_id, video_version, caption });
+  const { calls, said } = open("ADMIN", undefined, [
+    same("aaaaaaaa1111", 1, "볼륨을 지우면"),
+    same("bbbbbbbb2222", 2, "이미지를 줄이면"),
+  ]);
+  screen.getByText("볼륨을 지우면");
+  fireEvent.click(
+    screen.getByRole("button", { name: "docker (영상 2판 · 실행 bbbbbbbb) 예약 취소" }),
+  );
+  // 되돌릴 수 없으므로 확인하는 곳에도 무엇을 취소하는지 적는다
+  const asked = screen.getByText("이 릴스를 올리지 않을까요?").parentElement!;
+  expect(asked.textContent).toMatch(/영상 2판 · 실행 bbbbbbbb.*이미지를 줄이면/);
+  fireEvent.click(screen.getByRole("button", { name: "예약 취소하기" }));
+  await waitFor(() => expect(said).toHaveLength(1));
+  expect(calls).toEqual(["POST /admin/bookings/bbbbbbbb2222/cancel"]);
+  expect(said[0]).toContain("실행 bbbbbbbb");
 });
 
 test("팀원은 보기만 한다", () => {

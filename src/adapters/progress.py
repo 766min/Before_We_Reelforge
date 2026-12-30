@@ -1,4 +1,4 @@
-"""올린 노트가 지금 어느 단계인지 읽는다. 아무것도 바꾸지 않고 본문이나 파일 위치도 읽지 않는다."""
+"""올린 노트가 지금 어느 단계인지 읽는다. 바꾸지 않고, 노트 본문이나 파일 위치도 읽지 않는다."""
 
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -24,6 +24,8 @@ class Progress:
     since: datetime  # 그 단계의 기록을 남긴 시각
     error: str | None  # 오류의 종류
     speaker: str | None  # 영상을 만든 화자. 영상이 없으면 None
+    video_version: int | None
+    caption: str | None  # 승인한 게시 문구의 첫 줄. 대주제가 같은 예약을 구분한다
     publish_at: datetime | None  # 승인한 게시 시각. 팀장이 옮겼으면 옮긴 시각
     cancelled: bool  # 예약을 취소했는가
     published_at: datetime | None
@@ -82,6 +84,7 @@ def runs(user_id: str | None) -> list[Progress]:
         rows = conn.execute(
             f"select w.run_id, t.category, w.status, {LOCKED.format('w.run_id')},"
             " e.node, e.status, coalesce(e.created_at, w.updated_at), e.error, v.speaker_id,"
+            " v.version, case when a.publish_at is not null then s.caption end,"
             " coalesce(b.publish_at, a.publish_at), coalesce(p.status = 'CANCELLED', false),"
             " p.published_at, p.permalink, w.updated_at"
             " from workflow_runs w join learning_topic_runs r using (run_id)"
@@ -90,7 +93,7 @@ def runs(user_id: str | None) -> list[Progress]:
             " left join lateral (select node, status, created_at, error from execution_events"
             " where run_id = w.run_id and status <> 'NOTIFIED' and node not like 'RECOVERY:%%'"
             " order by event_log_id desc limit 1) e on true"
-            " left join lateral (select speaker_id from videos join storyboard_candidates"
+            " left join lateral (select speaker_id, version from videos join storyboard_candidates"
             " using (candidate_id) where videos.run_id = w.run_id"
             " order by version desc limit 1) v on true"
             " left join lateral (select publish_at from review_records where run_id = w.run_id"
@@ -98,6 +101,11 @@ def runs(user_id: str | None) -> list[Progress]:
             " left join lateral (select publish_at from booking_changes where run_id = w.run_id"
             " and action = 'MOVE' and done_at is not null"
             " order by change_id desc limit 1) b on true"
+            # 짧은 값은 최신 체크포인트에 그대로 들어 있다
+            " left join lateral (select split_part("
+            "checkpoint -> 'channel_values' ->> 'caption', chr(10), 1) as caption from checkpoints"
+            " where thread_id = w.run_id and checkpoint_ns = ''"
+            " order by checkpoint_id desc limit 1) s on true"
             " left join publications p on p.run_id = w.run_id"
             " where w.status = 'PENDING_APPROVAL' or %s::text[] is null or w.run_id = any(%s)"
             " order by w.updated_at desc, w.run_id limit %s",

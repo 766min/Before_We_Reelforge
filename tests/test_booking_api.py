@@ -29,7 +29,7 @@ from test_publication_nodes import (  # type: ignore[import-not-found]
     selected_result,
 )
 
-from adapters import bookings, notion, resources, users, videos
+from adapters import bookings, notion, progress, resources, users, videos
 from adapters.approved_video import ApprovedVideos
 from adapters.bookings import BookingCards, BufferBookings, Post
 from adapters.checkpoint import open_run
@@ -220,6 +220,7 @@ def booked(run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
     yield booked
     with connect() as conn:
         conn.execute("delete from booking_changes where run_id = %s", (run_id,))
+        conn.execute("delete from learning_topic_runs where run_id = %s", (run_id,))
         conn.execute("delete from login_sessions where user_id = %s", (run_id,))
 
 
@@ -239,6 +240,18 @@ def test_cancel_deletes_the_post_and_marks_the_ledger_and_card(booked: Booked) -
     assert booked.cards.card and booked.cards.card["Publish Status"] == "CANCELLED"
     assert booked.saved().values["publication"] == "CANCELLED"
     assert booked.post("ADMIN", "cancel") == 409
+
+
+def test_progress_tells_bookings_of_one_category_apart(booked: Booked, run_id: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            "insert into learning_topic_runs (run_id, topic_id, dedup_key)"
+            " values (%s, 'docker', %s)",
+            (run_id, "a" * 64),
+        )
+    [seen] = [one for one in progress.runs(None) if one.run_id == run_id]
+    assert (seen.category, seen.video_version, seen.caption) == ("docker", 1, "문구")
+    assert seen.publish_at == datetime.fromisoformat(DUE)
 
 
 def test_cancel_finishes_when_pressed_again_after_a_lost_answer(booked: Booked) -> None:

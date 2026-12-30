@@ -17,7 +17,7 @@ const work = (status: string, node: string, more = {}): Work => ({
   node_status: "WAITING",
   since: "2026-12-30T00:00:00Z",
   error: null,
-  speaker: null,
+  speaker: null, video_version: null, caption: null,
   publish_at: null,
   cancelled: false,
   published_at: null,
