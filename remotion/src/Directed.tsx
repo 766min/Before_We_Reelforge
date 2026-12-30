@@ -142,8 +142,6 @@ const Dust = ({ scene, frame }: { scene: Resolved; frame: number }) => {
   );
 };
 
-const MARKS: Record<string, string> = { think: "?", shrug: "?", gasp: "!", self: "!" };
-
 type Props = { scenes: Scene[]; resolved: Resolved[]; now: number; frame: number; time: number; speaker: string; talking: boolean; asking: boolean };
 
 /** 연출 계획대로 한 프레임을 그린다. */
@@ -174,8 +172,6 @@ export const Directed = ({ scenes, resolved, now, frame, time, speaker, talking,
   const [sin, cos] = [Math.sin(state.yaw), Math.cos(state.yaw)];
   const to: Spot = [dx * cos - dz * sin, -0.05, dx * sin + dz * cos];
   const act = actor && perform(actor, actor.pose(acting), state, to, time, plan.mood);
-  const mark = state.act && MARKS[state.act.do];
-  const grow = Math.min(1, state.since / 6);
 
   const previous = joined && frame < 26 ? resolved[now - 1] : undefined;
   return (
@@ -199,11 +195,6 @@ export const Directed = ({ scenes, resolved, now, frame, time, speaker, talking,
               <Felt lumps={asking ? actor.asking : actor.calm} joints={actor.joints} pose={act.pose} />
             </Breath>
           </group>
-          {mark && (
-            <group position={[0.62, 1.72 + 0.04 * Math.sin(time * 5), 0.1]} rotation={[0, -state.yaw, -0.15]} scale={grow}>
-              <Tag text={mark} tall={0.4} />
-            </group>
-          )}
         </group>
       )}
     </ThreeCanvas>

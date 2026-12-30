@@ -1,8 +1,8 @@
 import { useMemo } from "react";
 import { AbsoluteFill, Sequence, useCurrentFrame, useVideoConfig } from "remotion";
-import { shotsOf, titleEnd } from "./beats";
+import { RISE, shotsOf, titleEnd } from "./beats";
 import { Board } from "./Board";
-import { Caption } from "./Caption";
+import { Caption, Label } from "./Caption";
 import { Directed } from "./Directed";
 import { lensAt, resolve } from "./direction";
 import { Fit, keepOptions } from "./Fit";
@@ -19,25 +19,27 @@ const Words = ({ scene, first, background }: { scene: Scene; first: boolean; bac
   const caption = captionAt(scene, frame);
   const empty = Object.keys(scene.visual).length === 0;
   // 첫 화면은 멈춰 있어도 무슨 영상인지 보이게 처음부터 다 나와 있다
-  const title = empty || (first && frame < titleEnd(scene));
+  const end = titleEnd(scene);
+  const title = first && frame < end;
+  const plain = !scene.direction && empty; // 연출이 없는 영상은 제목을 계속 보여 준다
   return (
     <AbsoluteFill style={{ color: theme.ink, textShadow: `0 0 26px rgba(${theme.shade},0.75), 0 2px 8px rgba(${theme.shade},0.6)` }}>
       <div style={{ position: "absolute", left: 70, top: 230, width: 940 }}>
-        {title ? (
+        {title || plain ? (
           <Fit width={940} height={420}>
-            <div style={{ fontSize: 132, lineHeight: 1.18, textAlign: "center" }}>{keepOptions(scene.subtitle)}</div>
+            <div style={{ opacity: plain ? 1 : Math.min(1, (end - frame) / RISE), fontSize: 132, lineHeight: 1.18, textAlign: "center" }}>{keepOptions(scene.subtitle)}</div>
           </Fit>
         ) : (
           <>
-            {scene.direction && !("code" in scene.visual) ? <Caption scene={scene} theme={theme} how={scene.direction.words} /> : <Board scene={scene} theme={theme} />}
+            {scene.direction && empty ? !first && <Label>{keepOptions(scene.subtitle)}</Label> : scene.direction && !("code" in scene.visual) ? <Caption scene={scene} how={scene.direction.words} /> : <Board scene={scene} theme={theme} />}
           </>
         )}
       </div>
       {/* 아래 320은 인스타그램 버튼과 글에 가려진다 */}
-      <div style={{ position: "absolute", left: 70, bottom: 370 }}>
+      <div style={{ position: "absolute", left: 50, bottom: 370 }}>
         {caption && (
-          <Fit key={caption.from} width={940} height={200}>
-            <div style={{ fontSize: 74, lineHeight: 1.32, textAlign: "center", textWrap: "balance" }}>{keepOptions(caption.text)}</div>
+          <Fit key={caption.from} width={980} height={250}>
+            <div style={{ fontSize: 86, lineHeight: 1.25, textAlign: "center", textWrap: "balance" }}>{keepOptions(caption.text)}</div>
           </Fit>
         )}
       </div>
@@ -101,7 +103,7 @@ export const Video = ({ scenes, speaker, background }: VideoProps) => {
       {/* 글자가 있는 위아래만 은은하게 눌러 준다 */}
       <AbsoluteFill
         style={{
-          background: `linear-gradient(rgba(${shade},${top}), rgba(${shade},0) 36%, rgba(${shade},0) 60%, rgba(${shade},0.6) 78%, rgba(${shade},0.7))`,
+          background: `linear-gradient(rgba(${shade},${top}), rgba(${shade},0) 36%, rgba(${shade},0) 57%, rgba(${shade},0.7) 73%, rgba(${shade},0.75))`,
         }}
       />
       {scenes.map((scene, n) => (

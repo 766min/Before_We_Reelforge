@@ -80,7 +80,7 @@ export const once = <T,>(name: string, make: () => T): T => {
 };
 
 /** 크림색 천에 쓴 이름표. */
-export const Tag = ({ text, tall = 0.24 }: { text: string; tall?: number }) => {
+export const Tag = ({ text }: { text: string }) => {
   const { map, wide } = useMemo(
     () =>
       once(`tag-${text}`, () => {
@@ -105,7 +105,7 @@ export const Tag = ({ text, tall = 0.24 }: { text: string; tall?: number }) => {
   );
   return (
     <mesh castShadow>
-      <planeGeometry args={[wide * tall, tall]} />
+      <planeGeometry args={[wide * 0.24, 0.24]} />
       <meshLambertMaterial map={map} side={THREE.DoubleSide} />
     </mesh>
   );
