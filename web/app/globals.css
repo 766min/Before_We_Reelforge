@@ -628,6 +628,18 @@ input.wide {
   border-top-style: dashed;
   color: #a3341a;
 }
+.diagnosis ul {
+  display: grid;
+  gap: 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.diagnosis li {
+  display: grid;
+  overflow-wrap: anywhere;
+}
+
 .history {
   margin-top: 8px;
   font-size: 15px;

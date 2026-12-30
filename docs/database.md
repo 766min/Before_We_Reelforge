@@ -162,6 +162,8 @@ docker compose exec db psql -U postgres -d reelforge -c "select node, status, an
 
 TIL과 콘티 본문, 사람이 쓴 의견은 남기지 않습니다. `error`에는 `RetryableError`처럼 예외의 종류만 남기고 문구는 남기지 않습니다. `STARTED` 뒤에 결과가 없으면 단계 중간에 꺼졌거나 결과를 적지 못한 것입니다.
 
+팀장은 진행 상황의 **지나온 단계**에서도 [멈춘 기록](screens.md#진행-상황)을 봅니다. `FAILED`부터 같은 실행·같은 단계의 다음 `STARTED`까지를 멈춘 시간으로 보여 주며, 처리 시간은 아닙니다.
+
 사람의 답은 단계의 결과와 같은 줄에 남깁니다.
 
 | 컬럼 | 뜻 |
