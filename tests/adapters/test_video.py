@@ -20,6 +20,7 @@ import pytest
 from adapters import video
 from adapters.video import BACKGROUNDS, Video, choose_background, make_timeline, make_video
 from common.exceptions import (
+    DoesNotFitError,
     FatalError,
     ManualRequiredError,
     ReelforgeError,
@@ -843,7 +844,7 @@ def test_final_size_boundary(
     assert made.sha256 == hashlib.sha256(made.path.read_bytes()).hexdigest()
     assert sum("libx264" in call for call in tools.calls) == extra
     monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 63)
-    with pytest.raises(FatalError, match="버전"):
+    with pytest.raises(ManualRequiredError, match="같은 판본"):
         make_video(timeline(), audio, "run-1", 1, tmp_path)
     assert hashlib.sha256(made.path.read_bytes()).hexdigest() == made.sha256
 
@@ -860,7 +861,7 @@ def test_failed_compression_leaves_no_video(
         tools.picture["codec_name"] = "vp9"
     if failure == "exit":
         tools.exits["libx264"] = 1
-    with pytest.raises(FatalError if failure == "size" else RetryableError):
+    with pytest.raises(DoesNotFitError if failure == "size" else RetryableError):
         make_video(timeline(), audio, "run-1", 1, tmp_path)
     assert sum("libx264" in call for call in tools.calls) == 1
     assert files(tmp_path) == sorted(path.name for path in audio)

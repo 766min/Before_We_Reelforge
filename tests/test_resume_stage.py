@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -10,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from test_graph import VIDEO, Run  # type: ignore[import-not-found]
 
-from adapters import users
+from adapters import users, video
 from adapters.persona_records import persona_guide_bytes
 from common.exception_handlers import register_exception_handlers
 from common.exceptions import DoesNotFitError, FatalError
@@ -140,14 +141,29 @@ def test_stored_m03_failure_resumes_without_redoing_voice(
     assert [run.calls.count(name) for name in ("P04", "M01", "M02", "M03")] == [1, 1, 1, 2]
 
 
+@pytest.mark.parametrize("oversized", [False, True])
 def test_too_long_board_is_edited_evaluated_and_rendered_again(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    oversized: bool,
 ) -> None:
     renders: list[int] = []
 
     def render(s: Any) -> Any:
         renders.append(1)
         if len(renders) == 1:
+            if oversized:
+
+                def encode(args: list[str], seconds: int) -> Any:
+                    Path(args[-1]).write_bytes(b"large")
+                    return MagicMock(returncode=0)
+
+                monkeypatch.setattr(video, "_run", encode)
+                monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 4)
+                original = tmp_path / "done.mp4"
+                original.write_bytes(b"large")
+                video._fit_upload(original, 1350, "source")
+                pytest.fail("용량 초과가 승인 단계로 넘어갔습니다.")
             raise DoesNotFitError(TOO_LONG)
         return {**VIDEO, "video_version": 1, "preview_sha256": "2" * 64}
 

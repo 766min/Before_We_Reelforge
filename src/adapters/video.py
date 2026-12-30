@@ -405,7 +405,7 @@ def _fit_upload(path: Path, frames: int, source: str) -> Path:
     if result.returncode or not output.is_file():
         raise RetryableError("영상 용량을 줄이지 못했습니다. 다시 제작해 주세요.")
     if output.stat().st_size > MAX_VIDEO_BYTES:
-        raise FatalError("압축 후에도 100 MB를 초과합니다. 장면을 줄여 다시 제작해 주세요.")
+        raise DoesNotFitError("압축 후에도 100 MB를 초과합니다. 장면을 줄여 다시 제작해 주세요.")
     return output
 
 
@@ -486,7 +486,10 @@ def _made_before(target: Path, frames: int, source: str) -> Video:
     if not note.exists() or note.read_text(encoding="ascii") != sha256:
         raise ManualRequiredError(f"{target.name}이 만든 뒤에 바뀌었는지 사람이 확인해야 합니다.")
     if target.stat().st_size > MAX_VIDEO_BYTES:
-        raise FatalError("저장 영상이 100 MB를 초과합니다. 영상 버전을 올려 다시 만드세요.")
+        raise ManualRequiredError(
+            "저장 영상이 100 MB를 초과합니다. 기존 파일을 보존하고 관리자에게 문의하세요. "
+            "같은 판본은 재개할 수 없습니다."
+        )
     if _problem(target, frames, source):
         raise FatalError(
             f"{target.name}이 이미 있는데 내용이 다릅니다. 영상 버전을 올려 다시 만드세요."
