@@ -2,7 +2,7 @@
 
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import StateSnapshot
 from test_graph import Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 from test_publication_flow import (  # type: ignore[import-not-found]
@@ -36,10 +37,11 @@ from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.publisher import PostResult
 from ports.records import RecordStore
-from reelforge import auth, runs
+from reelforge import auth, publication_schedule, runs
 from reelforge.booking_api import booking_router
 from reelforge.graph import run_status
 from reelforge.publication_flow import build_publication_nodes
+from reelforge.publication_schedule import PublicationCheckRunner
 from reelforge.recovery_nodes import RecoverPublicationNode
 from reelforge.state import Input
 
@@ -59,6 +61,7 @@ class Buffer(Publisher):  # type: ignore[misc]
         self.deletes = 0
         self.stuck = False  # 시각을 바꿔 달라는 요청이 듣지 않는다
         self.published = False
+        self.on_move: Callable[[], None] = lambda: None
 
     def result(self, post_id: str) -> PostResult:
         if self.saved is None:
@@ -79,6 +82,7 @@ class Buffer(Publisher):  # type: ignore[misc]
 
     def move(self, post_id: str, due: datetime) -> Post | None:
         assert self.saved
+        self.on_move()
         if not self.stuck:
             self.saved = Post("scheduled", due, self.saved.content)
         if self.lost:
@@ -172,7 +176,9 @@ class Booked:
         }
         assert run_status(runs.answer(run_id, reply, build, self)) == "SCHEDULED"
         app = FastAPI()
-        app.include_router(booking_router(build, self, self.buffer, BookingCards()))
+        app.include_router(
+            booking_router(build, self, self.buffer, BookingCards(), cast(RecordStore, self.cards))
+        )
         self.app = app
 
     def send(self, text: str) -> None:
@@ -339,16 +345,55 @@ def test_nothing_moves_before_the_booking_is_written_to_notion(booked: Booked) -
         {"Publish Status": "PUBLISHED"},
         {"Buffer Post ID": "other"},
         {"Instagram URL": "https://www.instagram.com/reel/abc/"},
+        {"Video Hash": "d" * 64},  # 여기부터는 승인한 영상이나 판본과 다르다
+        {"Caption": "다른 문구"},
+        {"Storyboard": ["d" * 32]},
+        {"Previous Version": ["d" * 32]},
     ],
 )
 def test_a_card_that_is_not_this_booking_is_not_overwritten(
-    booked: Booked, change: dict[str, str]
+    booked: Booked, change: dict[str, Any]
 ) -> None:
     booked.cards.card.update(change)
     before = dict(booked.cards.card)
     assert booked.post("ADMIN", "time", MOVE) == 409
     assert booked.cards.card == before
     assert booked.buffer.saved and booked.buffer.saved.due_at == APPROVED
+
+
+@pytest.mark.parametrize("change", [{"Video Hash": "d" * 64}, {"Storyboard": ["d" * 32]}])
+def test_a_card_changed_while_moving_is_not_written(booked: Booked, change: dict[str, Any]) -> None:
+    booked.buffer.on_move = lambda: booked.cards.card.update(change)
+    assert booked.post("ADMIN", "time", MOVE) == 502
+    assert booked.buffer.saved and booked.buffer.saved.due_at == LATER
+    assert booked.card() == (APPROVED, "PROCESSING")
+
+
+@pytest.mark.parametrize("again", ["button", "schedule"])
+def test_a_cancel_not_saved_to_the_run_is_not_a_success(
+    booked: Booked, monkeypatch: pytest.MonkeyPatch, again: str
+) -> None:
+    put = PostgresSaver.put
+
+    def lost(self: Any, config: Any, saved: Any, *rest: Any) -> Any:
+        if saved["channel_values"].get("publication") == "CANCELLED":
+            raise RetryableError("끊겼다")
+        return put(self, config, saved, *rest)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(PostgresSaver, "put", lost)
+        assert booked.post("ADMIN", "cancel") == 502
+    assert booked.cards.card["Publish Status"] == "CANCELLED"  # 노션까지는 적었다
+
+    assert booked.post("ADMIN", "time", MOVE) == 409
+    if again == "button":
+        assert booked.post("ADMIN", "cancel") == 204
+    else:
+        assert booked.run_id in publication_schedule._list_candidates()
+        PublicationCheckRunner(booked.build, booked, list_candidates=lambda: [booked.run_id])()
+    after = booked.saved()
+    assert after.values["publication"] == "CANCELLED" and not after.tasks
+    assert booked.buffer.deletes == 1
 
 
 @pytest.mark.parametrize("error", [RetryableError("끊겼다"), ManualRequiredError("모른다")])

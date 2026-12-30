@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Literal, Protocol, cast
+from typing import Annotated, Any, Literal, Protocol, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Path
 from langgraph.types import StateSnapshot
@@ -13,11 +13,17 @@ from adapters import bookings, resources, videos
 from adapters.bookings import Card, Post
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.notifier import Notifier
+from ports.records import RecordStore
 
 from . import runs
 from .auth import Token, current_admin, recheck_admin
 from .contracts.publication import PublicationRequest
-from .publication_flow import _CANCELLED_SYNC, _SCHEDULED_SYNC
+from .publication_flow import (
+    _CANCELLED_SYNC,
+    _SCHEDULED_SYNC,
+    PublicationCardNode,
+    StoreApprovedVideoNode,
+)
 from .publication_nodes import _approved_request, _confirmed_booking
 from .runs import Build
 from .state import State
@@ -43,6 +49,8 @@ class Cards(Protocol):
         known: list[datetime],
         sync: Literal["PROCESSING", "SYNCED", "FAILED", "UNKNOWN"],
         due: datetime | None = None,
+        *,
+        same_video: Callable[[dict[str, Any]], None],
     ) -> datetime: ...
 
 
@@ -57,8 +65,12 @@ def _synced(kind: str, state: State) -> bool:
     return record is not None and record.status == "DONE"
 
 
-def booking_router(build: Build, notifier: Notifier, buffer: Bookings, cards: Cards) -> APIRouter:
+def booking_router(
+    build: Build, notifier: Notifier, buffer: Bookings, cards: Cards, records: RecordStore
+) -> APIRouter:
     router = APIRouter(prefix="/admin/bookings", dependencies=[Depends(current_admin)])
+    # S02와 V01이 쓰는 카드 검사다. check와 write_guard는 stored를 쓰지 않는다
+    approved_card = PublicationCardNode(cast(StoreApprovedVideoNode, None), records)
 
     def change(
         run_id: str, what: str, token: str | None, admin_id: str, act: Callable[..., None]
@@ -73,8 +85,11 @@ def booking_router(build: Build, notifier: Notifier, buffer: Bookings, cards: Ca
             nonlocal changed
             recheck_admin(token)
             waiting = snapshot.interrupts[0].value if snapshot.interrupts else {}
-            if waiting.get("stage") != "V01":
-                raise HTTPException(409, "지금은 바꿀 수 있는 예약이 아니에요.")
+            # 취소를 반영한 V01이 끝났지만 체크포인트를 저장하지 못한 실행. 이어 가기만 하면 된다
+            unsaved = not waiting and [task.name for task in snapshot.tasks] == ["V01"]
+            refused = HTTPException(409, "지금은 바꿀 수 있는 예약이 아니에요.")
+            if waiting.get("stage") != "V01" and not unsaved:
+                raise refused
             state = cast(State, snapshot.values)
             try:
                 request, _ = _approved_request(state)
@@ -83,6 +98,8 @@ def booking_router(build: Build, notifier: Notifier, buffer: Bookings, cards: Ca
                 raise HTTPException(409, str(error)) from None
             if booking.in_progress:
                 raise HTTPException(409, "예약이 아직 처리 중이에요. 잠시 뒤 다시 해 주세요.")
+            if unsaved and entry.status != "CANCELLED":
+                raise refused
             act(state, request, entry)
             changed = True
 
@@ -135,12 +152,18 @@ def booking_router(build: Build, notifier: Notifier, buffer: Bookings, cards: Ca
             videos.save_publication(request, "CANCELLED", buffer_post_id=entry.buffer_post_id)
             bookings.done(cast(int, asked))
 
-        change(run_id, "취소", token, admin_id, act)
+        after = change(run_id, "취소", token, admin_id, act)
         if not _synced(_CANCELLED_SYNC, card):
             raise HTTPException(
                 502,
                 "Buffer 예약은 취소했지만 노션 카드에는 아직 적지 못했어요."
                 " 잠시 뒤에도 노션이 그대로면 실행 복구에서 확인해 주세요.",
+            )
+        if after is None or after.values.get("publication") != "CANCELLED":
+            raise HTTPException(
+                502,
+                "예약은 취소했지만 실행을 마무리하지 못했어요."
+                " 다음 게시 확인 뒤에도 그대로면 실행 복구에서 확인해 주세요.",
             )
 
     @router.post("/{run_id}/time", status_code=204)
@@ -170,12 +193,14 @@ def booking_router(build: Build, notifier: Notifier, buffer: Bookings, cards: Ca
             def note(sync: Literal["SYNCED", "FAILED", "UNKNOWN"]) -> None:
                 """적지 못해도 카드는 PROCESSING으로 남아 맞는 것처럼 보이지 않는다."""
                 try:
-                    cards.write(card, [*known, due], sync)
+                    cards.write(card, [*known, due], sync, same_video=same_video)
                 except ReelforgeError as error:
                     logger.warning("노션 동기화 상태를 남기지 못함: %s %s", run_id, error)
 
             try:
-                shown = cards.write(card, known, "PROCESSING").replace(second=0, microsecond=0)
+                same_video = approved_card.write_guard(approved_card.check(state)).validate
+                shown = cards.write(card, known, "PROCESSING", same_video=same_video)
+                shown = shown.replace(second=0, microsecond=0)
             except RetryableError:
                 raise HTTPException(
                     503, "노션에 연결하지 못해 시각을 바꾸지 않았어요. 잠시 뒤 다시 해 주세요."
@@ -199,7 +224,7 @@ def booking_router(build: Build, notifier: Notifier, buffer: Bookings, cards: Ca
                 )
             bookings.done(asked)
             try:
-                cards.write(card, [*known, due], "SYNCED", due)
+                cards.write(card, [*known, due], "SYNCED", due, same_video=same_video)
             except ReelforgeError as error:
                 logger.warning("옮긴 시각을 노션에 적지 못함: %s %s", run_id, error)
                 unwritten = True

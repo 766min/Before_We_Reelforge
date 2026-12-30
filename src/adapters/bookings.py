@@ -4,6 +4,7 @@
 """
 
 import json
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -100,8 +101,12 @@ class BookingCards:
         known: list[datetime],
         sync: Literal["PROCESSING", "SYNCED", "FAILED", "UNKNOWN"],
         due: datetime | None = None,
+        *,
+        same_video: Callable[[dict[str, Any]], None],
     ) -> datetime:
         """동기화 상태를 적고, due가 있으면 예약 시각도 함께 바꾼다. 쓰기 전의 시각을 돌려준다.
+
+        same_video는 쓰기 직전에 읽은 카드가 승인한 영상과 판본 그대로인지 보고, 아니면 예외를 낸다.
 
         set_publish_info는 예약한 뒤의 시각 변경을 막는다. 여기서는 이 예약의 카드이고, 적힌 시각이
         known(승인했거나 팀장이 옮긴 시각)일 때만 쓴다. 다르면 사람이 고친 것이라 덮지 않는다.
@@ -125,6 +130,7 @@ class BookingCards:
                 or any(notion._shown(row, name) for name in ("Instagram URL", "Published At"))
             ):
                 raise ManualRequiredError("노션 카드의 상태가 이 예약과 다릅니다.")
+            same_video(row)
             shown = [at for at in known if notion._holds(row, "Scheduled At", at)]
             if not shown:
                 raise ManualRequiredError("노션 카드의 예약 시각을 누가 따로 고쳤습니다.")

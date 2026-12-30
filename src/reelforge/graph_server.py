@@ -100,7 +100,7 @@ def graph_app_from_env() -> FastAPI:
             extra_routers=(
                 selection_router(build, notifier, find_body),
                 review_router(build, notifier),
-                booking_router(build, notifier, BufferBookings(), BookingCards()),
+                booking_router(build, notifier, BufferBookings(), BookingCards(), services.records),
                 recovery_router(
                     build, notifier, publisher=services.publisher, records=services.records
                 ),
