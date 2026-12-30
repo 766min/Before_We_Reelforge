@@ -113,6 +113,8 @@ class BookingNode:
     read_video: Callable[[VideoRef], bytes]
     can_share: Callable[[State], bool]
     set_schedule: Callable[[State, datetime], None] | None = None
+    # 바로 올리기의 시각을 적은 뒤, 예약 직전에 카드와 공유 조건을 다시 본다
+    check_schedule: Callable[[State, datetime], bool] | None = None
 
     def __call__(self, s: State) -> Update:
         request, approval = _approved_request(s)
@@ -167,10 +169,15 @@ class BookingNode:
                 resources.extend(claim)
 
                 def confirm(at: datetime) -> None:
-                    if self.set_schedule is None:
+                    if self.set_schedule is None or self.check_schedule is None:
                         raise FatalError("바로 올리기의 게시 카드 저장 기능이 필요합니다.")
                     videos.save_publication(request, "UNKNOWN", scheduled_at=at)
                     self.set_schedule(s, at)
+                    _approved_video(s, request, approval)
+                    if self.check_schedule(s, at) is not True:
+                        raise FatalError(
+                            "예약 직전에 공유 조건이 바뀌었습니다. 게시물을 예약하지 않았습니다."
+                        )
                     resources.extend(claim)
 
                 return self._send(

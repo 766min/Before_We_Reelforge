@@ -612,8 +612,7 @@ class PublicationCardNode:
             return None
         return datetime.fromisoformat(previous.publish_at)
 
-    def check_new_booking(self, s: State) -> dict[str, Any]:
-        """새 예약 전용 검사. 같은 시각이어도 기존 예약·게시 근거를 무시하지 않는다."""
+    def _unbooked_row(self, s: State) -> dict[str, Any]:
         row = self.check(s)
         if (
             row.get("Publish Status") not in ("NOT_STARTED", "READY_TO_SCHEDULE")
@@ -623,6 +622,16 @@ class PublicationCardNode:
             raise ManualRequiredError(
                 "Notion 카드에 기존 예약·게시 근거가 있습니다. 새로 예약하지 않고 확인하세요."
             )
+        return row
+
+    def check_confirmed_booking(self, s: State, due: datetime) -> None:
+        """전송 뒤 정한 시각을 적은 카드가 예약 직전에도 그대로인지 본다."""
+        if not _scheduled_at_matches(self._unbooked_row(s), due.isoformat()):
+            raise ManualRequiredError("Notion에서 전송 후 정한 예약 시각을 확인하세요.")
+
+    def check_new_booking(self, s: State) -> dict[str, Any]:
+        """새 예약 전용 검사. 같은 시각이어도 기존 예약·게시 근거를 무시하지 않는다."""
+        row = self._unbooked_row(s)
         if s.get("publish_asap"):
             columns = ("Scheduled At", "date:Scheduled At:start", "date:Scheduled At:end")
             shown = any(row.get(column) not in (None, "") for column in columns)
@@ -639,8 +648,6 @@ class PublicationCardNode:
         expected: ScheduleExpectation = self._replaced_time(s, row) or "empty"
         confirmed: State = {**s, "publish_at": due.isoformat()}
         self._write_time(confirmed, s["notion_id"], expected, self.write_guard(row))
-        if not _scheduled_at_matches(self.check(s), due.isoformat()):
-            raise ManualRequiredError("Notion에서 전송 후 정한 예약 시각을 확인하세요.")
 
 
 def _scheduled_at_matches(row: dict[str, Any], publish_at: str) -> bool:
@@ -1023,10 +1030,14 @@ def build_publication_nodes(
         card.check_new_booking(s)
         return can_share(s)
 
+    def confirmed_gate(s: State, due: datetime) -> bool:
+        card.check_confirmed_booking(s, due)
+        return can_share(s)
+
     return PublicationNodes(
         stored,
         card,
-        BookingNode(publisher, storage.read, gate, card.confirm_time),
+        BookingNode(publisher, storage.read, gate, card.confirm_time, confirmed_gate),
         PublicationResultNode(publisher),
         PublishRecordNode(publisher, records, require_ledger=True),
     )

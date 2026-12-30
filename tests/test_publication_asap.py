@@ -66,6 +66,7 @@ class Service:
     def __init__(self) -> None:
         self.upload = timedelta()
         self.gate = timedelta()  # 예약 직전 공유 확인에 걸리는 시간
+        self.shared = True
         self.lost = False
         self.created: list[datetime] = []
 
@@ -96,7 +97,7 @@ class Service:
     def can_share(self, state: object) -> bool:
         global offset
         offset += self.gate
-        return True
+        return self.shared
 
     def put(self, request: httpx.Request) -> httpx.Response:
         global offset
@@ -302,6 +303,13 @@ def test_a_chosen_time_that_passes_during_upload_is_not_moved(flow: Flow, servic
 
 def test_asap_picks_the_time_after_a_slow_check(flow: Flow, service: Service) -> None:
     service.gate = timedelta(minutes=5)
+    update = flow.cards.set_publish_info
+
+    def saved(*args: Any, **kwargs: Any) -> None:
+        service.gate = timedelta()  # 시각을 정한 뒤의 마지막 확인은 여유 안에 끝난다
+        update(*args, **kwargs)
+
+    flow.cards.set_publish_info = saved
     assert flow.approve("asap") == 200
 
     (due,) = service.created
@@ -326,6 +334,37 @@ def test_asap_does_not_book_when_saving_the_time_outlasts_the_margin(
     assert entry and entry.status == "FAILED"
     (listed,) = [row for row in progress.runs(None) if row.run_id == flow.run_id]
     assert (listed.error, listed.publish_at) == ("ScheduleExpired", None)
+
+
+@pytest.mark.parametrize(
+    ("change", "ledger"),
+    [("sharing", "FAILED"), ("approval", "FAILED"), ("time", "UNKNOWN"), ("post", "UNKNOWN")],
+)
+def test_asap_checks_again_after_the_time_is_saved(
+    flow: Flow, service: Service, change: str, ledger: str
+) -> None:
+    update = flow.cards.set_publish_info
+
+    def changed_while_saving(*args: Any, **kwargs: Any) -> None:
+        update(*args, **kwargs)
+        if change == "sharing":
+            service.shared = False
+        elif change == "approval":
+            withdrawn = videos.Review(
+                flow.run_id, 2, flow.run_id, 1, "discard", flow.run_id, datetime.now(UTC), "회수"
+            )
+            videos.add_review(withdrawn)
+        elif change == "time":
+            flow.cards.card["date:Scheduled At:start"] = "2099-12-25T00:00:00+00:00"
+        else:
+            flow.cards.card["Buffer Post ID"] = "other"
+
+    flow.cards.set_publish_info = changed_while_saving
+    assert flow.approve("asap") == 200
+
+    assert not service.created
+    entry = videos.publication(flow.run_id)
+    assert entry and entry.status == ledger
 
 
 def test_a_fixed_approval_sent_again_is_rejected(flow: Flow, service: Service) -> None:

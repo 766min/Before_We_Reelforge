@@ -129,7 +129,7 @@ TIL 확인, 콘티 고르기, 영상 확인, 저장 확인, 게시 확인, 실�
 영상 확인에서 게시 시각을 정해 승인하면 [그래프](../src/reelforge/graph.py)가 저장을 마친 뒤 Buffer에 예약합니다. 영상 확인 화면([#215](https://github.com/766min/Before_We_Reelforge/pull/215)), 예약([#221](https://github.com/766min/Before_We_Reelforge/pull/221)), 운영 그래프([#236](https://github.com/766min/Before_We_Reelforge/pull/236))는 머지됐습니다. 실제 계정으로 첫 예약을 확인하는 일은 남았습니다.
 
 - 게시 시각은 바로 올리기, 5분 뒤, 10분 뒤 중에서 고르거나 한국 시각(KST)으로 직접 넣습니다([#303](https://github.com/766min/Before_We_Reelforge/pull/303)).
-- **바로 올리기**([#345](https://github.com/766min/Before_We_Reelforge/issues/345))는 승인할 때 시각을 정하지 않습니다. 영상 전송과 예약 전 확인이 끝난 때부터 2~3분 뒤의 정각 분을 [Buffer 어댑터](../src/adapters/buffer.py)가 정하고, DB와 노션 카드에 적은 다음 예약합니다. Buffer 가이드에서 최소 여유 시간은 찾지 못해 이 여유는 우리가 정한 값이며 실제 계정에서는 확인하지 않았습니다.
+- **바로 올리기**([#345](https://github.com/766min/Before_We_Reelforge/issues/345))는 승인할 때 시각을 정하지 않습니다. 영상 전송과 예약 전 확인이 끝난 때부터 2~3분 뒤의 정각 분을 [Buffer 어댑터](../src/adapters/buffer.py)가 정하고, DB와 노션 카드에 적은 다음, 영상 승인·공유 조건과 노션의 시각·예약 근거를 다시 확인하고 예약합니다. Buffer 가이드에서 최소 여유 시간은 찾지 못해 이 여유는 우리가 정한 값이며 실제 계정에서는 확인하지 않았습니다.
 - 정한 시각(5분 뒤, 10분 뒤, 직접 입력)은 바꾸지 않습니다. 전송이 늦어 시각이 지나면 예약하지 않고 실행이 `FAILED`로 멈추며, 진행 상황과 알림에 게시 시각이 지났다고 나옵니다. 지금은 화면에서 그 영상을 다시 예약할 수 없습니다([#346](https://github.com/766min/Before_We_Reelforge/issues/346)).
 - 팀원과 팀장이 승인하고 게시 시각을 정할 수 있습니다([권한 표](schema.md#역할과-권한)).
 - 품질 검사를 통과하지 못한 영상은 팀장도 승인할 수 없습니다. 게시 시각은 미래여야 합니다. 이 규칙은 화면이 아니라 그래프의 `review`(H02)가 정합니다.
