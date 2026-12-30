@@ -3,9 +3,12 @@
 from typing import Any
 from unittest.mock import Mock
 
+import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from common.exception_handlers import register_exception_handlers
+from common.exceptions import ManualRequiredError, RetryableError
 from reelforge import adoption_api
 from reelforge.adoption_ids import request_id
 from reelforge.auth import current_admin
@@ -49,6 +52,8 @@ def test_adoption_reply_uses_session_admin_and_rejects_invalid_requests(monkeypa
         "reviewer_id": "admin-1",
         "role": "ADMIN",
     }
+    assert callable(kwargs.pop("on_adopted"))
+    assert callable(kwargs.pop("defer_notice"))
     assert kwargs.pop("check") and kwargs == {"expected_stage": "H00"}
     assert not calls
     monkeypatch.setattr(adoption_api, "answer", Mock(side_effect=StaleAnswerError("private")))
@@ -85,3 +90,33 @@ def test_generated_h00_request_and_long_run_id_are_accepted(monkeypatch: Any) ->
     assert response.status_code == 200
     assert reply.call_args.args[0] == run_id
     assert reply.call_args.args[1]["request_id"] == generated
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [(RetryableError("private"), "FAILED"), (ManualRequiredError("private"), "MANUAL_REQUIRED")],
+)
+def test_generation_failure_reports_only_confirmed_adoption(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception, expected: str
+) -> None:
+    def fail(*args: Any, **kwargs: Any) -> None:
+        if stored:
+            kwargs["on_adopted"](True)
+        raise failure
+
+    monkeypatch.setattr(adoption_api, "answer", fail)
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(adoption_api.adoption_router(Mock(), Mock()))
+    app.dependency_overrides[current_admin] = lambda: "admin-1"
+    path = "/admin/til-adoptions/run-1"
+    body = {"request_id": "request-1", "decision": "approve"}
+    with TestClient(app) as client:
+        stored = False
+        rejected = client.post(path, json=body)
+        assert rejected.status_code == (503 if isinstance(failure, RetryableError) else 500)
+        assert "adoption_saved" not in rejected.json()
+        stored = True
+        accepted = client.post(path, json=body)
+        assert accepted.status_code == 200
+        assert accepted.json() == {"run_status": expected, "working": False, "adoption_saved": True}

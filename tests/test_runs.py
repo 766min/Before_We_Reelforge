@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from multiprocessing import get_context
 from pathlib import Path
+from threading import Event
 from time import monotonic, sleep
 from typing import Any, cast
 from unittest.mock import Mock
@@ -22,7 +23,7 @@ from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge.auth import COOKIE, current_admin
 from reelforge.graph import run_status
-from reelforge.runs import Build, StaleAnswerError, answer, proceed, start
+from reelforge.runs import Build, StaleAnswerError, _approved, answer, proceed, start
 from reelforge.server import ORIGIN, create_app
 from reelforge.state import Input, State
 
@@ -359,6 +360,149 @@ def test_adoption_http_answer_resumes_saved_run(
         assert "P04" in run.calls
     assert client.post(path, json=body).status_code == 409
     assert client.post(path, json={**body, "request_id": "wrong"}).status_code == 409
+
+
+@pytest.mark.parametrize("case", ["waiting", "failed", "start_error"])
+def test_adoption_outcome_before_notice(
+    run_id: str, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from common.notifications import Alert
+    from reelforge import waiting
+
+    monkeypatch.setattr(waiting, "WAIT_SECONDS", 3)
+    sending, release = Event(), Event()
+    saved: list[object] = []
+
+    def send(text: str) -> None:
+        if not text.startswith((Alert.CHECK_VIDEO, Alert.FAILED)):
+            return
+        sending.set()
+        assert release.wait(10)
+
+    def write(state: State) -> Any:
+        if case == "failed":
+            raise RetryableError("generation")
+        return {"phase": "GENERAL", "expected": ["a@1", "b@1", "c@1"]}
+
+    run = Run(
+        check_adoption=lambda s: checked("ADOPTED" if s.get("answers") else "ASK", "확인 필요"),
+        save_adoption=saved.append,
+        P04=write,
+    )
+    build = on_db(run)
+    asked = start(first(run_id), build, QUIET).interrupts[0].value
+    started = run_records.started
+
+    def record(key: str, node: str, status: str) -> None:
+        if case == "start_error" and node == "P04":
+            raise RetryableError("record")
+        started(key, node, status)
+
+    monkeypatch.setattr(run_records, "started", record)
+    admin = users.User("u1", "u1@x.y", "ADMIN", None, None)
+    monkeypatch.setattr(users, "find", {"admin-token": admin}.get)
+    app = create_app(adoption=(build, Mock(send=send)))
+    body = {"request_id": asked["request_id"], "decision": "approve"}
+    with (
+        TestClient(app, base_url=ORIGIN, cookies={COOKIE: "admin-token"}) as client,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        pending = pool.submit(client.post, f"/admin/til-adoptions/{run_id}", json=body)
+        try:
+            if case != "start_error":
+                assert sending.wait(5)
+            response = pending.result(timeout=5)
+            assert response.status_code == 200
+            if case == "waiting":
+                assert response.json() == {"run_status": "PENDING_APPROVAL"}
+            else:
+                assert response.json() == {
+                    "run_status": "FAILED",
+                    "working": False,
+                    "adoption_saved": True,
+                }
+        finally:
+            release.set()
+    if case == "start_error":
+        assert "P04" not in run.calls
+        monkeypatch.setattr(run_records, "started", started)
+        resumed = proceed(run_id, build, QUIET)
+        assert resumed.interrupts[0].value["stage"] == "H02"
+        assert len(resumed.values["answers"]) == len(saved) == run.calls.count("P04") == 1
+
+
+def test_adoption_ack_waits_for_save_but_not_generation(
+    run_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from adapters import run_views
+    from reelforge import waiting
+
+    monkeypatch.setattr(waiting, "WAIT_SECONDS", 0.05)
+    saving, commit, writing, release = Event(), Event(), Event(), Event()
+    saved: list[object] = []
+
+    def save(target: object) -> None:
+        saving.set()
+        assert commit.wait(15)
+        saved.append(target)
+
+    def write(state: State) -> Any:
+        writing.set()
+        assert release.wait(15)
+        return {"phase": "GENERAL", "expected": ["a@1", "b@1", "c@1"]}
+
+    run = Run(
+        check_adoption=lambda s: checked("ADOPTED" if s.get("answers") else "ASK", "확인 필요"),
+        save_adoption=save,
+        P04=write,
+    )
+    build = on_db(run)
+    asked = start(first(run_id), build, QUIET).interrupts[0].value
+    admin = users.User("u1", "u1@x.y", "ADMIN", None, None)
+    monkeypatch.setattr(users, "find", {"admin-token": admin}.get)
+    path = f"/admin/til-adoptions/{run_id}"
+    body = {"request_id": asked["request_id"], "decision": "approve"}
+    app = create_app(adoption=(build, QUIET))
+    with (
+        TestClient(app, base_url=ORIGIN, cookies={COOKIE: "admin-token"}) as client,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        pending = pool.submit(client.post, path, json=body)
+        try:
+            assert saving.wait(5)
+            assert not writing.wait(0.15) and not pending.done()
+            commit.set()
+            assert writing.wait(5)
+            response = pending.result(timeout=2)
+            assert response.status_code == 200
+            assert response.json() == {
+                "run_status": "DRAFT",
+                "adoption_saved": True,
+                "working": True,
+            }
+            with run_views.open_to_read() as saver:
+                graph = build(saver)
+                latest = graph.get_state({"configurable": {"thread_id": run_id}})
+                pinned = graph.get_state(latest.config)
+            assert pinned.next == ("P04",) and pinned.values["til_adoption"] == "ADOPTED"
+            assert pinned.values["answers"][-1]["target"] == asked["request_id"]
+            submitted = {**body, "reviewer_id": "u1"}
+            assert _approved(pinned, run_id, submitted)
+            for field in ("request_id", "reviewer_id", "decision", "feedback"):
+                assert not _approved(pinned, run_id, {**submitted, field: "different"})
+            assert not _approved(pinned, run_id + "_other", submitted)
+            assert client.post(path, json=body).status_code == 503
+        finally:
+            commit.set()
+            release.set()
+
+    fresh = Run(save_adoption=saved.append)
+    resumed = proceed(run_id, on_db(fresh), QUIET)
+    assert resumed.interrupts[0].value["stage"] == "H02"
+    assert len(resumed.values["answers"]) == len(saved) == run.calls.count("P04") == 1
+    assert not fresh.calls
+    with pytest.raises(StaleAnswerError):
+        answer(run_id, body, on_db(fresh), QUIET, expected_stage="H00")
 
 
 @pytest.mark.parametrize(("role", "expected"), [(None, 401), ("USER", 403)])

@@ -131,6 +131,30 @@ test("승인은 의견 없이 보낼 수 있다", async () => {
   expect(notices[0].error).toBe(false);
 });
 
+test.each([
+  { run_status: "DRAFT", working: true, message: /승인을 저장했어요. 제작 중이에요/ },
+  { run_status: "FAILED", working: false, message: /승인은 저장됐지만 제작이 멈췄어요/ },
+  { run_status: "MANUAL_REQUIRED", working: false, message: /승인은 저장됐지만 제작이 멈췄어요/ },
+])("저장된 승인과 제작 상태를 구분한다 ($run_status)", async ({ run_status, working, message }) => {
+  const { sent, notices } = await open([200, { run_status, adoption_saved: true, working }]);
+  answer(APPROVE);
+  const result = await screen.findByText(message);
+  expect(result.textContent).toMatch(/실행 복구.*run-1/);
+  expect(notices).toEqual([{ text: result.textContent, error: !working }]);
+  expect(screen.queryByLabelText(APPROVE)).toBeNull();
+  expect(sent).toHaveLength(1);
+});
+
+test.each([{}, { working: true }, { adoption_saved: true }, { adoption_saved: true, working: false }])(
+  "DRAFT에 저장과 진행 증거가 부족하면 성공으로 알리지 않는다 (%j)",
+  async (flags) => {
+    const { notices } = await open([200, { run_status: "DRAFT", ...flags }]);
+    answer(APPROVE);
+    await screen.findByText(/저장됐는지 알 수 없어요/);
+    expect(notices[0].error).toBe(true);
+  },
+);
+
 test("반려는 이유를 적어야 보낸다", async () => {
   const { sent } = await open([200, { run_status: "DISCARDED" }]);
   fireEvent.click(screen.getByLabelText(REJECT));
