@@ -10,7 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict
+from pydantic import AfterValidator, BaseModel, ConfigDict, ValidationError
 
 from adapters import adoptions, storyboards, til_evaluations, uploads
 from adapters.db import connect
@@ -147,20 +147,45 @@ def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+# Only fixed validator messages may select a diagnostic. Never interpolate model keys or values.
+_REPLY_ERRORS = {
+    "duplicate reply field": "JSON 중복 필드",
+    "restricted assessment": "전송 제한",
+    "Unknown storyboard location": "evidence[].ref 또는 findings[].field 위치 불일치",
+    "Invalid ref": "evidence[].ref 형식",
+    "Invalid source revision or evidence number": "evidence[].ref 판본 또는 번호",
+    "Mismatched observation text": "evidence[].text 콘티 인용 불일치",
+    "Mismatched source evidence": "evidence[].ref/text 원문 근거 불일치",
+    "Duplicate evidence ref": "evidence[].ref 중복",
+    "Unknown evidence": "findings[].evidence_refs 미등록 근거",
+    "Missing references": "findings[].evidence_refs 누락",
+    "Invalid area score": "areas 점수 범위",
+    "Missing area": "areas 항목 누락",
+    "Unknown or duplicate area": "areas 항목 오류",
+    "Inconsistent facts breakdown": "areas.facts/evidence_points 배점 불일치",
+    "Expected all nine gates": "gates 항목 불일치",
+    "revision requires a finding": "findings 수정 근거 누락",
+}
+
+
 def _score(answer: str, packet: IndependentInput, expected: Request, evaluator: str) -> Result:
+    reason = "JSON 형식"
     try:
         parsed = _Assessment.model_validate(
             json.loads(answer, object_pairs_hook=_unique_json_object)
         )
+        reason = "응답 보안 검사"
         if not is_safe_text(answer) or _leaks(parsed.model_dump()):
             raise ValueError("restricted assessment")
         event = PersonaEvent(packet.target, f"ev-{expected.request_id}", evaluator, expected)
+        reason = "evidence[] 근거 형식"
         evidence = tuple(
             (Observation if item.ref.startswith("board:") else Evidence)(
                 packet.target, item.ref, item.text
             )
             for item in parsed.evidence
         )
+        reason = "findings[] 지적 형식"
         findings = tuple(
             Finding(
                 f"f{i}",
@@ -173,6 +198,7 @@ def _score(answer: str, packet: IndependentInput, expected: Request, evaluator: 
             )
             for i, item in enumerate(parsed.findings, 1)
         )
+        reason = "평가 입력 또는 판정 검증"
         result = evaluate(
             packet,
             EvaluationFindings(event, evidence, findings),
@@ -186,9 +212,15 @@ def _score(answer: str, packet: IndependentInput, expected: Request, evaluator: 
         if result.score.decision == "REVISE" and not result.report.findings:
             raise ValueError("revision requires a finding")
         return result
-    except (ValueError, RecursionError):
-        # Validator paths as well as answer values can contain supplied text.
-        raise RetryableError("콘티 평가 응답의 형식 또는 근거가 맞지 않습니다.") from None
+    except ValidationError as error:
+        location = error.errors(include_input=False, include_context=False)[0]["loc"]
+        field = location[0] if location and location[0] in _Assessment.model_fields else "$"
+        reason = f"{field} 필드 형식"
+    except RecursionError:
+        reason = "응답 중첩 깊이"
+    except ValueError as error:
+        reason = _REPLY_ERRORS.get(str(error), reason)
+    raise RetryableError(f"콘티 평가 응답의 형식 또는 근거가 맞지 않습니다. ({reason})")
 
 
 def _graph_result(saved: StoredEvaluation) -> GraphResult:

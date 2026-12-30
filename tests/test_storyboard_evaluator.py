@@ -253,25 +253,39 @@ def test_callable_returns_graph_verdict_and_persists_the_assessment(
     assert {"answer", "comment", "revision", "author"}.isdisjoint(transmitted["context"])
 
 
-@pytest.mark.parametrize("defect", ["json", "citation", "timeout"])
+@pytest.mark.parametrize(
+    ("defect", "diagnostic"),
+    [
+        ("json", "JSON 형식"),
+        ("citation", "evidence[].text"),
+        ("schema", "gates 필드 형식"),
+        ("extra", "$ 필드 형식"),
+        ("source", "evidence[].ref/text"),
+        ("timeout", "모델 호출"),
+    ],
+)
 def test_retry_uses_the_same_pending_request_without_inventing_a_result(
-    case: Case, defect: str
+    case: Case, defect: str, diagnostic: str
 ) -> None:
     node, state, judge, ledger = case
     answer = judge.answer
     assert isinstance(answer, dict)
     if defect == "json":
         judge.answer = "not JSON: untrusted detail"
-    elif defect == "citation":
-        judge.answer = answer | {
-            "evidence": [{"ref": "board:s1.screen", "text": "untrusted detail"}]
-        }
+    elif defect == "schema":
+        judge.answer = answer | {"gates": {"untrusted detail": "invalid"}}
+    elif defect == "extra":
+        judge.answer = answer | {"untrusted detail": "invalid"}
+    elif defect in ("citation", "source"):
+        ref = "board:s1.screen" if defect == "citation" else "TIL-DOC-001@1#1"
+        judge.answer = answer | {"evidence": [{"ref": ref, "text": "untrusted detail"}]}
     else:
         judge.timeout = True
 
     with pytest.raises(RetryableError) as raised:
         node(state)
     assert "untrusted detail" not in str(raised.value)
+    assert diagnostic in str(raised.value)
     assert len(ledger.requests) == 1 and not ledger.saved
     pending = ledger.requests[0][0].request_id
     judge.answer, judge.timeout = answer, False
