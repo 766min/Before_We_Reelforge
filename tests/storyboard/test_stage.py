@@ -14,7 +14,7 @@ import pytest
 from common.exceptions import RetryableError
 from storyboard.direction import _THINGS
 from storyboard.pilot import DiagramScene, Scene, TitleCardScene
-from storyboard.stage import FLOOR, HELD, PLACE_NAMES, stage
+from storyboard.stage import FLOOR, HELD, PLACE_NAMES, check, stage
 
 ROOT = Path(__file__).parents[2]
 REFERENCES: dict[str, Any] = json.loads(
@@ -156,7 +156,9 @@ def broken(change: str) -> dict[str, Any]:
         made["shots"][0]["on"] = "hash"
     if change == "camera after removal":
         made["shots"].append({"caption": 2, "size": "close", "on": "raw", "move": "still"})
-        push["caption"], made["cues"][2]["caption"] = 1, 1
+        made["cues"] = made["cues"][:2]  # glow는 2번에 나타나는 해시를 쓰므로 뺀다
+        made["props"] = [raw]
+        push["caption"] = 1
     if change == "no camera":
         made["shots"] = []
     if change == "camera on nothing":
@@ -202,9 +204,19 @@ def test_a_direction_that_cannot_be_trusted_is_asked_once_more_then_dropped(chan
     assert len(generate.asked) == 2
 
 
-@pytest.mark.parametrize("target, passes", [("box", True), ("vol", False)])
-def test_a_removal_belongs_to_the_thing_named_before_it(target: str, passes: bool) -> None:
-    said = "컨테이너를 지우면 볼륨은 남아요."
+@pytest.mark.parametrize(
+    "said, quote, target, passes",
+    [
+        ("컨테이너를 지우면 볼륨은 남아요.", "컨테이너를 지우면", "box", True),
+        ("컨테이너를 지우면 볼륨은 남아요.", "컨테이너를 지우면", "vol", False),
+        ("컨테이너 볼륨 삭제", "컨테이너 볼륨 삭제", "box", False),
+        ("컨테이너 안의 데이터를 지우면 돼요.", "컨테이너 안의 데이터를 지우면", "box", False),
+        ("컨테이너를 지울 수 있어요.", "컨테이너를 지울", "box", False),
+    ],
+)
+def test_a_removal_belongs_to_the_thing_named_before_it(
+    said: str, quote: str, target: str, passes: bool
+) -> None:
     scene = {"narration": said, "subtitle": "무엇이 남을까?", "visual": {}, "captions": [said]}
     direction = {
         "place": "warehouse",
@@ -212,13 +224,26 @@ def test_a_removal_belongs_to_the_thing_named_before_it(target: str, passes: boo
             prop("box", "container", "컨테이너", "left"),
             prop("vol", "drum", "볼륨", "right"),
         ],
-        "cues": [{"caption": 0, "do": "vanish", "prop": target, "evidence": said}],
+        "cues": [{"caption": 0, "do": "vanish", "prop": target, "evidence": quote}],
         "shots": [{"caption": 0, "size": "wide", "on": "all", "move": "still"}],
     }
 
     made = run({"title": "볼륨", "scenes": [scene]}, Fake([direction], [direction]))
 
     assert (made[0] is not None) is passes
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [("camera before it appears", "hidden"), ("camera after removal", "hidden")],
+)
+def test_the_camera_check_itself_rejects_it(change: str, reason: str) -> None:
+    reference: dict[str, Any] = HASHING
+    (scene,) = scenes_of(reference["scenes"])
+    corpus = "원문해시"
+
+    with pytest.raises(ValueError, match=reason):
+        check(broken(change), scene, 3, corpus)
 
 
 def test_the_second_answer_is_used_when_the_first_is_wrong() -> None:

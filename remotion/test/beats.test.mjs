@@ -57,8 +57,8 @@ test("비교의 양쪽에서 단위가 같고 값이 다른 수치를 찾는다"
   assert.deepEqual(values("전: 1,000건", "후: 500건"), [1000, 500]);
   assert.deepEqual(values("전: 장소 7곳, 장면 0.6초", "후: 장소 7곳, 장면 0.2초"), [0.6, 0.2]);
   assert.equal(values("전: 장소 7곳, 장면 0.6초", "후: 장소 3곳, 장면 0.2초"), null);
-  assert.equal(values("-5%", "-10%"), null);
-  assert.equal(values("1,00건", "1,50건"), null);
+  for (const [left, right] of [["-5%", "-10%"], ["1,00건", "1,50건"], ["3만 5,000원", "3만 1,000원"], ["1/3초", "1/5초"], ["10–20%", "10–40%"], ["10—20%", "10—30%"], ["10에서 20%", "10에서 40%"], ["±5%", "±10%"], ["- 5%", "- 10%"]])
+    assert.equal(values(left, right), null, left);
   assert.deepEqual(values("작업: 13분 40초", "제한: 20분"), [820, 1200]);
   assert.equal(values("200: 성공", "404: 못 찾음"), null);
   assert.equal(values("7곳", "3초"), null);

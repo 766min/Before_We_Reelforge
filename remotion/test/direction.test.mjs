@@ -101,3 +101,16 @@ test("아직 없거나 사라진 소품의 빈자리는 비추지 않는다", ()
   assert.deepEqual(after.cuts.map(({ on }) => on), ["a", "actor"]);
   assert.equal(propAt(after, stays.props[0], after.cuts[1].from).size, 0);
 });
+
+test("비추는 소품이 도중에 사라져도 짧은 컷을 만들지 않는다", () => {
+  for (const [on, other] of [["a", "actor"], ["b", "a"]]) {
+    const made = {
+      ...plan, props: [box("a", -1), box("b", 1)],
+      cues: [{ at: ["step", 0, 0], do: "vanish", prop: "a" }],
+      shots: [{ at: ["step", 0, 0], size: "close", on, with: other, move: "still", high: 0 }],
+    };
+    const { cuts } = resolve({ ...sceneOf(300), direction: made }, made);
+    assert(cuts.every(({ from, to }) => to - from >= 36));
+    assert.deepEqual([cuts.at(-1).on, cuts.at(-1).with], on === "a" ? ["actor", undefined] : ["b", undefined]);
+  }
+});

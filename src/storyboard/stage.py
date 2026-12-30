@@ -28,7 +28,7 @@ from storyboard.direction import (
 from storyboard.pilot import Scene
 
 # 지시나 검사 기준을 바꾸면 올린다. 저장해 둔 연출을 다시 쓸지 이 값으로 가른다
-VERSION = "stage@2"
+VERSION = "stage@3"
 PLACE_NAMES = (*PLACES, "office", "cafe")
 FLOOR = (
     "container",
@@ -68,7 +68,8 @@ JSON 하나만 출력한다: {{"scenes": [장면마다 하나, 순서대로]}}
   do: hold put point look think gasp shrug cheer self sit nod wave push vanish glow pop shake
   sleep waver link send loop. put, link, send는 to가 필요하다. 들고 있지 않은 것은 put할 수 없다.
   push(밀어 없앰)와 vanish(사라짐)는 evidence에 그 장면의 대사나 화면 글에서 지움·사라짐을
-  단정한 구절을 그대로 옮긴다. 그 구절에는 지우는 말 바로 앞에 그 소품의 이름(label)이 있어야 한다.
+  단정한 구절을 그대로 옮긴다. 구절에는 "컨테이너를 지우면"처럼 지우는 말 바로 앞에
+  그 소품의 이름(label)이 있어야 한다.
   "사라질 수 있다", "사라질까?"는 waver나 think로 그린다.
 - shots: {{"caption", "size", "on", "with", "move"}} 1~4개.
   size: close detail medium wide. on: all, actor 또는 소품 id. with: null, actor 또는 소품 id.
@@ -126,15 +127,19 @@ def _require(ok: object, reason: str) -> None:
 
 
 def _about(quote: str, target: str, props: dict[str, _Prop]) -> bool:
-    """지우거나 사라진다는 말의 대상이 target인지. 그 말 앞의 같은 절에서 마지막에 부른 소품이다."""
+    """지우거나 사라진다는 말 바로 앞(조사만 허용)에서 부른 소품이 target인지.
+
+    "캐시 데이터 삭제"는 데이터를 지우는 것이라 캐시는 받지 않는다.
+    """
     for gone in re.finditer(f"{_RELATIONS['remove']}|{_RELATIONS['lost']}", quote):
-        before = _plain(re.split(r"[.?!,]", quote[: gone.start()])[-1])
-        named = []
-        for prop in props.values():
-            for name in (_plain(prop.label), _CALLED.get(prop.kind, "")):
-                if name and (at := before.rfind(name)) >= 0:
-                    named.append((at + len(name), len(name), prop.id))
-        if named and max(named)[2] == target:
+        before = _plain(quote[: gone.start()])
+        named = [
+            (len(name), prop.id)
+            for prop in props.values()
+            for name in (_plain(prop.label), _CALLED.get(prop.kind, ""))
+            if name and re.search(f"{re.escape(name)}[을를은는이가도만]?$", before)
+        ]
+        if named and max(named)[1] == target:
             return True
     return False
 
@@ -162,7 +167,7 @@ def check(raw: Any, scene: Scene, captions: int, corpus: str) -> _Scene:
     held: set[str] = set()
     inside = {prop.id: prop.into for prop in made.props if prop.into}
     removed: dict[str, int] = {}
-    said = _plain(" ".join([scene.narration, *_texts(scene), _difference(scene)]))
+    texts = (scene.narration, *_texts(scene), _difference(scene))
     for cue in sorted(made.cues, key=lambda one: one.caption):
         names = [name for name in (cue.prop, cue.to) if name is not None]
         for name in names:
@@ -178,8 +183,12 @@ def check(raw: Any, scene: Scene, captions: int, corpus: str) -> _Scene:
             inside[cue.prop] = cue.to
         if cue.do in ("push", "vanish") and cue.prop:
             quote = cue.evidence or ""
-            sure = not (_DOUBT.search(quote) or _NOT.search(quote))
-            _require(sure and _about(quote, cue.prop, props) and _plain(quote) in said, "evidence")
+            # 잘라 옮긴 구절에 속지 않게, 원문에서 구절부터 그 절의 끝까지 의심과 부정을 본다
+            clause = r"\s*".join(map(re.escape, _plain(quote))) + r"[^,.!?]*\??"
+            found = [one for text in texts for one in re.findall(clause, text, re.IGNORECASE)]
+            sure = bool(quote and found)
+            sure = sure and not any(_DOUBT.search(one) or _NOT.search(one) for one in found)
+            _require(sure and _about(quote, cue.prop, props), "evidence")
             removed[cue.prop] = cue.caption
             removed |= {name: cue.caption for name, where in inside.items() if where == cue.prop}
     for prop in made.props:  # 담기지도 들리지도 않은 작은 것은 화면에 나오지 않는다

@@ -49,8 +49,9 @@ const amount = (side: string): (Amount & { unit: string }) | null => {
   const said = side.slice(colon < 0 ? 0 : colon + 2).trim();
   const tail = TAIL.exec(said);
   const context = said.slice(0, tail?.index);
+  // 앞글은 없거나 숫자 없는 낱말과 띄어쓰기로 끝나야 한다. "3만 5,000원", "1/3초", "10~20%", "±5%"는 여기서 걸린다.
   // 막대 옆의 이름은 10자까지만 보인다. 그보다 길면 글로 보여 준다
-  if (!tail || colon > 10 || /([-−+~～.]|\d,?)\s*$/.test(context)) return null;
+  if (!tail || colon > 10 || (context && !/(^|\s)[^\d\s]*\p{L}\s+$/u.test(context))) return null;
   const found = [...tail[0].matchAll(ONE)];
   const times = found.map((one) => SECONDS[one[3]]);
   if (found.length > 1 && !times.every((time, n) => time && (!n || time < times[n - 1]))) return null;

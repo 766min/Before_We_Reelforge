@@ -54,11 +54,13 @@ const shown = (cuts: Cut[], plan: Direction, acts: Act[], born: Map<string, numb
   const floor = new Set(plan.props.filter(({ at }) => at).map(({ id }) => id));
   const seen = (id: string | undefined, at: number) => !id || !floor.has(id) || ((born.get(id) ?? 0) <= at + 8 && at < goneAt(id));
   return cuts.flatMap((cut): Cut[] => {
-    const other = seen(cut.with, cut.from) ? cut.with : undefined;
-    if (!seen(cut.on, cut.from)) return [{ ...cut, on: "actor", with: undefined }];
-    const gone = floor.has(cut.on) ? goneAt(cut.on) : Infinity;
-    if (cut.to - gone < SHORT) return [{ ...cut, with: other }]; // 사라진 자리를 잠깐 보는 것은 둔다
-    return [{ ...cut, with: other, to: gone }, { ...cut, on: "actor", with: undefined, from: gone }];
+    // 컷을 시작할 때 없는 것은 처음부터 뺀다. 도중에 사라지면 SHORT를 채운 뒤에 나눈다
+    const shot = { ...cut, on: seen(cut.on, cut.from) ? cut.on : "actor", with: seen(cut.on, cut.from) && seen(cut.with, cut.from) ? cut.with : undefined };
+    const left = (id: string | undefined) => (id && floor.has(id) ? goneAt(id) : Infinity);
+    const at = Math.max(Math.min(left(shot.on), left(shot.with)), cut.from + SHORT);
+    if (cut.to - at < SHORT) return [shot]; // 사라진 자리를 잠깐 보는 것은 둔다
+    const gone = left(shot.on) <= at;
+    return [{ ...shot, to: at }, { ...shot, on: gone ? "actor" : shot.on, with: gone || left(shot.with) <= at ? undefined : shot.with, from: at }];
   });
 };
 
