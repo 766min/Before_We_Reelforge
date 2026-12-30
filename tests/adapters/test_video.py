@@ -240,7 +240,7 @@ def test_screen_gets_only_what_viewers_see(tools: Tools, audio: list[Path], tmp_
     assert (tools.props["speaker"], tools.props["background"]) == ("doldori", "cafe")
     assert [scene["visual"] for scene in tools.props["scenes"]] == [s["visual"] for s in SCENES]
     assert tools.props["scenes"][0].keys() == {
-        *("subtitle", "visual", "frames", "captions", "audio_sha256")
+        *("subtitle", "visual", "frames", "captions", "audio_sha256", "direction")
     }
 
 
@@ -677,6 +677,12 @@ def even_times(count: int) -> list[tuple[float, float]]:
         ("쉼표가 있으면, 거기서 먼저 나눈다.", ["쉼표가 있으면,", "거기서 먼저 나눈다."]),
         ("네, 짧으면 합친다.", ["네, 짧으면 합친다."]),
         ("맞다. 문장은 안 합친다.", ["맞다.", "문장은 안 합친다."]),
+        # 길이만 맞추면 "코드에 API / 키를", "올라가는 / 건"으로 끊긴다
+        (
+            "내 컴퓨터 코드에 API 키를 바로 적었어요?",
+            ["내 컴퓨터 코드에", "API 키를 바로 적었어요?"],
+        ),
+        ("저장소에 올라가는 건 코드뿐이에요.", ["저장소에 올라가는 건", "코드뿐이에요."]),
     ],
 )
 def test_captions_are_short_and_even(narration: str, shown: list[str]) -> None:

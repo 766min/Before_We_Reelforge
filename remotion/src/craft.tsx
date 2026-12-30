@@ -89,7 +89,7 @@ const fibers = (lumps: Lump[], part?: Part) => {
     if (!lump.fur || lump.part !== part) return;
     const [a, b, c] = lump.r;
     // 닿을 수 없는 덩어리는 미리 뺀다. 팔은 움직여서 가려진 곳이 드러나므로 서로 빼지 않는다
-    const limb = (one: Lump) => (/arm|hand/.test(one.part ?? "") ? one.part : "");
+    const limb = (one: Lump) => (/arm|hand|leg/.test(one.part ?? "") ? one.part : "");
     const near = lumps.flatMap((other, o) => (o !== k && limb(other) === limb(lump) && Math.hypot(...lump.at.map((v, i) => v - other.at[i])) < Math.max(...lump.r) + Math.max(...other.r) ? [o] : []));
     const face = spin(lump);
     const area = 4.2 * Math.PI * ((a * b) ** 1.6 / 3 + (a * c) ** 1.6 / 3 + (b * c) ** 1.6 / 3) ** (1 / 1.6);

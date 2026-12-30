@@ -3,10 +3,8 @@ import { interpolate, useCurrentFrame } from "remotion";
 import { beatsOf, resultOf, RISE } from "./beats";
 import { Code } from "./Code";
 import { Fit, keepOptions } from "./Fit";
-import type { Scene, VideoProps } from "./props";
-import { THEMES } from "./theme";
-
-type Theme = (typeof THEMES)[VideoProps["background"]];
+import type { Scene } from "./props";
+import type { Theme } from "./theme";
 
 /** "컨테이너 삭제: 없어짐"처럼 뒤에 결과가 붙은 글을 나눈다. */
 const split = (text: string) => {

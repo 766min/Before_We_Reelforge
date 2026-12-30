@@ -12,7 +12,8 @@ export const beatsOf = (scene: Scene): number[] => {
   return missed ? beats.map((_, n) => Math.floor((n * scene.frames) / beats.length)) : beats;
 };
 
-const beatsInSpeech = ({ visual, captions }: Scene): number[] => {
+const beatsInSpeech = ({ visual, captions, direction }: Scene): number[] => {
+  if (direction?.beats.length) return direction.beats.map((n) => captions[n].from); // 말의 내용에 맞춰 둔 때
   const count = "steps" in visual ? visual.steps.length : "left" in visual ? 2 : "code" in visual ? 2 : 1;
   const even = Array.from({ length: count }, (_, n) => captions[Math.floor((n * captions.length) / count)].from);
   // 단계는 말이 끊긴 곳에서 바꾼다. 그러지 않으면 앞말이 끝나기 전에 다음 단계가 나온다

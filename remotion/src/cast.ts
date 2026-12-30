@@ -6,7 +6,7 @@ import type { Spot } from "./parts";
 export type Blob = { at: [number, number]; r: [number, number]; color: string };
 
 /** 따로 움직이는 부위. 이름이 없는 덩어리는 몸통이다. 숫자는 화면에서 왼쪽이 -1, 오른쪽이 1이다. */
-export type Part = "head" | "jaw" | "mouth" | "lip" | "candy" | `arm${1 | -1}` | `hand${1 | -1}`;
+export type Part = "head" | "jaw" | "mouth" | "lip" | "candy" | `${"arm" | "hand" | "leg" | "eye"}${1 | -1}`;
 type Joint = { at: Spot; on?: Part }; // 돌리는 중심과, 함께 따라 움직일 부위
 export type Joints = { [part in Part]?: Joint };
 export type Pose = { [part in Part]?: { turn?: Spot; move?: Spot; size?: Spot } };
@@ -48,6 +48,10 @@ const arm = (s: 1 | -1, [shoulder, elbow, wrist]: Spot[], r: number, color: stri
 ];
 const armJoints = (s: 1 | -1, shoulder: Spot, elbow: Spot): Joints => ({ [`arm${s}`]: { at: shoulder }, [`hand${s}`]: { at: elbow, on: `arm${s}` } });
 
+/** 엉덩이에서 흔드는 다리와, 깜빡이고 옆을 보는 눈. */
+const legsAndEyes = (hip: Spot, eye: Spot): Joints =>
+  Object.fromEntries([1, -1].flatMap((s) => [[`leg${s}`, { at: [s * hip[0], hip[1], hip[2]] }], [`eye${s}`, { at: [s * eye[0], eye[1], eye[2]], on: "head" }]]));
+
 /** 돌돌이. 바가지 머리에 작은 바나나를 얹은 아기 원숭이. */
 const FUR = "#b07a55";
 const CREAM = "#fbf0df";
@@ -70,8 +74,8 @@ const monkey = (eye: "open" | "shut"): Lump[] => [
   }),
   { at: [0, 0.38, 0], r: [0.355, 0.33, 0.29], color: FUR, fur: 0.02 },
   ...both((s) => [
-    { at: [s * 0.17, 0.08, 0.15], r: [0.105, 0.08, 0.15], color: FUR, fur: 0.016 },
-    { at: [s * 0.17, 0.085, 0.26], r: [0.074, 0.059, 0.055], color: CREAM, fur: 0.01 },
+    { part: `leg${s}`, at: [s * 0.17, 0.08, 0.15], r: [0.105, 0.08, 0.15], color: FUR, fur: 0.016 },
+    { part: `leg${s}`, at: [s * 0.17, 0.085, 0.26], r: [0.074, 0.059, 0.055], color: CREAM, fur: 0.01 },
     ...as("head", [
       { at: [s * 0.52, 0.88, -0.02], r: [0.125, 0.14, 0.07], color: FUR, fur: 0.016 },
       { at: [s * 0.535, 0.88, 0.03], r: [0.08, 0.092, 0.042], color: CREAM, fur: 0.01 },
@@ -88,9 +92,9 @@ const monkey = (eye: "open" | "shut"): Lump[] => [
     { at: [s * 0.034, 0.884, 0.449], r: [0.02, 0.014, 0.012], color: "#17100e" },
     ...(eye === "open"
       ? ([
-          { at: [s * 0.19, 0.995, 0.43], r: [0.073, 0.081, 0.034], yaw: s * 0.3, color: "#100c0c" },
-          { at: [s * 0.19 + 0.022, 1.025, 0.457], r: [0.025, 0.026, 0.012], color: "#ffffff" },
-          { at: [s * 0.19 - 0.022, 0.962, 0.459], r: [0.012, 0.012, 0.008], color: "#ffffff" },
+          { part: `eye${s}`, at: [s * 0.19, 0.995, 0.43], r: [0.073, 0.081, 0.034], yaw: s * 0.3, color: "#100c0c" },
+          { part: `eye${s}`, at: [s * 0.19 + 0.022, 1.025, 0.457], r: [0.025, 0.026, 0.012], color: "#ffffff" },
+          { part: `eye${s}`, at: [s * 0.19 - 0.022, 0.962, 0.459], r: [0.012, 0.012, 0.008], color: "#ffffff" },
         ] as Lump[])
       : Array.from({ length: 24 }, (_, n): Lump => {
           const x = 0.12 + n * 0.0061;
@@ -136,8 +140,8 @@ const penguin = (eye: "open" | "half"): Lump[] => {
     { at: [0, 0.47, 0], r: [0.39, 0.42, 0.34], color: coat, fur: 0.02 },
     { at: [0, 0.43, 0.09], r: [0.315, 0.365, 0.285], color: white, fur: 0.018 },
     ...both((s) => [
-      { at: [s * 0.17, 0.045, 0.13], r: [0.13, 0.045, 0.17], yaw: s * 0.25, color: beak, fur: 0.008 },
-      ...[-0.075, 0, 0.075].map((x): Lump => ({ at: [s * 0.21 + x, 0.04, 0.29 - Math.abs(x) * 0.4], r: [0.042, 0.036, 0.06], color: beak, fur: 0.008 })),
+      { part: `leg${s}`, at: [s * 0.17, 0.045, 0.13], r: [0.13, 0.045, 0.17], yaw: s * 0.25, color: beak, fur: 0.008 },
+      ...[-0.075, 0, 0.075].map((x): Lump => ({ part: `leg${s}`, at: [s * 0.21 + x, 0.04, 0.29 - Math.abs(x) * 0.4], r: [0.042, 0.036, 0.06], color: beak, fur: 0.008 })),
       ...arm(s, [[s * 0.34, 0.68, 0], [s * 0.62, 0.52, 0.02], [s * 0.4, 0.34, 0.17]], 0.062, coat),
     ]),
     // 머리와 하트 모양 얼굴
@@ -148,8 +152,8 @@ const penguin = (eye: "open" | "half"): Lump[] => {
       { at: [s * 0.165, 1.02, 0.22], r: [0.195, 0.215, 0.215], color: white, fur: 0.016 },
       // 눈은 옆을 흘겨본다
       { at: [s * 0.165, 1.04, 0.37], r: [0.112, 0.118, 0.085], color: "#ffffff" },
-      { at: [s * 0.165 + 0.028, 1.03, 0.435], r: [0.058, 0.064, 0.03], color: BEAD },
-      { at: [s * 0.165 + 0.046, eye === "half" ? 1.02 : 1.055, 0.459], r: [0.018, 0.019, 0.01], color: "#ffffff" },
+      { part: `eye${s}`, at: [s * 0.165 + 0.028, 1.03, 0.435], r: [0.058, 0.064, 0.03], color: BEAD },
+      { part: `eye${s}`, at: [s * 0.165 + 0.046, eye === "half" ? 1.02 : 1.055, 0.459], r: [0.018, 0.019, 0.01], color: "#ffffff" },
       { at: [s * 0.165, eye === "half" ? 1.055 : 1.095, 0.355], r: [0.128, eye === "half" ? 0.12 : 0.08, 0.122], turn: Math.PI + s * 0.16, half: true, color: coat, fur: 0.008 },
     ]),
     // 눈썹 한쪽만 치켜올린다
@@ -188,8 +192,8 @@ const duck = (eye: "calm" | "asking"): Lump[] => [
   { at: [0, 0.3, -0.28], r: [0.11, 0.09, 0.12], color: YELLOW, fur: 0.026 },
   { at: [0, 0.37, 0], r: [0.35, 0.33, 0.3], color: YELLOW, fur: 0.028 },
   ...both((s) => [
-    { at: [s * 0.15, 0.045, 0.12], r: [0.085, 0.045, 0.13], yaw: s * 0.3, color: ORANGE, fur: 0.008 },
-    ...[-1, 0, 1].map((n): Lump => ({ at: [s * 0.17 + n * 0.055, 0.042, 0.22 - Math.abs(n) * 0.02], r: [0.036, 0.038, 0.05], color: ORANGE, fur: 0.008 })),
+    { part: `leg${s}`, at: [s * 0.15, 0.045, 0.12], r: [0.085, 0.045, 0.13], yaw: s * 0.3, color: ORANGE, fur: 0.008 },
+    ...[-1, 0, 1].map((n): Lump => ({ part: `leg${s}`, at: [s * 0.17 + n * 0.055, 0.042, 0.22 - Math.abs(n) * 0.02], r: [0.036, 0.038, 0.05], color: ORANGE, fur: 0.008 })),
     { part: `arm${s}`, at: [s * 0.37, 0.4, 0.07], r: [0.085, 0.17, 0.11], turn: s * 0.6, color: YELLOW, fur: 0.026 },
   ]),
   // 목도리
@@ -205,8 +209,8 @@ const duck = (eye: "calm" | "asking"): Lump[] => [
   ...both((s) => [{ at: [s * 0.325, 0.85, 0.24], r: [0.185, 0.175, 0.16], color: PINK, fur: 0.036 }]),
   // 작은 점눈
   ...both((s) => [
-    { at: [s * 0.155, 1.0, 0.408], r: [0.034, 0.037, 0.03], color: "#17100e" },
-    { at: [s * 0.155 + 0.01, 1.013, 0.435], r: [0.008, 0.008, 0.006], color: "#ffffff" },
+    { part: `eye${s}`, at: [s * 0.155, 1.0, 0.408], r: [0.034, 0.037, 0.03], color: "#17100e" },
+    { part: `eye${s}`, at: [s * 0.155 + 0.01, 1.013, 0.435], r: [0.008, 0.008, 0.006], color: "#ffffff" },
   ]),
   // 아주 굵은 눈썹. 안쪽 끝은 올라가고 바깥 끝은 휘어 내려와 걱정스럽다. 물을 때는 더 치켜든다
   ...both((s) =>
@@ -245,6 +249,7 @@ export const ACTORS: Record<string, Actor | undefined> = {
     asking: monkey("shut"),
     joints: {
       ...HEAD,
+      ...legsAndEyes([0.17, 0.17, 0.05], [0.19, 0.995, 0.43]),
       ...armJoints(-1, MONKEY_ARMS[0][0], MONKEY_ARMS[0][1]),
       ...armJoints(1, MONKEY_ARMS[1][0], MONKEY_ARMS[1][1]),
       lip: { at: [0, 0.765, 0.435], on: "head" },
@@ -272,6 +277,7 @@ export const ACTORS: Record<string, Actor | undefined> = {
     asking: penguin("half"),
     joints: {
       ...HEAD,
+      ...legsAndEyes([0.17, 0.16, 0.03], [0.193, 1.03, 0.435]),
       ...armJoints(-1, [-0.34, 0.68, 0], [-0.62, 0.52, 0.02]),
       ...armJoints(1, [0.34, 0.68, 0], [0.62, 0.52, 0.02]),
       jaw: { at: [0, 0.87, 0.34], on: "head" },
@@ -298,6 +304,7 @@ export const ACTORS: Record<string, Actor | undefined> = {
     asking: duck("asking"),
     joints: {
       ...HEAD,
+      ...legsAndEyes([0.15, 0.15, 0.03], [0.155, 1.0, 0.408]),
       "arm-1": { at: [-0.285, 0.52, 0.07] },
       arm1: { at: [0.285, 0.52, 0.07] },
       jaw: { at: [0, 0.875, 0.36], on: "head" },
