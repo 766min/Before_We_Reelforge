@@ -96,9 +96,19 @@ def compare(
             notes.append(f"{label}: 저장된 총점·판정이 지금 채점 코드의 계산과 다릅니다.")
 
     result = set(table["평가 결과"].values())
-    same_call = table["요청"]["input_sha256"] == "같음" and set(table["평가 설정"].values()) == {
-        "같음"
+    # input_sha256이 덮는 근거. 해시가 같은데 이 칸이 다르면 기록이 서로 맞지 않는다
+    basis = {
+        **table["실행 식별자"],
+        **table["TIL·지침 판본"],
+        "content_sha256": table["요청"]["content_sha256"],
     }
+    same_input = table["요청"]["input_sha256"] == "같음"
+    conflicts = [name for name, state in {**table["내용"], **basis}.items() if state == "다름"]
+    same_call = (
+        same_input
+        and not conflicts
+        and set(basis.values()) == set(table["평가 설정"].values()) == {"같음"}
+    )
     if table["요청"]["request_id"] == "같음":
         rows = [(name, state) for row in table.values() for name, state in row.items()]
         if differs := [name for name, state in rows if state == "다름"]:
@@ -112,6 +122,11 @@ def compare(
             notes.append(
                 "같은 요청의 저장 결과입니다. 모델 호출 횟수는 이 기록으로 알 수 없습니다."
             )
+    elif same_input and conflicts:
+        notes.append(
+            "입력 해시는 같은데 근거 칸이 다릅니다. 평가 편차로 보지 말고 내보낸 기록을"
+            " 확인하세요: " + ", ".join(conflicts)
+        )
     elif "미확인" in result:
         notes.append("평가 결과에 빠진 칸이 있어 비교를 마칠 수 없습니다.")
     elif result == {"같음"}:
@@ -122,13 +137,8 @@ def compare(
             " 설정은 기록이 없어 원인은 구분할 수 없습니다."
         )
     else:
-        differs = [
-            name
-            for group, row in table.items()
-            if group not in ("평가 결과", "요청")
-            for name, state in row.items()
-            if state != "같음"
-        ]
+        checked = {**table["내용"], **basis, **table["평가 설정"]}
+        differs = [name for name, state in checked.items() if state != "같음"]
         notes.append(
             "입력이나 설정이 같다고 확인되지 않아 평가 편차로 볼 수 없습니다: "
             + (", ".join(differs) or "input_sha256")

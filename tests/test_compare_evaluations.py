@@ -215,3 +215,41 @@ def test_missing_result_is_reported_instead_of_crashing(name: str, request_id: s
     assert table["평가 결과"][name] == "미확인"
     assert notes[0] == f"B: 평가 결과에 빠진 칸이 있습니다: {name}"
     assert "저장 결과입니다" not in notes[-1]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"content_sha256": "1" * 64}, {"til_version": "TIL-CACHE-001@2"}, {"run_id": "run-b"}],
+)
+@pytest.mark.parametrize("decision", ["PASS", "REVISE"])
+def test_same_input_hash_with_another_basis_is_a_record_conflict(
+    change: dict[str, str], decision: str
+) -> None:
+    a, _ = _run("run-a", "r1")
+    b = {**a, **change, "request_id": "r2", "decision": decision}
+
+    _, notes = compare(a, b)
+
+    assert notes[-1].startswith("입력 해시는 같은데 근거 칸이 다릅니다")
+    assert next(iter(change)) in notes[-1]
+
+
+def test_another_til_under_the_same_input_hash_is_a_record_conflict() -> None:
+    a, board = _run("run-a", "r1")
+    other = {**board, "til": {"ref": "TIL-CACHE-001@2"}}
+
+    _, notes = compare(a, {**a, "request_id": "r2", "evaluation_id": "ev-r2"}, board, other)
+
+    assert notes[-1].startswith("입력 해시는 같은데 근거 칸이 다릅니다")
+    assert notes[-1].endswith("확인하세요: 채택 TIL")
+
+
+def test_unconfirmed_basis_is_not_reported_as_a_conflict_or_variance() -> None:
+    a, _ = _run("run-a", "r1")
+    b = {key: value for key, value in a.items() if key != "content_sha256"}
+
+    _, notes = compare(a, {**b, "request_id": "r2", "decision": "REVISE"})
+
+    assert "평가 편차로 볼 수 없습니다" in notes[-1]
+    assert notes[-1].endswith("content_sha256")
+    assert "근거 칸이 다릅니다" not in notes[-1]
