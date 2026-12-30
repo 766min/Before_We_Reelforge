@@ -18,7 +18,11 @@ from common.exceptions import FatalError, ManualRequiredError, ReelforgeError
 from ports.files import FileStore
 from ports.records import RecordStore
 from reelforge.adoption_evidence import AdoptionEvidenceReader
-from reelforge.til_documents import _has_valid_drive_url, source_document_id
+from reelforge.til_documents import (
+    _has_valid_drive_url,
+    check_saved_source,
+    source_document_id,
+)
 
 
 def sources(only: Sequence[str] = ()) -> list[uploads.Source]:
@@ -73,6 +77,13 @@ def check_source(
         bad = bad or (work is not None and work.status in ("SENT", "UNKNOWN"))
         ok = ok and not bad
         lines.append(f"  {document_id}: 작업 기록 {status}, Notion {shown}")
+    try:
+        check_saved_source(
+            reader, records, source.source_namespace, source.source_id, source.revision
+        )
+    except (FatalError, ManualRequiredError) as error:
+        ok = False
+        lines.append(f"  저장 작업 검증: {error}")
     if not source.drive_file_id or source.sharing != "ALLOWED":
         lines.append("  Drive: 확인 안 함(저장 전이거나 공유를 허용하지 않은 원문)")
     else:
@@ -95,7 +106,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     os.environ["PGOPTIONS"] = "-c default_transaction_read_only=on"
     try:
         records, files, all_ok = NotionRecords(), DriveFiles(), True
-        for source in sources(args.source_id):
+        found = sources(args.source_id)
+        for missing in sorted(set(args.source_id) - {source.source_id for source in found}):
+            all_ok = False
+            print(f"[점검 필요] {missing}: 이 DB에 없는 원문 ID라 대조하지 못했습니다.")
+        for source in found:
             ok, lines = check_source(records, files, source)
             all_ok = all_ok and ok
             print("\n".join([f"[{'확인' if ok else '점검 필요'}] {lines[0]}", *lines[1:]]))

@@ -7,7 +7,7 @@ from typing import Any, cast
 import psycopg
 import pytest
 from psycopg.conninfo import make_conninfo
-from test_til_rows import Drive, Notion, World, page  # type: ignore[import-not-found]
+from test_til_rows import Drive, Notion, World, page, source_id  # type: ignore[import-not-found]
 
 import check_source_ids
 from adapters import migrate, resources, run_records, uploads
@@ -228,3 +228,60 @@ def test_check_script_connections_cannot_write(
     assert check_source_ids.main([]) == 0
     with pytest.raises(FatalError, match="ReadOnlySqlTransaction"), connect() as conn:
         conn.execute("delete from external_resources")
+
+
+@pytest.mark.parametrize(
+    ("revision", "column", "value"),
+    [
+        (2, "external_id", "f" * 32),
+        (2, "parent_id", "other-data-source"),
+        (2, "content_hash", "b" * 64),
+        (1, "external_id", "f" * 32),  # r2의 이전 판본 연결이 달라진다
+    ],
+)
+def test_check_reports_what_registration_would_reject(
+    two: Callable[[int], World], revision: int, column: str, value: str
+) -> None:
+    world = two(0)
+    first = world.source()
+    second = world.source(first)
+    world.register(world.document(second))
+    records, files = cast(Any, world.notion), cast(Any, world.drive)
+    assert all(check_source(records, files, source)[0] for source in sources())
+    key = f"notion:documents:{source_id(first)}:v{revision}"
+    with connect() as conn:
+        conn.execute(
+            f"update external_resources set {column} = %s where operation_key = %s", (value, key)
+        )
+    before = resources.read(key)
+
+    assert not check_source(records, files, sources()[-1])[0]
+    assert resources.read(key) == before
+
+
+def test_check_script_fails_for_a_source_it_cannot_find(
+    two: Callable[[int], World],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    world = two(0)
+    world.source()
+    monkeypatch.setenv("PGOPTIONS", "")
+    monkeypatch.setattr(check_source_ids, "NotionRecords", lambda: world.notion)
+    monkeypatch.setattr(check_source_ids, "DriveFiles", lambda: world.drive)
+
+    assert check_source_ids.main(["S01"]) == 0
+    assert check_source_ids.main(["S01", "S99"]) == 1
+    assert "S99: 이 DB에 없는 원문 ID" in capsys.readouterr().out
+
+
+def test_unsaved_source_without_a_finished_record_is_not_reported(
+    two: Callable[[int], World],
+) -> None:
+    world = two(0)
+    world.source(save=False)
+
+    (found,) = sources()
+    ok, lines = check_source(cast(Any, world.notion), cast(Any, world.drive), found)
+
+    assert ok, lines
