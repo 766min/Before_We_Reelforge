@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from reelforge.evaluation.scoring import score_storyboard
+from storyboard.pilot import validate_saved
 
 # 내용과 상관없이 실행과 판본마다 달라지는 칸
 _BOARD_IDS = {"candidate_id", "version", "content_sha256"}
@@ -23,7 +24,7 @@ _GROUPS = {
         "selection_policy_version",
     ),
     "평가 설정": ("model", "service", "project", "instructions_sha256"),
-    "요청": ("request_id", "input_sha256"),
+    "요청": ("request_id", "evaluation_id", "input_sha256", "content_sha256"),
     "평가 결과": (
         "areas",
         "evidence_points",
@@ -44,9 +45,13 @@ def _content(record: dict[str, Any], saved: dict[str, Any] | None) -> dict[str, 
     if saved is None:
         return {}
     board = saved.get("storyboard", saved)
-    # 다른 콘티 파일을 붙이면 비교 전체가 틀리므로 원장의 해시와 맞춰 본다
-    if record.get("content_sha256") != board.get("content_sha256"):
-        raise ValueError("콘티 파일이 평가 기록의 content_sha256과 다릅니다.")
+    # 파일에 적힌 해시는 믿지 않고 본문으로 다시 계산한 뒤, 원장의 해시와 판본에 맞춘다
+    checked = validate_saved(board)
+    if any(
+        record.get(name) != getattr(checked, name)
+        for name in ("content_sha256", "candidate_id", "version")
+    ):
+        raise ValueError("콘티 파일이 평가 기록의 해시나 판본과 다릅니다.")
     body = {key: value for key, value in board.items() if key not in _BOARD_IDS}
     return {"콘티 본문": body, "채택 TIL": saved.get("til")}
 
@@ -77,6 +82,9 @@ def compare(
 
     notes = []
     for label, row in (("A", a), ("B", b)):
+        if missing := [name for name in _GROUPS["평가 결과"] if row.get(name) is None]:
+            notes.append(f"{label}: 평가 결과에 빠진 칸이 있습니다: " + ", ".join(missing))
+            continue
         score = score_storyboard(
             tuple(row["areas"].items()),
             row["gates"],
@@ -92,7 +100,18 @@ def compare(
         "같음"
     }
     if table["요청"]["request_id"] == "같음":
-        notes.append("같은 요청의 저장 결과입니다. 모델을 두 번 평가한 기록이 아닙니다.")
+        rows = [(name, state) for row in table.values() for name, state in row.items()]
+        if differs := [name for name, state in rows if state == "다름"]:
+            notes.append(
+                "같은 요청 ID인데 기록이 서로 다릅니다. 재사용으로 보지 말고 내보낸 기록을"
+                " 확인하세요: " + ", ".join(differs)
+            )
+        elif unknown := [name for name, state in rows if state == "미확인"]:
+            notes.append("같은 요청 ID지만 확인할 수 없는 칸이 있습니다: " + ", ".join(unknown))
+        else:
+            notes.append(
+                "같은 요청의 저장 결과입니다. 모델 호출 횟수는 이 기록으로 알 수 없습니다."
+            )
     elif "미확인" in result:
         notes.append("평가 결과에 빠진 칸이 있어 비교를 마칠 수 없습니다.")
     elif result == {"같음"}:
@@ -136,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
             _load(args.board_a) if args.board_a else None,
             _load(args.board_b) if args.board_b else None,
         )
-    except (OSError, ValueError, KeyError, AttributeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         # 원문이 섞일 수 있어 오류 종류만 남긴다
         print(f"비교할 수 없습니다: {type(error).__name__}", file=sys.stderr)
         return 1

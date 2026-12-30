@@ -74,6 +74,7 @@ def _run(run_id: str, request_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
     record = {
         **asdict(target),
         "request_id": request_id,
+        "evaluation_id": f"ev-{request_id}",
         "input_sha256": packet.request.input_sha256,
         "content_sha256": board["content_sha256"],
         "dispatch": {
@@ -159,3 +160,58 @@ def test_cli_refuses_another_board_without_printing_it(
 
     assert main([str(record_file), str(record_file), "--board-a", str(board_file)]) == 1
     assert capsys.readouterr().err == "비교할 수 없습니다: ValueError\n"
+
+
+def test_cli_rejects_an_edited_body_that_keeps_the_old_hash(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    record, saved = _run("run-a", "r1")
+    saved["storyboard"]["title"] = "SECRET-TITLE"
+    record_file, board_file = tmp_path / "record.json", tmp_path / "board.json"
+    record_file.write_text(json.dumps(record), encoding="utf-8")
+    board_file.write_text(json.dumps(saved), encoding="utf-8")
+
+    assert main([str(record_file), str(record_file), "--board-a", str(board_file)]) == 1
+    out, err = capsys.readouterr()
+    assert (out, err) == ("", "비교할 수 없습니다: ValueError\n")
+
+
+def test_board_of_another_version_is_refused() -> None:
+    record, board = _run("run-a", "r1")
+
+    with pytest.raises(ValueError):
+        compare({**record, "version": 2}, record, board)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"total": 99}, {"input_sha256": "1" * 64}, {"til_version": "TIL-CACHE-001@2"}],
+)
+def test_same_request_with_different_records_is_not_reuse(change: dict[str, Any]) -> None:
+    a, board = _run("run-a", "r1")
+
+    _, notes = compare(a, {**a, **change}, board, board)
+
+    assert notes[-1].startswith("같은 요청 ID인데 기록이 서로 다릅니다")
+    assert next(iter(change)) in notes[-1]
+
+
+def test_same_request_with_same_records_is_reuse_without_a_call_count() -> None:
+    a, board = _run("run-a", "r1")
+
+    _, notes = compare(a, a, board, board)
+
+    assert notes == ["같은 요청의 저장 결과입니다. 모델 호출 횟수는 이 기록으로 알 수 없습니다."]
+
+
+@pytest.mark.parametrize("name", ["areas", "gates", "total", "fact_reversal"])
+@pytest.mark.parametrize("request_id", ["r1", "r2"])
+def test_missing_result_is_reported_instead_of_crashing(name: str, request_id: str) -> None:
+    a, board = _run("run-a", "r1")
+    b = {key: value for key, value in a.items() if key != name}
+
+    table, notes = compare(a, {**b, "request_id": request_id}, board, board)
+
+    assert table["평가 결과"][name] == "미확인"
+    assert notes[0] == f"B: 평가 결과에 빠진 칸이 있습니다: {name}"
+    assert "저장 결과입니다" not in notes[-1]
