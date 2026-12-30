@@ -8,7 +8,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -155,16 +155,18 @@ def _error(structured: object, text: str) -> dict[str, Any]:
 
 def log_refusal(tool: str, failure: ReelforgeError, started: float, result: Any) -> None:
     """서버가 거절한 응답에서 안전한 코드와 HTTP 상태만 골라 남긴다."""
-    text = getattr(result.content[0], "text", "") if result.content else ""
-    body = _error(result.structured_content, text)
-    try:
-        parsed = json.loads(text)
-    except ValueError:
-        parsed = None
-    # Buffer는 code 없이 httpCode만 주기도 한다
-    sources = ((body, "status"), (parsed, "httpCode"), (parsed, "status"))
-    status = next((s[k] for s, k in sources if isinstance(s, dict) and k in s), None)
-    failed(tool, failure, started, error="ToolError", code=body.get("code"), status=status)
+    # 응답을 읽다가 난 오류가 부른 쪽의 원래 오류를 바꾸면 안 된다
+    with suppress(Exception):
+        text = getattr(result.content[0], "text", "") if result.content else ""
+        body = _error(result.structured_content, text)
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        # Buffer는 code 없이 httpCode만 주기도 한다
+        sources = ((body, "status"), (parsed, "httpCode"), (parsed, "status"))
+        status = next((s[k] for s, k in sources if isinstance(s, dict) and k in s), None)
+        failed(tool, failure, started, error="ToolError", code=body.get("code"), status=status)
 
 
 def _wait(seconds: object) -> int:

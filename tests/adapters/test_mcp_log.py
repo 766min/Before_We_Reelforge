@@ -271,3 +271,13 @@ def test_broken_logging_changes_nothing_and_prints_nothing_private(
 
     assert refused.value.retry_after == 7
     assert "canary" not in capsys.readouterr().err
+
+
+def test_unparsable_refusal_stays_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BUFFER_CHANNEL_ID", "channel-fake")
+    monkeypatch.setenv("BUFFER_ORGANIZATION_ID", "org-fake")
+    server = _server("get_channel", ToolResult(content="[" * 100_000, is_error=True))
+    monkeypatch.setattr(buffer, "connect", lambda: Client(server))
+
+    with pytest.raises(FatalError):
+        buffer.publishing_channel()
