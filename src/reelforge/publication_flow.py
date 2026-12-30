@@ -375,9 +375,9 @@ class PublicationCardNode:
         self.stored.guard(s)
         try:
             self.stored.verify(_ref(_stored_video(s)))
-        except _StorageUnverified:
+        except _StorageUnverified as error:
             self.mark_storage(s, "PENDING", "UNKNOWN")
-            raise
+            raise ManualRequiredError(str(error)) from None
         video = _stored_video(s)
         storyboard_key = self._storyboard_key(video)
         storyboard_source = self.records.source_id("Storyboards")
@@ -464,6 +464,10 @@ class PublicationCardNode:
                 base.validate(latest)
                 if latest.get("Storage Status") != before:
                     raise ManualRequiredError("쓰기 전에 Notion 저장 상태가 바뀌었습니다.")
+                if after == "PENDING":
+                    # 저장됐다고 적기 직전의 증거를 쓴다. 공유 철회는 내려받는 동안에도 생긴다
+                    self.stored.verify(_ref(video))
+                    self.stored.guard(s)
 
             _write_publication_status(
                 self.records,
@@ -793,10 +797,10 @@ class PublicationNodes:
     def store(self, s: State) -> Update:
         try:
             return self.stored(s)
-        except _StorageUnverified:
+        except _StorageUnverified as error:
             # 다시 승인받아 S01로 돌아오면 카드가 이미 있을 수 있다
             self.card.mark_storage(s, "PENDING", "UNKNOWN")
-            raise
+            raise ManualRequiredError(str(error)) from None
 
     def verify(self, s: State) -> Update:
         update = self.result(s)
@@ -1034,6 +1038,10 @@ class PublicationNodes:
             }
 
     def book(self, s: State) -> Update:
+        # CONFIRM에서 완료로 확인하면 S02를 다시 돌지 않아 카드가 UNKNOWN으로 남을 수 있다.
+        with suppress(ReelforgeError):
+            if (work := read_booking(s)) is None or work.status == "PENDING":
+                self.card.mark_storage(s, "UNKNOWN", "PENDING")
         # DONE 복구는 DB 원장만으로 먼저 끝낸다. 새 전송의 검사는 gate가 전후로 수행한다.
         try:
             update = self.booking(s)
