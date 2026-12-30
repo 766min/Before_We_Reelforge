@@ -195,6 +195,12 @@ def _sent(server: Server) -> str:
         "unexpected-release",
         "response-lost",
         "scoped-new-step",
+        "revoked-after-model",
+        "stale-at-export",
+        "revoked-on-retry",
+        "unverified-at-export",
+        "mixed-after-model",
+        "ambient-auth",
     ],
 )
 def test_server_policy_reaches_the_model_and_fake_receiver(
@@ -222,10 +228,15 @@ def test_server_policy_reaches_the_model_and_fake_receiver(
         langfuse.trace_status = 400
     if mode == "unexpected-release":
         monkeypatch.setenv("LANGFUSE_RELEASE", "private-release-marker")
-    if mode == "response-lost":
+    if mode in ("response-lost", "revoked-on-retry"):
         langfuse.drop_trace_response = True
+    if mode == "mixed-after-model":
+        monkeypatch.setenv("LANGFUSE_FLUSH_INTERVAL", "60")
+    if mode == "ambient-auth":
+        monkeypatch.setattr("requests.sessions.get_netrc_auth", lambda _: ("fake-other-key", "x"))
 
     checked: list[TraceScope] = []
+    checked_at: list[str] = []
     models: list[TextGenerator] = []
     source = SourceRef(
         source_namespace="private-namespace",
@@ -244,6 +255,15 @@ def test_server_policy_reaches_the_model_and_fake_receiver(
 
     def approve(scope: TraceScope) -> tuple[TransmissionCheck, ...]:
         checked.append(scope)
+        checked_at.append(datetime.now(UTC).isoformat())
+        sharing_ok = (
+            mode != "revoked"
+            and not (mode == "revoked-after-model" and langfuse.model_calls)
+            and not (mode == "revoked-on-retry" and langfuse.lost_trace_responses)
+            and not (
+                mode == "mixed-after-model" and langfuse.model_calls and scope.step == "refine-til"
+            )
+        )
         return (
             TransmissionCheck(
                 source=source.model_copy(update={"revision": "older"})
@@ -254,10 +274,10 @@ def test_server_policy_reaches_the_model_and_fake_receiver(
                 purpose="LANGFUSE",
                 service="langfuse",
                 project="trace-project",
-                checked_at=datetime.now(UTC).isoformat(),
+                checked_at=checked_at[0] if mode == "stale-at-export" else checked_at[-1],
                 allowed_fields=tuple(sorted(TRACE_FIELDS)),
-                sharing_ok=mode != "revoked",
-                fields_ok=True,
+                sharing_ok=sharing_ok,
+                fields_ok=None if mode == "unverified-at-export" and langfuse.model_calls else True,
                 redaction_ok=True,
             ),
         )
@@ -290,13 +310,35 @@ def test_server_policy_reaches_the_model_and_fake_receiver(
     graph.add_node("write", write)
     graph.add_edge(START, "write")
     watcher = Watcher()
+    app = graph.compile()
     with propagate_attributes(user_id="private-parent-marker"):
-        assert graph.compile().invoke({"answer": ""}, {"callbacks": [watcher]})["answer"] == ANSWER
-    assert langfuse.model_calls == 1
-    assert watcher.calls == 1
-    assert checked == ([] if mode in ("off", "no-policy", "wrong-receiver") else [scope])
+        assert app.invoke({"answer": ""}, {"callbacks": [watcher]})["answer"] == ANSWER
+        if mode == "mixed-after-model":
+            scope = TraceScope(step="evaluate-til", target_id="TIL-PRIVATE-001", version=2)
+            assert app.invoke({"answer": ""}, {"callbacks": [watcher]})["answer"] == ANSWER
+    assert langfuse.model_calls == (2 if mode == "mixed-after-model" else 1)
+    assert watcher.calls == langfuse.model_calls
     spans = langfuse.received()
-    if mode in ("allowed", "receiver-error", "scoped-new-step"):
+    if mode == "mixed-after-model":
+        assert [item.step for item in checked].count("refine-til") == 2
+        assert checked.count(scope) == 2
+    else:
+        assert all(item == scope for item in checked)
+    if mode in ("off", "no-policy", "wrong-receiver"):
+        assert not checked
+    elif mode in ("revoked", "wrong-source", "unexpected-release", "ambient-auth"):
+        assert len(checked) == 1
+    elif mode in (
+        "allowed",
+        "scoped-new-step",
+        "revoked-after-model",
+        "stale-at-export",
+        "unverified-at-export",
+    ):
+        assert len(checked) == 2
+    elif mode == "revoked-on-retry":
+        assert len(checked) >= 3
+    if mode in ("allowed", "receiver-error", "scoped-new-step", "mixed-after-model"):
         [span] = spans
         assert span["name"] == scope.step
         assert span["langfuse.observation.type"] == "generation"
@@ -315,8 +357,12 @@ def test_server_policy_reaches_the_model_and_fake_receiver(
         assert langfuse.lost_trace_responses == 1
         assert len(spans) >= 1
         assert len(set(langfuse.received_span_ids)) == 1
+        assert len(checked) == 1 + len(spans)
         assert all(span["name"] == "refine-til" for span in spans)
         print(f"Loopback trace receipts: {len(spans)}; model calls: {langfuse.model_calls}")
+    elif mode == "revoked-on-retry":
+        assert langfuse.lost_trace_responses == 1
+        assert len(spans) == 1
     else:
         assert spans == []
 
