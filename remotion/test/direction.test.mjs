@@ -114,3 +114,17 @@ test("비추는 소품이 도중에 사라져도 짧은 컷을 만들지 않는�
     assert.deepEqual([cuts.at(-1).on, cuts.at(-1).with], on === "a" ? ["actor", undefined] : ["b", undefined]);
   }
 });
+
+test("함께 비추는 두 소품이 차례로 사라지면 그때마다 나눈다", () => {
+  for (const [first, second] of [["b", "a"], ["a", "b"]]) {
+    const made = {
+      ...plan, props: [box("a", -1), box("b", 1)],
+      cues: [{ at: ["step", 0, 0.2], do: "vanish", prop: first }, { at: ["step", 1, 0], do: "vanish", prop: second }],
+      shots: [{ at: ["step", 0, 0], size: "close", on: "a", with: "b", move: "still", high: 0 }],
+    };
+    const { cuts } = resolve({ ...sceneOf(300), direction: made }, made);
+    assert(cuts.every(({ from, to }) => to - from >= 36));
+    assert.deepEqual([cuts.at(-1).on, cuts.at(-1).with], ["actor", undefined]);
+    assert.equal(cuts.length, first === "b" ? 3 : 2); // on이 먼저 사라지면 곧바로 화자만 비춘다
+  }
+});

@@ -53,15 +53,16 @@ const shown = (cuts: Cut[], plan: Direction, acts: Act[], born: Map<string, numb
   // 놓인 자리가 없는 작은 것은 원래 화자를 비춘다
   const floor = new Set(plan.props.filter(({ at }) => at).map(({ id }) => id));
   const seen = (id: string | undefined, at: number) => !id || !floor.has(id) || ((born.get(id) ?? 0) <= at + 8 && at < goneAt(id));
-  return cuts.flatMap((cut): Cut[] => {
-    // 컷을 시작할 때 없는 것은 처음부터 뺀다. 도중에 사라지면 SHORT를 채운 뒤에 나눈다
-    const shot = { ...cut, on: seen(cut.on, cut.from) ? cut.on : "actor", with: seen(cut.on, cut.from) && seen(cut.with, cut.from) ? cut.with : undefined };
-    const left = (id: string | undefined) => (id && floor.has(id) ? goneAt(id) : Infinity);
-    const at = Math.max(Math.min(left(shot.on), left(shot.with)), cut.from + SHORT);
-    if (cut.to - at < SHORT) return [shot]; // 사라진 자리를 잠깐 보는 것은 둔다
+  const left = (id: string | undefined) => (id && floor.has(id) ? goneAt(id) : Infinity);
+  // 도중에 사라지면 SHORT를 채운 뒤에 나눈다. 나눈 뒤쪽에서 남은 것이 또 사라지면 다시 나눈다(대상이 둘이라 두 번까지)
+  const split = (shot: Cut): Cut[] => {
+    const at = Math.max(Math.min(left(shot.on), left(shot.with)), shot.from + SHORT);
+    if (shot.to - at < SHORT) return [shot]; // 사라진 자리를 잠깐 보는 것은 둔다
     const gone = left(shot.on) <= at;
-    return [{ ...shot, to: at }, { ...shot, on: gone ? "actor" : shot.on, with: gone || left(shot.with) <= at ? undefined : shot.with, from: at }];
-  });
+    return [{ ...shot, to: at }, ...split({ ...shot, on: gone ? "actor" : shot.on, with: gone || left(shot.with) <= at ? undefined : shot.with, from: at })];
+  };
+  // 컷을 시작할 때 없는 것은 처음부터 뺀다
+  return cuts.flatMap((cut) => split({ ...cut, on: seen(cut.on, cut.from) ? cut.on : "actor", with: seen(cut.on, cut.from) && seen(cut.with, cut.from) ? cut.with : undefined }));
 };
 
 export const resolve = (scene: Scene, plan: Direction): Resolved => {
