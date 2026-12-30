@@ -36,11 +36,11 @@
   padding: 0 18px;
   font-size: 16px;
 }
-.home-bar button:not(.primary) {
+.home-bar button:not(.primary, .icon) {
   background: #ffffffc9;
   box-shadow: none;
 }
-.home-bar button:not(.primary):hover {
+.home-bar button:not(.primary, .icon):hover {
   background: #fff;
 }
 .home-bar .primary {

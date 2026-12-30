@@ -209,6 +209,38 @@ button:disabled {
 .quiet {
   background: #ffffffc9;
 }
+/* 로그인·로그아웃. 메인 화면의 버튼 모양보다 먼저 적용한다 */
+header button.icon,
+header button.icon:hover:not(:disabled) {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  min-height: 44px;
+  padding: 0;
+  background: none;
+  box-shadow: none;
+}
+header button.icon:hover:not(:disabled) {
+  color: var(--brand);
+}
+.icon svg {
+  width: 26px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.who {
+  align-self: center;
+  padding: 7px 14px;
+  border-radius: 99px;
+  background: #fde0cb;
+  color: #8f3a1c;
+  font-size: 15px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
 .link {
   min-height: 0;
   padding: 4px;

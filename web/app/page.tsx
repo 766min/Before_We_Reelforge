@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ComponentProps, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Adoptions } from "./adoptions";
 import { type Account, api, ApiError, type Me, type Notice, ROLES } from "./api";
 import { Bookings } from "./bookings";
@@ -274,11 +274,12 @@ export default function Page() {
           </>
         )}
         {me && (
-          <button disabled={busy} onClick={logout}>
-            로그아웃
-          </button>
+          <>
+            <Who me={me} />
+            <SignButton out disabled={busy} onClick={logout} />
+          </>
         )}
-        {me === null && <button onClick={() => open("progress")}>로그인</button>}
+        {me === null && <SignButton onClick={() => open("progress")} />}
       </header>
       <div className="work" ref={layer} tabIndex={-1} hidden={!shown && !closing}>
         <header>
@@ -286,12 +287,8 @@ export default function Page() {
           <div className="row">
             {me && (
               <>
-                <small>
-                  {me.email} · {me.role ? ROLES[me.role] : "승인 대기"}
-                </small>
-                <button className="quiet" disabled={busy} onClick={logout}>
-                  로그아웃
-                </button>
+                <Who me={me} />
+                <SignButton out disabled={busy} onClick={logout} />
               </>
             )}
             {!stuck && (
@@ -400,6 +397,28 @@ function Brand() {
       <img src="/logo.svg" alt="" />
       Reelforge
     </div>
+  );
+}
+
+/** 이름 뱃지. 아직 이름을 정하지 않은 사람은 이메일로 보여 준다. */
+function Who({ me }: { me: Me }) {
+  return (
+    <span className="who">
+      <b>{me.name ?? me.email}</b> {me.role ? ROLES[me.role] : "승인 대기"}
+    </span>
+  );
+}
+
+function SignButton({ out, ...rest }: { out?: boolean } & ComponentProps<"button">) {
+  const label = out ? "로그아웃" : "로그인";
+  return (
+    <button {...rest} className="icon" aria-label={label} title={label}>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          d={out ? "M10 4H5v16h5M10 12h10m-4-4 4 4-4 4" : "M14 4h5v16h-5M4 12h10m-4-4 4 4-4 4"}
+        />
+      </svg>
+    </button>
   );
 }
 
