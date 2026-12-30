@@ -220,6 +220,37 @@ def retire_publication(request: PublicationRequest, actor: str) -> None:
             raise FatalError("다시 예약할 수 있는 거절 기록이 아닙니다.")
 
 
+def save_rebook_card(run_id: str, review_round: int, shown: datetime | None) -> None:
+    """이 회차로 다시 예약하기 직전에 카드에서 확인한 예약 시각을 남긴다."""
+    with connect() as conn:
+        conn.execute(
+            "insert into publication_rebook_cards (run_id, review_round, scheduled_at)"
+            " values (%s, %s, %s) on conflict (run_id, review_round)"
+            " do update set scheduled_at = excluded.scheduled_at",
+            (run_id, review_round, shown),
+        )
+
+
+def rebook_card(run_id: str, review_round: int) -> list[datetime | None]:
+    """그 회차에 남긴 카드 시각. 남긴 적이 없으면 빈 목록이다."""
+    with connect() as conn:
+        rows = conn.execute(
+            "select scheduled_at from publication_rebook_cards"
+            " where run_id = %s and review_round = %s",
+            (run_id, review_round),
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
+def forget_rebook_card(run_id: str, review_round: int) -> None:
+    """카드에 새 시각을 적었다. 그 전 시각은 더는 근거가 아니다."""
+    with connect() as conn:
+        conn.execute(
+            "delete from publication_rebook_cards where run_id = %s and review_round = %s",
+            (run_id, review_round),
+        )
+
+
 def videos(run_id: str) -> list[Video]:
     """이 실행에서 만든 모든 판본. 오래된 순서다."""
     with connect() as conn:

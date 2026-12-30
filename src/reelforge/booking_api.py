@@ -116,6 +116,11 @@ def _rebookable(snapshot: StateSnapshot) -> tuple[State, PublicationRequest]:
     return state, request
 
 
+def _request_id(state: State, request: PublicationRequest) -> str:
+    # 승인 해시는 같은 시각으로 다시 승인하면 같아서, 검수 회차까지 대조해야 지난 요청을 가른다
+    return f"{request.digest()}:{state.get('review_round', 0)}"
+
+
 def _synced(kind: str, state: State) -> bool:
     """V01이 노션 카드의 게시 상태까지 바꾸고 확인했는가."""
     key = resources.operation_key("notion", kind, state["video_id"], state["video_version"])
@@ -202,7 +207,7 @@ def booking_router(
             if not reason and task.error:
                 reason = ERRORS.get(str(task.error).partition("(")[0], "")
         try:
-            _, request = _rebookable(snapshot)
+            state, request = _rebookable(snapshot)
         except HTTPException as error:
             return {
                 "request_id": "",
@@ -211,33 +216,40 @@ def booking_router(
                 "reason": reason,
             }
         return {
-            "request_id": request.digest(),
+            "request_id": _request_id(state, request),
             "publish_at": request.publish_at,
             "blocked": "",
             "reason": reason,
         }
 
-    def ready_card(state: State, due: datetime | None = None) -> None:
-        """카드가 예약 전 그대로인지 본다. due가 있으면 예약 준비됨과 새 시각을 적는다."""
+    def ready_card(state: State, due: datetime | None = None) -> datetime | None:
+        """카드가 예약 전 그대로인지 보고 적힌 예약 시각을 돌려준다.
+
+        due가 있으면 예약 준비됨과 새 시각을 적는다. 인정하는 시각은 지금 승인의 것과,
+        이번 회차로 다시 예약하다 끊겼을 때 그 전에 확인해 둔 것뿐이다.
+        """
         row = approved_card.check(state)
-        past = [one.request for one in videos.reviews(state["run_id"]) if one.request]
+        request, _ = _approved_request(state)
         # 바로 올리기의 publish_at은 승인한 때라 카드에 없다. 카드의 예약 시각은 비어 있다
-        shown = [
-            one.publish_at
-            for one in past
-            if not one.publish_asap and _scheduled_at_matches(row, one.publish_at)
-        ]
+        known = [None if request.publish_asap else datetime.fromisoformat(request.publish_at)]
+        known += videos.rebook_card(state["run_id"], state.get("review_round", 0))
         columns = ("Scheduled At", "date:Scheduled At:start", "date:Scheduled At:end")
         empty = all(row.get(column) in (None, "") for column in columns)
+        found = [
+            at
+            for at in known
+            if (empty if at is None else _scheduled_at_matches(row, at.astimezone(UTC).isoformat()))
+        ]
         if (
             row.get("Publish Status") not in ("NOT_STARTED", "READY_TO_SCHEDULE", "FAILED")
             or row.get("Buffer Post ID") not in (None, "")
             or not _empty_published_evidence(row)
-            or not (shown or (empty and any(one.publish_asap for one in past)))
+            or not found
         ):
             raise ManualRequiredError("노션 카드가 예약 전 상태나 승인한 시각과 다릅니다.")
+        shown = found[0]
         if due is None:
-            return
+            return shown
         key: Key = {"Video ID": state["video_id"], "Video Version": state["video_version"]}
         page_id, guard = _page(state["notion_id"]), approved_card.write_guard(row)
         # 실패 상태의 카드는 예약 시각을 고칠 수 없어 상태부터 되돌린다
@@ -256,8 +268,9 @@ def booking_router(
             {"Scheduled At": due},
             page_id=page_id,
             guard=guard,
-            expected_scheduled_at=datetime.fromisoformat(shown[-1]) if shown else "empty",
+            expected_scheduled_at=shown or "empty",
         )
+        return shown
 
     @router.post("/{run_id}/rebook")
     def rebook(run_id: RunId, body: Rebook, admin_id: Admin, token: Token = None) -> dict[str, str]:
@@ -276,17 +289,19 @@ def booking_router(
                     raise HTTPException(404, "실행을 찾을 수 없어요.") from None
                 recheck_admin(token)
                 state, request = _rebookable(snapshot)
-                if request.digest() != body.request_id:
+                if _request_id(state, request) != body.request_id:
                     raise HTTPException(409, "그사이 바뀌었어요. 다시 진단해 주세요.")
                 try:
                     # 승인을 저장하다 끊긴 재예약이면 검수 기록부터 채운다
                     runs._record_review(state)
                     _approved_video(state, *_approved_request(state))
-                    ready_card(state)
+                    shown = ready_card(state)
+                    videos.save_rebook_card(run_id, state.get("review_round", 0) + 1, shown)
                     if videos.publication(run_id):
                         videos.retire_publication(request, admin_id)
                     state = approve_again(graph, config, state, due, admin_id)
                     ready_card(state, due)
+                    videos.forget_rebook_card(run_id, state["review_round"])
                     after = runs._run(graph, config, None, notifier)
                 except ReelforgeError as error:
                     logger.warning("다시 예약하지 못함: %s %s", run_id, type(error).__name__)

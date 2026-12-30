@@ -263,6 +263,7 @@ def _clear(run_id: str) -> None:
     with connect() as conn:
         conn.execute("delete from booking_changes where run_id = %s", (run_id,))
         conn.execute("delete from publication_retries where run_id = %s", (run_id,))
+        conn.execute("delete from publication_rebook_cards where run_id = %s", (run_id,))
         conn.execute("delete from learning_topic_runs where run_id = %s", (run_id,))
         conn.execute("delete from login_sessions where user_id = %s", (run_id,))
 
@@ -280,9 +281,18 @@ def failed(
     _clear(run_id)
 
 
+def _request(booked: Booked) -> str:
+    values = booked.saved().values
+    return f"{values['approval_digest']}:{values['review_round']}"
+
+
+def _reviews(run_id: str) -> int:
+    return len(videos.reviews(run_id))
+
+
 def _rebook(booked: Booked, *, due: datetime = LATER, request_id: str = "") -> int:
     body = {
-        "request_id": request_id or booked.saved().values["approval_digest"],
+        "request_id": request_id or _request(booked),
         "publish_at": due.isoformat(),
     }
     return booked.post("ADMIN", "rebook", body)
@@ -314,7 +324,7 @@ def test_a_refused_booking_is_booked_once_with_the_same_video(
     booked = failed(FatalError("거절"), FatalError("또 거절"))
     buffer = cast(Refusing, booked.buffer)
     assert _ledger(booked.run_id) == "FAILED" and booked.cards.card["Publish Status"] == "FAILED"
-    first, sent = booked.saved().values["approval_digest"], len(booked.sent)
+    first, sent = _request(booked), len(booked.sent)
     assert booked.saved().values["publication"] == "FAILED"
     # 운영의 진단은 Buffer를 넘긴다. 화면은 이 이유를 보고 다시 예약할 수 있는지 묻는다
     plan = inspect_saved_run(booked.run_id, booked.build, publisher=buffer)
@@ -386,11 +396,44 @@ def test_an_unconfirmed_booking_is_never_sent_again(
     assert cast(Refusing, booked.buffer).created == [] and len(booked.sent) == sent
 
 
+def test_an_old_request_is_refused_after_the_same_time_is_refused_again(
+    failed: Callable[..., Booked],
+) -> None:
+    booked = failed(FatalError("거절"), FatalError("또 거절"), FatalError("같은 시각도 거절"))
+    assert _rebook(booked) == 200
+    old, digest = _request(booked), booked.saved().values["approval_digest"]
+    assert _rebook(booked) == 200  # 같은 시각이라 승인 해시는 그대로다
+    assert booked.saved().values["approval_digest"] == digest and _request(booked) != old
+    reviews, sent = _reviews(booked.run_id), len(booked.sent)
+
+    assert _rebook(booked, request_id=old) == 409
+
+    assert cast(Refusing, booked.buffer).created == []
+    assert _reviews(booked.run_id) == reviews and len(booked.sent) == sent
+
+
+@pytest.mark.parametrize("edited", [DUE, ""], ids=["past_time", "emptied"])
+def test_a_card_time_changed_by_hand_is_not_rebooked_over(
+    failed: Callable[..., Booked], edited: str
+) -> None:
+    booked = failed(FatalError("거절"), FatalError("또 거절"))
+    assert _rebook(booked) == 200  # 지금 승인과 카드는 LATER다
+    card = booked.cards.card
+    card["date:Scheduled At:start"] = edited or None
+    reviews = _reviews(booked.run_id)
+
+    assert _rebook(booked, due=LATER + timedelta(hours=1)) == 502
+
+    assert cast(Refusing, booked.buffer).created == [] and _reviews(booked.run_id) == reviews
+    assert card["date:Scheduled At:start"] == (edited or None)
+
+
+@pytest.mark.parametrize("when", ["", "asap"])
 @pytest.mark.parametrize("broken", ["approval_digest", "_write_publication_info"])
 def test_a_rebooking_cut_off_halfway_is_finished_by_asking_again(
-    failed: Callable[..., Booked], monkeypatch: pytest.MonkeyPatch, broken: str
+    failed: Callable[..., Booked], monkeypatch: pytest.MonkeyPatch, broken: str, when: str
 ) -> None:
-    booked = failed(FatalError("거절"))
+    booked = failed(FatalError("거절"), when=when)
 
     def cut(*args: Any, **kwargs: Any) -> str:
         raise RetryableError("끊겼다")
@@ -408,9 +451,9 @@ def test_a_rebooking_cut_off_halfway_is_finished_by_asking_again(
 
 def test_two_rebookings_at_once_make_one_post(failed: Callable[..., Booked]) -> None:
     booked = failed(FatalError("거절"))
-    digest = booked.saved().values["approval_digest"]
+    asked = _request(booked)
     with ThreadPoolExecutor(2) as pool:
-        codes = list(pool.map(lambda _: _rebook(booked, request_id=digest), range(2)))
+        codes = list(pool.map(lambda _: _rebook(booked, request_id=asked), range(2)))
     assert codes.count(200) == 1 and cast(Refusing, booked.buffer).created == [LATER]
 
 
