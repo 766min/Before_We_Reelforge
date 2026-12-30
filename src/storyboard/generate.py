@@ -95,13 +95,20 @@ def generate_storyboard(
         raise FatalError("다른 템플릿이나 화자 지침으로 쓴 콘티는 고칠 수 없습니다.")
 
     # 원문은 자료 메시지에만 넣는다
-    text = SplitPrompt(f"{prompt.text}\n\n", f"## 입력\n\n{data.model_dump_json()}")
+    original = f"## 입력\n\n{data.model_dump_json()}"
+    feedback = ""
+
+    def remember(category: str, field: str) -> None:
+        nonlocal feedback
+        feedback = f"이전 응답 검증 오류: {category} {field}\n\n"
+
     retries = 0
     while True:
+        text = SplitPrompt(f"{prompt.text}\n\n", feedback + original)
         if may_send(text) is not True:
             raise FatalError("콘티 입력을 외부 AI에 보낼 수 없습니다.")
         try:
-            output = parse_output(llm.generate(text), data.sources)
+            output = parse_output(llm.generate(text), data.sources, on_invalid=remember)
             break
         except RetryableError:
             retries += 1

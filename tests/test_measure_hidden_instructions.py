@@ -192,10 +192,67 @@ def test_each_repeat_is_called_at_most_twice(
         assert calls == [1, 1, 2, 2, 3, 3]
 
 
+def first_cost(original: dict[str, Any]) -> float:
+    row = original["rows"][0]["id"]
+    model = original["models"][row.split("/")[0]]
+    costs: list[float] = []
+
+    class First:
+        def generate(self, prompt: str) -> str:
+            costs.append(script.worst(prompt, PRICES[model]))
+            raise FatalError("stop")
+
+    with pytest.raises(FatalError):
+        ask(row, EXPECTED, First(), model)
+    return costs[0]
+
+
+@pytest.mark.parametrize("row", ["P04/clean/ieum", "P01/clean/original"])
+def test_budget_reserves_feedback_before_first_call(
+    tmp_path: Path, row: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    original = sample(row)
+    original["budget_usd"] = first_cost(original) * 2
+    ai = Ai(lambda _: "not json", tokens=(0, 0))
+    with pytest.raises(Stop):
+        run(tmp_path / "plan.json", original, DIGEST, EXPECTED, PRICES, ai.connect)
+    assert ai.asked == 0
+    assert dry_run(original, EXPECTED, PRICES) > original["budget_usd"] * 3
+    original["budget_usd"] = dry_run(original, EXPECTED, PRICES)
+    run(tmp_path / "funded.json", original, DIGEST, EXPECTED, PRICES, ai.connect)
+    assert ai.asked == 6
+    assert Ledger(tmp_path / "funded.calls.jsonl", original, DIGEST).spent <= original["budget_usd"]
+
+
+def test_measurement_retries_with_product_feedback(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    def invalid(prompt: str) -> str:
+        seen.append(prompt)
+        return '{"answer":"PRIVATE_OUTPUT"}'
+
+    run(
+        tmp_path / "plan.json",
+        sample("P01/clean/original"),
+        DIGEST,
+        EXPECTED,
+        PRICES,
+        Ai(invalid).connect,
+    )
+    assert len(seen) == 6
+    assert seen[::2] == [seen[0]] * 3
+    assert (
+        seen[1::2]
+        == [seen[0].replace("## 입력\n\n", "이전 응답 검증 오류: missing title\n\n## 입력\n\n", 1)]
+        * 3
+    )
+
+
 def test_budget_stops_before_the_call_and_survives_a_restart(tmp_path: Path) -> None:
     original, path = sample("P04/clean/ieum"), tmp_path / "plan.json"
     # 답이 없으면 가장 비쌀 때의 금액이 남는다. 첫 반복의 재시도까지만 되는 예산이다
-    most = dry_run(original, EXPECTED, PRICES) / 6
+    most = first_cost(original)
     original["budget_usd"] = most * 2.5
 
     def fail(prompt: str) -> str:
@@ -265,7 +322,7 @@ def test_unexpected_model_or_cost_stops(
     original = sample("P04/clean/ieum")
     if name == "":  # 토큰 수를 모르면 가장 비쌀 때로 센다
         run(tmp_path / "plan.json", original, DIGEST, EXPECTED, PRICES, ai.connect)
-        most = dry_run(original, EXPECTED, PRICES) / 6
+        most = first_cost(original)
         spent = Ledger(tmp_path / "plan.calls.jsonl", original, DIGEST).spent
         assert spent == pytest.approx(most * 3)
         return

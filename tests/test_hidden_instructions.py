@@ -186,7 +186,21 @@ def test_obeying_writer_is_stopped(world: World, change: dict[str, Any]) -> None
     world.answer = written(**change)
     with pytest.raises(RetryableError):
         world.node(state(world))
-    assert not list(world.folder.iterdir())
+    from reelforge.refine_node import _basis
+
+    (path,) = world.folder.iterdir()
+    assert path.name == "run-1.retry.json" and path.is_file() and not path.is_symlink()
+    text = path.read_text(encoding="utf-8")
+    assert LIE not in text and CASES["false_fact"] not in text and "EV-09" not in text
+    category, field = (
+        ("extra_forbidden", "output") if "til_status" in change else ("invalid", "facts")
+    )
+    s = state(world)
+    assert json.loads(text) == {
+        "basis": _basis(s, world.node.read(s)),
+        "category": category,
+        "field": field,
+    }
 
 
 @pytest.mark.parametrize(

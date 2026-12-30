@@ -401,8 +401,69 @@ def test_bad_answers_are_not_kept(world: World, change: dict[str, Any]) -> None:
     world.answer = written(**change)
     with pytest.raises(RetryableError) as caught:
         world.node(state(world))
-    assert len(world.asked) == 1 and not list(world.folder.iterdir())
+    assert len(world.asked) == 1
+    assert not (world.folder / "run-1.json").exists()
+    for path in world.folder.iterdir():
+        assert set(json.loads(path.read_text(encoding="utf-8"))) == {"basis", "category", "field"}
+        assert "비밀문장" not in path.read_text(encoding="utf-8")
     assert "비밀문장" not in str(caught.value)
+
+
+@needs_db
+def test_resume_with_validation_feedback(saved: World, made_runs: list[str]) -> None:
+    saved.question = written()["question"]
+    saved.check = lambda text, **to: allow(
+        text, **to, allowed_fields=tuple(refine_node.QUESTION_FIELDS)
+    )
+    bad = written(answer="PRIVATE_OUTPUT")
+    del bad["title"]
+    saved.answer = bad
+    run = Run(P01=saved.node, P02=lambda _: {"til_status": "HOLD"})
+    with pytest.raises(RetryableError):
+        run.app.invoke(state(saved, made_runs[0]), run.config)
+    assert not saved.drive and len(saved.asked) == 1
+    saved.answer = written()
+    run.app.invoke(None, run.config)
+    first, second = saved.asked
+    assert second == first.replace(
+        "\n\n## 입력\n\n", "\n\n이전 응답 검증 오류: missing title\n\n## 입력\n\n"
+    )
+    assert len(saved.drive) == 1 and not list(saved.folder.glob("*.retry.json"))
+
+
+@pytest.mark.parametrize("field", ["question", "answer", "visual_requirement", "facts"])
+def test_marks_only_hint_points_to_the_empty_field(world: World, field: str) -> None:
+    bad = written()
+    if field == "facts":
+        bad["facts"][0]["text"] = "[EV-01]"
+    else:
+        bad[field] = "[EV-01]"
+    world.answer = bad
+    for _ in range(2):
+        with pytest.raises(RetryableError):
+            world.node(state(world))
+    assert f"이전 응답 검증 오류: invalid {field}\n\n## 입력" in world.asked[1]
+
+
+def test_retry_feedback_is_bound_to_input_and_checked_again(world: World) -> None:
+    world.answer = written(**{"PRIVATE_FIELD": "PRIVATE_OUTPUT"})
+    with pytest.raises(RetryableError):
+        world.node(state(world))
+    checked_texts: list[str] = []
+
+    def deny(text: str, **to: Any) -> RefinementBatch:
+        checked_texts.append(text)
+        return allow(text, **to, sharing_ok=False)
+
+    world.check = deny
+    for body in (world.sources[0].body, "새 원문"):
+        world.sources = [raw(body=body)]
+        with pytest.raises(ManualRequiredError):
+            world.node(state(world))
+    assert len(world.asked) == 1
+    assert "이전 응답 검증 오류: extra_forbidden output" in checked_texts[0]
+    assert "PRIVATE" not in checked_texts[0]
+    assert "이전 응답 검증 오류" not in checked_texts[1]
 
 
 @needs_db
