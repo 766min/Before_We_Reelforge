@@ -188,7 +188,8 @@ def booking_router(
                 state["notion_id"],
                 post_id,
             )
-            known = [datetime.fromisoformat(request.publish_at), *bookings.moves(run_id)]
+            approved = entry.scheduled_at or datetime.fromisoformat(request.publish_at)
+            known = [approved, *bookings.moves(run_id)]
 
             def note(sync: Literal["SYNCED", "FAILED", "UNKNOWN"]) -> None:
                 """적지 못해도 카드는 PROCESSING으로 남아 맞는 것처럼 보이지 않는다."""

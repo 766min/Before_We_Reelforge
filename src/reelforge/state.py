@@ -184,6 +184,8 @@ class State(Input, total=False):
     caption: str
     channel_id: str
     publish_at: str
+    publish_asap: bool
+    scheduled_at: str
     # 아래 셋은 H02 승인 한 건이다. 따로 바꾸지 않는다
     approval_digest: str
     reviewer_id: str

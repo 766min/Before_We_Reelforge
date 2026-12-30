@@ -20,11 +20,9 @@ const DECISIONS: Record<Decision, string> = {
   edit_conti: "콘티를 고쳐 다시 만들기",
   discard: "폐기하기",
 };
-// 0분 뒤로 보내면 영상을 저장하고 Buffer에 올리는 사이에 시각이 지나 예약하지 못한다
-// shortcut: 3분은 실제 업로드 시간을 재지 않은 추정, 자주 늦으면 늘린다
 const SOON = [
   ["", "직접 정하기"],
-  ["3", "바로 올리기 (약 3분 뒤)"],
+  ["asap", "바로 올리기 (영상 전송 후 가장 빠른 시각)"],
   ["5", "5분 뒤"],
   ["10", "10분 뒤"],
 ];
@@ -87,7 +85,7 @@ function Card({
       decision,
       ...(approves
         ? {
-            publish_at: minutes
+            publish_at: minutes === "asap" ? "asap" : minutes
               ? new Date(Date.now() + Number(minutes) * 60_000).toISOString()
               : `${publishAt}:00+09:00`,
           }

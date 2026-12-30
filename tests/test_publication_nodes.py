@@ -25,7 +25,7 @@ from adapters import buffer, migrate, run_records, videos
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
-from ports.publisher import PostResult
+from ports.publisher import AfterUpload, PostResult
 from ports.records import RecordStore
 from reelforge.contracts.publication import PublicationRequest, VideoRef
 from reelforge.graph import Update, approval_digest
@@ -61,11 +61,12 @@ class Publisher:
         sha256: str,
         caption: str,
         channel_id: str,
-        publish_at: datetime,
+        publish_at: datetime | AfterUpload,
         *,
         before_create: Callable[[], None] | None = None,
     ) -> str:
         self.schedule_calls += 1
+        assert isinstance(publish_at, datetime)
         assert (video.read_bytes(), sha256, caption, channel_id, publish_at.isoformat()) == (
             CONTENT,
             HASH,

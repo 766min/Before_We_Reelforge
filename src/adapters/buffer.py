@@ -15,7 +15,7 @@ from fastmcp.client.auth import BearerAuth
 from adapters.mcp_call import call, is_id, read_approved, run
 from common.config import require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
-from ports.publisher import BeforeCreate, PostResult
+from ports.publisher import AfterUpload, BeforeCreate, PostResult, ScheduleExpired
 
 # 계정 전체 권한의 키를 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://mcp.buffer.com/mcp"
@@ -34,29 +34,39 @@ class BufferPublisher:
         sha256: str,
         caption: str,
         channel_id: str,
-        publish_at: datetime,
+        publish_at: datetime | AfterUpload,
         *,
         before_create: BeforeCreate | None = None,
     ) -> str:
-        if publish_at.tzinfo is None or publish_at <= datetime.now(UTC):
-            raise FatalError("게시 시각은 시간대가 있는 미래 시각이어야 합니다.")
-        due = publish_at.astimezone(UTC).replace(microsecond=0)
+        fixed = None
+        if isinstance(publish_at, datetime):
+            if publish_at.tzinfo is None:
+                raise FatalError("게시 시각은 시간대가 있는 미래 시각이어야 합니다.")
+            fixed = publish_at.astimezone(UTC).replace(microsecond=0)
+            _require_future(fixed)
         content = read_approved(video, sha256)
         if not 0 < len(content) <= 100 * 1024 * 1024:
             raise FatalError("Buffer에는 100MB 이하 영상만 올릴 수 있습니다.")
 
         async def work(client: Client[Any]) -> str:
-            if existing := await _find_post(client, channel_id, caption, due):
+            if fixed and (existing := await _find_post(client, channel_id, caption, fixed)):
                 # 영상까지 같은지는 Buffer에서 알 수 없어 이 예약을 그대로 쓰지 않는다
                 raise ManualRequiredError(f"같은 문구와 시각의 게시물이 이미 있습니다: {existing}")
             organization_id = require("BUFFER_ORGANIZATION_ID")
             await _before_write(client, channel_id, organization_id)
             asset_id = await _upload(client, video.name, content, organization_id)
             await _before_write(client, channel_id, organization_id)
+            create_started = False
+            if before_create is not None:
+                before_create()
+            # 바로 올리기의 시각은 오래 걸릴 수 있는 전송과 확인이 끝난 뒤에 정한다
+            due = fixed or _soonest()
             try:
-                create_started = False
-                if before_create is not None:
-                    before_create()
+                if isinstance(publish_at, AfterUpload):
+                    if other := await _find_post(client, channel_id, caption, due):
+                        raise ManualRequiredError(f"같은 문구와 시각의 예약이 있습니다: {other}")
+                    publish_at.confirm(due)
+                _require_future(due)
                 create_started = True
                 post = await call(
                     client,
@@ -107,6 +117,22 @@ class BufferPublisher:
                 return PostResult("FAILED", None)
         # #33: 취소/삭제된 게시물의 status 매핑은 실제 Buffer 응답을 검증한 뒤 추가한다
         return PostResult("UNKNOWN", None)
+
+
+def _soonest() -> datetime:
+    # Notion은 분 단위로 대조한다. 중복 조회, 원장·카드 저장과 예약 요청에 최소 2분을 남긴다.
+    now = datetime.now(UTC)
+    due = now + timedelta(minutes=2)
+    if due.second or due.microsecond:
+        due += timedelta(minutes=1)
+    return due.replace(second=0, microsecond=0)
+
+
+def _require_future(due: datetime) -> None:
+    if due <= datetime.now(UTC):
+        raise ScheduleExpired(
+            "영상 전송과 확인 중 게시 시각이 지났습니다. 새 시각으로 다시 승인해 주세요."
+        )
 
 
 def _moment(value: object) -> datetime | None:

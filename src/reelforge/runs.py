@@ -415,6 +415,7 @@ def _record_review(s: State) -> None:
             caption=s["caption"],
             channel_id=s["channel_id"],
             publish_at=s["publish_at"],
+            publish_asap=s.get("publish_asap", False),
         )
         if last["decision"] == "approve"
         else None

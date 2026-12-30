@@ -26,6 +26,7 @@ class PublicationRequest(Contract):
     caption: Text
     channel_id: Identifier
     publish_at: Moment
+    publish_asap: bool = False
 
     def matches(self, video: VideoRef) -> bool:
         return (

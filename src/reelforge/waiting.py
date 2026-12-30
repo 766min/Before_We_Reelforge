@@ -160,6 +160,17 @@ class Waiting:
         if body.decision == "approve":
             # H02는 한국 시각 등으로 받은 게시 시각을 UTC 초 단위로 저장한다.
             value = body.model_dump(exclude_none=True).get("publish_at", before["publish_at"])
+            if value == "asap":
+                # 서버가 정한 승인 기준 시각은 응답을 재전송해도 바뀌지 않는다.
+                return saved["target"] == approval_digest(
+                    {
+                        **before,
+                        "publish_at": datetime.fromisoformat(saved["answered_at"])
+                        .replace(microsecond=0)
+                        .isoformat(),
+                        "publish_asap": True,
+                    }
+                )
             try:
                 at = datetime.fromisoformat(value)
                 if at.tzinfo is None:
@@ -167,7 +178,9 @@ class Waiting:
                 normalized = at.astimezone(UTC).replace(microsecond=0).isoformat()
             except (ValueError, OverflowError):
                 return False
-            return saved["target"] == approval_digest({**before, "publish_at": normalized})
+            return saved["target"] == approval_digest(
+                {**before, "publish_at": normalized, "publish_asap": False}
+            )
         return saved["target"] == approval_digest(before)
 
     def _resume(self, run_id: str, reply: dict[str, object], authorize: Callable[[], None]) -> None:

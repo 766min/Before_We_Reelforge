@@ -7,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
+from common.exceptions import FatalError
+
 type BeforeCreate = Callable[[], None]
 
 
@@ -21,6 +23,17 @@ class PostResult:
     due_at: datetime | None = None  # 지금 예약된 시각. 승인한 뒤 팀장이 옮겼을 수 있다
 
 
+@dataclass(frozen=True)
+class AfterUpload:
+    """전송 후 계산한 시각을 게시물 생성 전에 원장과 카드에 확정한다."""
+
+    confirm: Callable[[datetime], None]
+
+
+class ScheduleExpired(FatalError):
+    """승인 시각이 지나 외부 예약을 만들지 않았다."""
+
+
 class Publisher(Protocol):
     def schedule(
         self,
@@ -28,7 +41,7 @@ class Publisher(Protocol):
         sha256: str,
         caption: str,
         channel_id: str,
-        publish_at: datetime,
+        publish_at: datetime | AfterUpload,
         *,
         before_create: BeforeCreate | None = None,
     ) -> str:

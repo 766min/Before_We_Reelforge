@@ -111,6 +111,8 @@ function describe(work: Work) {
   if (work.node === "P02" && !work.working && ["DISCARDED", "HELD"].includes(work.status))
     return "정제본이 평가를 통과하지 못했어요. 지나온 단계에서 이유를 보고, 고친 노트를 새 원문으로 올려 주세요";
   if (work.status === "DISCARDED") return "폐기했어요";
+  if (work.error === "ScheduleExpired")
+    return "게시 시각이 지나 예약하지 않았어요. 새 시각으로 다시 예약해야 해요";
   if (work.status === "COMPENSATED") return "예약을 취소하고 정리했어요";
   if (work.working) return `${doing ?? "시작"} 중 · ${at(work.since)}부터`;
   if (work.status === "SCHEDULED" && work.publish_at) return `${at(work.publish_at)}에 올라가요`;

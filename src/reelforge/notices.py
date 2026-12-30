@@ -28,6 +28,7 @@ CHECKS = {
 ERRORS = {
     "RetryableError": "잠시 안 된 거라 이어서 실행하면 돼요",
     "ManualRequiredError": "결과를 사람이 확인해야 해요",
+    "ScheduleExpired": "게시 시각이 지나 예약하지 않았어요. 새 시각으로 다시 예약해야 해요",
 }
 
 
@@ -65,7 +66,11 @@ def notice_for(snapshot: StateSnapshot) -> Notice | None:
         return notice(Alert.CHECK_VIDEO)
     if status == "SCHEDULED":
         # 게시를 다시 조회할 때마다 체크포인트가 바뀌어 처음 한 번만 보내려면 key가 고정이어야 한다
-        return Notice(Alert.SCHEDULED, "SCHEDULED", {"예약": _korean_time(s["publish_at"])})
+        return Notice(
+            Alert.SCHEDULED,
+            "SCHEDULED",
+            {"예약": _korean_time(s.get("scheduled_at") or s["publish_at"])},
+        )
     if status == "PUBLISHED":
         return notice(Alert.PUBLISHED, **_reel(s))
     if status == "HELD":
@@ -102,7 +107,7 @@ def _failed(task: PregelTask, s: Mapping[str, Any], where: str) -> Notice:
         alert, details = Alert.RECORD_FAILED, {**_reel(s), "이유": reason}
     elif task.name in ("V01", "X01") or (
         # 예약하지 않은 것이 분명한 오류가 아니면 예약됐을 수 있다
-        task.name == "B01" and kind not in ("RetryableError", "FatalError")
+        task.name == "B01" and kind not in ("RetryableError", "FatalError", "ScheduleExpired")
     ):
         details["주의"] = "Buffer 예약과 인스타그램을 확인하기 전에 다시 올리지 마세요"
     # 같은 단계라도 다른 이유로 멈췄으면 다시 알린다

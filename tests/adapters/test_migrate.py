@@ -703,6 +703,10 @@ def test_0021_blocks_unfinished_legacy_runs_until_resolved(
 
     new = "0021_category_topics.sql"
     run_before(new, tmp_path, monkeypatch)
+    # 아래에서 지금 코드가 승인 기록을 읽어 0024의 컬럼만 먼저 만든다
+    later = (migrate.FOLDER / "0024_publication_time.sql").read_text(encoding="utf-8")
+    with connect() as conn:
+        conn.execute(later.encode())
 
     # 0021 적용 전 실행을 현재 P01로 만들기 위해 문서 발급 원장만 맞춘다.
     with connect() as conn:
