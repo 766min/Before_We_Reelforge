@@ -320,28 +320,78 @@ li input {
   width: 130px;
 }
 
-nav.row {
+.menu {
+  position: relative;
+  z-index: 2; /* 펼친 목록이 공책의 스프링 위로 온다 */
+  display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-bottom: 10px;
 }
-nav button {
+.menu details {
+  position: relative;
+}
+.menu button,
+.menu summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
   min-height: 46px;
-  padding: 0 17px;
+  padding: 0 18px;
+  border-radius: 14px;
   background: #fffaf0a6;
   box-shadow: none;
   color: var(--muted);
+  font-size: 16px;
+  font-weight: 600;
+  list-style: none;
+  cursor: pointer;
 }
-/* 팀장만 가끔 쓰는 관리 메뉴는 작게 둔다 */
-nav.minor button {
-  min-height: 36px;
-  padding: 0 13px;
-  border-radius: 11px;
-  font-size: 15px;
+.menu summary::-webkit-details-marker {
+  display: none;
 }
-nav button[aria-pressed="true"] {
-  background: #fffaf0;
+.menu summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  translate: 0 -2px;
+  rotate: 45deg;
+}
+.menu details[open] summary::after {
+  translate: 0 2px;
+  rotate: 225deg;
+}
+.menu :is(button, summary):hover,
+.menu details[open] summary {
+  background: var(--paper);
+}
+.menu button[aria-pressed="true"],
+.menu summary.now {
+  background: var(--paper);
   color: #8f3714;
+}
+.menu details > div {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  display: grid;
+  min-width: 168px;
+  padding: 6px;
+  border-radius: 18px;
+  background: var(--paper);
+  box-shadow:
+    0 0 0 1.5px var(--line),
+    0 14px 30px #47210f2e;
+}
+.menu details button {
+  min-height: 44px;
+  padding: 0 14px;
+  background: none;
+  white-space: nowrap;
+}
+.menu details button:is(:hover, [aria-pressed="true"]) {
+  background: #fde0cb80;
 }
 .review {
   display: grid;
@@ -603,6 +653,19 @@ input.wide {
   header,
   .row {
     flex-wrap: wrap;
+  }
+  .menu {
+    gap: 6px;
+  }
+  .menu > button,
+  .menu summary {
+    gap: 7px;
+    padding: 0 11px;
+    font-size: 15px;
+  }
+  .menu details:last-child > div {
+    right: 0;
+    left: auto;
   }
   .panel {
     padding: 40px 22px 28px;

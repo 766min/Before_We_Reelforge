@@ -5,7 +5,7 @@
 ## 지금 있는 화면
 `http://localhost:8080/` 하나로 열고, 로그인한 사람에 따라 다른 화면이 보입니다.
 
-처음에는 3D 작업실([`home.tsx`](../web/app/home.tsx), [`studio/`](../web/app/studio/))이 나옵니다. 위쪽 줄의 단계별 숫자나 앞에 놓인 공책·콘티·휴대폰을 누르면 그 업무 화면이 열리고, `Esc`나 **작업실로 돌아가기**로 돌아옵니다. 숫자는 진행 상황과 같은 답에서 셉니다. 3D를 그릴 수 없는 브라우저에서도 버튼과 업무 화면은 그대로 쓸 수 있습니다. 움직임 줄이기를 켠 컴퓨터에서는 화면이 커지는 움직임을 뺍니다. 오른쪽 위에는 이름과 역할이 적힌 뱃지와 로그인·로그아웃 아이콘이 있습니다. 이름을 정하기 전에는 이메일이 보입니다.
+처음에는 3D 작업실([`home.tsx`](../web/app/home.tsx), [`studio/`](../web/app/studio/))이 나옵니다. 위쪽 줄의 단계별 숫자나 앞에 놓인 공책·콘티·휴대폰을 누르면 그 업무 화면이 열리고, `Esc`나 **작업실로 돌아가기**로 돌아옵니다. 숫자는 진행 상황과 같은 답에서 셉니다. 3D를 그릴 수 없는 브라우저에서도 버튼과 업무 화면은 그대로 쓸 수 있습니다. 움직임 줄이기를 켠 컴퓨터에서는 화면이 커지는 움직임을 뺍니다. 오른쪽 위에는 이름과 역할이 적힌 뱃지와 로그인·로그아웃 아이콘이 있습니다. 이름을 정하기 전에는 이메일이 보입니다. 업무 화면의 메뉴는 진행 상황, TIL(올리기·확인·업로드 기록), 릴스(콘티 고르기·영상 확인·게시 예약), 관리(팀원 관리·자동 실행·저장 확인·게시 확인·실행 복구)로 묶여 있고, 누르면 펼쳐집니다([`menu.tsx`](../web/app/menu.tsx)). 팀원에게는 쓸 수 있는 메뉴만 보입니다.
 
 | 화면 | 누구에게 보이나 | 할 수 있는 일 |
 |---|---|---|
@@ -191,7 +191,7 @@ TIL 확인, 콘티 고르기, 영상 확인, 저장 확인, 게시 확인, 실�
 
 처음 빌드하는 명령은 [서버 켜기](login.md#서버-켜기)에 있습니다. 고친 뒤에는 `npm --prefix web run build`를 다시 하고 새로고침합니다. `next dev`에는 로그인 API가 없어서 이 방법으로 확인합니다.
 
-`npm --prefix web test`는 저장한 뒤 다음 요청만 실패했거나 저장됐는지 모를 때 같은 일을 다시 보내지 않는지, 받아들이지 않은 답을 됐다고 알리지 않는지 업로드 재시도를 포함해 확인합니다([uploads.test.tsx](../web/test/uploads.test.tsx), [page.test.tsx](../web/test/page.test.tsx), [reviews.test.tsx](../web/test/reviews.test.tsx)). 내용을 읽지 못한 콘티를 고를 수 없는지도 봅니다([selections.test.tsx](../web/test/selections.test.tsx)). 저장 확인, 게시 확인, 실행 복구는 [recovery.test.tsx](../web/test/recovery.test.tsx)에서 봅니다. 자동 실행과 TIL 확인 메뉴가 팀장에게만 보이는지는 [schedule.test.tsx](../web/test/schedule.test.tsx)에서 봅니다. 예약 변경은 [bookings.test.tsx](../web/test/bookings.test.tsx), 메인과 진행 상황은 [home.test.tsx](../web/test/home.test.tsx)와 [progress.test.tsx](../web/test/progress.test.tsx)에서 봅니다. 서버 답은 가짜이고 색과 배치는 보지 않습니다. CI에서도 돌립니다. 필요한 Node.js 버전은 [package.json](../web/package.json)의 `engines`에 있습니다(22.22.2 이상의 22, 24.15.0 이상의 24, 26 이상). CI는 24를 씁니다.
+`npm --prefix web test`는 저장한 뒤 다음 요청만 실패했거나 저장됐는지 모를 때 같은 일을 다시 보내지 않는지, 받아들이지 않은 답을 됐다고 알리지 않는지 업로드 재시도를 포함해 확인합니다([uploads.test.tsx](../web/test/uploads.test.tsx), [page.test.tsx](../web/test/page.test.tsx), [reviews.test.tsx](../web/test/reviews.test.tsx)). 내용을 읽지 못한 콘티를 고를 수 없는지도 봅니다([selections.test.tsx](../web/test/selections.test.tsx)). 저장 확인, 게시 확인, 실행 복구는 [recovery.test.tsx](../web/test/recovery.test.tsx)에서 봅니다. 자동 실행과 TIL 확인 메뉴가 팀장에게만 보이는지는 [schedule.test.tsx](../web/test/schedule.test.tsx)에서 봅니다. 예약 변경은 [bookings.test.tsx](../web/test/bookings.test.tsx), 메뉴는 [menu.test.tsx](../web/test/menu.test.tsx), 메인과 진행 상황은 [home.test.tsx](../web/test/home.test.tsx)와 [progress.test.tsx](../web/test/progress.test.tsx)에서 봅니다. 서버 답은 가짜이고 색과 배치는 보지 않습니다. CI에서도 돌립니다. 필요한 Node.js 버전은 [package.json](../web/package.json)의 `engines`에 있습니다(22.22.2 이상의 22, 24.15.0 이상의 24, 26 이상). CI는 24를 씁니다.
 
 | 파일 (`web/app/`) | 내용 |
 |---|---|

@@ -8,6 +8,7 @@ import { Confirmations } from "./confirmations";
 import { Home, type Studio } from "./home";
 import { Login } from "./login";
 import { Members } from "./members";
+import { Menu, type MenuGroup } from "./menu";
 import { AskName } from "./name";
 import { ProgressBoard, useOverview } from "./progress";
 import { Publications } from "./publications";
@@ -40,17 +41,11 @@ const TABS = {
   publications: "게시 확인",
   recovery: "실행 복구",
 };
-const MENUS: { label: string; minor: boolean; tabs: (keyof typeof TABS)[] }[] = [
-  {
-    label: "업무",
-    minor: false,
-    tabs: ["progress", "uploads", "adoptions", "selections", "reviews", "bookings"],
-  },
-  {
-    label: "관리",
-    minor: true,
-    tabs: ["history", "members", "schedule", "confirmations", "publications", "recovery"],
-  },
+const MENUS: MenuGroup<keyof typeof TABS>[] = [
+  { label: "진행 상황", tabs: ["progress"] },
+  { label: "TIL", tabs: ["uploads", "adoptions", "history"] },
+  { label: "릴스", tabs: ["selections", "reviews", "bookings"] },
+  { label: "관리", tabs: ["members", "schedule", "confirmations", "publications", "recovery"] },
 ];
 // 권한은 서버가 확인한다
 const ADMIN_ONLY = [
@@ -334,23 +329,15 @@ export default function Page() {
           )}
           {me?.role && !me.name && <AskName run={run} reopen={reopen} />}
           {me?.name && me.role && (
-            <>
-              {MENUS.map(({ label, minor, tabs }) => (
-                <nav key={label} className={minor ? "row minor" : "row"} aria-label={label}>
-                  {tabs
-                    .filter((name) => me.role === "ADMIN" || !ADMIN_ONLY.includes(name))
-                    .map((name) => (
-                      <button
-                        key={name}
-                        aria-pressed={activeTab === name}
-                        onClick={() => open(name)}
-                      >
-                        {TABS[name]}
-                      </button>
-                    ))}
-                </nav>
-              ))}
-            </>
+            <Menu
+              groups={MENUS.map(({ label, tabs }) => ({
+                label,
+                tabs: tabs.filter((name) => me.role === "ADMIN" || !ADMIN_ONLY.includes(name)),
+              })).filter(({ tabs }) => tabs.length)}
+              names={TABS}
+              active={activeTab}
+              open={open}
+            />
           )}
           {live && me.role && activeTab === "progress" && (
             <ProgressBoard overview={overview} role={me.role} go={open} />
