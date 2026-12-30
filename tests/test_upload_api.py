@@ -124,12 +124,28 @@ def test_only_markdown_is_saved_and_each_file_gets_its_result(world: World) -> N
     assert answer.status_code == 200
     # 원문 번호나 Drive 파일 ID는 화면에 보내지 않는다
     assert answer.json() == [
-        {"file_number": 1, "file_name": "첫 글.md", "status": "SAVED", "failure_reason": None},
+        {
+            "file_number": 1,
+            "file_name": "첫 글.md",
+            "sharing": "ALLOWED",
+            "uploader_confirmed": True,
+            "status": "SAVED",
+            "failure_reason": None,
+        },
         {
             **{"file_number": 2, "file_name": "사진.png", "status": "FAILED"},
             "failure_reason": NOT_MARKDOWN,
+            "sharing": None,
+            "uploader_confirmed": False,
         },
-        {"file_number": 3, "file_name": "둘째.MD", "status": "SAVED", "failure_reason": None},
+        {
+            "file_number": 3,
+            "file_name": "둘째.MD",
+            "sharing": "ALLOWED",
+            "uploader_confirmed": True,
+            "status": "SAVED",
+            "failure_reason": None,
+        },
     ]
     sources = [row[0] for row in world.rows("source_id") if row[0]]
     assert sorted(world.drive.stored.values()) == sorted(
@@ -264,8 +280,12 @@ def _claim_expires() -> None:
 
 
 def test_sharing_is_unknown_until_the_person_confirms(world: World) -> None:
-    world.send(("a.md", "글"), sharing="UNKNOWN")
+    first = world.send(("a.md", "글"), sharing="UNKNOWN").json()[0]
+    assert first["sharing"] == "UNKNOWN" and not first["uploader_confirmed"]
     assert world.rows("sharing, sharing_decided_by") == [("UNKNOWN", None)]
+    again = world.send(("a.md", "글"), sharing="ALLOWED").json()[0]
+    assert again["sharing"] == "ALLOWED" and again["uploader_confirmed"]
+    assert len(world.drive.stored) == 1
     assert world.send(("a.md", "글"), sharing="확인함").status_code == 422
 
 
@@ -401,7 +421,14 @@ def test_revises_saves_next_revision_and_keeps_r1_untouched(world: World) -> Non
     second = world.send(("v2.md", "고친 내용"), revises=source_id)
     assert second.status_code == 200
     assert second.json() == [
-        {"file_number": 1, "file_name": "v2.md", "status": "SAVED", "failure_reason": None}
+        {
+            "file_number": 1,
+            "file_name": "v2.md",
+            "sharing": "ALLOWED",
+            "uploader_confirmed": True,
+            "status": "SAVED",
+            "failure_reason": None,
+        }
     ]
     assert world.drive.stored[r1_drive_id] == (
         "folder-raw",
@@ -433,6 +460,7 @@ def test_revises_inherits_forbidden_sharing_from_earlier_revision(world: World) 
     answer = world.send(("v2.md", "수정 원문"), sharing="ALLOWED", revises=source_id)
     assert answer.status_code == 200
     r2 = uploads.find("upload", source_id, "r2")
+    assert answer.json()[0]["sharing"] == "FORBIDDEN"
     assert r2 is not None and r2.sharing == "FORBIDDEN"
     assert r2.sharing_decided_by == f"{world.name}-me"
 

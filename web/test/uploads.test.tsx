@@ -71,15 +71,34 @@ async function pick(...names: string[]) {
 const upload = async () => fireEvent.submit((await screen.findByRole("button", { name: "올리기" })).closest("form")!);
 const confirm = () => fireEvent.click(screen.getByRole("checkbox"));
 
+test.each([
+  [false, "UNKNOWN", /동의 미확인.*같은 파일/],
+  [true, "ALLOWED", /동의 완료.*정제 대상이에요/],
+  [true, "FORBIDDEN", /공유 금지.*정제 대상이 아니에요/],
+  [true, null, /정제 대상 여부를 확인할 수 없어요/],
+] as const)("첫 요청 확인 %s, 서버 결정 %s", async (checked, sharing, message) => {
+  const sent = open("USER", [200, [{ ...row(1, "a.md", "SAVED"), sharing, uploader_confirmed: true }]]);
+  await pick("a.md");
+  if (checked) confirm();
+  await upload();
+  await screen.findByText(message);
+  expect(sent).toHaveLength(1);
+  expect(sent[0].get("sharing")).toBe(checked ? "ALLOWED" : "UNKNOWN");
+});
+
 test("파일마다 결과와 이유를 보여 준다", async () => {
   const sent = open("USER", [
     200,
-    [row(1, "a.md", "SAVED"), row(2, "b.png", "FAILED", ".md 파일만 올릴 수 있습니다.")],
+    [
+      { ...row(1, "a.md", "SAVED"), sharing: "ALLOWED", uploader_confirmed: false },
+      row(2, "b.png", "FAILED", ".md 파일만 올릴 수 있습니다."),
+    ],
   ]);
   await pick("a.md", "b.png");
   confirm();
   await upload();
   await screen.findByText("2개 중 1개를 저장했어요");
+  screen.getByText(/최초 업로더의 확인/);
   screen.getByText(".md 파일만 올릴 수 있습니다.");
   // .md가 아닌 파일은 다시 보내도 소용없다
   expect(screen.queryByRole("button", { name: "다시 보내기" })).toBeNull();
@@ -217,7 +236,7 @@ test("대주제를 고르지 않은 파일은 보내지 않는다", async () => 
 
 test("파일 하나를 먼저 고르면 수정할 원문을 선택해 대주제 없이 보낼 수 있다", async () => {
   originalRows = [{ source_id: "S01", file_name: "mine.md", revision: "r1", topic_id: "docker" }];
-  const sent = open("USER", [200, [row(1, "revised.md", "SAVED")]]);
+  const sent = open("USER", [200, [{ ...row(1, "revised.md", "SAVED"), sharing: "FORBIDDEN" }]]);
   await screen.findByRole("option", { name: /S01 · mine\.md/ });
   const original = screen.getByLabelText<HTMLSelectElement>("수정판으로 올리기");
   expect(original.disabled).toBe(true);
@@ -225,8 +244,11 @@ test("파일 하나를 먼저 고르면 수정할 원문을 선택해 대주제 
   expect(original.disabled).toBe(false);
   fireEvent.change(original, { target: { value: "S01" } });
   expect(screen.queryByLabelText("대주제")).toBeNull();
+  confirm();
   await upload();
   await screen.findByText("1개 중 1개를 저장했어요");
+  await screen.findByText(/공유 금지/);
+  expect(sent[0].get("sharing")).toBe("ALLOWED");
   expect(sent[0].get("revises")).toBe("S01");
   expect(sent[0].has("topics")).toBe(false);
 });

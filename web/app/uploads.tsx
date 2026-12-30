@@ -5,8 +5,25 @@ export type Result = {
   file_number: number;
   file_name: string;
   status: "PENDING" | "SAVED" | "FAILED";
+  sharing?: "ALLOWED" | "UNKNOWN" | "FORBIDDEN" | null;
+  uploader_confirmed?: boolean;
   failure_reason: string | null;
 };
+function savedMessage(result: Result) {
+  switch (result.sharing) {
+    case "ALLOWED":
+      return result.uploader_confirmed === true
+        ? "저장했어요 · AI 사용 동의 완료 · 동의 기준상 AI 정제 대상이에요."
+        : "저장했어요 · AI 사용 허용 기록이 있지만 최초 업로더의 확인이 필요해 AI 정제 대상이 아니에요. 처음 올린 분에게 허용 확인을 요청해 주세요.";
+    case "UNKNOWN":
+      return "저장했어요 · AI 사용 동의 미확인 · AI 정제 대상이 아니에요. 동의하려면 같은 파일을 다시 선택하고 ‘보내도 돼요’를 고른 뒤 확인란을 체크해 올려 주세요.";
+    case "FORBIDDEN":
+      return "저장했어요 · 외부 AI 공유 금지 · AI 정제 대상이 아니에요. 다시 올려도 금지는 유지돼요.";
+    default:
+      return "저장했어요 · AI 사용 동의와 정제 대상 여부를 확인할 수 없어요. 팀장에게 문의해 주세요.";
+  }
+}
+
 type Picked = { id: string; files: File[] };
 type Topic = { topic_id: string; category: string };
 type Original = {
@@ -169,7 +186,7 @@ export function Uploads({ busy, run }: { busy: boolean; run: Run }) {
               <span className="email">{one.file_name}</span>
               <span>
                 {one.status === "SAVED"
-                  ? "저장했어요"
+                  ? savedMessage(one)
                   : (one.failure_reason ?? "저장됐는지 확인하지 못했어요")}
               </span>
             </li>
@@ -360,7 +377,7 @@ export function Uploads({ busy, run }: { busy: boolean; run: Run }) {
                 회사 비밀이나 개인정보가 있는지 직접 확인했고, 위에 고른 것이 맞아요
               </label>
               <small>
-                확인하지 않아도 올릴 수 있지만, 확인하기 전에는 영상을 만드는 데 쓰지 않아요. 한 번
+                확인란을 체크하지 않으면 새 글은 AI 정제 대상에서 제외돼요. 기존 글의 공유 결정은 유지돼요. 한 번
                 “보내면 안 돼요”로 올린 글은 같은 파일을 다시 올려도 바뀌지 않아요.
               </small>
             </fieldset>
