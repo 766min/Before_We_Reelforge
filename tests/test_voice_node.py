@@ -191,7 +191,10 @@ def test_failed_scene_gives_nothing_and_is_the_first_to_continue(world: World) -
 
 
 def test_resume_counts_four_posts_and_four_reuses(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv("TTS_API_KEY", "test-tts-key")
     monkeypatch.setenv("TTS_MODEL_ID", "test-model")
@@ -224,12 +227,12 @@ def test_resume_counts_four_posts_and_four_reuses(
     monkeypatch.setattr(elevenlabs, "_client", lambda: client(transport=httpx.MockTransport(reply)))
 
     def check(folder: Path, new: tuple[str, ...], reused: int) -> None:
-        caplog.clear()
+        capsys.readouterr()
         posted.clear()
         node = replace(World(folder, storyboard).node, speech=elevenlabs.ElevenLabs())
         assert len(node(state())["audio_refs"]) == 8
         assert posted == list(new)
-        records = [record.getMessage() for record in caplog.records]
+        records = capsys.readouterr().err.splitlines()
         assert records.count("voice-reuse") == reused
         assert sum(message.startswith("voice-tts-post outcome=ok ") for message in records) == len(
             new
@@ -325,15 +328,22 @@ def test_invalid_speech_is_not_saved_and_can_resume(
 
 
 def test_finished_voice_is_not_paid_for_twice(
-    world: World, monkeypatch: pytest.MonkeyPatch
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    def broken_log(*args: Any, **kwargs: Any) -> None:
+    attempted: list[str] = []
+
+    def broken_write(value: str) -> int:
+        attempted.append(value)
         raise OSError("local sink failed")
 
     finished = world.node(state())
-    monkeypatch.setattr(logging.getLogger("reelforge.voice_node"), "info", broken_log)
+    caplog.set_level(logging.INFO, logger="reelforge.voice_node")
+    monkeypatch.setattr(sys.stderr, "write", broken_write)
     assert world.node(state()) == finished
     assert len(world.spoken) == 3
+    assert attempted == ["voice-reuse\n"] * 3
 
 
 @pytest.mark.parametrize("name", ["002.wav", "002.json"])

@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import sys
 import tempfile
 import wave
 from collections.abc import Callable, Mapping
@@ -106,9 +107,10 @@ class VoiceNode:
                 self._check(line, board)
                 old = _save(folder, n, request, line, self.speech.speak(line, voice))
             else:
-                # 기록 실패가 저장된 장면의 결과에 영향을 주지 않게 한다.
+                # POST 측정과 같이 로그 핸들러를 거치지 않는다.
                 with suppress(Exception):
-                    logger.info("voice-reuse")
+                    if logger.isEnabledFor(logging.INFO):
+                        sys.stderr.write("voice-reuse\n")
             scenes.append(
                 {
                     "scene_id": scene.scene_id,

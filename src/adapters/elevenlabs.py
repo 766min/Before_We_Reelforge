@@ -4,6 +4,7 @@ import base64
 import io
 import logging
 import re
+import sys
 import wave
 from contextlib import suppress
 from itertools import pairwise
@@ -109,7 +110,11 @@ class ElevenLabs:
             if duration_ms is not None:
                 # 로그 실패가 합성 결과나 재시도 판단을 바꾸지 않게 한다.
                 with suppress(Exception):
-                    logger.info("voice-tts-post outcome=%s duration_ms=%.3f", outcome, duration_ms)
+                    if logger.isEnabledFor(logging.INFO):
+                        # 파일 핸들러의 오류 출력은 처리 중인 예외까지 노출할 수 있다.
+                        sys.stderr.write(
+                            f"voice-tts-post outcome={outcome} duration_ms={duration_ms:.3f}\n"
+                        )
 
 
 def _speech(body: bytes, text: str) -> Speech:
