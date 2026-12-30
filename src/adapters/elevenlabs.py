@@ -2,9 +2,13 @@
 
 import base64
 import io
+import logging
 import re
+import sys
 import wave
+from contextlib import suppress
 from itertools import pairwise
+from time import monotonic
 
 import httpx
 from pydantic import BaseModel, Field, FiniteFloat
@@ -12,6 +16,8 @@ from pydantic import BaseModel, Field, FiniteFloat
 from common.config import require
 from common.exceptions import FatalError, RetryableError
 from ports.speech import Speech, words_match
+
+logger = logging.getLogger(__name__)
 
 # 키를 함께 보내므로 설정으로 바꿀 수 없게 고정한다
 URL = "https://api.elevenlabs.io/v1/text-to-speech"
@@ -61,30 +67,54 @@ class ElevenLabs:
     def speak(self, text: str, voice_id: str) -> Speech:
         if not _is_voice_id(voice_id):
             raise FatalError("음성 ID의 형식이 다릅니다.")
+        duration_ms: float | None = None
+        outcome = "unexpected_error"
         # 원래 오류와 응답에는 키나 대사가 섞일 수 있어 종류와 상태만 남긴다
         try:
-            with _client() as client:
-                answer = client.post(
-                    f"{URL}/{voice_id}/with-timestamps",
-                    params={"output_format": f"pcm_{RATE}"},
-                    headers={"xi-api-key": self._key},
-                    json={"text": text, "model_id": self.model},
+            try:
+                with _client() as client:
+                    started = monotonic()
+                    try:
+                        answer = client.post(
+                            f"{URL}/{voice_id}/with-timestamps",
+                            params={"output_format": f"pcm_{RATE}"},
+                            headers={"xi-api-key": self._key},
+                            json={"text": text, "model_id": self.model},
+                        )
+                    finally:
+                        duration_ms = (monotonic() - started) * 1000
+            except httpx.HTTPError as error:
+                outcome = "transport_error"
+                raise RetryableError(f"음성 합성 연결 실패: {type(error).__name__}") from None
+            status = answer.status_code
+            if status == 429 or status >= 500:
+                outcome = "rate_limit" if status == 429 else "server_error"
+                failure = RetryableError(f"음성 합성 일시 오류: HTTP {status}")
+                wait = answer.headers.get("Retry-After", "")
+                if re.fullmatch(r"[0-9]{1,5}", wait):
+                    failure.retry_after = int(wait)
+                raise failure
+            if status != 200:
+                outcome = "http_rejected"
+                raise FatalError(
+                    f"음성 합성 거절. TTS 설정과 남은 사용량을 확인하세요: HTTP {status}"
                 )
-        except httpx.HTTPError as error:
-            raise RetryableError(f"음성 합성 연결 실패: {type(error).__name__}") from None
-        status = answer.status_code
-        if status == 429 or status >= 500:
-            failure = RetryableError(f"음성 합성 일시 오류: HTTP {status}")
-            wait = answer.headers.get("Retry-After", "")
-            if re.fullmatch(r"[0-9]{1,5}", wait):
-                failure.retry_after = int(wait)
-            raise failure
-        if status != 200:
-            raise FatalError(f"음성 합성 거절. TTS 설정과 남은 사용량을 확인하세요: HTTP {status}")
-        try:
-            return _speech(answer.content, text)
-        except ValueError:
-            raise RetryableError("음성 합성 응답의 소리나 시각이 올바르지 않습니다.") from None
+            try:
+                speech = _speech(answer.content, text)
+            except ValueError:
+                outcome = "invalid_response"
+                raise RetryableError("음성 합성 응답의 소리나 시각이 올바르지 않습니다.") from None
+            outcome = "ok"
+            return speech
+        finally:
+            if duration_ms is not None:
+                # 로그 실패가 합성 결과나 재시도 판단을 바꾸지 않게 한다.
+                with suppress(Exception):
+                    if logger.isEnabledFor(logging.INFO):
+                        # 파일 핸들러의 오류 출력은 처리 중인 예외까지 노출할 수 있다.
+                        sys.stderr.write(
+                            f"voice-tts-post outcome={outcome} duration_ms={duration_ms:.3f}\n"
+                        )
 
 
 def _speech(body: bytes, text: str) -> Speech:
