@@ -15,9 +15,11 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from fastmcp import Client, FastMCP
+from fastmcp.exceptions import ToolError
 from test_graph import Run, checked  # type: ignore[import-not-found]  # tests는 패키지가 아니다
 
-from adapters import migrate, resources, run_records, save_once, users, videos
+from adapters import migrate, resources, run_records, save_once, slack, users, videos
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
@@ -829,3 +831,40 @@ def test_config_rev_mismatch_on_new_start_records_nothing(run_id: str) -> None:
     assert run.calls == []
     assert _workflow_row(fresh_id) is None
     assert run_records.read(fresh_id) == []
+
+
+def test_notice_failures_after_the_lock_keep_the_run_id(
+    run_id: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    server = FastMCP("fake")
+
+    @server.tool()
+    def send_slack_message(text: str) -> str:
+        raise ToolError("RetryableError: HTTP 429")
+
+    monkeypatch.setattr(slack, "Client", lambda *args, **kwargs: Client(server))
+    monkeypatch.setattr("common.notifications.time.sleep", lambda seconds: None)
+    notifier = slack.SlackNotifier()
+    run = Run(
+        check_adoption=lambda s: checked("ADOPTED" if s.get("answers") else "ASK", "확인 필요"),
+        save_adoption=lambda target: None,
+    )
+    deferred: list[Callable[[], None]] = []
+
+    def failures() -> list[str]:
+        lines = [r.getMessage() for r in caplog.records if r.name == "adapters.mcp_log"]
+        caplog.clear()
+        return [json.loads(line.removeprefix("MCP 호출 실패 "))["run_id"] for line in lines]
+
+    asked = start(first(run_id), on_db(run), notifier)
+    assert failures() == [run_id] * 3  # 처음과 재전송 두 번
+    answer(
+        run_id,
+        reply(asked, decision="approve"),
+        on_db(run),
+        notifier,
+        defer_notice=deferred.append,
+    )
+    assert failures() == [run_id] * 3  # 콘티 확정 알림은 실행 중에 바로 간다
+    deferred[0]()
+    assert failures() == [run_id] * 3
