@@ -457,7 +457,7 @@ class RefineNode:
         if rewrite:
             rewrite.may_send(text)
 
-        scope = TraceScope(step="refine-til", sources=refs) if rewrite is None else None
+        scope = TraceScope(step="refine-til", sources=refs)
         answer = generate_with_trace(model.llm, text, scope)
         written = parse_answer(
             _Written, answer, lambda w: _check_evidence(w, topic), "초안", on_invalid=on_invalid

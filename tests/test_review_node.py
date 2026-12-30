@@ -37,6 +37,7 @@ from adapters import documents, resources, til_evaluations
 from adapters.db import connect
 from adapters.til_evaluations import TilEvaluation
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
+from ports.tracing import TraceScope
 from reelforge import refine_node, review_node
 from reelforge.contracts.documents import DocumentRef
 from reelforge.evaluation import til
@@ -102,6 +103,7 @@ class Review:
     s: State
     answer: Callable[[str], Any] = judged
     asked: list[str] = field(default_factory=list)
+    scopes: list[TraceScope] = field(default_factory=list)
     check: Callable[..., Clearance] = clear
     after_ask: Callable[[], None] = lambda: None
     compared: dict[str, Any] = field(default_factory=dict)  # 비교한 답에서 바꿀 값
@@ -126,6 +128,10 @@ class Review:
             found = self.answer(prompt)
         self.after_ask()
         return found if isinstance(found, str) else json.dumps(found)
+
+    def generate_traced(self, prompt: str, scope: TraceScope) -> str:
+        self.scopes.append(scope)
+        return self.generate(prompt)
 
     @property
     def kept(self) -> list[TilEvaluation]:
@@ -174,7 +180,7 @@ class Review:
     def refused(self, error: type[Exception] = ManualRequiredError, asked: int = 0) -> str:
         with pytest.raises(error) as caught:
             self.node(self.s)
-        assert len(self.asked) == asked and not self.kept
+        assert len(self.asked) == len(self.scopes) == asked and not self.kept
         assert "비밀문장" not in str(caught.value)
         return str(caught.value)
 
@@ -670,6 +676,11 @@ def test_resume_asks_once_and_keeps_one_record(
     found = review.node(review.s)
     assert review.node(review.s) == found and found["til_status"] == "READY"
     assert len(review.asked) == 1 and [r.evaluation_id for r in review.kept] == [evaluation_id]
+    assert review.scopes == [
+        TraceScope(
+            step="evaluate-til", target_id=review.ref.document_id, version=review.ref.version
+        )
+    ]
 
 
 @needs_db
@@ -889,6 +900,14 @@ def test_rejected_draft_is_improved_once(weak: Review) -> None:
     assert "남는다" not in str(log) and "사라진다" not in str(log)
     # 쓴 모델에게 고칠 점을 보내고, 판정한 모델은 새 판만 먼저 본 뒤 두 판을 비교한다
     assert len(weak.world.asked) == 2 and len(weak.asked) == 3
+    source_scope = TraceScope(
+        step="refine-til", sources=tuple(raw.ref for raw in weak.world.sources)
+    )
+    assert weak.world.scopes == [source_scope, source_scope]
+    assert weak.scopes == [
+        TraceScope(step="evaluate-til", target_id=weak.ref.document_id, version=version)
+        for version in (first.version, second.version, second.version)
+    ]
     sent = json.loads(weak.world.asked[1].split("## 입력\n\n")[1])
     assert sent["draft"]["facts"] == [
         {"text": "컨테이너 안의 파일은 `a|b`처럼\n사라진다.", "evidence": ["EV-01"]},
@@ -1268,6 +1287,10 @@ def test_bad_comparison_is_not_kept(weak: Review, compared: dict[str, Any]) -> N
     weak.compared = {}
     assert weak.node(weak.s)["til_status"] == "READY"
     assert (len(weak.world.asked), len(weak.asked)) == (2, 4)
+    assert weak.scopes == [
+        TraceScope(step="evaluate-til", target_id=weak.ref.document_id, version=version)
+        for version in (1, 2, 2, 2)
+    ]
 
 
 @needs_db

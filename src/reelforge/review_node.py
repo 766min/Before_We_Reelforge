@@ -20,6 +20,7 @@ from adapters import documents, resources, til_evaluations
 from adapters.db import connect
 from adapters.til_evaluations import TilEvaluation
 from common.exceptions import FatalError, ManualRequiredError
+from ports.tracing import TraceScope, generate_with_trace
 
 from .adoption_node import _ref
 from .contracts.adoption import AdoptionSource
@@ -389,7 +390,14 @@ class ReviewNode:
             drafts = ((first.stored, PREVIOUS_FIELDS), (second.stored, REVISED_FIELDS))
             compared = parse_answer(
                 _Compared,
-                self._send(topic, COMPARE_INSTRUCTIONS, data, second.event.evaluation_id, drafts),
+                self._send(
+                    topic,
+                    COMPARE_INSTRUCTIONS,
+                    data,
+                    second.event.evaluation_id,
+                    drafts,
+                    target=second.ref,
+                ),
                 lambda c: _check_compared(c, record),
                 "비교",
             )
@@ -440,7 +448,9 @@ class ReviewNode:
         evaluation_id = uuid4().hex
         verdict = parse_answer(
             _Verdict,
-            self._send(topic, INSTRUCTIONS, data, evaluation_id, ((stored, DRAFT_FIELDS),)),
+            self._send(
+                topic, INSTRUCTIONS, data, evaluation_id, ((stored, DRAFT_FIELDS),), target=stored
+            ),
             lambda v: _check(v, draft, topic),
             "판정",
         )
@@ -453,10 +463,15 @@ class ReviewNode:
         data: Mapping[str, object],
         evaluation_id: str,
         drafts: tuple[tuple[StoredTil, set[str]], ...],
+        *,
+        target: DocumentRef,
     ) -> str:
         text = instructions + json.dumps(data, ensure_ascii=False)
         self._clear(topic, text, evaluation_id, drafts, self.model)
-        return self.model.llm.generate(text)
+        scope = TraceScope(
+            step="evaluate-til", target_id=target.document_id, version=target.version
+        )
+        return generate_with_trace(self.model.llm, text, scope)
 
     def _clear(
         self,

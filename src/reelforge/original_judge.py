@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from common.exceptions import ManualRequiredError
+from ports.tracing import TraceScope, generate_with_trace
 
 from .adoption_evidence import AdoptionEvidenceReader, _parse_stored, _ParsedMarkdown
 from .contracts.adoption import AdoptionSource
@@ -148,7 +149,10 @@ class OriginalJudge:
             )
 
         return compare_originals(
-            data, sharing, lambda data, request: self._clear(data, request, sharing), self._ask
+            data,
+            sharing,
+            lambda data, request: self._clear(data, request, sharing),
+            lambda request: self._ask(request, first),
         )
 
     def _body(self, ref: SourceRef, source: AdoptionSource) -> str:
@@ -204,9 +208,14 @@ class OriginalJudge:
             ),
         )
 
-    def _ask(self, request: Request) -> Verdict:
+    def _ask(self, request: Request, first: DocumentRef) -> Verdict:
         """번호가 실제 줄인지, 이번 요청의 답인지는 compare_originals가 본다."""
-        answer = _Answer.model_validate_json(self.model.llm.generate(_text(request)))
+        scope = TraceScope(
+            step="compare-original", target_id=first.document_id, version=first.version
+        )
+        answer = _Answer.model_validate_json(
+            generate_with_trace(self.model.llm, _text(request), scope)
+        )
         if answer.first_line <= _front_lines(request.first):
             raise ValueError("보내지 않은 머리말을 근거로 썼습니다")
         return Verdict(**answer.model_dump())
