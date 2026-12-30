@@ -12,7 +12,15 @@ from pydantic import ValidationError
 
 from adapters import videos
 from adapters.buffer import publishing_channel
-from adapters.video import FPS, Stager, choose_background, make_timeline, make_video
+from adapters.video import (
+    FPS,
+    Stager,
+    VideoStage,
+    choose_background,
+    make_timeline,
+    make_video,
+    measure_video_stage,
+)
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.llm import TextGenerator
 from ports.storyboards import StoredStoryboard, StoryboardStore
@@ -95,17 +103,18 @@ class TimelineNode(_Producing):
             raise ManualRequiredError(f"제작할 수 있는 콘티 원문이 없습니다: {s['selected_id']}")
         timings = Path(s["timings_ref"])
         # M01이 확인하고 음성을 만든 콘티와 다르면 여기서 멈춘다
-        timeline = make_timeline(
-            found.storyboard,
-            _read(timings),
-            s["timings_sha256"],
-            choose_background(til.question),
-            self._stager(s, timings.parent),
-        )
-        content = json.dumps(timeline, ensure_ascii=False).encode()
-        # State에 해시를 둘 칸이 없어 이름에 적는다. M03이 쓰기 전에 내용과 비교한다
-        path = timings.with_name(f"timeline-{sha256(content).hexdigest()}.json")
-        path.write_bytes(content)
+        with measure_video_stage(VideoStage.TIMELINE):
+            timeline = make_timeline(
+                found.storyboard,
+                _read(timings),
+                s["timings_sha256"],
+                choose_background(til.question),
+                self._stager(s, timings.parent),
+            )
+            content = json.dumps(timeline, ensure_ascii=False).encode()
+            # State에 해시를 둘 칸이 없어 이름에 적는다. M03이 쓰기 전에 내용과 비교한다
+            path = timings.with_name(f"timeline-{sha256(content).hexdigest()}.json")
+            path.write_bytes(content)
         return TimelineOutput(
             visual_refs=[str(path)], caption=found.storyboard["caption"]
         ).model_dump()

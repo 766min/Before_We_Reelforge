@@ -9,6 +9,7 @@ from psycopg.rows import DictRow, dict_row
 
 from common.config import positive_int, require
 from common.exceptions import RetryableError
+from common.run_context import for_run
 
 from .db import failure
 
@@ -40,5 +41,5 @@ def open_locked(name: str, busy: str) -> Iterator[psycopg.Connection[DictRow]]:
 @contextmanager
 def open_run(run_id: str) -> Iterator[PostgresSaver]:
     """실행 하나를 시작하거나 재개하는 동안 연다. 같은 실행을 동시에 두 번 열 수 없다."""
-    with open_locked(run_id, f"이미 진행 중인 실행입니다: {run_id}") as conn:
+    with open_locked(run_id, f"이미 진행 중인 실행입니다: {run_id}") as conn, for_run(run_id):
         yield PostgresSaver(conn)

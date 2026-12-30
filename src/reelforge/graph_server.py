@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
@@ -11,9 +12,11 @@ from adapters import learning_topics, videos
 from adapters.bookings import BookingCards, BufferBookings
 from adapters.drive import DriveFiles
 from adapters.elevenlabs import _VOICES
+from adapters.llm import LangChainGenerator
 from adapters.notion import DATA_SOURCES
 from adapters.slack import SlackNotifier
 from adapters.storyboard_bodies import StoryboardBodies
+from adapters.tracing import TraceApproval
 from common.config import langfuse_base_url, optional, require
 from common.exceptions import FatalError
 
@@ -52,7 +55,7 @@ ACCESS = ("DATABASE_URL", "LLM_API_KEY", "TTS_API_KEY", "BUFFER_API_KEY", "DRIVE
 LANGFUSE = ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_BASE_URL")
 
 
-def graph_app_from_env() -> FastAPI:
+def graph_app_from_env(*, trace_approval: TraceApproval | None = None) -> FastAPI:
     """설정이 빠졌거나 허용하지 않은 곳으로 보내게 돼 있으면 외부를 부르기 전에 멈춘다."""
     needed = SETTINGS + ACCESS + (LANGFUSE if optional(PROMPT_LABEL, "") else ())
     if missing := [name for name in needed if not optional(name, "").strip()]:
@@ -70,6 +73,7 @@ def graph_app_from_env() -> FastAPI:
     project = require("LLM_PROJECT_ID")
     folder = Path(require("REELFORGE_DATA_DIR")).resolve()
     files, notifier = DriveFiles(), SlackNotifier()
+    make_llm = partial(LangChainGenerator, trace_approval=trace_approval)
 
     til = build_til_nodes_from_env(
         files=files,
@@ -79,6 +83,7 @@ def graph_app_from_env() -> FastAPI:
         author_project=project,
         evaluator_project=project,
         approved_destinations=_approved_destinations(),
+        make_llm=make_llm,
     )
     storyboards_folder_id = require("DRIVE_STORYBOARDS_FOLDER_ID")
     services = services_from_env(voice_project=require("TTS_WORKSPACE"))
@@ -89,8 +94,8 @@ def graph_app_from_env() -> FastAPI:
         config_rev=config_rev,
         services=services,
         # 배정안은 둘 다 SOL이지만 같은 모델로는 평가할 수 없다. P01처럼 쓰는 쪽을 TERA로 둔다
-        writer=model_from_env("TERA", project=project),
-        evaluator=model_from_env("SOL", project=project),
+        writer=model_from_env("TERA", project=project, make_llm=make_llm),
+        evaluator=model_from_env("SOL", project=project, make_llm=make_llm),
         storyboards_folder_id=storyboards_folder_id,
         storyboard_folder=folder / "storyboards",
         video_folder=video_folder,

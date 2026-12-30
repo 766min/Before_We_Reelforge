@@ -414,7 +414,7 @@ def test_schedule_and_every_answer_use_the_same_graph(
     """스케줄이 찾은 질문을 시작하고, 화면의 API만으로 H00, H01, H02에 답해 예약까지 간다."""
     outside, w = studio.outside, studio.world
 
-    def generate(self: LangChainGenerator, prompt: str) -> str:
+    def generate(self: LangChainGenerator, prompt: str, scope: object = None) -> str:
         data = json.loads(prompt.split(INPUT_MARKER, 1)[1])
         if "storyboard" in data:  # 셋 다 90점이라 관리자가 골라야 한다
             tied = replace(outside, winner=data["storyboard"]["speaker_id"])
@@ -424,6 +424,12 @@ def test_schedule_and_every_answer_use_the_same_graph(
         return str((w.evaluator if "items" in data else w.author).generate(prompt))
 
     monkeypatch.setattr(LangChainGenerator, "generate", generate)
+    monkeypatch.setattr(LangChainGenerator, "generate_traced", generate)
+
+    def refuse_provider(*_: object, **__: object) -> str:
+        raise AssertionError("그래프 서버 시험에서 실제 모델을 호출하면 안 됩니다.")
+
+    monkeypatch.setattr(LangChainGenerator, "_generate", refuse_provider)
     monkeypatch.setattr(graph_server, "DriveFiles", lambda: w.files)
     monkeypatch.setattr(graph_server, "SlackNotifier", Silent)
     monkeypatch.setattr(graph_server, "services_from_env", lambda **_: _services(outside))

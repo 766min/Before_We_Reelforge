@@ -945,3 +945,29 @@ def test_pg_wrap_evaluator_blocks_unsafe_high_score_and_produces_clear_pass(
     assert r_pass and r_pass.release == "CLEAR"
     assert r_low and r_low.release == "UNKNOWN"
     assert ev_high and (ev_high.total, ev_high.decision) == (95, "PASS")
+
+
+def test_selection_release_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    from reelforge.selection_api import _release_reason
+    from reelforge.state import Result
+
+    saved = _board("run-1")
+    stored = _stored_board(saved)
+    found = FoundBody("drv-1", saved)
+    row: Result = {
+        "candidate_id": stored.candidate_id,
+        "revision": stored.version,
+        "score": 85,
+        "verdict": "SCORED",
+        "evaluation_id": "ev-1",
+    }
+    monkeypatch.setattr(storyboards, "latest_evaluation", lambda *_: _stored_eval(saved))
+    assert _release_reason(_state(), row, stored, found) == "UNVERIFIED"
+    assert _release_reason(_state(), row, stored, FoundBody("other", saved)) == "RECORD_MISMATCH"
+    assert _release_reason(_state(), row, _stored_board(saved, release="BLOCK"), None) == "BLOCKED"
+    assert (
+        _release_reason(_state(), row, _stored_board(saved, status="RESERVED"), None)
+        == "INVALID_RECORD"
+    )
+    row["evaluation_id"] = "old"
+    assert _release_reason(_state(), row, stored, found) == "EVALUATION_CHANGED"

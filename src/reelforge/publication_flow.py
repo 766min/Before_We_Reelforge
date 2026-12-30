@@ -233,9 +233,16 @@ class StoreApprovedVideoNode:
         return {"drive_file_id": file_id}
 
     def verify(self, video: VideoRef) -> None:
-        content = self.storage.read(video)
-        if not content or sha256(content).hexdigest() != video.sha256:
-            raise ManualRequiredError("Drive 영상 바이트가 승인본과 다릅니다.")
+        try:
+            content = self.storage.read(video)
+            if not content or sha256(content).hexdigest() != video.sha256:
+                raise ManualRequiredError("Drive 영상 바이트가 승인본과 다릅니다.")
+        except ManualRequiredError as error:
+            raise _StorageUnverified(str(error)) from None
+
+
+class _StorageUnverified(ManualRequiredError):
+    """Drive에 저장한 승인본을 확인하지 못했다. 카드의 저장 위치를 믿을 수 없다."""
 
 
 @dataclass(frozen=True)
@@ -366,7 +373,11 @@ class PublicationCardNode:
 
     def __call__(self, s: State) -> Update:
         self.stored.guard(s)
-        self.stored.verify(_ref(_stored_video(s)))
+        try:
+            self.stored.verify(_ref(_stored_video(s)))
+        except _StorageUnverified as error:
+            self.mark_storage(s, "PENDING", "UNKNOWN")
+            raise ManualRequiredError(str(error)) from None
         video = _stored_video(s)
         storyboard_key = self._storyboard_key(video)
         storyboard_source = self.records.source_id("Storyboards")
@@ -401,6 +412,8 @@ class PublicationCardNode:
         # 공유를 확인하는 사이에 바뀐 시각도 보도록 카드는 쓰기 직전에 읽는다.
         self.stored.guard(s)
         row = self.check({**s, "notion_id": page_id})
+        if row.get("Storage Status") == "UNKNOWN":
+            self.mark_storage(s, "UNKNOWN", "PENDING")
         # 재개 중 이미 있는 시각을 승인값으로 덮으면 운영자의 변경을 숨기게 된다.
         empty = not any(
             row.get(column) not in (None, "")
@@ -423,6 +436,48 @@ class PublicationCardNode:
                 "Notion 예약 시각이 승인받은 시각과 다릅니다. 값을 유지하고 다시 승인받으세요."
             )
         return {"notion_id": page_id}
+
+    def mark_storage(self, s: State, before: str, after: str) -> None:
+        """S01·S02의 Drive 확인 결과를 이 영상의 카드에 적는다. before일 때만 바꾼다.
+
+        적지 못해도 원래 결과는 바꾸지 않는다. 카드가 없으면 아무것도 하지 않는다.
+        """
+        with suppress(ReelforgeError):
+            video = videos.videos(s["run_id"])[-1]
+            work = resources.read(
+                resources.operation_key("notion", "publications", s["video_id"], s["video_version"])
+            )
+            if (
+                not video.drive_file_id
+                or (video.video_id, video.version) != (s["video_id"], s["video_version"])
+                or work is None
+                or work.external_id is None
+            ):
+                return
+            # 카드를 만든 직후 멈춘 실행은 State에 notion_id가 없어 작업 기록의 페이지를 쓴다
+            row = self._check_video_card({**s, "notion_id": work.external_id}, video)
+            if row.get("Storage Status") != before:
+                return
+            base = self.write_guard(row)
+
+            def validate(latest: dict[str, Any]) -> None:
+                base.validate(latest)
+                if latest.get("Storage Status") != before:
+                    raise ManualRequiredError("쓰기 전에 Notion 저장 상태가 바뀌었습니다.")
+                if after == "PENDING":
+                    # 저장됐다고 적기 직전의 증거를 쓴다. 공유 철회는 내려받는 동안에도 생긴다
+                    self.stored.verify(_ref(video))
+                    self.stored.guard(s)
+
+            _write_publication_status(
+                self.records,
+                "Publications",
+                {"Video ID": s["video_id"], "Video Version": s["video_version"]},
+                "Storage Status",
+                after,
+                page_id=work.external_id,
+                guard=PublicationWriteGuard(validate),
+            )
 
     def _write_time(
         self, s: State, page_id: str, expected: ScheduleExpectation, guard: PublicationWriteGuard
@@ -732,12 +787,20 @@ class PublicationNodes:
 
     def as_graph_nodes(self) -> dict[str, Node]:
         return {
-            "S01": self.stored,
+            "S01": self.store,
             "S02": self.card,
             "B01": self.book,
             "V01": self.verify,
             "F01": self.finish,
         }
+
+    def store(self, s: State) -> Update:
+        try:
+            return self.stored(s)
+        except _StorageUnverified as error:
+            # 다시 승인받아 S01로 돌아오면 카드가 이미 있을 수 있다
+            self.card.mark_storage(s, "PENDING", "UNKNOWN")
+            raise ManualRequiredError(str(error)) from None
 
     def verify(self, s: State) -> Update:
         update = self.result(s)
@@ -975,6 +1038,10 @@ class PublicationNodes:
             }
 
     def book(self, s: State) -> Update:
+        # CONFIRM에서 완료로 확인하면 S02를 다시 돌지 않아 카드가 UNKNOWN으로 남을 수 있다.
+        with suppress(ReelforgeError):
+            if (work := read_booking(s)) is None or work.status == "PENDING":
+                self.card.mark_storage(s, "UNKNOWN", "PENDING")
         # DONE 복구는 DB 원장만으로 먼저 끝낸다. 새 전송의 검사는 gate가 전후로 수행한다.
         try:
             update = self.booking(s)

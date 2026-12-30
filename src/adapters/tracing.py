@@ -6,10 +6,15 @@
 
 import logging
 import re
-from collections.abc import Callable
+from base64 import b64encode
+from collections.abc import Callable, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from importlib.metadata import version
 from os import getenv
 from threading import Lock
-from typing import Any, Literal, get_args
+from typing import Any, get_args
 from uuid import UUID, uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
@@ -18,35 +23,258 @@ from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 from langfuse import Langfuse, LangfuseGeneration
 from langfuse.span_filter import is_langfuse_span
-from opentelemetry.context import Context, attach, detach
+from opentelemetry.context import Context, attach, create_key, detach, get_value, set_value
+from opentelemetry.exporter.otlp.proto.http import Compression
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
+from opentelemetry.sdk.trace.export import SpanExportResult
 from opentelemetry.sdk.trace.sampling import TraceIdRatioBased
+from requests import PreparedRequest, Request, Response, Session
 
 from common.config import langfuse_base_url, optional, require
 from common.exceptions import FatalError
-
-# 이름이 그대로 전송되므로 정해 둔 것만 쓴다. 새 단계는 여기에 추가한다
-Step = Literal["refine-til", "generate-storyboard", "evaluate-storyboard"]
+from ports.tracing import Step as Step
+from ports.tracing import TraceScope
+from reelforge.contracts.documents import SourceRef
+from reelforge.contracts.preflight import TransmissionCheck
 
 _PARTS = {
     "input": ("audio", "cache_read", "cache_creation"),
     "output": ("audio", "reasoning"),
 }
 _OWNER = "langfuse_recorder"
+_APPROVAL_KEY = create_key("langfuse_export_check")
+_MAX_PENDING_CHECKS = 2048
+# 예전 생성자 옵션으로 새 단계의 호출별 검사를 건너뛸 수 없어야 한다.
+_LEGACY_STEPS = ("refine-til", "generate-storyboard", "evaluate-storyboard")
+_SPAN_ATTRIBUTES = frozenset(
+    {
+        "langfuse.observation.type",
+        "langfuse.observation.model.name",
+        "langfuse.observation.metadata.tier",
+        "langfuse.observation.usage_details",
+        "langfuse.observation.level",
+        "langfuse.observation.status_message",
+        "langfuse.environment",
+        "langfuse.release",
+        "langfuse.internal.is_app_root",
+    }
+)
 _log = logging.getLogger(__name__)
-_clients: dict[str, tuple[tuple[str, str, str], Langfuse]] = {}
 _lock = Lock()
+
+
+@dataclass(frozen=True)
+class _Connection:
+    public_key: str = field(repr=False)
+    secret_key: str = field(repr=False)
+    base_url: str
+    path: str
+    environment: str
+
+
+_clients: dict[str, tuple[_Connection, Langfuse]] = {}
+
+
+@dataclass(frozen=True, kw_only=True)
+class TraceApproval:
+    """운영자가 승인한 수신처와 매 호출의 최신 검사 결과를 연결한다."""
+
+    project: str
+    base_url: str
+    public_key: str = field(repr=False)
+    approved_environments: frozenset[str]
+    check: Callable[[TraceScope], tuple[TransmissionCheck, ...]] = field(repr=False)
+
+    def allows(self, scope: TraceScope, tier: str, environment: str | None) -> bool:
+        targets: set[tuple[SourceRef | None, str | None, int | None]]
+        if scope.sources:
+            if scope.target_id is not None or scope.version is not None:
+                return False
+            targets = {(source, None, None) for source in scope.sources}
+            if len(targets) != len(scope.sources):
+                return False
+        elif (
+            isinstance(scope.target_id, str)
+            and bool(scope.target_id.strip())
+            and type(scope.version) is int
+            and scope.version > 0
+        ):
+            targets = {(None, scope.target_id, scope.version)}
+        else:
+            return False
+
+        start = datetime.now(UTC)
+        checks = self.check(scope)
+        end = datetime.now(UTC)
+        if len(checks) != len(targets):
+            return False
+        if {(check.source, check.target_id, check.version) for check in checks} != targets:
+            return False
+
+        # 응답을 받기 전에는 토큰과 오류 종류가 생길지 알 수 없어 둘 다 검사한다.
+        fields = {"step", "model", "tokens", "duration", "error_type", "tier"}
+        if environment is not None:
+            fields.add("environment")
+        return all(
+            start <= datetime.fromisoformat(check.checked_at) <= end
+            and check.service == "langfuse"
+            and check.project == self.project
+            and check.allows_trace(
+                fields,
+                tier=tier,
+                environment=environment,
+                approved_environments=self.approved_environments,
+            )
+            for check in checks
+        )
+
+
+type _SendCheck = Callable[[], bool]
+
+
+def _legacy_check() -> bool:
+    """기존 옵션의 전송 승인은 그 옵션을 넘긴 호출자가 확인한다."""
+    return True
+
+
+class _PendingChecks(SpanProcessor):
+    """추적 범위는 로컬에 두고, 샘플링된 span의 내보내기 작업에만 넘긴다."""
+
+    def __init__(self) -> None:
+        self._checks: dict[tuple[int, int], _SendCheck] = {}
+        self._lock = Lock()
+
+    def on_start(self, span: Span, parent_context: Context | None = None) -> None:
+        context = span.context
+        check = get_value(_APPROVAL_KEY, parent_context)
+        if context is None or not callable(check):
+            return
+        with self._lock:
+            # SDK 큐에서 밀린 기록의 검사 함수도 무한히 보관하지 않는다.
+            if len(self._checks) >= _MAX_PENDING_CHECKS:
+                self._checks.pop(next(iter(self._checks)))
+            self._checks[context.trace_id, context.span_id] = check
+
+    def take(self, span: ReadableSpan) -> _SendCheck | None:
+        context = span.context
+        if context is None:
+            return None
+        with self._lock:
+            return self._checks.pop((context.trace_id, context.span_id), None)
+
+    def should_export(self, span: ReadableSpan) -> bool:
+        keep = _safe_span(span)
+        if not keep and span.end_time is not None:
+            self.take(span)
+        return keep
+
+
+class _CheckedSession(Session):
+    """OTLP의 실제 HTTP 요청마다 확인한다. SDK가 같은 요청을 다시 보내도 이곳을 지난다."""
+
+    def __init__(self, endpoint: str, authorization: str) -> None:
+        super().__init__()
+        self._endpoint = Request("POST", endpoint).prepare().url
+        self._authorization = authorization
+        self.check: ContextVar[_SendCheck | None] = ContextVar("trace_send_check", default=None)
+
+    def send(self, request: PreparedRequest, **kwargs: Any) -> Response:
+        check = self.check.get()
+        if (
+            request.url != self._endpoint
+            or request.headers.get("Authorization") != self._authorization
+            or check is None
+            or not check()
+        ):
+            raise RuntimeError("Langfuse 전송 승인을 확인할 수 없습니다.")
+        return super().send(request, **kwargs)
+
+
+class _CheckedExporter(OTLPSpanExporter):
+    def __init__(self, pending: _PendingChecks, connection: _Connection) -> None:
+        self._pending = pending
+        endpoint = f"{connection.base_url.rstrip('/')}/{connection.path}"
+        auth = b64encode(f"{connection.public_key}:{connection.secret_key}".encode()).decode(
+            "ascii"
+        )
+        authorization = f"Basic {auth}"
+        self._session = _CheckedSession(endpoint, authorization)
+        byte_limit = optional("LANGFUSE_OTEL_MAX_BATCH_SIZE_BYTES", "").strip()
+        max_request_size = int(byte_limit) if byte_limit.isascii() and byte_limit.isdigit() else 0
+        compression = {
+            "gzip": Compression.Gzip,
+            "none": Compression.NoCompression,
+        }
+        codec = next(
+            (
+                compression[value]
+                for name in (
+                    "LANGFUSE_OTEL_COMPRESSION",
+                    "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION",
+                    "OTEL_EXPORTER_OTLP_COMPRESSION",
+                )
+                if (value := optional(name, "").strip().lower()) in compression
+            ),
+            Compression.Gzip,
+        )
+        super().__init__(
+            endpoint=endpoint,
+            headers={
+                "Authorization": authorization,
+                "x-langfuse-sdk-name": "python",
+                "x-langfuse-sdk-version": version("langfuse"),
+                "x-langfuse-public-key": connection.public_key,
+                "x-langfuse-ingestion-version": "4",
+            },
+            timeout=int(optional("LANGFUSE_TIMEOUT", "5")),
+            compression=codec,
+            max_request_size=max_request_size or None,
+            session=self._session,
+        )
+
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        legacy: list[ReadableSpan] = []
+        result = SpanExportResult.SUCCESS
+        for span in spans:
+            check = self._pending.take(span)
+            if check is _legacy_check:
+                legacy.append(span)
+            elif check is not None and self._send((span,), check) is SpanExportResult.FAILURE:
+                result = SpanExportResult.FAILURE
+        if legacy and self._send(legacy, _legacy_check) is SpanExportResult.FAILURE:
+            result = SpanExportResult.FAILURE
+        return result
+
+    def _send(self, spans: Sequence[ReadableSpan], check: _SendCheck) -> SpanExportResult:
+        # 항목별로 내보내므로 한 판본의 철회가 같은 배치의 다른 기록을 막지 않는다.
+        token = self._session.check.set(check)
+        try:
+            return super().export(spans)
+        finally:
+            self._session.check.reset(token)
 
 
 class _Recorder(BaseCallbackHandler):
     """Langfuse의 기본 CallbackHandler는 질문, 답, 오류 문구를 모두 보내서 쓰지 않는다."""
 
-    def __init__(self, client: Langfuse, step: Step, tier: str, model: str) -> None:
+    def __init__(
+        self,
+        client: Langfuse,
+        step: Step,
+        tier: str,
+        model: str,
+        *,
+        call_id: UUID | None = None,
+        send_check: _SendCheck = _legacy_check,
+    ) -> None:
         self._client = client
         self._step = step
         self._tier = tier
         self._model = model
+        self._call_id = call_id
+        self._send_check = send_check
         self._running: dict[UUID, LangfuseGeneration] = {}
         self.owner = uuid4().hex
 
@@ -59,10 +287,13 @@ class _Recorder(BaseCallbackHandler):
         **kwargs: Any,
     ) -> None:
         # 그래프에 붙으면 다른 모델의 호출도 온다. 두 번 세거나 허용하지 않은 호출을 남기지 않는다
-        if (kwargs.get("metadata") or {}).get(_OWNER) != self.owner:
+        if self._call_id is not None:
+            if run_id != self._call_id:
+                return
+        elif (kwargs.get("metadata") or {}).get(_OWNER) != self.owner:
             return
         # SDK가 상위 호출의 사용자 ID나 메타데이터를 물려받지 않게 한다
-        token = attach(Context())
+        token = attach(set_value(_APPROVAL_KEY, self._send_check, Context()))
         try:
             self._running[run_id] = self._client.start_observation(
                 name=self._step,
@@ -110,16 +341,12 @@ class _Recorder(BaseCallbackHandler):
 
 def attach_tracing(model: BaseChatModel, step: Step | None, tier: str) -> None:
     """이 모델의 호출만 기록한다. 허용되지 않았거나 설정이 잘못되면 AI 호출만 계속된다."""
-    if (
-        step is None
-        or optional("LANGFUSE_TRACING_ENABLED", "").lower() != "true"
-        or optional("OTEL_TRACES_SAMPLER", "").lower() == "always_off"
-    ):
+    if step is None or not _enabled():
         return
     try:
-        if step not in get_args(Step):
+        if step not in _LEGACY_STEPS:
             raise FatalError("목록에 없는 단계 이름입니다.")
-        recorder = _Recorder(_client(), step, tier, require(f"LLM_MODEL_{tier}"))
+        recorder = _Recorder(_client(_connection()), step, tier, require(f"LLM_MODEL_{tier}"))
     except FatalError as error:
         _log.warning("Langfuse 기록을 끕니다. %s", error)
     except Exception as error:
@@ -131,7 +358,52 @@ def attach_tracing(model: BaseChatModel, step: Step | None, tier: str) -> None:
         model.metadata = {**(model.metadata or {}), _OWNER: recorder.owner}
 
 
-def _client() -> Langfuse:
+def scoped_recorder(
+    approval: TraceApproval | None, scope: TraceScope, tier: str, model: str, call_id: UUID
+) -> BaseCallbackHandler | None:
+    """모델이나 그래프를 바꾸지 않고 이번 모델 호출의 콜백만 만든다."""
+    if approval is None or not _enabled() or scope.step not in get_args(Step):
+        return None
+    try:
+        connection = _connection()
+        environment = connection.environment or None
+        if connection.public_key != approval.public_key or connection.base_url != approval.base_url:
+            return None
+        if not approval.allows(scope, tier, environment):
+            return None
+
+        def send_check() -> bool:
+            try:
+                return (
+                    _enabled()
+                    and approval.allows(scope, tier, environment)
+                    and _connection() == connection
+                )
+            except Exception as error:
+                _warn(error)
+                return False
+
+        return _Recorder(
+            _client(connection),
+            scope.step,
+            tier,
+            model,
+            call_id=call_id,
+            send_check=send_check,
+        )
+    except Exception as error:
+        _warn(error)
+        return None
+
+
+def _enabled() -> bool:
+    return (
+        optional("LANGFUSE_TRACING_ENABLED", "").lower() == "true"
+        and optional("OTEL_TRACES_SAMPLER", "").lower() != "always_off"
+    )
+
+
+def _connection() -> _Connection:
     if optional("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "") or optional(
         "OTEL_EXPORTER_OTLP_HEADERS", ""
     ):
@@ -142,7 +414,17 @@ def _client() -> Langfuse:
     environment = optional("APP_ENV", "").lower()
     if not environment and getenv("LANGFUSE_TRACING_ENVIRONMENT") is not None:
         raise FatalError("Langfuse에 보낼 실행 환경은 APP_ENV로 지정하세요.")
-    settings = (secret_key, langfuse_base_url(), environment)
+    return _Connection(
+        public_key=public_key,
+        secret_key=secret_key,
+        base_url=langfuse_base_url(),
+        path=optional("LANGFUSE_OTEL_TRACES_EXPORT_PATH", "api/public/otel/v1/traces"),
+        environment=environment,
+    )
+
+
+def _client(connection: _Connection) -> Langfuse:
+    public_key = connection.public_key
     with _lock:
         if public_key not in _clients:
             sample_rate = float(getenv("LANGFUSE_SAMPLE_RATE", "1"))
@@ -151,26 +433,49 @@ def _client() -> Langfuse:
                 resource=Resource({}),
                 sampler=TraceIdRatioBased(sample_rate) if sample_rate < 1 else None,
             )
+            pending = _PendingChecks()
+            provider.add_span_processor(pending)
             try:
                 client = Langfuse(
                     public_key=public_key,
-                    secret_key=secret_key,
-                    base_url=settings[1],
-                    environment=environment or None,
+                    secret_key=connection.secret_key,
+                    base_url=connection.base_url,
+                    environment=connection.environment or None,
                     sample_rate=sample_rate,
                     tracer_provider=provider,
-                    # MCP처럼 다른 라이브러리가 만든 기록에는 본문이나 오류 문구가 담길 수 있다
-                    should_export_span=is_langfuse_span,
+                    should_export_span=pending.should_export,
+                    span_exporter=_CheckedExporter(pending, connection),
                 )
             except Exception:
                 provider.shutdown()
                 raise
-            _clients[public_key] = (settings, client)
+            _clients[public_key] = (connection, client)
         first, client = _clients[public_key]
-    if first != settings:
+    if first != connection:
         # SDK는 공개키마다 첫 연결을 계속 쓴다. 그대로 두면 바꾸기 전 서버로 보낸다
         raise FatalError("실행 중에 Langfuse 설정이 바뀌었습니다. 프로그램을 다시 시작하세요.")
     return client
+
+
+def _safe_span(span: ReadableSpan) -> bool:
+    """SDK가 붙인 전송 속성까지 확인한다. 정해 둔 형식을 벗어나면 기록 전체를 버린다."""
+    if not is_langfuse_span(span) or span.name not in get_args(Step):
+        return False
+    if span.parent or span.events or span.links or span.resource.attributes:
+        return False
+    attributes = span.attributes or {}
+    if not _SPAN_ATTRIBUTES.issuperset(attributes):
+        return False
+    if span.end_time is not None and attributes.get("langfuse.observation.type") != "generation":
+        return False
+    if span.status.description and span.status.description != attributes.get(
+        "langfuse.observation.status_message"
+    ):
+        return False
+    release = attributes.get("langfuse.release")
+    return release is None or (
+        isinstance(release, str) and bool(re.fullmatch(r"[0-9a-fA-F]{7,64}", release))
+    )
 
 
 def _warn(error: Exception) -> None:
