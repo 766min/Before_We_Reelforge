@@ -128,8 +128,8 @@ def main() -> None:
             size = made.path.stat().st_size
             print(f"{background} 배경으로 영상을 만들고 규격을 확인했습니다: {size}바이트")
         # 글에 맞춰 고르는 장소와 소품을 짧게 한 번씩 그려 본다
-        beep = say(0.6)
-        plan = timeline(board(SCREENS[:1] * len(PLACES), subtitles=PLACES), beep, "room", 0.6)
+        beep = say(0.2)
+        plan = timeline(board(SCREENS[:1] * len(PLACES), subtitles=PLACES), beep, "room", 0.2)
         found = [scene["direction"]["place"] for scene in plan["scenes"]]
         if len(set(found)) != len(PLACES):
             raise SystemExit(f"장소가 겹칩니다: {found}")
