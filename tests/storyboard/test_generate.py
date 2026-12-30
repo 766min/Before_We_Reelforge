@@ -3,8 +3,10 @@
 import json
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
+from threading import Barrier
 from typing import Any
 
 import pytest
@@ -12,6 +14,7 @@ import pytest
 from common.exceptions import FatalError, RetryableError
 from ports.llm import SplitPrompt
 from ports.prompt import Prompt
+from ports.tracing import TraceScope
 from reelforge.evaluation import StoryboardIdentity
 from reelforge.evaluation.persona import IndependentInput, PersonaEvent, Request
 from reelforge.evaluation.revision import RevisionReview
@@ -21,6 +24,8 @@ from storyboard.generate import generate_storyboard as generate
 from storyboard.pilot import PilotInput, SourceConflict, validate_saved
 
 _DOC = Path(__file__).parents[2] / "docs/storyboard/파일럿_콘티_입출력예시.md"
+_INPUT: str
+OUTPUT: str
 _INPUT, OUTPUT, *_ = re.findall(r"```json\n(.*?)\n```", _DOC.read_text(encoding="utf-8"), re.S)
 PROMPT = Prompt("storyboard-pilot", "local-test", BUNDLED["storyboard-pilot"], "bundled")
 RETRYABLE = RetryableError("AI 호출 실패")
@@ -37,6 +42,23 @@ class FakeAI:
         if isinstance(reply, Exception):
             raise reply
         return reply
+
+
+class TracingAI(FakeAI):
+    def __init__(
+        self, *replies: str | Exception, allows_trace: Callable[[TraceScope], bool] = lambda _: True
+    ) -> None:
+        super().__init__(*replies)
+        self.scopes: list[tuple[str, str | None, int | None]] = []
+        self.recorded: list[tuple[str, str | None, int | None]] = []
+        self.allows_trace = allows_trace
+
+    def generate_traced(self, prompt: str, scope: TraceScope) -> str:
+        call = (scope.step, scope.target_id, scope.version)
+        self.scopes.append(call)
+        if self.allows_trace(scope):
+            self.recorded.append(call)
+        return self.generate(prompt)
 
 
 @pytest.fixture(autouse=True)
@@ -330,6 +352,51 @@ def test_technical_failure_is_retried(failure: str | Exception, waits: list[floa
         expected = "json_invalid output" if failure == "{" else "missing hook_type"
         assert second.data == f"이전 응답 검증 오류: {expected}\n\n{first.data}"
     assert waits == [1, 2]
+
+
+def test_shared_writer_keeps_concurrent_generation_and_revision_scopes_separate() -> None:
+    previous = _run(FakeAI(OUTPUT), last_version=1)
+    assert isinstance(previous, Draft)
+    revise = _revision(previous.storyboard)
+    initial = _input()
+    source_id, version = initial.sources[0].ref.split("#")[0].split("@")
+    barrier = Barrier(2, timeout=5)
+
+    class SharedWriter(TracingAI):
+        def generate(self, prompt: str) -> str:
+            barrier.wait()
+            return OUTPUT
+
+    writer = SharedWriter(allows_trace=lambda scope: scope.step == "revise-storyboard")
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        generation = workers.submit(_run, writer, initial, run_id="run-2")
+        revision = workers.submit(_run, writer, revise)
+        assert isinstance(generation.result(), Draft)
+        assert isinstance(revision.result(), Draft)
+
+    revision_scope = ("revise-storyboard", previous.storyboard["candidate_id"], 2)
+    assert sorted(writer.scopes) == [
+        ("generate-storyboard", source_id, int(version)),
+        revision_scope,
+    ]
+    assert writer.recorded == [revision_scope]
+
+
+def test_generation_retry_supplies_scope_only_after_ai_preflight() -> None:
+    initial = _input()
+    source_id, version = initial.sources[0].ref.split("#")[0].split("@")
+    approvals = iter([True, False])
+    ai = TracingAI("{", OUTPUT, allows_trace=lambda _: next(approvals))
+    _draft(ai, initial)
+    scope = ("generate-storyboard", source_id, int(version))
+    assert ai.scopes == [scope, scope]
+    assert ai.recorded == [scope]
+
+    blocked = TracingAI("{")
+    with pytest.raises(FatalError, match="외부 AI에 보낼 수 없습니다"):
+        _run(blocked, initial, True, False)
+    assert blocked.scopes == [scope]
+    assert len(blocked.prompts) == 1
 
 
 @pytest.mark.parametrize("speaker", ["ieum", "master"])
