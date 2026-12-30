@@ -1,5 +1,6 @@
 """변경된 대주제를 탐지하고 최신 유효 원문 전체로 실행 배치를 만든다."""
 
+import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -28,10 +29,13 @@ from .til_runner import (
     TilBatchRunner,
     TopicBatch,
     lookup_recorded_run,
+    parse_split_source_refs,
     resume_recorded_run,
+    validate_split_subset,
 )
 from .upload_service import source_ref
 
+logger = logging.getLogger(__name__)
 TERMINAL_STATUSES: frozenset[RunStatus] = frozenset({"PUBLISHED", "DISCARDED", "COMPENSATED"})
 
 
@@ -144,16 +148,28 @@ def record_pending_split(
         return bool(cursor.rowcount)
 
 
-def saved_split_refs(run_id: str, build: Build) -> tuple[str, ...]:
-    """완료된 실행의 체크포인트에서 분리 대기 원문 참조 목록을 읽는다."""
+def saved_split_refs(
+    run_id: str,
+    build: Build,
+    expected_sources: Sequence[str] | None = None,
+) -> tuple[str, ...] | None:
+    """완료된 실행의 체크포인트에서 분리 대기 원문 참조 목록을 읽는다.
+
+    체크포인트가 없거나 실행 ID, 원본 배치, 참조 형식이 맞지 않으면 None을 돌려줘
+    호출부가 커서를 올리지 않게 한다.
+    """
     if not run_id or not run_id.strip():
-        return ()
+        return None
     with run_views.open_to_read() as saver:
         snapshot = build(saver).get_state({"configurable": {"thread_id": run_id}})
     if not snapshot.values:
-        return ()
-    raw = snapshot.values.get("split_source_refs") or ()
-    return tuple(sorted(str(ref) for ref in raw))
+        return None
+    if expected_sources is not None:
+        sources: Sequence[str] = expected_sources
+    else:
+        raw_sources = snapshot.values.get("source_refs")
+        sources = raw_sources if isinstance(raw_sources, list | tuple) else ()
+    return parse_split_source_refs(snapshot.values, sources, run_id=run_id)
 
 
 def discover_topics(
@@ -320,7 +336,9 @@ class TopicDiscoveryRunner:
     start_run: StartRun = runs.start
     complete_topic: Callable[[str, int, RunStatus | None], bool] = mark_topic_completed
     queue_split: Callable[[str, int, str, Sequence[str]], bool] = record_pending_split
-    read_split_refs: Callable[[str, Build], tuple[str, ...]] = saved_split_refs
+    read_split_refs: Callable[[str, Build, Sequence[str]], tuple[str, ...] | None] = (
+        saved_split_refs
+    )
 
     def __call__(self) -> BatchSummary:
         seen_batches: set[tuple[str, int, tuple[str, ...]]] = set()
@@ -359,28 +377,81 @@ class TopicDiscoveryRunner:
                 start_run=self.start_run,
                 proceed_run=resume_recorded_run,
             )()
-            all_outcomes.extend(summary.outcomes)
+            round_outcomes: list[RunOutcome] = []
             queued_any = False
             for outcome in summary.outcomes:
                 item = by_topic[outcome.topic_id]
-                batch_refs = set(item.batch.source_refs)
-                if outcome.status in ("STARTED", "RESUMED"):
-                    raw_splits = outcome.split_source_refs
-                elif outcome.run_status == "PUBLISHED" and outcome.run_id:
-                    raw_splits = self.read_split_refs(outcome.run_id, self.build)
-                else:
-                    raw_splits = ()
-                remaining = tuple(sorted(ref for ref in raw_splits if ref in batch_refs))
-                if (
-                    outcome.run_status == "PUBLISHED"
-                    and outcome.run_id
-                    and remaining
-                    and len(remaining) < len(batch_refs)
-                ):
-                    self.queue_split(outcome.topic_id, item.change_id, outcome.run_id, remaining)
-                    queued_any = True
+                if outcome.run_status in TERMINAL_STATUSES and outcome.run_id:
+                    if outcome.status in ("STARTED", "RESUMED"):
+                        raw_splits: tuple[str, ...] | None = outcome.split_source_refs
+                    else:
+                        try:
+                            raw_splits = self.read_split_refs(
+                                outcome.run_id, self.build, item.batch.source_refs
+                            )
+                        except Exception as error:
+                            safe_topic = (
+                                outcome.topic_id
+                                if re.fullmatch(documents.TOPIC_ID, outcome.topic_id)
+                                else "(주제 ID 형식 오류)"
+                            )
+                            error_type = type(error).__name__
+                            logger.error(
+                                "분리 원문 조회 실패: %s %s %s",
+                                safe_topic,
+                                outcome.run_id,
+                                error_type,
+                            )
+                            round_outcomes.append(
+                                RunOutcome(
+                                    outcome.topic_id,
+                                    outcome.run_id,
+                                    outcome.dedup_key,
+                                    "FAILED",
+                                    run_status=outcome.run_status,
+                                    error_type=error_type,
+                                )
+                            )
+                            continue
+                    remaining = (
+                        None
+                        if raw_splits is None
+                        else validate_split_subset(raw_splits, item.batch.source_refs)
+                    )
+                    if remaining is None:
+                        safe_topic = (
+                            outcome.topic_id
+                            if re.fullmatch(documents.TOPIC_ID, outcome.topic_id)
+                            else "(주제 ID 형식 오류)"
+                        )
+                        logger.error(
+                            "분리 원문 체크포인트 확인 실패: %s %s ManualRequiredError",
+                            safe_topic,
+                            outcome.run_id,
+                        )
+                        round_outcomes.append(
+                            RunOutcome(
+                                outcome.topic_id,
+                                outcome.run_id,
+                                outcome.dedup_key,
+                                "FAILED",
+                                run_status=outcome.run_status,
+                                error_type="ManualRequiredError",
+                            )
+                        )
+                        continue
+                    if remaining:
+                        self.queue_split(
+                            outcome.topic_id, item.change_id, outcome.run_id, remaining
+                        )
+                        queued_any = True
+                    else:
+                        self.complete_topic(outcome.topic_id, item.change_id, outcome.run_status)
+                    round_outcomes.append(outcome)
                 else:
                     self.complete_topic(outcome.topic_id, item.change_id, outcome.run_status)
+                    round_outcomes.append(outcome)
+            all_outcomes.extend(round_outcomes)
             for empty in found.empty_topics:
                 self.complete_topic(empty.topic_id, empty.change_id, "DISCARDED")
             if not queued_any:

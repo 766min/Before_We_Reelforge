@@ -2,9 +2,9 @@
 
 import logging
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 from langgraph.types import StateSnapshot
 
@@ -98,6 +98,55 @@ class BatchSummary:
     @property
     def failed_count(self) -> int:
         return sum(1 for outcome in self.outcomes if outcome.status == "FAILED")
+
+
+def _is_non_blank_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def validate_split_subset(
+    raw_splits: Sequence[Any], expected_sources: Sequence[str]
+) -> tuple[str, ...] | None:
+    """분리 대기 참조가 원본 배치의 유효한 진부분집합인지 검증한다."""
+    if not isinstance(raw_splits, list | tuple) or not isinstance(expected_sources, list | tuple):
+        return None
+    if not expected_sources or not all(_is_non_blank_str(ref) for ref in expected_sources):
+        return None
+    if not all(_is_non_blank_str(ref) for ref in raw_splits):
+        return None
+    refs = tuple(sorted(dict.fromkeys(raw_splits)))
+    expected_set = set(expected_sources)
+    if not set(refs).issubset(expected_set) or len(refs) >= len(expected_set):
+        return None
+    return refs
+
+
+def parse_split_source_refs(
+    values: Mapping[str, Any],
+    expected_sources: Sequence[str],
+    *,
+    run_id: str | None = None,
+) -> tuple[str, ...] | None:
+    """체크포인트의 원본 배치 일치와 분리 원문 참조의 진부분집합 계약을 검증한다."""
+    if not values or (run_id is not None and values.get("run_id") != run_id):
+        return None
+    if not isinstance(expected_sources, list | tuple) or not expected_sources:
+        return None
+    if not all(_is_non_blank_str(ref) for ref in expected_sources):
+        return None
+    saved_sources = values.get("source_refs")
+    if not isinstance(saved_sources, list | tuple) or not all(
+        _is_non_blank_str(ref) for ref in saved_sources
+    ):
+        return None
+    if tuple(sorted(saved_sources)) != tuple(sorted(expected_sources)):
+        return None
+    raw = values.get("split_source_refs")
+    if raw is None:
+        return ()
+    if not isinstance(raw, list | tuple):
+        return None
+    return validate_split_subset(raw, expected_sources)
 
 
 def _validate_config_rev(config_rev: str) -> None:
@@ -289,8 +338,10 @@ class TilBatchRunner:
         except Exception as error:
             error_type = _log_failure(batch, run_id, error)
             return RunOutcome(batch.topic_id, run_id, dedup_key, action, error_type=error_type)
-        raw_splits = snapshot.values.get("split_source_refs") or ()
-        split_refs = tuple(sorted(str(ref) for ref in raw_splits))
+        split_refs = parse_split_source_refs(snapshot.values, batch.source_refs, run_id=run_id)
+        if split_refs is None:
+            error_type = _log_failure(batch, run_id, ManualRequiredError("분리 원문 검증 실패"))
+            return RunOutcome(batch.topic_id, run_id, dedup_key, action, error_type=error_type)
         return RunOutcome(
             batch.topic_id,
             run_id,

@@ -50,6 +50,7 @@ from reelforge.topic_discovery import (
     TopicDiscoveryRunner,
     discover_topics,
     mark_topic_completed,
+    saved_split_refs,
     topic_run_id,
 )
 
@@ -320,6 +321,222 @@ def test_discover_topics_and_runner_queue_pending_splits_without_advancing_curso
     assert summary.started_count == 2
     assert completed == [("docker", 10, "PUBLISHED")]
     assert pending == {}
+
+
+@pytest.mark.parametrize("terminal", ["DISCARDED", "COMPENSATED"])
+@pytest.mark.parametrize("path", ["STARTED", "SKIPPED"])
+def test_discarded_and_compensated_runs_preserve_pending_splits(
+    terminal: RunStatus, path: str
+) -> None:
+    latest = [_source("S01", topic_id="docker"), _source("S02", topic_id="docker")]
+    pending: dict[tuple[str, int], tuple[str, ...]] = {}
+    completed: list[tuple[str, int, RunStatus | None]] = []
+    calls: list[list[str]] = []
+    first_id = batch_dedup_key("docker", ("upload/S01@r1", "upload/S02@r1"), "cfg-term")[:32]
+
+    def discover() -> DiscoveryResult:
+        return discover_topics(
+            read_changed=lambda: [] if completed else [("docker", 10)],
+            read_latest=lambda _: latest,
+            read_pending_split=lambda tid, cid: pending.get((tid, cid)),
+        )
+
+    def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
+        calls.append(first["source_refs"])
+        config: RunnableConfig = {"configurable": {"thread_id": first["run_id"]}}
+        if len(first["source_refs"]) == 2:
+            state: dict[str, Any] = {
+                **first,
+                "split_source_refs": ["upload/S02@r1"],
+            }
+            if terminal == "COMPENSATED":
+                state.update(approval_digest="digest", cleanup_verified=True, publication="FAILED")
+        else:
+            state = {**first, "publication": "PUBLISHED", "split_source_refs": []}
+        return StateSnapshot(state, (), config, None, None, None, (), ())
+
+    def find_existing(run_id: str, build: Build) -> ExistingRun | None:
+        if path == "SKIPPED" and run_id == first_id:
+            return ExistingRun(run_id, terminal)
+        return None
+
+    def read_splits(
+        run_id: str, build: Build, expected_sources: Sequence[str]
+    ) -> tuple[str, ...] | None:
+        return ("upload/S02@r1",) if run_id == first_id else ()
+
+    def queue_split(tid: str, cid: int, parent: str, refs: Sequence[str]) -> bool:
+        pending[(tid, cid)] = tuple(refs)
+        return True
+
+    def complete(tid: str, cid: int, status: RunStatus | None) -> bool:
+        completed.append((tid, cid, status))
+        pending.pop((tid, cid), None)
+        return True
+
+    runner = TopicDiscoveryRunner(
+        build=lambda saver: cast(Graph, Run((80, 59, 58)).app.builder.compile(checkpointer=saver)),
+        notifier=QUIET,
+        config_rev="cfg-term",
+        discover=discover,
+        new_run_id=lambda batch, key, cid: key[:32],
+        find_existing=find_existing,
+        start_run=start,
+        complete_topic=complete,
+        queue_split=queue_split,
+        read_split_refs=read_splits,
+    )
+    summary = runner()
+    expected_calls = (
+        [["upload/S01@r1", "upload/S02@r1"], ["upload/S02@r1"]]
+        if path == "STARTED"
+        else [["upload/S02@r1"]]
+    )
+    assert calls == expected_calls
+    assert completed == [("docker", 10, "PUBLISHED")]
+    assert pending == {}
+    assert summary.outcomes[0].run_status == terminal
+    assert summary.outcomes[-1].run_status == "PUBLISHED"
+
+
+@pytest.mark.parametrize("failure_mode", ["missing", "error"])
+def test_missing_checkpoint_on_terminal_run_fails_closed_without_advancing_cursor(
+    failure_mode: str,
+) -> None:
+    bad_id = batch_dedup_key("docker", ("upload/S01@r1",), "cfg-miss")[:32]
+    queued: list[tuple[str, int, str, tuple[str, ...]]] = []
+    completed: list[tuple[str, int, RunStatus | None]] = []
+
+    def read_splits(
+        run_id: str, build: Build, expected_sources: Sequence[str]
+    ) -> tuple[str, ...] | None:
+        if run_id == bad_id:
+            if failure_mode == "error":
+                raise RuntimeError("체크포인트 조회 오류")
+            return None
+        return ()
+
+    def complete(tid: str, cid: int, status: RunStatus | None) -> bool:
+        if status not in TERMINAL_STATUSES:
+            return False
+        completed.append((tid, cid, status))
+        return True
+
+    def queue_split(tid: str, cid: int, parent: str, refs: Sequence[str]) -> bool:
+        queued.append((tid, cid, parent, tuple(refs)))
+        return True
+
+    runner = TopicDiscoveryRunner(
+        build=lambda saver: cast(Graph, Run((80, 59, 58)).app.builder.compile(checkpointer=saver)),
+        notifier=QUIET,
+        config_rev="cfg-miss",
+        discover=lambda: DiscoveryResult(
+            topics=(
+                DiscoveredTopic(
+                    TopicBatch("docker", ("upload/S01@r1",)), 10, (_source("S01", "docker"),)
+                ),
+                DiscoveredTopic(
+                    TopicBatch("rag", ("upload/S02@r1",)), 11, (_source("S02", "rag"),)
+                ),
+            ),
+            empty_topics=(),
+        ),
+        new_run_id=lambda batch, key, cid: key[:32],
+        find_existing=lambda run_id, build: ExistingRun(
+            run_id, "DISCARDED" if run_id == bad_id else "PUBLISHED"
+        ),
+        complete_topic=complete,
+        queue_split=queue_split,
+        read_split_refs=read_splits,
+    )
+    summary = runner()
+    expected_error = "RuntimeError" if failure_mode == "error" else "ManualRequiredError"
+    assert [(o.topic_id, o.status, o.run_status, o.error_type) for o in summary.outcomes] == [
+        ("docker", "FAILED", "DISCARDED", expected_error),
+        ("rag", "SKIPPED", "PUBLISHED", None),
+    ]
+    assert queued == []
+    assert completed == [("rag", 11, "PUBLISHED")]
+
+
+@pytest.mark.parametrize(
+    "bad_splits",
+    [
+        [123],
+        ["upload/S02@r1", None],
+        [""],
+        ["upload/S99@r1"],
+        ["upload/S01@r1", "upload/S02@r1"],
+    ],
+)
+@pytest.mark.parametrize("path", ["STARTED", "SKIPPED"])
+def test_invalid_split_refs_from_reader_or_started_run_do_not_advance_cursor(
+    bad_splits: list[Any], path: str
+) -> None:
+    refs = ("upload/S01@r1", "upload/S02@r1")
+    run_id = batch_dedup_key("docker", refs, "cfg-bad-split")[:32]
+    queued: list[tuple[str, int, str, tuple[str, ...]]] = []
+    completed: list[tuple[str, int, RunStatus | None]] = []
+
+    def complete(tid: str, cid: int, status: RunStatus | None) -> bool:
+        if status not in TERMINAL_STATUSES:
+            return False
+        completed.append((tid, cid, status))
+        return True
+
+    def queue_split(tid: str, cid: int, parent: str, split_refs: Sequence[str]) -> bool:
+        queued.append((tid, cid, parent, tuple(split_refs)))
+        return True
+
+    def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
+        config: RunnableConfig = {"configurable": {"thread_id": first["run_id"]}}
+        return StateSnapshot(
+            {**first, "publication": "PUBLISHED", "split_source_refs": bad_splits},
+            (),
+            config,
+            None,
+            None,
+            None,
+            (),
+            (),
+        )
+
+    def find_existing(rid: str, build: Build) -> ExistingRun | None:
+        return ExistingRun(rid, "PUBLISHED") if path == "SKIPPED" and rid == run_id else None
+
+    def read_splits(
+        rid: str, build: Build, expected_sources: Sequence[str]
+    ) -> tuple[str, ...] | None:
+        return cast(tuple[str, ...], tuple(bad_splits))
+
+    summary = TopicDiscoveryRunner(
+        build=lambda saver: cast(Graph, Run((80, 59, 58)).app.builder.compile(checkpointer=saver)),
+        notifier=QUIET,
+        config_rev="cfg-bad-split",
+        discover=lambda: DiscoveryResult(
+            topics=(
+                DiscoveredTopic(
+                    TopicBatch("docker", refs),
+                    10,
+                    (_source("S01", "docker"), _source("S02", "docker")),
+                ),
+            ),
+            empty_topics=(),
+        ),
+        new_run_id=lambda batch, key, cid: key[:32],
+        find_existing=find_existing,
+        start_run=start,
+        complete_topic=complete,
+        queue_split=queue_split,
+        read_split_refs=read_splits,
+    )()
+    expected_status = "STARTED" if path == "STARTED" else "FAILED"
+    expected_run_status = None if path == "STARTED" else "PUBLISHED"
+    assert [(o.topic_id, o.status, o.run_status, o.error_type) for o in summary.outcomes] == [
+        ("docker", expected_status, expected_run_status, "ManualRequiredError")
+    ]
+    assert queued == []
+    assert completed == []
 
 
 def test_mark_topic_completed_rejects_invalid_inputs() -> None:
@@ -759,6 +976,7 @@ class Rounds:
             config_rev="cfg-rounds",
             discover=(lambda: found) if found else discover_topics,
             start_run=self.start,
+            read_split_refs=lambda *_: (),
         )
 
 
@@ -1215,3 +1433,268 @@ def test_split_pending_sources_run_followup_and_stale_split_is_superseded_on_pg1
         f"upload/{s2.source_id}@r1",
         f"upload/{s3.source_id}@r1",
     }
+
+
+def _split_draft_builder() -> ScriptedLLM:
+    def make_draft(prompt: str) -> str:
+        payload = json.loads(prompt.split("\n\n## 입력\n\n", 1)[1])
+        count = len(payload["originals"])
+        if count == 2:
+            return json.dumps(
+                _draft_payload(
+                    evidence=[
+                        {
+                            "evidence_id": "EV-01",
+                            "source": 1,
+                            "first_line": 3,
+                            "last_line": 4,
+                            "confirmation_types": ["document_study"],
+                            "observation": "named volume은 남는다.",
+                            "supports": "질문 1",
+                        },
+                        {
+                            "evidence_id": "EV-02",
+                            "source": 2,
+                            "first_line": 3,
+                            "last_line": 4,
+                            "confirmation_types": ["document_study"],
+                            "observation": "바인드 마운트는 호스트 경로를 쓴다.",
+                            "supports": "분리할 질문 2",
+                        },
+                    ],
+                    facts=[{"text": "named volume은 남는다.", "evidence": ["EV-01"]}],
+                    changes=[
+                        {
+                            "kind": "분리",
+                            "location": "원문 2",
+                            "before": "바인드 마운트 질문",
+                            "after": "후속 정제 대기",
+                            "evidence": ["EV-02"],
+                        }
+                    ],
+                ),
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            _draft_payload(
+                question="바인드 마운트는 어떤 경로를 쓰나요?",
+                answer="호스트 경로를 쓴다.",
+                facts=[{"text": "바인드 마운트는 호스트 경로를 쓴다.", "evidence": ["EV-01"]}],
+                changes=[],
+            ),
+            ensure_ascii=False,
+        )
+
+    return ScriptedLLM(make_draft)
+
+
+@needs_db
+def test_rejected_first_question_preserves_and_runs_split_question_on_pg16(
+    pg_world: PgWorld, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (topic,) = _topics(pg_world, "docker")
+    pg_world.upload_saved(1, pg_world.md("질문 1 본문\nnamed volume은 남는다.", topic_id=topic))
+    s2 = pg_world.upload_saved(
+        2, pg_world.md("질문 2 본문\n바인드 마운트는 호스트 경로를 쓴다.", topic_id=topic)
+    )
+    author = _split_draft_builder()
+    evaluator = ScriptedLLM(_default_evaluator)
+    til = build_til_nodes(
+        files=pg_world.files,
+        drafts_folder_id=DRAFTS_FOLDER,
+        runtime_folder=tmp_path / "runtime",
+        category=lambda tid: tid,
+        author=ModelBinding(author, "tera", *AUTHOR_DEST),
+        evaluator=ModelBinding(evaluator, "sol", *EVAL_DEST),
+        approved_destinations=APPROVED,
+    )
+    build = til_build(til, config_rev="cfg-pg-reject-split", compare_originals=False)
+    runner = TopicDiscoveryRunner(build=build, notifier=QUIET, config_rev="cfg-pg-reject-split")
+
+    # 1) 첫 실행: S01 정제, S02 분리 대기 기록 후 H00 대기
+    summary1 = runner()
+    (out1,) = [o for o in summary1.outcomes if o.topic_id == topic]
+    pg_world.created_runs.append(out1.run_id)
+    assert (out1.status, out1.run_status) == ("STARTED", "HELD")
+    assert out1.split_source_refs == (f"upload/{s2.source_id}@r1",)
+    with open_run(out1.run_id) as saver:
+        snap1 = build(saver).get_state({"configurable": {"thread_id": out1.run_id}})
+    assert snap1.interrupts[0].value["stage"] == "H00"
+
+    # 2) 첫 질문만 H00에서 명시적으로 반려(DISCARDED)
+    rejected = runs.answer(
+        out1.run_id,
+        {
+            "request_id": snap1.interrupts[0].value["request_id"],
+            "decision": "reject",
+            "reviewer_id": "admin-1",
+            "role": "ADMIN",
+            "feedback": "첫 질문만 반려",
+        },
+        build,
+        QUIET,
+    )
+    assert run_status(rejected) == "DISCARDED"
+
+    # 3) DISCARDED 이후에도 커서를 올리지 않고 S02만 즉시 후속 실행(H00 ASK)
+    summary2 = runner()
+    run2_outcomes = [o for o in summary2.outcomes if o.topic_id == topic]
+    assert [(o.status, o.run_status) for o in run2_outcomes] == [
+        ("SKIPPED", "DISCARDED"),
+        ("STARTED", "HELD"),
+    ]
+    run2_id = run2_outcomes[1].run_id
+    pg_world.created_runs.append(run2_id)
+    assert run2_id != out1.run_id
+    assert _cursor(topic) is None
+    with open_run(run2_id) as saver:
+        snap2 = build(saver).get_state({"configurable": {"thread_id": run2_id}})
+    assert snap2.values["source_refs"] == [f"upload/{s2.source_id}@r1"]
+    assert snap2.interrupts[0].value["stage"] == "H00"
+    assert snap2.values["til_adoption"] == "ASK"
+    assert snap2.values["split_source_refs"] == []
+    with connect() as conn:
+        pending_row = conn.execute(
+            "select source_refs from learning_topic_pending_splits where topic_id = %s",
+            (topic,),
+        ).fetchone()
+    assert pending_row == ([f"upload/{s2.source_id}@r1"],)
+
+    # 4) 후속 실행이 분리 대기 없이 COMPENSATED로 끝나면 커서가 오르고 큐가 비워진다
+    run_records.set_status(run2_id, "COMPENSATED")
+    runner()
+    assert _cursor(topic) is not None
+    with connect() as conn:
+        assert (
+            conn.execute(
+                "select 1 from learning_topic_pending_splits where topic_id = %s", (topic,)
+            ).fetchone()
+            is None
+        )
+
+    # 5) 분리 원문이 있는 실행이 COMPENSATED로 끝나도 남은 분리 원문은 보존·후속 실행된다
+    rag = "rag"
+    pg_world.created_topics.append(rag)
+    monkeypatch.setitem(CATEGORIES, rag, f"{pg_world.code}R")
+    pg_world.upload_saved(3, pg_world.md("래그 질문 1 본문\nnamed volume은 남는다.", topic_id=rag))
+    s4 = pg_world.upload_saved(
+        4, pg_world.md("래그 질문 2 본문\n바인드 마운트는 호스트 경로를 쓴다.", topic_id=rag)
+    )
+    rag_summary1 = runner()
+    (rag_out1,) = [o for o in rag_summary1.outcomes if o.topic_id == rag]
+    pg_world.created_runs.append(rag_out1.run_id)
+    assert rag_out1.split_source_refs == (f"upload/{s4.source_id}@r1",)
+    run_records.set_status(rag_out1.run_id, "COMPENSATED")
+
+    rag_summary2 = runner()
+    rag_run2_outcomes = [o for o in rag_summary2.outcomes if o.topic_id == rag]
+    assert [(o.status, o.run_status) for o in rag_run2_outcomes] == [
+        ("SKIPPED", "COMPENSATED"),
+        ("STARTED", "HELD"),
+    ]
+    rag_run2_id = rag_run2_outcomes[1].run_id
+    pg_world.created_runs.append(rag_run2_id)
+    assert _cursor(rag) is None
+    with open_run(rag_run2_id) as saver:
+        rag_snap2 = build(saver).get_state({"configurable": {"thread_id": rag_run2_id}})
+    assert rag_snap2.values["source_refs"] == [f"upload/{s4.source_id}@r1"]
+
+
+@needs_db
+def test_terminal_run_without_checkpoint_fails_closed_on_pg16(
+    pg_world: PgWorld, tmp_path: Path
+) -> None:
+    (topic,) = _topics(pg_world, "docker")
+    pg_world.upload_saved(1, pg_world.md("질문 1 본문\nnamed volume은 남는다.", topic_id=topic))
+    pg_world.upload_saved(
+        2, pg_world.md("질문 2 본문\n바인드 마운트는 호스트 경로를 쓴다.", topic_id=topic)
+    )
+    (found,) = [item for item in discover_topics().topics if item.batch.topic_id == topic]
+    dedup_key = batch_dedup_key(topic, found.batch.source_refs, "cfg-pg-missing-ckpt")
+    run_id = topic_run_id(found.batch, dedup_key, found.change_id)
+    assert run_id is not None
+    pg_world.created_runs.append(run_id)
+    run_records.set_status(run_id, "PUBLISHED")
+
+    til = build_til_nodes(
+        files=pg_world.files,
+        drafts_folder_id=DRAFTS_FOLDER,
+        runtime_folder=tmp_path / "runtime",
+        category=lambda tid: tid,
+        author=ModelBinding(_split_draft_builder(), "tera", *AUTHOR_DEST),
+        evaluator=ModelBinding(ScriptedLLM(_default_evaluator), "sol", *EVAL_DEST),
+        approved_destinations=APPROVED,
+    )
+    build = til_build(til, config_rev="cfg-pg-missing-ckpt", compare_originals=False)
+    assert saved_split_refs(run_id, build) is None
+
+    summary = TopicDiscoveryRunner(build=build, notifier=QUIET, config_rev="cfg-pg-missing-ckpt")()
+    actual = [
+        (o.topic_id, o.run_id, o.status, o.run_status, o.error_type) for o in summary.outcomes
+    ]
+    assert actual == [(topic, run_id, "FAILED", "PUBLISHED", "ManualRequiredError")]
+    assert _cursor(topic) is None
+    assert [item.batch.topic_id for item in discover_topics().topics] == [topic]
+
+
+@pytest.mark.parametrize(
+    ("case", "terminal"),
+    [
+        ("bad_element", "PUBLISHED"),
+        ("out_of_batch", "PUBLISHED"),
+        ("full_batch", "DISCARDED"),
+        ("source_mismatch", "PUBLISHED"),
+    ],
+)
+@needs_db
+def test_corrupted_terminal_checkpoint_split_refs_do_not_advance_cursor_on_pg16(
+    pg_world: PgWorld, tmp_path: Path, case: str, terminal: RunStatus
+) -> None:
+    (topic,) = _topics(pg_world, "docker")
+    s1 = pg_world.upload_saved(
+        1, pg_world.md("질문 1 본문\nnamed volume은 남는다.", topic_id=topic)
+    )
+    s2 = pg_world.upload_saved(
+        2, pg_world.md("질문 2 본문\n바인드 마운트는 호스트 경로를 쓴다.", topic_id=topic)
+    )
+    til = build_til_nodes(
+        files=pg_world.files,
+        drafts_folder_id=DRAFTS_FOLDER,
+        runtime_folder=tmp_path / "runtime",
+        category=lambda tid: tid,
+        author=ModelBinding(_split_draft_builder(), "tera", *AUTHOR_DEST),
+        evaluator=ModelBinding(ScriptedLLM(_default_evaluator), "sol", *EVAL_DEST),
+        approved_destinations=APPROVED,
+    )
+    config_rev = f"cfg-pg-corrupt-{case}"
+    build = til_build(til, config_rev=config_rev, compare_originals=False)
+    runner = TopicDiscoveryRunner(build=build, notifier=QUIET, config_rev=config_rev)
+    summary1 = runner()
+    (out1,) = [o for o in summary1.outcomes if o.topic_id == topic]
+    pg_world.created_runs.append(out1.run_id)
+    assert out1.status == "STARTED"
+
+    run_records.set_status(out1.run_id, terminal)
+    ref1 = f"upload/{s1.source_id}@r1"
+    ref2 = f"upload/{s2.source_id}@r1"
+    cases: dict[str, dict[str, Any]] = {
+        "bad_element": {"split_source_refs": [123]},
+        "out_of_batch": {"split_source_refs": ["upload/S99@r1"]},
+        "full_batch": {"split_source_refs": [ref1, ref2]},
+        "source_mismatch": {"source_refs": [ref1], "split_source_refs": []},
+    }
+    updates = cases[case]
+    with open_run(out1.run_id) as saver:
+        build(saver).update_state({"configurable": {"thread_id": out1.run_id}}, updates)
+
+    expected_refs = tuple(sorted((ref1, ref2)))
+    assert saved_split_refs(out1.run_id, build, expected_refs) is None
+
+    summary2 = runner()
+    actual = [
+        (o.topic_id, o.run_id, o.status, o.run_status, o.error_type) for o in summary2.outcomes
+    ]
+    assert actual == [(topic, out1.run_id, "FAILED", terminal, "ManualRequiredError")]
+    assert _cursor(topic) is None
+    (remaining_found,) = [item for item in discover_topics().topics if item.batch.topic_id == topic]
+    assert remaining_found.batch.source_refs == expected_refs
