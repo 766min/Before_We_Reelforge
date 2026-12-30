@@ -1,15 +1,17 @@
 """표를 순서대로 만들고 바꾼다. 시험용 DB는 CI에만 있다. 시험마다 빈 DB를 새로 만든다."""
 
 import os
+import re
 import shutil
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import psycopg
 import pytest
 from psycopg.conninfo import make_conninfo
 
-from adapters import migrate
+from adapters import learning_topics, migrate
 from adapters.checkpoint import open_locked
 from adapters.db import connect
 from common.exceptions import FatalError, RetryableError
@@ -419,7 +421,10 @@ def test_0016_keeps_existing_uploads_and_creates_discoveries(
             (digest,),
         )
     before = rows("select * from uploaded_files order by upload_id, file_number")
-    assert new in migrate.run()
+    shutil.copy(migrate.FOLDER / new, tmp_path)
+    monkeypatch.setattr(migrate, "FOLDER", tmp_path)
+    monkeypatch.setattr(migrate, "REQUIRED", set())
+    assert migrate.run() == [new]
     assert {"learning_topic_discoveries", "learning_topic_runs"} <= tables()
     assert rows("select * from uploaded_files order by upload_id, file_number") == [
         (*row, None) for row in before
@@ -477,6 +482,9 @@ def test_0020_allows_cancelled_status_and_preserves_rows(
         conn.execute("update publications set status = 'CANCELLED' where run_id = 'run-1'")
 
     before = rows("select * from publications")
+    shutil.copy(migrate.FOLDER / new, tmp_path)
+    monkeypatch.setattr(migrate, "FOLDER", tmp_path)
+    monkeypatch.setattr(migrate, "REQUIRED", set())
     assert migrate.run() == [new]
     assert rows("select * from publications") == before
 
@@ -492,3 +500,142 @@ def test_0020_allows_cancelled_status_and_preserves_rows(
             "update publications set published_at = '2099-01-01T00:00:00Z' where run_id = 'run-1'"
         )
     assert migrate.run() == []
+
+
+def test_0021_sql_avoids_if_not_exists_and_transaction_control() -> None:
+    text = (migrate.FOLDER / "0021_category_topics.sql").read_text(encoding="utf-8").lower()
+    assert "if not exists" not in text
+    assert not re.search(r"\b(begin|commit|rollback)\b", text)
+    assert not re.search(r"\bcreate\s+index\s+concurrently\b", text)
+
+
+@needs_db
+def test_0021_unifies_topics_to_categories(
+    empty_db: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new = "0021_category_topics.sql"
+    run_before(new, tmp_path, monkeypatch)
+    digest = "0" * 64
+    t_old = datetime(2026, 12, 20, tzinfo=UTC)
+    t_mid = datetime(2026, 12, 22, tzinfo=UTC)
+    t_rag = datetime(2026, 12, 21, tzinfo=UTC)
+    t_new = datetime(2026, 12, 25, tzinfo=UTC)
+    with connect() as conn:
+        conn.execute(
+            "insert into users (user_id, email, google_sub) values ('u1', 'u@a.test', 's')"
+        )
+        for topic_id, question, category in [
+            ("topic-1", "도커 질문 1", "docker"),
+            ("topic-2", "도커 질문 2", "docker"),
+            ("topic-3", "래그 질문", "rag"),
+            ("topic-4", "빈 질문", "testing"),
+            ("docker", "기존 도커 질문", "docker"),
+        ]:
+            conn.execute(
+                "insert into learning_topics (topic_id, question, category) values (%s, %s, %s)",
+                (topic_id, question, category),
+            )
+        for upload_id, source_id, sha, maybe_topic_id in [
+            ("u1", "S01", "1" * 64, "topic-1"),
+            ("u2", "S02", "2" * 64, "topic-2"),
+            ("u3", "S03", "3" * 64, "topic-3"),
+            ("u4", "S04", "4" * 64, None),
+        ]:
+            conn.execute(
+                "insert into uploaded_files (upload_id, file_number, file_name, status, sharing,"
+                " source_namespace, source_id, revision, sha256, uploaded_by, topic_id)"
+                " values (%s, 1, 'a.md', 'PENDING', 'UNKNOWN', 'upload', %s, 'r1', %s, 'u1', %s)",
+                (upload_id, source_id, sha, maybe_topic_id),
+            )
+        change_ids: dict[str, int] = {}
+        for tid in ("topic-1", "topic-2", "topic-3", "topic-4", "docker"):
+            row = conn.execute(
+                "insert into learning_topic_changes (topic_id) values (%s) returning change_id",
+                (tid,),
+            ).fetchone()
+            assert row is not None
+            change_ids[tid] = int(row[0])
+        for run_id, topic_id, dedup_key in [
+            ("run-1", "topic-1", digest),
+            ("run-2", "topic-2", "1" * 64),
+            ("run-3", "topic-3", "2" * 64),
+        ]:
+            conn.execute(
+                "insert into learning_topic_runs (run_id, topic_id, dedup_key) values (%s, %s, %s)",
+                (run_id, topic_id, dedup_key),
+            )
+        # docker의 completed_change_id는 topic-2보다 낮고 updated_at은 가장 최신이다
+        for topic_id, completed_change_id, updated_at in [
+            ("topic-1", change_ids["topic-1"], t_old),
+            ("topic-2", change_ids["docker"], t_mid),
+            ("docker", change_ids["topic-2"], t_new),
+            ("topic-3", change_ids["topic-3"], t_rag),
+        ]:
+            conn.execute(
+                "insert into learning_topic_discoveries"
+                " (topic_id, completed_change_id, updated_at) values (%s, %s, %s)",
+                (topic_id, completed_change_id, updated_at),
+            )
+
+    assert migrate.run() == [new]
+    assert migrate.run() == []
+
+    # 8개 고정 대주제만 남고 topic_id = category이며 기존 docker 질문은 보존된다
+    topic_rows = rows("select topic_id, question, category from learning_topics order by topic_id")
+    assert len(topic_rows) == len(learning_topics.CATEGORIES)
+    assert {row[0] for row in topic_rows} == set(learning_topics.CATEGORIES)
+    assert all(row[0] == row[2] for row in topic_rows)
+    assert all(row[1] is None for row in topic_rows if row[0] != "docker")
+    assert ("docker", "기존 도커 질문", "docker") in topic_rows
+
+    # question 컬럼은 nullable이고 topic_id <> category 제약이 걸려 있다
+    assert rows(
+        "select is_nullable from information_schema.columns"
+        " where table_name = 'learning_topics' and column_name = 'question'"
+    ) == [("YES",)]
+    with pytest.raises(FatalError, match="CheckViolation"), connect() as conn:
+        conn.execute(
+            "insert into learning_topics (topic_id, question, category)"
+            " values ('topic-99', null, 'docker')"
+        )
+
+    # 업로드/실행은 대주제로 병합되고 NULL은 유지된다
+    assert rows("select upload_id, topic_id from uploaded_files order by upload_id") == [
+        ("u1", "docker"),
+        ("u2", "docker"),
+        ("u3", "rag"),
+        ("u4", None),
+    ]
+    assert rows("select run_id, topic_id from learning_topic_runs order by run_id") == [
+        ("run-1", "docker"),
+        ("run-2", "docker"),
+        ("run-3", "rag"),
+    ]
+
+    # discovery는 completed_change_id와 updated_at 각각 greatest로 병합된다
+    assert rows(
+        "select topic_id, completed_change_id, updated_at"
+        " from learning_topic_discoveries order by topic_id"
+    ) == [
+        ("docker", change_ids["docker"], t_new),
+        ("rag", change_ids["topic-3"], t_rag),
+    ]
+
+    # 기존 변경 행은 대주제로 옮겨지고, 업로드가 있는 병합 대주제마다 새 변경 행이 1건씩 추가된다
+    max_before = max(change_ids.values())
+    assert rows(
+        "select change_id, topic_id from learning_topic_changes"
+        f" where change_id <= {max_before} order by change_id"
+    ) == [
+        (change_ids["topic-1"], "docker"),
+        (change_ids["topic-2"], "docker"),
+        (change_ids["topic-3"], "rag"),
+        (change_ids["topic-4"], "testing"),
+        (change_ids["docker"], "docker"),
+    ]
+    fresh = rows(
+        "select change_id, topic_id from learning_topic_changes"
+        f" where change_id > {max_before} order by change_id"
+    )
+    assert [row[1] for row in fresh] == ["docker", "rag"]
+    assert all(int(str(row[0])) > change_ids["docker"] for row in fresh)

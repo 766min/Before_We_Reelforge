@@ -297,8 +297,6 @@ class PgWorld:
         name: str = "til.md",
         revises: str | None = None,
         topic_id: str | None = None,
-        question: str | None = None,
-        category: str | None = None,
     ) -> NewFile:
         return NewFile(
             name=name,
@@ -306,8 +304,6 @@ class PgWorld:
             sharing=sharing,
             revises=revises,
             topic_id=topic_id,
-            question=question,
-            category=category,
         )
 
     def upload_saved(self, seq: int, file: NewFile, *, by: str | None = None) -> Source:
@@ -330,6 +326,23 @@ def pg_world(monkeypatch: pytest.MonkeyPatch) -> Iterator[PgWorld]:
     other = f"{me}-other"
     monkeypatch.setitem(CATEGORIES, "docker", code)
     with connect() as conn:
+        before_discoveries = conn.execute(
+            "select topic_id, completed_change_id, updated_at"
+            " from learning_topic_discoveries where topic_id = any(%s)",
+            (list(learning_topics.CATEGORIES),),
+        ).fetchall()
+        before_run_ids = [
+            str(row[0])
+            for row in conn.execute(
+                "select run_id from learning_topic_runs where topic_id = any(%s)",
+                (list(learning_topics.CATEGORIES),),
+            ).fetchall()
+        ]
+        before_change = conn.execute(
+            "select coalesce(max(change_id), 0) from learning_topic_changes"
+        ).fetchone()
+        assert before_change is not None
+        max_change_id = int(before_change[0])
         for uid, name in ((me, f"작성자{code}"), (other, f"동료{code}")):
             conn.execute(
                 "insert into users (user_id, email, google_sub, role, name)"
@@ -375,31 +388,31 @@ def pg_world(monkeypatch: pytest.MonkeyPatch) -> Iterator[PgWorld]:
             conn.execute("delete from uploaded_files where uploaded_by = any(%s)", ([me, other],))
             if world.created_topics:
                 conn.execute(
-                    "delete from learning_topic_runs where topic_id = any(%s)",
-                    (world.created_topics,),
+                    "delete from learning_topic_runs where topic_id = any(%s)"
+                    " and not (run_id = any(%s))",
+                    (world.created_topics, before_run_ids),
                 )
+            conn.execute(
+                "delete from learning_topic_discoveries where topic_id = any(%s)",
+                (list(learning_topics.CATEGORIES),),
+            )
+            for row in before_discoveries:
                 conn.execute(
-                    "delete from learning_topic_discoveries where topic_id = any(%s)",
-                    (world.created_topics,),
+                    "insert into learning_topic_discoveries"
+                    " (topic_id, completed_change_id, updated_at) values (%s, %s, %s)",
+                    row,
                 )
-                conn.execute(
-                    "delete from learning_topic_changes where topic_id = any(%s)",
-                    (world.created_topics,),
-                )
-                conn.execute(
-                    "delete from learning_topics where topic_id = any(%s)",
-                    (world.created_topics,),
-                )
+            conn.execute(
+                "delete from learning_topic_changes where change_id > %s",
+                (max_change_id,),
+            )
             conn.execute("delete from users where user_id = any(%s)", ([me, other],))
 
 
 @needs_db
 def test_five_round_regression_and_exact_refs_on_pg16(pg_world: PgWorld) -> None:
     """두 주제 첫 등록 → 무변경 → 한 주제 추가·수정 → 일부 삭제·공유 철회 → 마지막 원문 제외."""
-    with connect() as conn:
-        topic_a = learning_topics.create(conn, f"{pg_world.me} 질문 A", "docker").topic_id
-        topic_b = learning_topics.create(conn, f"{pg_world.me} 질문 B", "docker").topic_id
-    pg_world.created_topics.extend([topic_a, topic_b])
+    topic_a, topic_b = _topics(pg_world, "A", "B")
 
     # 1회차: A(S10, S11), B(S20) 등록
     s10 = pg_world.upload_saved(1, pg_world.md("A 원문 10 r1", topic_id=topic_a))
@@ -480,10 +493,7 @@ def test_five_round_regression_and_exact_refs_on_pg16(pg_world: PgWorld) -> None
 
 @needs_db
 def test_no_fallback_on_pg16_and_unlinked_and_topic_move(pg_world: PgWorld) -> None:
-    with connect() as conn:
-        topic_old = learning_topics.create(conn, f"{pg_world.me} 이동 전", "docker").topic_id
-        topic_new = learning_topics.create(conn, f"{pg_world.me} 이동 후", "docker").topic_id
-    pg_world.created_topics.extend([topic_old, topic_new])
+    topic_old, topic_new = _topics(pg_world, "이동 전", "이동 후")
 
     # 미연결(topic_id IS NULL) 원문은 탐지되지 않는다
     unlinked = pg_world.upload_saved(1, pg_world.md("미연결 원문", topic_id=None))
@@ -527,9 +537,7 @@ def test_no_fallback_on_pg16_and_unlinked_and_topic_move(pg_world: PgWorld) -> N
 
 @needs_db
 def test_cursor_monotone_and_non_terminal_and_duplicate_delivery_pg16(pg_world: PgWorld) -> None:
-    with connect() as conn:
-        topic = learning_topics.create(conn, f"{pg_world.me} 커서 질문", "docker").topic_id
-    pg_world.created_topics.append(topic)
+    (topic,) = _topics(pg_world, "커서 질문")
     s1 = pg_world.upload_saved(1, pg_world.md("커서 원문", topic_id=topic))
 
     discovered = discover_topics()
@@ -594,12 +602,8 @@ def test_cursor_monotone_and_non_terminal_and_duplicate_delivery_pg16(pg_world: 
 
 @needs_db
 def test_next_round_resumes_only_temporary_failures_on_pg16(pg_world: PgWorld) -> None:
-    with connect() as conn:
-        topics = {
-            kind: learning_topics.create(conn, f"{pg_world.me} {kind}", "docker").topic_id
-            for kind in ("일시 오류", "사람 확인", "끝까지")
-        }
-    pg_world.created_topics.extend(topics.values())
+    kinds = ("일시 오류", "사람 확인", "끝까지")
+    topics = dict(zip(kinds, _topics(pg_world, *kinds), strict=True))
     for number, topic in enumerate(topics.values(), 1):
         pg_world.upload_saved(number, pg_world.md(f"원문 {number}", topic_id=topic))
     calls: list[str] = []
@@ -678,10 +682,9 @@ class Rounds:
 
 
 def _topics(world: PgWorld, *names: str) -> list[str]:
-    with connect() as conn:
-        made = [learning_topics.create(conn, f"{world.me} {n}", "docker").topic_id for n in names]
-    world.created_topics.extend(made)
-    return made
+    chosen = list(learning_topics.CATEGORIES[: len(names)])
+    world.created_topics.extend(chosen)
+    return chosen
 
 
 @needs_db
@@ -913,9 +916,7 @@ def test_re_refinement_via_scan_schedule_stops_before_b01_on_pg16(
     pg_world: PgWorld, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     question_text = f"{pg_world.me} 재정제 질문"
-    with connect() as conn:
-        topic = learning_topics.create(conn, question_text, "docker").topic_id
-    pg_world.created_topics.append(topic)
+    (topic,) = _topics(pg_world, "docker")
     s1 = pg_world.upload_saved(
         1, pg_world.md("볼륨 재정제 r1\nnamed volume은 남는다.", topic_id=topic)
     )
@@ -963,7 +964,7 @@ def test_re_refinement_via_scan_schedule_stops_before_b01_on_pg16(
     scan.sync()
     scan._fire("0 0 * * *")
 
-    d1 = discover_topics().topics[0].batch
+    d1 = next(item.batch for item in discover_topics().topics if item.batch.topic_id == topic)
     run1_id = batch_dedup_key(d1.topic_id, d1.source_refs, "cfg-pg-pipeline")[:32]
     pg_world.created_runs.append(run1_id)
     with open_run(run1_id) as saver:
@@ -971,6 +972,8 @@ def test_re_refinement_via_scan_schedule_stops_before_b01_on_pg16(
             {"configurable": {"thread_id": run1_id}}
         )
     assert run_status(snap1) == "HELD"  # H00 대기, B01 전 정지
+    assert snap1.interrupts[0].value["stage"] == "H00"
+    assert snap1.values["til_adoption"] == "ASK"
     assert len(author.prompts) == 1 and len(evaluator.prompts) == 1
 
     # 원문 수정(r2) 후 다음 슬롯에서 재정제: 새 실행이 H00에 멈추고 B01에 도달하지 않는다
@@ -980,7 +983,7 @@ def test_re_refinement_via_scan_schedule_stops_before_b01_on_pg16(
     monkeypatch.setattr(schedule, "_slot", lambda cron, now: "2026-12-28T06:00:00+09:00")
     scan._fire("0 0 * * *")
 
-    d2 = discover_topics().topics[0].batch
+    d2 = next(item.batch for item in discover_topics().topics if item.batch.topic_id == topic)
     run2_id = batch_dedup_key(d2.topic_id, d2.source_refs, "cfg-pg-pipeline")[:32]
     pg_world.created_runs.append(run2_id)
     assert run2_id != run1_id
@@ -989,4 +992,6 @@ def test_re_refinement_via_scan_schedule_stops_before_b01_on_pg16(
             {"configurable": {"thread_id": run2_id}}
         )
     assert run_status(snap2) == "HELD"
+    assert snap2.interrupts[0].value["stage"] == "H00"
+    assert snap2.values["til_adoption"] == "ASK"
     assert len(author.prompts) == 2 and len(evaluator.prompts) == 2

@@ -43,8 +43,6 @@ class NewFile:
     sharing: Sharing  # 올린 사람이 직접 확인한 값. 확인하지 않았으면 UNKNOWN
     revises: str | None = None  # 본인이 올린 원문을 고친 파일이면 그 source_id
     topic_id: str | None = None
-    question: str | None = None
-    category: str | None = None
 
     @property
     def sha256(self) -> str | None:
@@ -138,13 +136,13 @@ def add(upload_id: str, user_id: str, files: list[NewFile]) -> list[Source | Non
                 (upload_id,),
             ).fetchall()
             if [row[0] for row in rows] != chosen:
-                raise UploadConflict("같은 업로드 ID의 질문을 바꿀 수 없습니다.")
+                raise UploadConflict("같은 업로드 ID의 대주제를 바꿀 수 없습니다.")
             for (file, _), topic_id in zip(decided, chosen, strict=True):
                 if file.sha256 is None:
                     continue
                 first = _same(conn, file)
                 if first is not None and first.topic_id != topic_id:
-                    raise UploadConflict("이미 등록된 원문의 질문과 다릅니다.")
+                    raise UploadConflict("이미 등록된 원문의 대주제와 다릅니다.")
         changed_topics: list[str] = []
         if not earlier:
             for number, ((file, decided_by), topic_id) in enumerate(
@@ -230,7 +228,7 @@ def latest_for_source(source_id: str) -> Source | None:
 
 
 def topic_changes(after: int = 0) -> list[tuple[int, str]]:
-    """지정한 change_id 이후에 바뀐 학습 질문 ID 목록을 순서대로 돌려준다."""
+    """지정한 change_id 이후에 바뀐 대주제 ID 목록을 순서대로 돌려준다."""
     with connect() as conn:
         rows = conn.execute(
             "select change_id, topic_id from learning_topic_changes where change_id > %s"
@@ -241,7 +239,7 @@ def topic_changes(after: int = 0) -> list[tuple[int, str]]:
 
 
 def assign_topic(actor_id: str, source_id: str, topic_id: str, *, is_admin: bool = False) -> None:
-    """소유자나 관리자가 원문의 모든 판본과 참조 행을 지정한 학습 질문으로 연결하거나 옮긴다."""
+    """소유자나 관리자가 원문의 모든 판본과 참조 행을 지정한 대주제로 연결하거나 옮긴다."""
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
         conn.execute("lock table uploaded_files in share row exclusive mode")
@@ -272,7 +270,7 @@ def assign_topic(actor_id: str, source_id: str, topic_id: str, *, is_admin: bool
 
 
 def delete_source(actor_id: str, source_id: str, *, is_admin: bool = False) -> None:
-    """소유자나 관리자가 원문의 모든 판본과 참조 행을 논리 삭제하고 영향받은 질문을 기록한다."""
+    """소유자나 관리자가 원문의 모든 판본과 참조 행을 논리 삭제하고 영향받은 대주제를 기록한다."""
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
         conn.execute("lock table uploaded_files in share row exclusive mode")
@@ -384,8 +382,8 @@ def _inherit(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> 
 
 def _topic(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> str | None:
     if file.revises is not None:
-        if file.topic_id is not None or file.question is not None or file.category is not None:
-            raise learning_topics.InvalidTopic("수정판의 질문은 원문에서 이어받습니다.")
+        if file.topic_id is not None:
+            raise learning_topics.InvalidTopic("수정판의 대주제는 원문에서 이어받습니다.")
         row = conn.execute(
             "select topic_id from uploaded_files where source_namespace = %s and source_id = %s"
             " and uploaded_by = %s and deleted_at is null"
@@ -398,18 +396,9 @@ def _topic(conn: Connection[tuple[Any, ...]], user_id: str, file: NewFile) -> st
             return None
         return str(row[0]) if row[0] is not None else None
     if file.topic_id is not None:
-        if file.question is not None or file.category is not None:
-            raise learning_topics.InvalidTopic("기존 질문과 새 질문을 함께 지정할 수 없습니다.")
         topic = learning_topics.get(conn, file.topic_id)
         return None if file.sha256 is None else topic.topic_id
-    if file.question is not None or file.category is not None:
-        if file.question is None or file.category is None:
-            raise learning_topics.InvalidTopic("새 질문과 대주제를 함께 입력하세요.")
-        if file.sha256 is None:
-            learning_topics.validate_new(file.question, file.category)
-            return None
-        return learning_topics.create(conn, file.question, file.category).topic_id
-    return None  # 내부 호환 호출용. 업로드 API는 revises가 없으면 질문을 필수로 받는다
+    return None  # 내부 호환 호출용. 업로드 API는 revises가 없으면 대주제를 필수로 받는다
 
 
 def _insert(
@@ -430,7 +419,7 @@ def _insert(
         if first.deleted_at is not None:
             raise UploadConflict("이미 삭제된 원문과 같은 내용입니다.")
         if first.topic_id != topic_id:
-            raise UploadConflict("이미 등록된 원문의 질문과 다릅니다.")
+            raise UploadConflict("이미 등록된 원문의 대주제와 다릅니다.")
         status = "SAVED" if first.status == "SAVED" else "PENDING"
     elif file.revises:
         source = (NAMESPACE, file.revises, _next_revision(conn, file.revises))

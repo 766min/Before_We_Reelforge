@@ -14,7 +14,7 @@ from typing import Annotated, Literal, Protocol
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
-from adapters import documents, resources
+from adapters import documents, learning_topics, resources
 from adapters.save_once import save_document
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from common.private_folder import make_private_folder, others_allowed
@@ -31,19 +31,9 @@ from .graph import Update
 from .state import State
 
 # 대주제와 문서 ID의 코드. docs/til/til-template-v2.2.md의 1절과 같다
-CATEGORIES = {
-    "docker": "DOC",
-    "agent-design": "AGT",
-    "langgraph": "LG",
-    "rag": "RAG",
-    "testing": "TST",
-    "n8n": "N8N",
-    "cicd": "CICD",
-    "streamlit": "STL",
-}
+CATEGORIES: dict[str, str] = dict(learning_topics.CATEGORY_CODES)
 # 외부 AI에 보내는 항목. 전송 검사의 allowed_fields에 모두 있어야 한다
 FIELDS = {"topic_id", "category", "original"}
-QUESTION_FIELDS = FIELDS | {"question"}
 REVISE_FIELDS = FIELDS | {"draft", "requests"}
 KST = timezone(timedelta(hours=9))
 
@@ -92,7 +82,6 @@ class RawTopic(Contract):
 
     category: str
     sources: tuple[RawSource, ...]
-    question: str | None = None
 
 
 class MayRefine(Protocol):
@@ -260,11 +249,11 @@ PROMPT = """\
 - 본문의 주장 끝에는 [EV-01]처럼 근거를 붙인다. answer와 facts의 text에는 붙이지 않는다.
 - visual_requirement는 화면에서 비교해 확인할 차이 한 문장이다. 장면, 자막, 화자는 쓰지 않는다.
 - 원문에 질문이 여러 개면 근거가 가장 분명하고 한두 문장으로 답할 수 있는 질문 하나만 고른다.
-  입력에 question이 있으면 그 학습 질문에 답한다. 다른 질문을 새로 고르지 않는다.
-  입력에 question이 없으면 원문이 여러 개일 때 함께 답할 질문을 고른다.
+  원문이 여러 개일 때는 함께 답할 수 있는 가장 분명한 학습 질문 하나를 고른다.
   question에 여러 물음을 묶지 않는다.
 - answer, facts와 본문에는 그 질문에 답하는 데 필요한 것만 쓴다. 다른 질문에 속하는 내용은 지우지
   말고 질문마다 changes에 "분리"로 남기고 after에 분리 대기 사유를 쓴다.
+- 분리된 원문도 evidence에 근거(EV-xx)를 붙여 changes의 evidence에 연결한다.
 - check_kind의 "원문에서 실제 비교한 조건"은 원문에 그 조건을 바꿔 비교한 기록이 있을 때만 쓴다.
 - evidence의 observation에는 인용한 줄에 있는 내용만 쓴다.
 - 개인정보, 비밀키, 내부 링크는 옮기지 않는다. 제목(#), 표, 코드 블록, HTML도 쓰지 않는다.
@@ -418,7 +407,6 @@ class RefineNode:
             **(rewrite.data if rewrite else {}),
             "topic_id": s["topic_id"],
             "category": topic.category,
-            **({"question": topic.question} if topic.question else {}),
             "originals": numbered(topic),
         }
         schema = json.dumps(_Written.model_json_schema(), ensure_ascii=False)
@@ -433,8 +421,6 @@ class RefineNode:
         model = self.model
         batch = self.check(text, sources=refs, service=model.service, project=model.project)
         fields = REVISE_FIELDS if rewrite else FIELDS
-        if topic.question:
-            fields = fields | {"question"}
         if not batch_passed(batch, refs, model, fields, started):
             raise ManualRequiredError("원문을 외부 AI에 보낼 수 없습니다.")
         if rewrite:
@@ -444,8 +430,6 @@ class RefineNode:
         written = parse_answer(
             _Written, answer, lambda w: _check_evidence(w, topic), "초안", on_invalid=on_invalid
         )
-        if topic.question and written.question != topic.question:
-            raise ManualRequiredError("등록한 학습 질문과 다른 질문으로 정제했습니다.")
         return _Local(
             basis=_basis(s, topic),
             created_at=f"{datetime.now(KST):%Y-%m-%d}",
@@ -713,10 +697,7 @@ def read_stored(
 def _basis(s: State, topic: RawTopic) -> str:
     """무엇을 정제했는지. 공유 결정은 바뀔 수 있어 빼고 read_sources가 매번 따로 본다."""
     sources = [raw.model_dump(exclude={"sharing", "body"}) for raw in topic.sources]
-    items: list[object] = [s["run_id"], s["topic_id"], topic.category, sources]
-    if topic.question is not None:
-        items.insert(3, topic.question)
-    return _hash(items)
+    return _hash([s["run_id"], s["topic_id"], topic.category, sources])
 
 
 def _content_sha256(topic_id: str, topic: RawTopic, written: _Written) -> str:

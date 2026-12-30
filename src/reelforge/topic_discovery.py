@@ -1,4 +1,4 @@
-"""변경된 학습 질문을 탐지하고 최신 유효 원문 전체로 실행 배치를 만든다."""
+"""변경된 대주제를 탐지하고 최신 유효 원문 전체로 실행 배치를 만든다."""
 
 import re
 from collections.abc import Callable, Sequence
@@ -35,7 +35,7 @@ TERMINAL_STATUSES: frozenset[RunStatus] = frozenset({"PUBLISHED", "DISCARDED", "
 
 @dataclass(frozen=True)
 class EmptyTopic:
-    """변경됐지만 최신 유효 원문이 하나도 없어 배치를 만들지 않은 학습 질문."""
+    """변경됐지만 최신 유효 원문이 하나도 없어 배치를 만들지 않은 대주제."""
 
     topic_id: str
     change_id: int
@@ -44,7 +44,7 @@ class EmptyTopic:
 
 @dataclass(frozen=True)
 class DiscoveredTopic:
-    """변경됐고 최신 유효 원문이 있어 실행 배치로 넘길 학습 질문."""
+    """변경됐고 최신 유효 원문이 있어 실행 배치로 넘길 대주제."""
 
     batch: TopicBatch
     change_id: int
@@ -64,7 +64,7 @@ class DiscoveryResult:
 
 
 def _is_valid_source(source: Source) -> bool:
-    # A01과 같은 기준이다. 하나라도 A01에서 막히면 그 질문의 다른 원문도 정제되지 않는다
+    # A01과 같은 기준이다. 하나라도 A01에서 막히면 그 대주제의 다른 원문도 정제되지 않는다
     return (
         source.deleted_at is None
         and source.sharing == "ALLOWED"
@@ -88,7 +88,7 @@ def _changed_topics_in(conn: Connection[tuple[Any, ...]]) -> list[tuple[str, int
 
 
 def changed_topics() -> list[tuple[str, int]]:
-    """완료 커서(completed_change_id)보다 큰 변경이 있는 질문과 최신 change_id를 읽는다."""
+    """완료 커서(completed_change_id)보다 큰 변경이 있는 대주제와 최신 change_id를 읽는다."""
     with connect() as conn:
         return _changed_topics_in(conn)
 
@@ -101,7 +101,7 @@ def discover_topics(
     read_changed: Callable[[], Sequence[tuple[str, int]]] = changed_topics,
     read_latest: Callable[[str], Sequence[Source]] = uploads.latest_for_topic,
 ) -> DiscoveryResult:
-    """변경된 학습 질문만 찾아 원문별 최신 판본이 유효한 것만 배치로 묶는다.
+    """변경된 대주제만 찾아 원문별 최신 판본이 유효한 것만 배치로 묶는다.
 
     최신 판본이 삭제·공유 금지·저장 실패·저장 대기·Drive ID 누락이면 과거 허용 판본으로
     대체하지 않고 해당 원문을 제외한다. 유효한 원문이 남지 않은 주제는 empty_topics에 남기고
@@ -152,7 +152,7 @@ def topic_run_id(batch: TopicBatch, dedup_key: str, change_id: int) -> str | Non
     """
     with connect() as conn:
         conn.execute(LOCK_TIMEOUT)
-        # 같은 질문의 실행을 한 번에 하나씩 고른다. 원문 표는 잠그지 않고 읽기만 하며, 질문 행도
+        # 같은 대주제의 실행을 한 번에 하나씩 고른다. 원문 표는 잠그지 않고 읽기만 하며, 대주제 행도
         # 외래 키 확인과 겹치지 않게 잠가 원문을 등록하는 쪽과 서로 기다리지 않는다
         conn.execute(
             "select 1 from learning_topics where topic_id = %s for no key update",
@@ -215,7 +215,7 @@ def mark_topic_completed(
 
 @dataclass(frozen=True)
 class TopicDiscoveryRunner:
-    """변경된 학습 질문을 찾아 TilBatchRunner로 실행하고 종료된 주제의 커서만 올린다.
+    """변경된 대주제를 찾아 TilBatchRunner로 실행하고 종료된 주제의 커서만 올린다.
 
     일시 오류로 멈춘 실행은 다음 회차에 잇고, 사람의 확인이 필요한 실행은 그대로 둔다.
     """

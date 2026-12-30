@@ -365,8 +365,15 @@ def test_config_rev_tracks_video_cleanup_enabled(
 
 @pytest.fixture
 def owner(studio: Studio, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    """올린 원문을 학습 질문에 연결하고, 올린 사람이 관리자로 로그인하게 한다."""
+    """올린 원문을 대주제에 연결하고, 올린 사람이 관리자로 로그인하게 한다."""
     name = studio.run_id
+    topic_id = studio.world.first["topic_id"]
+    with connect() as conn:
+        before_discovery = conn.execute(
+            "select completed_change_id, updated_at"
+            " from learning_topic_discoveries where topic_id = %s",
+            (topic_id,),
+        ).fetchone()
     link(studio.world)
     with connect() as conn:
         conn.execute("update users set name = %s where user_id = %s", (f"작성자{name}", name))
@@ -374,8 +381,17 @@ def owner(studio: Studio, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     monkeypatch.setattr(users, "find", {"token": admin}.get)
     yield name
     with connect() as conn:
-        for table in ("learning_topic_runs", "learning_topic_discoveries"):
-            conn.execute(f"delete from {table} where topic_id like %s", (f"{name}%",))
+        conn.execute(
+            "delete from learning_topic_runs where topic_id = %s and run_id = %s",
+            (topic_id, name),
+        )
+        conn.execute("delete from learning_topic_discoveries where topic_id = %s", (topic_id,))
+        if before_discovery is not None:
+            conn.execute(
+                "insert into learning_topic_discoveries"
+                " (topic_id, completed_change_id, updated_at) values (%s, %s, %s)",
+                (topic_id, *before_discovery),
+            )
 
 
 @pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
@@ -410,7 +426,7 @@ def test_schedule_and_every_answer_use_the_same_graph(
     assert isinstance(scheduled, TopicDiscoveryRunner)
     # 시험이 지울 수 있게 실행 ID만 정해 둔다
     outcomes = replace(scheduled, new_run_id=lambda *_: owner)().outcomes
-    (started,) = [each for each in outcomes if each.topic_id == owner]
+    (started,) = [each for each in outcomes if each.topic_id == studio.world.first["topic_id"]]
     assert (started.status, started.run_status, started.run_id) == ("STARTED", "HELD", owner)
 
     with TestClient(app, base_url=ORIGIN, cookies={COOKIE: "token"}) as client:
