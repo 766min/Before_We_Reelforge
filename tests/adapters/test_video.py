@@ -151,6 +151,10 @@ class Tools:
             plain = bytes(32 * 192)
             data = b"".join(self.tiles.get(i, plain) for i in range(self.decoded_frames))
             return subprocess.CompletedProcess(args, 0, data, b"")
+        elif "libx264" in args:
+            assert args[args.index("-c:a") + 1] == "copy"
+            Path(args[-1]).write_bytes(Path(args[args.index("-i") + 1]).read_bytes()[:64])
+            return subprocess.CompletedProcess(args, self.exits.get("libx264", 0), b"", b"")
         elif args[0] == "ffmpeg":
             source = args[args.index("-metadata") + 1].removeprefix("comment=")
             Path(args[-1]).write_bytes((source + self.tail).encode())
@@ -826,3 +830,37 @@ def test_a_staged_scene_replaces_the_rule_direction() -> None:
 
     assert asked == ["제목"] and made["title"] == "제목"
     assert [scene["direction"]["place"] for scene in made["scenes"]] == ["cafe", "town", "cafe"]
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_final_size_boundary(
+    tools: Tools, audio: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: int
+) -> None:
+    monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 200_000)
+    tools.tail = "|" * (200_000 - 64 + extra)
+    made = make_video(timeline(), audio, "run-1", 1, tmp_path)
+    assert made.path.stat().st_size == (64 if extra else 200_000)
+    assert made.sha256 == hashlib.sha256(made.path.read_bytes()).hexdigest()
+    assert sum("libx264" in call for call in tools.calls) == extra
+    monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 63)
+    with pytest.raises(FatalError, match="버전"):
+        make_video(timeline(), audio, "run-1", 1, tmp_path)
+    assert hashlib.sha256(made.path.read_bytes()).hexdigest() == made.sha256
+
+
+@pytest.mark.parametrize("failure", ["size", "codec", "exit"])
+def test_failed_compression_leaves_no_video(
+    tools: Tools, audio: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 200_000)
+    if failure == "size":
+        monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 63)
+    tools.tail = "|" * 200_000
+    if failure == "codec":
+        tools.picture["codec_name"] = "vp9"
+    if failure == "exit":
+        tools.exits["libx264"] = 1
+    with pytest.raises(FatalError if failure == "size" else RetryableError):
+        make_video(timeline(), audio, "run-1", 1, tmp_path)
+    assert sum("libx264" in call for call in tools.calls) == 1
+    assert files(tmp_path) == sorted(path.name for path in audio)
