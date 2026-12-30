@@ -8,6 +8,43 @@
 - 실행이 멈추면 [중단 시점](#저장-중에-실행이-멈췄을-때)을 확인하고 [실행 기록](#실행-기록-보기)에서 현재 상태와 단계별 이력을 구분합니다. `workflow_runs.status`는 현재 상태이고 `execution_events`의 행은 각 시점에 남긴 기록입니다.
 - 실제로 반영된 사용자 결정은 체크포인트의 `answers`에서 확인합니다. 응답 시각은 `answered_at`, 기록을 저장한 시각은 `created_at`입니다. [응답 복구 기준](schema.md#실행-이력과-응답-복구)에서 저장 중 중단된 경우와 이력만 누락된 경우를 구분해 확인하세요.
 
+## 팀 공용 PostgreSQL 선택
+
+같은 Notion과 Drive에 쓰는 모든 앱과 재시도 작업은 같은 팀 DB와 스키마를 사용합니다. 아래 [준비](#준비)는 로컬 개발용입니다. 각 PC의 localhost:5442와 Compose의 db:5432는 각자 다른 원장입니다. 로컬 개발에는 분리된 시험용 외부 저장소나 모의를 사용하세요.
+
+### 첫 전환 전
+
+1. 팀 운영자가 기존 기준 DB와 백업·복구 지점, PostgreSQL 16 접속 주소, DB명, 계정, 인증서, 사설망 접근 권한을 확인합니다. 세션 잠금을 쓰므로 직접 연결 또는 세션 단위 풀을 사용합니다. 트랜잭션 단위 풀은 피합니다.
+2. 모든 PC와 서버의 업로드, 예약 실행, 재시도를 멈추고 진행 중 작업이 끝났는지 확인합니다. 각 DB에서 아래 결과와 document_version_requests의 작업 키 매핑을 읽기 전용으로 추출합니다.
+
+```sql
+SELECT r.document_id, r.topic_id, r.category_code, r.last_issued_version, r.retired_at,
+       v.version, v.status, v.content_sha256, v.drive_file_id
+FROM document_registry r LEFT JOIN document_versions v USING (document_id)
+ORDER BY r.document_id, v.version;
+```
+
+3. Notion 페이지 ID와 문서 ID·판본, Drive 파일 ID와 원문을 대조합니다. DOC 001·002와 CICD 001~003부터 확인하고 전체 대주제로 확장합니다. 같은 번호에 다른 주제나 본문, 같은 주제에 다른 번호, 외부에만 있는 문서, 누락된 판본, 예약 중인 건과 폐기 번호를 기록합니다. DB의 해시는 판본 정보를 붙이기 전 값이라 Drive 파일 해시와 직접 비교할 수 없습니다.
+4. 불일치가 있으면 전환을 보류합니다. 운영자가 보존할 매핑과 누락 원장 반영안을 별도 승인받고 재대조합니다. 빈 원장이나 최대 번호만 맞춘 상태에서 시작하면 기존 번호를 다시 쓸 수 있습니다. 스키마 변경도 백업·대조 후 담당자 한 명이 별도로 진행합니다. 복구 시 쓰기를 멈추고 마지막 대조 이후의 외부 저장분까지 확인합니다.
+
+### 연결 설정
+
+운영자가 발급한 전체 주소를 비밀 관리 도구로 실행 프로세스에 주입합니다. 형식은 `postgresql://USER:PASSWORD@HOST:5432/DBNAME?sslmode=verify-full`입니다. 특수 문자는 URL 인코딩하고 각 실행 환경에 신뢰할 CA를 설치하세요. 셸 변수가 .env보다 우선하므로 기존 설정도 확인합니다.
+
+- Windows PowerShell과 macOS 터미널에서 직접 실행할 때는 `DATABASE_URL`에 팀 주소를 지정합니다. 각각 `$env:DATABASE_URL = $env:SHARED_DATABASE_URL`, `export DATABASE_URL="${SHARED_DATABASE_URL:?}"`로 전달할 수 있습니다. PowerShell에서는 먼저 `if (-not $env:SHARED_DATABASE_URL) { throw 'Missing shared URL' }`로 확인하세요. 팀 주소를 설정한 셸에서 pytest를 실행하지 마세요.
+- Docker Compose 2.24.4 이상에서는 `SHARED_DATABASE_URL`에 팀 주소를 지정합니다. 기본 파일의 필수 변수 POSTGRES_PASSWORD와 MCP_AUTH_TOKEN도 필요합니다. 아래 두 파일을 매번 함께 지정하세요. 기본 파일만 쓰면 기존 로컬 모드입니다. 공용 모드는 로컬 DB를 시작하지 않고 앱에서 로컬 비밀번호를 비웁니다.
+
+```sh
+docker compose -f compose.yml -f compose.shared.yml config -q
+docker compose -f compose.yml -f compose.shared.yml run --rm --no-deps app python -c "from adapters.db import connect
+with connect() as c:
+    print(c.execute('SELECT current_database(), current_schema(), inet_server_addr(), inet_server_port()').fetchone())"
+```
+
+첫 명령은 설정만 검사합니다. 두 번째는 운영자가 접속 권한을 준비한 뒤 실행합니다. 직접 실행 시에는 같은 명령에서 `python -c`부터 사용하세요. 결과를 팀 접속 정보와 대조하고 컨테이너에서도 DNS와 TLS가 동작하는지 확인합니다. 전체 config 출력에는 비밀값이 포함됩니다.
+
+문서 발급은 같은 DB에서 원장을 잠그고 대주제별 최대 번호에 1을 더합니다. 재시도에는 원래 작업 키와 같은 내용을 사용합니다. 정제 스케줄러는 같은 예정 시각을 한 번만 선점하며 선점 직후 중단되면 누락될 수 있습니다. 게시 확인은 실행별 잠금과 상태 재검사를 거칩니다. 외부 저장 응답이 끊기면 Drive와 Notion을 먼저 조회하세요. 최초 가동은 서버 하나로 시작하고 실행 기록과 예약 시각을 확인한 뒤 추가 인스턴스를 연결합니다.
+
 ## 준비
 1. `.env`의 `POSTGRES_PASSWORD`에 DB 비밀번호를, `MCP_AUTH_TOKEN`에 MCP 서비스용 비밀값을 정하고 저장소 루트에서 DB를 켭니다(Compose는 실행할 때 `compose.yml` 전체의 필수 변수를 검사합니다). PostgreSQL 16이고 데이터는 Docker 볼륨 `pgdata`에 남습니다. 비어 있으면 켜지지 않고, 이미 볼륨이 있으면 [그 DB에 설정된 비밀번호](login.md#서버-켜기)를 적습니다.
 

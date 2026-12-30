@@ -1,0 +1,11 @@
+# docker compose -f compose.yml -f compose.shared.yml …
+services:
+  app:
+    depends_on: !override
+      mcp:
+        condition: service_started
+    environment:
+      DATABASE_URL: ${SHARED_DATABASE_URL:?Set SHARED_DATABASE_URL}
+      PGPASSWORD: ""
+  db:
+    profiles: ["local"]
