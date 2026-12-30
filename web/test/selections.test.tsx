@@ -68,10 +68,15 @@ test("내용을 읽지 못한 콘티는 고를 수 없고, 모두 못 읽었으�
 });
 
 test("공유 확인이 안 된 콘티는 골라도 영상을 만들지 않는다고 알린다", async () => {
-  open({}, [[200, [candidate("a@1", { release: "UNKNOWN" }), candidate("b@1")]]]);
+  open({}, [[200, [
+    candidate("a@1", { release: "UNKNOWN" }),
+    candidate("b@1"),
+    candidate("c@1", { release: "UNKNOWN", release_reason: "EVALUATION_CHANGED" }),
+  ]]]);
   await screen.findByText("a@1 제목");
   const [unchecked, checked] = screen.getAllByLabelText("이 콘티 고르기");
-  expect(screen.getByText(/공유해도 되는지 확인하지 않은 콘티예요/).textContent).toContain("이 상태에서는 영상 제작이 차단돼요.");
+  expect(screen.getByText(/최신 평가 이력을 확인/)).toBeTruthy();
+  expect(screen.getByText(/공유 가능 여부를 확인할 수 없어요/).textContent).toContain("이 상태에서는 영상 제작이 차단돼요.");
   fireEvent.click(unchecked);
   button("이 콘티로 정하기 (현재 제작 불가)");
   fireEvent.click(checked);

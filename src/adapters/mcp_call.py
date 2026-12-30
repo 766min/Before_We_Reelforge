@@ -5,9 +5,10 @@ import hashlib
 import json
 import math
 import re
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,17 @@ from fastmcp import Client
 
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 
+from .mcp_log import carried, failed
+
 _TRY_LATER = re.compile(r"\b(429|50[0234])\b|rate.?limit|unavailable|timed? ?out", re.IGNORECASE)
+
+
+# 연결 실패를 남길 MCP 연결. run은 일반 API 연결에도 쓰여서 여기 없는 것은 남기지 않는다
+_SERVICES = {
+    ("adapters.buffer", "connect"): "buffer",
+    ("adapters.drive", "connect"): "drive",
+    ("adapters.notion", "connect"): "notion",
+}
 
 
 class UnreadableAnswerError(FatalError):
@@ -26,10 +37,18 @@ def run[C, T](
     connect: Callable[[], AbstractAsyncContextManager[C]], work: Callable[[C], Awaitable[T]]
 ) -> T:
     """연결 한 번으로 work를 실행한다. 비동기 코드 안에서도 부를 수 있다."""
+    service = _SERVICES.get(
+        (getattr(connect, "__module__", ""), getattr(connect, "__qualname__", ""))
+    )
+
+    def report(tool: str, failure: ReelforgeError, started: float, error: Exception) -> None:
+        if service:
+            failed(tool, failure, started, service=service, error=type(error).__name__)
 
     async def session() -> T:
         done: list[T] = []
         failure: ReelforgeError | None = None
+        started = time.monotonic()
         try:
             async with asyncio.timeout(30) as limit, connect() as client:
                 limit.reschedule(None)  # 연결까지만 센다. 도구마다 제한 시간이 따로 있다
@@ -40,19 +59,24 @@ def run[C, T](
                 except Exception as error:
                     # 요청을 보낸 뒤일 수 있어 다시 해도 된다고 하지 않는다
                     failure = ManualRequiredError(f"예상하지 못한 오류: {type(error).__name__}")
-        except ReelforgeError:
+                    report("", failure, started, error)  # 어느 도구였는지는 모른다
+        except ReelforgeError as error:
+            if not done and failure is None:
+                report("connect", error, started, error)
             raise
         except Exception as error:
             # 일을 마치고 연결을 닫다가 난 오류는 결과를 바꾸지 않는다
             if not done and failure is None:
-                raise RetryableError(f"연결 실패: {type(error).__name__}") from None
+                refused = RetryableError(f"연결 실패: {type(error).__name__}")
+                report("connect", refused, started, error)
+                raise refused from None
         if failure is not None:
             raise failure from None
         return done[0]
 
     # asyncio.run은 비동기 코드 안에서 못 불러서 다른 스레드에서 돌린다
     with ThreadPoolExecutor(1) as pool:
-        return pool.submit(asyncio.run, session()).result()
+        return pool.submit(carried(asyncio.run), session()).result()
 
 
 async def call(
@@ -70,34 +94,44 @@ async def call(
     다시 해도 되는 오류면 기다리라고 한 시간도 넘긴다.
     서버가 준 문구에는 키나 본문이 섞일 수 있어 예외에 넣지 않는다.
     """
+    started = time.monotonic()
     try:
         async with asyncio.timeout(timeout):
             result = await client.call_tool(tool, arguments, raise_on_error=False)
     except (Exception, asyncio.CancelledError) as error:
         kind = ManualRequiredError if unsure else RetryableError
-        raise kind(f"{tool} 응답을 받지 못했습니다: {type(error).__name__}") from None
+        lost = kind(f"{tool} 응답을 받지 못했습니다: {type(error).__name__}")
+        failed(tool, lost, started, error=type(error).__name__)
+        raise lost from None
     text = getattr(result.content[0], "text", "") if result.content else ""
     if result.is_error:
         body = _error(result.structured_content, text)
         code = body.get("code", "")
+
+        def report(failure: ReelforgeError) -> ReelforgeError:
+            log_refusal(tool, failure, started, result)
+            return failure
+
         if refused := (refusals or {}).get(code):
             failure = refused(f"{tool} 요청이 거절됐습니다: {code}")
             if isinstance(failure, RetryableError):
                 failure.retry_after = _wait(body.get("retry_after_seconds"))
-            raise failure
+            raise report(failure)
         if unsure:
-            raise ManualRequiredError(f"{tool} 요청이 실패했습니다. 처리됐는지 확인하세요.")
-        raise (RetryableError if _TRY_LATER.search(text) else FatalError)(
-            f"{tool} 요청이 거절됐습니다."
-        )
+            raise report(ManualRequiredError(f"{tool} 요청이 실패했습니다. 처리됐는지 확인하세요."))
+        answer = RetryableError if _TRY_LATER.search(text) else FatalError
+        raise report(answer(f"{tool} 요청이 거절됐습니다."))
     try:
         data = json.loads(text)
     except ValueError:
         data = None
     if not isinstance(data, dict):
-        raise (ManualRequiredError if unsure else UnreadableAnswerError)(
+        unread = (ManualRequiredError if unsure else UnreadableAnswerError)(
             f"{tool} 응답 형식이 예상과 다릅니다."
         )
+        # 오류 없이 끝났으므로 처리됐을 수 있다
+        failed(tool, unread, started, error="UnreadableAnswer", unconfirmed=True)
+        raise unread
     return data
 
 
@@ -117,6 +151,22 @@ def _error(structured: object, text: str) -> dict[str, Any]:
         if isinstance(body, dict) and isinstance(body.get("code"), str):
             return body
     return {}
+
+
+def log_refusal(tool: str, failure: ReelforgeError, started: float, result: Any) -> None:
+    """서버가 거절한 응답에서 안전한 코드와 HTTP 상태만 골라 남긴다."""
+    # 응답을 읽다가 난 오류가 부른 쪽의 원래 오류를 바꾸면 안 된다
+    with suppress(Exception):
+        text = getattr(result.content[0], "text", "") if result.content else ""
+        body = _error(result.structured_content, text)
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        # Buffer는 code 없이 httpCode만 주기도 한다
+        sources = ((body, "status"), (parsed, "httpCode"), (parsed, "status"))
+        status = next((s[k] for s, k in sources if isinstance(s, dict) and k in s), None)
+        failed(tool, failure, started, error="ToolError", code=body.get("code"), status=status)
 
 
 def _wait(seconds: object) -> int:

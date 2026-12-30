@@ -12,9 +12,17 @@ type Request = {
   can_regenerate: boolean;
   error: string;
 };
+const guidance = new Map([
+  ["INVALID_RECORD", "콘티 저장 정보가 불완전해요. 저장 상태와 TIL 판본을 확인해 주세요."],
+  ["RECORD_MISMATCH", "파일 정보가 저장 기록과 달라요. 콘티 판본과 파일을 대조해 주세요."],
+  ["EVALUATION_CHANGED", "최신 평가가 화면의 평가와 달라요. 최신 평가 이력을 확인해 주세요."],
+  ["EVALUATION_UNVERIFIED", "평가 확인 조건을 충족하지 못했어요. 평가 기록과 필수 검사를 확인해 주세요."],
+]);
+
 type Candidate = {
   key: string;
   score: number | null;
+  release_reason?: string | null;
   release: "CLEAR" | "BLOCK" | "UNKNOWN" | null;
   // 저장한 콘티를 읽지 못했으면 null
   board: {
@@ -195,11 +203,13 @@ function Board({ found, held, pick }: { found: Candidate; held: boolean; pick: R
       </div>
       {!pick && <small>{held ? "자료가 부족해 보류됐어요" : "이번에는 고를 수 없어요"}</small>}
       {found.release === "BLOCK" && (
-        <small>공유가 금지된 콘티예요. 이 상태에서는 영상 제작이 차단돼요.</small>
+        <small>공유가 금지된 콘티예요. 공유 금지 기록을 확인해 주세요. 이 상태에서는 영상 제작이 차단돼요.</small>
       )}
-      {found.release === "UNKNOWN" && (
+      {(found.release === "UNKNOWN" || found.release === null) && (
         <small>
-          공유해도 되는지 확인하지 않은 콘티예요. 이 상태에서는 영상 제작이 차단돼요.
+          {guidance.get(found.release_reason ?? "") ??
+            "공유 가능 여부를 확인할 수 없어요. TIL 공유 설정과 콘티 파일 접근 권한을 확인해 주세요."}{" "}
+          이 상태에서는 영상 제작이 차단돼요.
         </small>
       )}
       {board ? (

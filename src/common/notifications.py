@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from enum import StrEnum
 
 from common.exceptions import RetryableError
+from common.run_context import for_run
 from ports.notifier import Notifier
 
 logger = logging.getLogger(__name__)
@@ -67,7 +68,9 @@ def notify(
     ]
     text = "\n\n".join(filter(None, [alert, "\n".join(lines), f"`실행 ID: {run_id}`"]))
     try:
-        _send(notifier, text)
+        # 실행의 잠금을 푼 뒤나 미뤄서 보낼 때도 전송 실패에 실행 ID가 남게 한다
+        with for_run(run_id):
+            _send(notifier, text)
     except Exception as error:
         logger.warning(
             "알림 전송 실패: 실행 ID %s, %s, %s", run_id, alert.name, type(error).__name__

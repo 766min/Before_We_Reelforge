@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -13,7 +14,8 @@ import httpx
 from fastmcp import Client
 from fastmcp.client.auth import BearerAuth
 
-from adapters.mcp_call import call, is_id, read_approved, run
+from adapters.mcp_call import call, is_id, log_refusal, read_approved, run
+from adapters.mcp_log import carried, failed
 from common.config import require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.publisher import (
@@ -260,9 +262,14 @@ async def _upload(client: Client[Any], name: str, content: bytes, organization_i
 
 
 async def _read(client: Client[Any], tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    started = time.monotonic()
     result = await client.call_tool(tool, arguments, raise_on_error=False)
     if result.is_error:
-        raise FatalError(f"Buffer가 {tool} 요청을 거절했습니다. .env의 BUFFER_ 값을 확인하세요.")
+        refused = FatalError(
+            f"Buffer가 {tool} 요청을 거절했습니다. .env의 BUFFER_ 값을 확인하세요."
+        )
+        log_refusal(tool, refused, started, result)
+        raise refused
     # 첫 칸이 결과이고, 둘째 칸은 남은 호출 한도다
     content: Any = result.content[0] if result.content else None
     try:
@@ -270,14 +277,16 @@ async def _read(client: Client[Any], tool: str, arguments: dict[str, Any]) -> di
     except (AttributeError, ValueError):
         data = None
     if not isinstance(data, dict):
-        raise FatalError(f"Buffer {tool} 응답 형식이 예상과 달라 확인할 수 없습니다.")
+        unread = FatalError(f"Buffer {tool} 응답 형식이 예상과 달라 확인할 수 없습니다.")
+        failed(tool, unread, started, error="UnreadableAnswer", unconfirmed=True)
+        raise unread
     return data
 
 
 def publishing_channel() -> str:
     """동기 그래프에서 호출한다. 호출 스레드에 이벤트 루프가 있어도 조회할 수 있다."""
     with ThreadPoolExecutor(1) as pool:
-        return pool.submit(asyncio.run, checked_channel_id()).result()
+        return pool.submit(carried(asyncio.run), checked_channel_id()).result()
 
 
 async def check() -> str:
@@ -292,19 +301,29 @@ async def checked_channel_id() -> str:
         raise FatalError("BUFFER_CHANNEL_ID를 확인하세요.")
     organization_id = require("BUFFER_ORGANIZATION_ID")
     client = connect()
+    started = time.monotonic()
+    tool = ""  # 연결하는 중
     try:
         async with asyncio.timeout(30), client:
-            channel = await _read(client, "get_channel", {"channelId": channel_id})
+            tool = "get_channel"
+            channel = await _read(client, tool, {"channelId": channel_id})
+            tool = "list_posts"
             posts = await _read(
                 client,
-                "list_posts",
+                tool,
                 {"organizationId": organization_id, "channelIds": [channel_id], "first": 1},
             )
-    except ReelforgeError:
+    except ReelforgeError as error:
+        if not tool:  # 도구를 부른 뒤의 실패는 _read가 남겼다
+            name = type(error).__name__
+            failed("connect", error, started, service="buffer", error=name)
         raise
     except Exception as error:
         # 원래 문구에 키가 섞일 수 있어 종류만 남긴다
-        raise RetryableError(f"Buffer MCP 호출 실패: {type(error).__name__}") from None
+        lost = RetryableError(f"Buffer MCP 호출 실패: {type(error).__name__}")
+        name = type(error).__name__
+        failed(tool or "connect", lost, started, service="buffer", error=name)
+        raise lost from None
     # 게시물이 없으면 빈 목록이 온다. 목록 자체가 없으면 조회한 것으로 보지 않는다
     if not isinstance(posts.get("edges"), list):
         raise FatalError("Buffer list_posts 응답에 게시물 목록이 없어 확인할 수 없습니다.")

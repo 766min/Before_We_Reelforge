@@ -331,8 +331,9 @@ def test_changed_file_is_never_returned(case: Case, name: str, status: str) -> N
     assert error.value.__context__ is None or error.value.__suppress_context__
     assert case.work() == before
     ids = _ids(case)
-    with pytest.raises(ManualRequiredError):
+    with pytest.raises(ManualRequiredError) as stopped:
         case.bodies.settle_body(row)
+    assert type(stopped.value) is ManualRequiredError
     assert case.status() == "UNKNOWN" and _ids(case) == ids  # 사람이 볼 ID와 해시는 남긴다
 
 

@@ -6,15 +6,20 @@ M02가 make_timeline으로 장면과 자막의 시간표를 만들고, M03이 ma
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import re
 import subprocess
+import sys
 import wave
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic_ns
 from typing import Any
 
 from pydantic import BaseModel, FiniteFloat
@@ -27,6 +32,7 @@ from storyboard.pilot import Scene, validate_saved
 
 # 임시값. 영상 규격은 팀에서 아직 정하지 않았다 (BEF-5)
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
+MAX_VIDEO_BYTES = 100_000_000
 PAUSE = 0.4  # 장면이 바뀌기 전에 쉬는 시간(초)
 CAPTION_LENGTH = 15  # 자막 하나에 넣는 최대 글자 수
 # 앞말에 붙여 읽는 말의 앞, 뒷말을 꾸미는 말의 뒤에서는 자막을 나누지 않는다
@@ -63,6 +69,55 @@ type Stager = Callable[[str, list[Scene], list[list[str]]], list[dict[str, Any] 
 class Video:
     path: Path
     sha256: str
+
+
+class VideoStage(StrEnum):
+    TIMELINE = "timeline"
+    REMOTION = "remotion"
+    FFMPEG_SOUND = "ffmpeg_sound"
+    COMPRESSION = "compression"
+    FINAL_QUALITY = "final_quality"
+    TILE_CHECK = "tile_check"
+    REUSE = "reuse"
+
+
+@dataclass
+class _StageResult:
+    rejected: bool = False
+
+
+@contextmanager
+def measure_video_stage(stage: VideoStage) -> Iterator[_StageResult]:
+    """Record a local duration without attaching media data or exception details."""
+    started = monotonic_ns()
+    result = _StageResult()
+    error_kind = "none"
+    try:
+        yield result
+    except BaseException as error:
+        match error:
+            case DoesNotFitError():
+                error_kind = "does_not_fit"
+            case FatalError():
+                error_kind = "fatal"
+            case RetryableError():
+                error_kind = "retryable"
+            case ManualRequiredError():
+                error_kind = "manual_required"
+            case _:
+                error_kind = "unexpected"
+        raise
+    finally:
+        if result.rejected and error_kind == "none":
+            error_kind = "rejected"
+        with suppress(Exception):
+            if logging.getLogger(__name__).isEnabledFor(logging.INFO):
+                duration_ms = (monotonic_ns() - started) // 1_000_000
+                # Handler error diagnostics can print the active business exception.
+                sys.stderr.write(
+                    f"video_stage stage={stage.value} duration_ms={duration_ms} "
+                    f"error_kind={error_kind}\n"
+                )
 
 
 class _Word(BaseModel, strict=True):
@@ -287,12 +342,15 @@ def make_video(
     with TemporaryDirectory(dir=target.parent, prefix=".making-") as name:
         work = Path(name)
         silent, done = work / "silent.mp4", work / "done.mp4"
-        _render(timeline, sum(frames), work / "timeline.json", silent)
+        with measure_video_stage(VideoStage.REMOTION):
+            _render(timeline, sum(frames), work / "timeline.json", silent)
         # 그리는 동안 원래 파일이 바뀌어도 확인한 음성을 쓴다
         checked = [work / f"{n:03}.wav" for n in range(1, len(voices) + 1)]
         for path, voice in zip(checked, voices, strict=True):
             path.write_bytes(voice)
-        _add_sound(silent, checked, frames, source, done)
+        with measure_video_stage(VideoStage.FFMPEG_SOUND):
+            _add_sound(silent, checked, frames, source, done)
+        done = _fit_upload(done, sum(frames), source)
         if problem := _problem(done, sum(frames), source):
             raise RetryableError(problem)
         sha256, note = _hash(done), work / "sha256"
@@ -365,7 +423,78 @@ def _add_sound(
         raise RetryableError(f"소리를 합치지 못했습니다 (종료 코드 {done.returncode}).")
 
 
+def _fit_upload(path: Path, frames: int, source: str) -> Path:
+    if path.stat().st_size <= MAX_VIDEO_BYTES:
+        return path
+
+    # 컨테이너 여유 5%와 AAC 160kbps를 빼고 화면에 남은 비트율을 배정한다.
+    bitrate = MAX_VIDEO_BYTES * 95 * 8 * FPS // (100 * frames) - 160_000
+    output = path.with_name("compressed.mp4")
+    streams = _probe(path).get("streams", [])
+    picture: dict[str, Any] = next((s for s in streams if s.get("codec_type") == "video"), {})
+    colors = []
+    for key, flag in (
+        ("color_space", "-colorspace"),
+        ("color_transfer", "-color_trc"),
+        ("color_primaries", "-color_primaries"),
+        ("color_range", "-color_range"),
+    ):
+        if picture.get(key) and picture[key] != "unknown":
+            colors.extend([flag, picture[key]])
+    with measure_video_stage(VideoStage.COMPRESSION):
+        result = _run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-nostdin",
+                "-i",
+                str(path),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0",
+                "-c:a",
+                "copy",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-pix_fmt",
+                "yuv420p",
+                "-b:v",
+                str(bitrate),
+                *colors,
+                "-movflags",
+                "+faststart",
+                "-metadata",
+                f"comment={source}",
+                str(output),
+            ],
+            FFMPEG_SECONDS,
+        )
+        if result.returncode or not output.is_file():
+            raise RetryableError("영상 용량을 줄이지 못했습니다. 다시 제작해 주세요.")
+        if output.stat().st_size > MAX_VIDEO_BYTES:
+            raise DoesNotFitError(
+                "압축 후에도 100 MB를 초과합니다. 장면을 줄여 다시 제작해 주세요."
+            )
+    return output
+
+
 def _problem(path: Path, frames: int, source: str) -> str:
+    with measure_video_stage(VideoStage.FINAL_QUALITY) as quality:
+        problem = _quality_problem(path, frames, source)
+        quality.rejected = bool(problem)
+    if problem:
+        return problem
+    with measure_video_stage(VideoStage.TILE_CHECK) as tiles:
+        problem = _check_tiles(path, frames)
+        tiles.rejected = bool(problem)
+    return problem
+
+
+def _quality_problem(path: Path, frames: int, source: str) -> str:
     """규격이 다르거나 장면이 빠졌으면 무엇이 다른지. 검사하지 못했으면 RetryableError다."""
     info = _probe(path, "-count_frames")
     streams = info.get("streams", [])
@@ -390,7 +519,7 @@ def _problem(path: Path, frames: int, source: str) -> str:
         wrong.append("source")
     if wrong:
         return f"만든 영상이 규격과 다릅니다: {', '.join(wrong)}"
-    return _check_tiles(path, frames)
+    return ""
 
 
 def _check_tiles(path: Path, frames: int) -> str:
@@ -438,14 +567,22 @@ def _check_tiles(path: Path, frames: int) -> str:
 
 
 def _made_before(target: Path, frames: int, source: str) -> Video:
-    note, sha256 = target.with_suffix(".sha256"), _hash(target)
-    if not note.exists() or note.read_text(encoding="ascii") != sha256:
-        raise ManualRequiredError(f"{target.name}이 만든 뒤에 바뀌었는지 사람이 확인해야 합니다.")
-    if _problem(target, frames, source):
-        raise FatalError(
-            f"{target.name}이 이미 있는데 내용이 다릅니다. 영상 버전을 올려 다시 만드세요."
-        )
-    return Video(target, sha256)
+    with measure_video_stage(VideoStage.REUSE):
+        note, sha256 = target.with_suffix(".sha256"), _hash(target)
+        if not note.exists() or note.read_text(encoding="ascii") != sha256:
+            raise ManualRequiredError(
+                f"{target.name}이 만든 뒤에 바뀌었는지 사람이 확인해야 합니다."
+            )
+        if target.stat().st_size > MAX_VIDEO_BYTES:
+            raise ManualRequiredError(
+                "저장 영상이 100 MB를 초과합니다. 기존 파일을 보존하고 관리자에게 문의하세요. "
+                "같은 판본은 재개할 수 없습니다."
+            )
+        if _problem(target, frames, source):
+            raise FatalError(
+                f"{target.name}이 이미 있는데 내용이 다릅니다. 영상 버전을 올려 다시 만드세요."
+            )
+        return Video(target, sha256)
 
 
 def _hash(path: Path) -> str:

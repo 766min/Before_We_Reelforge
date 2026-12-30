@@ -12,6 +12,7 @@ from adapters import adoptions, til_evaluations, uploads
 from adapters.uploads import Source
 from common.exceptions import ManualRequiredError, RetryableError
 from ports.storyboards import EvaluationDispatch, StoredEvaluation, StoredStoryboard
+from ports.tracing import TraceScope
 from reelforge import storyboard_evaluator
 from reelforge.contracts.documents import DocumentRef
 from reelforge.evaluation.domain import StoryboardIdentity
@@ -26,6 +27,7 @@ from storyboard import pilot
 class Judge:
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.scopes: list[tuple[str, str | None, int | None]] = []
         self.timeout = False
         self.answer: dict[str, Any] | str = {
             "areas": {"facts": 35, "flow": 25, "visual": 20, "persona": 10, "common": 0},
@@ -44,6 +46,10 @@ class Judge:
         if self.timeout:
             raise TimeoutError("untrusted detail")
         return self.answer if isinstance(self.answer, str) else json.dumps(self.answer)
+
+    def generate_traced(self, prompt: str, scope: TraceScope) -> str:
+        self.scopes.append((scope.step, scope.target_id, scope.version))
+        return self.generate(prompt)
 
 
 class Ledger:
@@ -195,6 +201,9 @@ def test_restart_reuses_saved_evaluation_without_a_model_call(case: Case) -> Non
     initial = node(state)
     assert replace(node)(state) == initial
     assert len(judge.calls) == 1
+    assert judge.scopes == [
+        ("evaluate-storyboard", ledger.board.candidate_id, ledger.board.version)
+    ]
     assert (
         initial["results"]["run-ieum@1"]["evaluation_id"]
         == next(iter(ledger.saved.values())).evaluation_id
@@ -292,6 +301,8 @@ def test_retry_uses_the_same_pending_request_without_inventing_a_result(
     row = replace(node)(state)["results"]["run-ieum@1"]
     assert list(ledger.saved) == [pending]
     assert row["evaluation_id"] == ledger.saved[pending].evaluation_id and len(judge.calls) == 2
+    expected_scope = ("evaluate-storyboard", ledger.board.candidate_id, ledger.board.version)
+    assert judge.scopes == [expected_scope, expected_scope]
 
 
 @pytest.mark.parametrize(
@@ -316,7 +327,7 @@ def test_verification_denial_never_reaches_the_model(case: Case, denial: str) ->
         node = replace(node, load_til=lambda _: til)
     with pytest.raises(ManualRequiredError):
         node(state)
-    assert not judge.calls and not ledger.saved
+    assert not judge.calls and not judge.scopes and not ledger.saved
 
 
 def test_reevaluation_key_changes_the_request_for_the_same_stored_file(case: Case) -> None:
@@ -332,6 +343,8 @@ def test_reevaluation_key_changes_the_request_for_the_same_stored_file(case: Cas
     assert (row["candidate_id"], row["revision"]) == (first["candidate_id"], first["revision"])
     assert row["evaluation_id"] != first["evaluation_id"]
     assert len(judge.calls) == len(ledger.requests) == 2
+    expected_scope = ("evaluate-storyboard", ledger.board.candidate_id, ledger.board.version)
+    assert judge.scopes == [expected_scope, expected_scope]
 
 
 def test_revocation_during_the_final_body_read_stops_the_model_call(case: Case) -> None:
