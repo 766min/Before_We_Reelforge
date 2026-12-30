@@ -14,7 +14,7 @@ MCP 호출 실패 {"service": "notion", "tool": "notion-fetch", "outcome": "temp
 | `error` | 예외 종류 이름. 서버가 거절하면 `ToolError`, 응답을 읽지 못하면 `UnreadableAnswer`입니다. |
 | `code` | 서버가 준 코드가 목록에 있으면 그대로, 목록에 없으면 `other`, 없으면 `null` |
 | `status` | 서버가 준 HTTP 상태(400~599). 없으면 `null` |
-| `run_id` | 실행을 연([`open_run`](../src/adapters/checkpoint.py)) 동안의 실행 ID. 실행 밖의 호출은 `null` |
+| `run_id` | 실행을 연([`open_run`](../src/adapters/checkpoint.py)) 동안과 그 실행의 알림([`notify`](../src/common/notifications.py))을 보내는 동안의 실행 ID. 그 밖의 호출은 `null` |
 | `elapsed_ms` | 호출(연결 실패는 연결)을 시작해 실패하기까지 걸린 시간. 시각은 로그 줄 앞에 있습니다. |
 
 오류 문구, 요청 인자, 응답 본문, URL, 토큰은 남기지 않습니다. 새 MCP 도구를 부르면 `mcp_log.py`의 도구 목록에도 넣습니다. 새 오류 코드를 보려면 코드 목록에 더합니다.
@@ -25,4 +25,4 @@ MCP 호출 실패 {"service": "notion", "tool": "notion-fetch", "outcome": "temp
 - `python -m adapters.notion`, `python -m adapters.drive` 같은 연결 확인 명령의 실패. 결과를 화면에 바로 보여 줍니다.
 - 지우려던 예약 게시물이 이미 없는지 다시 묻는 조회(`bookings._missing`)의 거절 응답. 연결이 끊기면 `tool`이 `unknown`인 줄이 남습니다.
 
-기존의 예외 종류, 재시도, 공유 검사는 그대로입니다. 이 기록은 Langfuse로 보내지 않습니다.
+로그를 쓰지 못하면 그 줄만 빠집니다. 기존의 예외 종류, 재시도, 대기 시간, 공유 검사는 그대로입니다. 이 기록은 Langfuse로 보내지 않습니다.

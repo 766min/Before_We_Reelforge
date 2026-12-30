@@ -9,9 +9,9 @@ from psycopg.rows import DictRow, dict_row
 
 from common.config import positive_int, require
 from common.exceptions import RetryableError
+from common.run_context import for_run
 
 from .db import failure
-from .mcp_log import for_run
 
 
 @contextmanager

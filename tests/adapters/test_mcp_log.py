@@ -10,8 +10,9 @@ from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from langgraph.graph import END, START, StateGraph
 
-from adapters import buffer, mcp_call, mcp_log, slack
+from adapters import buffer, mcp_call, slack
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
+from common.run_context import for_run
 
 SECRET = "sk-canary-secret https://example.com/upload?token=abc 사용자본문"
 
@@ -30,7 +31,15 @@ def _server(name: str, answer: ToolResult | Exception) -> FastMCP:
     server = FastMCP("fake")
 
     @server.tool(name=name)
-    def tool(body: str = "", text: str = "") -> ToolResult:
+    def tool(
+        # 가짜 하나로 여러 도구를 흉내 내려고 쓰는 인자를 모두 받는다
+        body: str = "",
+        text: str = "",
+        channelId: str = "",
+        organizationId: str = "",
+        channelIds: list[str] | None = None,
+        first: int = 0,
+    ) -> ToolResult:
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -123,7 +132,7 @@ def test_run_id_reaches_the_call_from_a_graph_node(caplog: pytest.LogCaptureFixt
     builder.add_edge("call", END)
     graph = builder.compile()
 
-    with mcp_log.for_run("run-1"):
+    with for_run("run-1"):
         graph.invoke({"done": False})
     graph.invoke({"done": False})
 
@@ -166,7 +175,7 @@ def test_slack_failure_is_recorded(
     server = _server("send_slack_message", ToolError(f"ManualRequiredError: {SECRET}"))
     monkeypatch.setattr(slack, "Client", lambda *a, **k: Client(server))
 
-    with mcp_log.for_run("run-2"), pytest.raises(ManualRequiredError):
+    with for_run("run-2"), pytest.raises(ManualRequiredError):
         slack.SlackNotifier().send(SECRET)
 
     [record] = _records(caplog)
@@ -175,16 +184,90 @@ def test_slack_failure_is_recorded(
     )
 
 
-def test_channel_check_failure_is_recorded(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    ("answer", "tool", "expected"),
+    [
+        (ToolError(SECRET), "get_channel", {"error": "ToolError", "status": None}),
+        (
+            ToolResult(content=json.dumps({"httpCode": 429, "text": SECRET}), is_error=True),
+            "get_channel",
+            {"error": "ToolError", "status": 429, "outcome": "permanent"},
+        ),
+        (
+            _error("unauthorized", status=401),
+            "get_channel",
+            {"code": "unauthorized", "status": 401},
+        ),
+        (ToolResult(content=SECRET), "get_channel", {"error": "UnreadableAnswer"}),
+    ],
+)
+def test_channel_check_keeps_why_it_failed(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    answer: ToolResult | Exception,
+    tool: str,
+    expected: dict[str, Any],
 ) -> None:
     monkeypatch.setenv("BUFFER_CHANNEL_ID", "channel-fake")
     monkeypatch.setenv("BUFFER_ORGANIZATION_ID", "org-fake")
-    server = _server("get_channel", ToolError(SECRET))
+    server = _server(tool, answer)
     monkeypatch.setattr(buffer, "connect", lambda: Client(server))
 
-    with mcp_log.for_run("run-3"), pytest.raises(FatalError):
+    with for_run("run-3"), pytest.raises(FatalError):
         buffer.publishing_channel()
 
     [record] = _records(caplog)
-    assert record.items() >= {"tool": "get_channel", "service": "buffer", "run_id": "run-3"}.items()
+    assert record.items() >= {"service": "buffer", "tool": tool, "run_id": "run-3"}.items()
+    assert record.items() >= expected.items()
+
+
+def test_slack_connection_failure_is_not_named_after_the_tool(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("MCP_SERVER_URL", "http://127.0.0.1:1/mcp")
+    with pytest.raises(RetryableError):
+        slack.SlackNotifier().send("fake")
+
+    [record] = _records(caplog)
+    assert record.items() >= {"service": "slack", "tool": "connect", "retryable": True}.items()
+
+
+class _Lost:
+    async def call_tool(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(SECRET)
+
+
+class _BrokenStream:
+    def write(self, text: str) -> None:
+        raise OSError("disk full")
+
+    def flush(self) -> None:
+        pass
+
+
+class _Raising(logging.Handler):
+    def handle(self, record: logging.LogRecord) -> bool:
+        raise OSError(SECRET)
+
+
+@pytest.mark.parametrize("handler", [logging.StreamHandler(_BrokenStream()), _Raising()])
+def test_broken_logging_changes_nothing_and_prints_nothing_private(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    handler: logging.Handler,
+) -> None:
+    log = logging.getLogger("adapters.mcp_log")
+    monkeypatch.setattr(log, "handlers", [handler])
+    monkeypatch.setattr(log, "propagate", False)
+    server = _server("get_post", _error("rate_limited", retry_after_seconds=7))
+
+    with pytest.raises(RetryableError) as refused:
+        _call(server, "get_post", refusals={"rate_limited": RetryableError})
+    with pytest.raises(ManualRequiredError):
+        mcp_call.run(
+            lambda: Client(server),
+            lambda _: mcp_call.call(_Lost(), "get_post", {}, unsure=True),  # type: ignore[arg-type]
+        )
+
+    assert refused.value.retry_after == 7
+    assert "canary" not in capsys.readouterr().err

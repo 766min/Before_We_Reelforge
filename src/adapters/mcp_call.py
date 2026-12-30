@@ -109,14 +109,7 @@ async def call(
         code = body.get("code", "")
 
         def report(failure: ReelforgeError) -> ReelforgeError:
-            failed(
-                tool,
-                failure,
-                started,
-                error="ToolError",
-                code=body.get("code"),
-                status=_status(body, text),
-            )
+            log_refusal(tool, failure, started, result)
             return failure
 
         if refused := (refusals or {}).get(code):
@@ -160,15 +153,18 @@ def _error(structured: object, text: str) -> dict[str, Any]:
     return {}
 
 
-def _status(body: Mapping[str, object], text: str) -> object:
-    """진단에 남길 HTTP 상태. Buffer는 code 없이 httpCode만 주기도 한다."""
-    if "status" in body:
-        return body["status"]
+def log_refusal(tool: str, failure: ReelforgeError, started: float, result: Any) -> None:
+    """서버가 거절한 응답에서 안전한 코드와 HTTP 상태만 골라 남긴다."""
+    text = getattr(result.content[0], "text", "") if result.content else ""
+    body = _error(result.structured_content, text)
     try:
         parsed = json.loads(text)
     except ValueError:
-        return None
-    return parsed.get("httpCode") if isinstance(parsed, dict) else None
+        parsed = None
+    # Buffer는 code 없이 httpCode만 주기도 한다
+    sources = ((body, "status"), (parsed, "httpCode"), (parsed, "status"))
+    status = next((s[k] for s, k in sources if isinstance(s, dict) and k in s), None)
+    failed(tool, failure, started, error="ToolError", code=body.get("code"), status=status)
 
 
 def _wait(seconds: object) -> int:

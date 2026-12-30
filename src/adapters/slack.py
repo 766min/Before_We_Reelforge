@@ -37,7 +37,8 @@ class SlackNotifier:
                 )
         except Exception as error:
             lost = kind(f"MCP 서버 호출 실패: {type(error).__name__}")
-            failed("send_slack_message", lost, started, error=type(error).__name__)
+            tool = "connect" if kind is RetryableError else "send_slack_message"
+            failed(tool, lost, started, service="slack", error=type(error).__name__)
             raise lost from None
         if result.is_error:
             # MCP를 건너면 예외 종류가 사라져서, 서버가 문구에 적은 이름으로 되살린다
