@@ -2,11 +2,13 @@
 
 import io
 import json
+import logging
 import os
 import re
 import tempfile
 import wave
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -25,6 +27,8 @@ from .contracts.video import VoiceOutput
 from .graph import Update
 from .state import Result, State
 from .storyboard_node import FoundBody
+
+logger = logging.getLogger(__name__)
 
 
 class MaySpeak(Protocol):
@@ -101,6 +105,10 @@ class VoiceNode:
                 # 앞 장면이나 제작 조건을 확인하는 사이에 금지됐을 수 있어 보내기 직전에 본다
                 self._check(line, board)
                 old = _save(folder, n, request, line, self.speech.speak(line, voice))
+            else:
+                # 기록 실패가 저장된 장면의 결과에 영향을 주지 않게 한다.
+                with suppress(Exception):
+                    logger.info("voice-reuse")
             scenes.append(
                 {
                     "scene_id": scene.scene_id,

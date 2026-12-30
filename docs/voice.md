@@ -69,6 +69,12 @@
 - 대사는 ElevenLabs에 기록이 남습니다. 남기지 않는 설정은 기업 요금제에서만 쓸 수 있습니다([API 문서](https://elevenlabs.io/docs/api-reference/text-to-speech/convert-with-timestamps)).
 - 소리 파일을 지우는 코드는 없습니다.
 
+## 로컬 측정
+
+- `adapters.elevenlabs`의 `voice-tts-post`는 앱이 POST를 시도할 때마다 한 건 남습니다. `duration_ms`는 단조 시계로 잰 HTTP 호출 시간입니다. `outcome`은 `ok`, `transport_error`, `rate_limit`, `server_error`, `http_rejected`, `invalid_response`, `unexpected_error` 중 하나입니다. 잘못된 설정이나 전송 사전 검사로 POST 전에 멈추면 기록이 생기지 않습니다.
+- `reelforge.voice_node`의 `voice-reuse`는 저장한 음성과 시간표를 검증하고 현재 결과에 쓴 장면마다 한 건 남습니다. 가짜 HTTP로 8장면 중 4개를 저장한 뒤 새 실행기에서 재개하면 POST 4건과 재사용 4건을 확인할 수 있습니다. 8장면을 처음부터 만들면 POST 8건입니다.
+- 두 이벤트는 로컬 `INFO` 로그입니다. 대사, 음성, 경로, 식별자, 예외 원문은 이벤트에 포함되지 않습니다. 로그 기록에 실패해도 기존 합성 결과와 재시도 판단이 유지됩니다. 요청 시도 수와 ElevenLabs의 처리·청구 건수는 다를 수 있습니다. Langfuse 연동과 실제 수신 확인은 승인 후 진행합니다.
+
 ## 미확인
 실제 응답은 38~79자 대사 5개로만 확인했습니다. 지금 요금제에서 `pcm_24000`을 받을 수 있었고, 영어 단어 안에 길이가 0인 글자가 있었지만 길이가 0인 단어는 없었습니다. 아래는 아직 확인하지 않았습니다.
 

@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import logging
 import sys
 import wave
 from collections.abc import Callable
@@ -189,6 +190,62 @@ def test_failed_scene_gives_nothing_and_is_the_first_to_continue(world: World) -
     assert [text for text, _ in world.spoken] == [*LINES[:2], *LINES[1:]]
 
 
+def test_resume_counts_four_posts_and_four_reuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("TTS_API_KEY", "test-tts-key")
+    monkeypatch.setenv("TTS_MODEL_ID", "test-model")
+    caplog.set_level("INFO", logger="adapters.elevenlabs")
+    caplog.set_level("INFO", logger="reelforge.voice_node")
+    lines = tuple(f"합성용 대사 {n}" for n in range(8))
+    storyboard = board(lines)
+    posted: list[str] = []
+    reject_fifth = True
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        text = json.loads(request.content)["text"]
+        assert request.method == "POST"
+        posted.append(text)
+        if reject_fifth and text == lines[4]:
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            json={
+                "audio_base64": base64.b64encode(b"\x01\x00" * elevenlabs.RATE).decode(),
+                "alignment": {
+                    "characters": list(text),
+                    "character_start_times_seconds": [n / len(text) for n in range(len(text))],
+                    "character_end_times_seconds": [(n + 1) / len(text) for n in range(len(text))],
+                },
+            },
+        )
+
+    client = httpx.Client
+    monkeypatch.setattr(elevenlabs, "_client", lambda: client(transport=httpx.MockTransport(reply)))
+
+    def check(folder: Path, new: tuple[str, ...], reused: int) -> None:
+        caplog.clear()
+        posted.clear()
+        node = replace(World(folder, storyboard).node, speech=elevenlabs.ElevenLabs())
+        assert len(node(state())["audio_refs"]) == 8
+        assert posted == list(new)
+        records = [record.getMessage() for record in caplog.records]
+        assert records.count("voice-reuse") == reused
+        assert sum(message.startswith("voice-tts-post outcome=ok ") for message in records) == len(
+            new
+        )
+
+    folder = tmp_path / "resume"
+    first = replace(World(folder, storyboard).node, speech=elevenlabs.ElevenLabs())
+    with pytest.raises(RetryableError, match="HTTP 503"):
+        first(state())
+    assert posted == list(lines[:5])
+    assert len(list(folder.rglob("*.wav"))) == 4
+    reject_fifth = False
+    check(folder, lines[4:], reused=4)
+    check(tmp_path / "fresh", lines, reused=0)
+
+
 @pytest.mark.parametrize(
     "bad_speech",
     [
@@ -267,8 +324,15 @@ def test_invalid_speech_is_not_saved_and_can_resume(
     assert all(Path(ref).exists() for ref in done["audio_refs"])
 
 
-def test_finished_voice_is_not_paid_for_twice(world: World) -> None:
-    assert world.node(state()) == world.node(state())
+def test_finished_voice_is_not_paid_for_twice(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken_log(*args: Any, **kwargs: Any) -> None:
+        raise OSError("local sink failed")
+
+    finished = world.node(state())
+    monkeypatch.setattr(logging.getLogger("reelforge.voice_node"), "info", broken_log)
+    assert world.node(state()) == finished
     assert len(world.spoken) == 3
 
 

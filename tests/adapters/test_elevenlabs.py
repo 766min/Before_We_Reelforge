@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import logging
 import re
 import wave
 from collections.abc import Callable
@@ -11,6 +12,7 @@ from typing import Any
 import httpx
 import pytest
 
+from adapters import elevenlabs
 from adapters.elevenlabs import RATE, ElevenLabs, speaker_voices
 from common.exceptions import FatalError, RetryableError
 from ports.speech import Word
@@ -71,6 +73,68 @@ def test_line_becomes_wav_with_times(monkeypatch: pytest.MonkeyPatch) -> None:
         assert wav.readframes(RATE + 1) == PCM
     assert speech.duration == 1 and "".join(speech.characters) == LINE
     assert speech.starts[1] == 0.2 and speech.ends[-1] == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome", "error"),
+    [
+        (200, "ok", None),
+        (201, "http_rejected", FatalError),
+        (429, "rate_limit", RetryableError),
+        (503, "server_error", RetryableError),
+        (None, "transport_error", RetryableError),
+        (0, "invalid_response", RetryableError),
+    ],
+)
+def test_post_records_only_fixed_outcome_and_elapsed_time(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    status: int | None,
+    outcome: str,
+    error: type[Exception] | None,
+) -> None:
+    def reply(_: httpx.Request) -> httpx.Response:
+        if status is None:
+            raise httpx.ReadTimeout(f"{KEY} {LINE} {VOICE} /private/voice.wav")
+        if status == 200:
+            return httpx.Response(200, json=body())
+        return httpx.Response(status or 200, text=f"{KEY} {LINE} {VOICE} /private/voice.wav")
+
+    caplog.set_level("INFO", logger=elevenlabs.__name__)
+    asked = serve(monkeypatch, reply)
+    clock = iter((10.0, 10.125))
+    monkeypatch.setattr(elevenlabs, "monotonic", lambda: next(clock), raising=False)
+    if error is None:
+        ElevenLabs().speak(LINE, VOICE)
+    else:
+        with pytest.raises(error):
+            ElevenLabs().speak(LINE, VOICE)
+    assert len(asked) == 1
+    records = [record for record in caplog.records if record.name == elevenlabs.__name__]
+    assert [record.getMessage() for record in records] == [
+        f"voice-tts-post outcome={outcome} duration_ms=125.000"
+    ]
+    assert records[0].exc_info is None
+
+
+@pytest.mark.parametrize("status", [200, 429])
+def test_recording_failure_keeps_result_and_does_not_repeat_post(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    def broken_log(*args: Any, **kwargs: Any) -> None:
+        raise OSError("local sink failed")
+
+    asked = serve(
+        monkeypatch, lambda _: httpx.Response(status, json=body(), headers={"Retry-After": "7"})
+    )
+    monkeypatch.setattr(logging.getLogger(elevenlabs.__name__), "info", broken_log)
+    if status == 200:
+        assert ElevenLabs().speak(LINE, VOICE).duration == 1
+    else:
+        with pytest.raises(RetryableError, match="HTTP 429") as caught:
+            ElevenLabs().speak(LINE, VOICE)
+        assert caught.value.retry_after == 7
+    assert len(asked) == 1
 
 
 @pytest.mark.parametrize(("start", "end"), [(0.8, 1.08), (1.02, 1.09)])
@@ -196,11 +260,15 @@ def test_lost_connection_can_be_tried_again(
 
 
 @pytest.mark.parametrize("voice", ["", "../history", "a?b=c", "음성"])
-def test_voice_id_cannot_change_the_address(monkeypatch: pytest.MonkeyPatch, voice: str) -> None:
+def test_voice_id_cannot_change_the_address(
+    monkeypatch: pytest.MonkeyPatch, voice: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger=elevenlabs.__name__)
     asked = serve(monkeypatch, lambda _: httpx.Response(200, json=body()))
     with pytest.raises(FatalError):
         ElevenLabs().speak(LINE, voice)
     assert asked == []
+    assert not any(record.name == elevenlabs.__name__ for record in caplog.records)
 
 
 @pytest.mark.parametrize("name", ["TTS_API_KEY", "TTS_MODEL_ID"])
