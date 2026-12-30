@@ -260,7 +260,10 @@ def _reuse(
         for (a, b), (c, d) in zip(kept, wanted, strict=True)
     ):
         return None
-    sound = (source / _name(n)).read_bytes()
+    try:
+        sound = (source / _name(n)).read_bytes()
+    except FileNotFoundError:  # 확인한 뒤에 사라졌으면 다시 합성한다
+        return None
     if _hash(sound) != scene.wav_sha256:
         return None
     path = folder / _name(n)

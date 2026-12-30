@@ -137,3 +137,20 @@ def test_copy_cut_between_sound_and_record_is_completed_without_speaking(world: 
     _scene(second, "timings.json").unlink()
     world.node(redo(first))
     assert len(world.spoken) == 3 and _scene(second, "002.json").exists()
+
+
+def test_sound_lost_after_it_was_checked_is_spoken_again(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = world.node(state())
+    target, read = _scene(first, "002.wav"), Path.read_bytes
+
+    def read_then_lose(path: Path) -> bytes:
+        content = read(path)
+        if path == target:
+            path.unlink()
+        return content
+
+    monkeypatch.setattr(Path, "read_bytes", read_then_lose)
+    world.node(redo(first))
+    assert world.spoken[3:] == [(LINES[1], "voiceA")]
