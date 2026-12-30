@@ -3,6 +3,7 @@
 import json
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Annotated
 from uuid import UUID
 
@@ -41,6 +42,12 @@ async def limit_body(
     if int(size or 0) > MAX_BODY:
         return JSONResponse({"detail": "한 번에 올리는 파일이 너무 커요."}, 413)
     return await call_next(request)
+
+
+@dataclass(frozen=True)
+class UploadResult(Result):
+    sharing: Sharing | None
+    uploader_confirmed: bool
 
 
 def upload_router(files: FileStore) -> APIRouter:
@@ -102,7 +109,7 @@ def upload_router(files: FileStore) -> APIRouter:
         file: list[UploadFile],
         revises: Annotated[str | None, Form()] = None,
         topics: Annotated[str | None, Form()] = None,
-    ) -> list[Result]:
+    ) -> list[UploadResult]:
         """답을 못 받았으면 같은 upload_id와 파일로 다시 보낸다. 두 번 저장하지 않는다.
 
         sharing은 올리는 사람이 직접 확인했을 때만 ALLOWED나 FORBIDDEN이다.
@@ -150,7 +157,27 @@ def upload_router(files: FileStore) -> APIRouter:
             raise HTTPException(
                 404, "고칠 원문을 찾을 수 없어요. 본인이 올린 원문만 고칠 수 있어요."
             ) from None
-        return list(outcome.results)  # 원문 번호와 Drive 파일 ID는 화면에 보내지 않는다
+        # 중복 파일과 수정판은 요청과 다른 공유 결정이 적용될 수 있다.
+        response = []
+        for result, source in zip(outcome.results, outcome.sources, strict=True):
+            saved = source if result.status == "SAVED" else None
+            response.append(
+                UploadResult(
+                    result.file_number,
+                    result.file_name,
+                    result.status,
+                    result.failure_reason,
+                    saved.sharing if saved else None,
+                    bool(
+                        saved
+                        and saved.sharing_decided_at
+                        and saved.sharing_decided_by
+                        and saved.sharing_decided_by.strip()
+                        and saved.sharing_decided_by == saved.uploaded_by
+                    ),
+                )
+            )
+        return response
 
     return router
 
