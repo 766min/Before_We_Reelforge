@@ -117,7 +117,7 @@ def answer(
                     on_adopted=on_adopted,
                 )
             finally:
-                notice = _stopped(graph, config, run_id, build=build)
+                notice = _stopped(graph, config, run_id, build)
     finally:
         # 전송이 오래 걸려도 그사이 온 답을 막지 않도록 실행의 잠금을 푼 뒤 보낸다
         if notice:
@@ -174,7 +174,7 @@ def _open(run_id: str, build: Build, notifier: Notifier) -> Iterator[tuple[Graph
             try:
                 yield graph, config
             finally:
-                notice = _stopped(graph, config, run_id, build=build)
+                notice = _stopped(graph, config, run_id, build)
     finally:
         # 전송이 오래 걸려도 그사이 온 답을 막지 않도록 실행의 잠금을 푼 뒤 보낸다
         if notice:
@@ -189,8 +189,8 @@ def _stopped(
     graph: Graph,
     config: RunnableConfig,
     run_id: str,
-    *,
     build: Build | None = None,
+    *,
     check_sharing: CheckSharing | None = None,
 ) -> Notice | None:
     """멈춘 상태를 남기고, 아직 보내지 않은 알림이 있으면 돌려준다.
