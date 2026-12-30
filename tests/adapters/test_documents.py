@@ -253,3 +253,19 @@ def test_failed_issue_leaves_no_number(code: str, monkeypatch: pytest.MonkeyPatc
     assert rows(code, "document_registry") == 0
     monkeypatch.setattr(documents, "_version", original)
     assert issue(f"{code.lower()}-a", code, A, f"{code}-1").document_id == f"TIL-{code}-001"
+
+
+@needs_db
+def test_legacy_replay_and_revision_stay_on_original_document(code: str) -> None:
+    topic = code.lower()
+    first = issue(topic, code, A, code, (("old", 1),))
+    with connect() as conn:
+        conn.execute(
+            "update document_registry set source_key = null where document_id = %s",
+            (first.document_id,),
+        )
+    new = issue(topic, code, B, code + "-new", (("old", 1),))
+    assert new.document_id != first.document_id and new.version == 1
+    assert issue(topic, code, A, code, (("old", 1),)) == first
+    revised = issue(topic, code, B, code + "-fix", (("old", 1),), code)
+    assert (revised.document_id, revised.version) == (first.document_id, 2)

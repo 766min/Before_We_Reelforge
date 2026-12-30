@@ -43,14 +43,14 @@ flowchart TD
 
 | 구분 | 담당 원본 | 기존/연결 식별자 | 확정 또는 제안 |
 |---|---|---|---|
-| TIL 논리 문서 식별자 | **서버/DB의 원자적 발급 원장** | `document_id` = `TIL-{대주제코드}-{3자리 이상 순번}` | V2.2에서 유지한 문서 ID 규격. 번호 중복/재사용 금지. 원장 구조는 [공통 스키마](../schema.md#6-id-발급-테이블)를 따른다. 테이블과 [발급 코드](../../src/adapters/documents.py)는 있고 부르는 노드는 아직 없다 |
+| TIL 논리 문서 식별자 | **서버/DB의 원자적 발급 원장** | `document_id` = `TIL-{대주제코드}-{3자리 이상 순번}` | V2.2에서 유지한 문서 ID 규격. 번호 중복/재사용 금지. 원장 구조는 [공통 스키마](../schema.md#6-id-발급-테이블)를 따른다. 테이블과 [발급 코드](../../src/adapters/documents.py)를 P01과 P02 수정 단계에서 사용한다 |
 | 원문 | 원본 등록 범위 + 원본 시스템 | `(source_namespace, source_id, revision)` | 템플릿/Manifest의 출처 참조. `revision`은 **문자열** |
 | 정제 TIL 버전 | 문서 원장 + Drive 파일 | `(document_id, version)` | `version`은 **양의 정수**, 버전별 MD 및 Notion 행 하나 |
 | 파일 위치 | Google Drive | `drive_file_id` + 부모 폴더 ID | Drive 경로명보다 File ID가 외부 참조의 기준 |
 | 실행 | PostgreSQL | `run_id`, `thread_id`, `config_rev` | 문서 ID와 결합·동일시하지 않음 |
 | 평가 추적 | Langfuse + PostgreSQL | `trace_id`/`review_id` 및 입력 문서 버전 | 원문 판정, 수정 전후 검사, 선택/차단 내역 구분 |
 
-**유일성의 정확한 의미:** 하나의 학습 질문에 부여한 `document_id`는 프로젝트 전체에서 다른 문서에 재할당하지 않는다. 단, 같은 논리 문서의 후속 버전들은 **같은 `document_id`를 반복 사용**한다. 따라서 버전 행의 유일성은 `(document_id, version)`이고, 논리 문서와 주제의 일대일 매핑은 등록 원장에서 `document_id UNIQUE`, `topic_id UNIQUE`로 보장해야 한다. Notion Text/Number 속성만으로 SQL 유일성을 강제할 수 없다. 삭제한 ID/번호를 재사용하지 않는다. 카테고리가 바뀌어도 발급 ID는 유지한다.
+**유일성의 정확한 의미:** 하나의 학습 질문에 부여한 `document_id`는 프로젝트 전체에서 다른 문서에 재할당하지 않는다. 단, 같은 논리 문서의 후속 버전들은 **같은 `document_id`를 반복 사용**한다. 따라서 버전 행의 유일성은 `(document_id, version)`이고, 0023 이후 발급하는 문서는 등록 원장에서 `document_id`와 `(topic_id, source_key)`가 각각 유일하다. 한 대주제 안에서도 최초 원문 묶음에 따라 문서가 나뉜다. Notion Text/Number 속성만으로 SQL 유일성을 강제할 수 없다. 삭제한 ID/번호를 재사용하지 않는다. 카테고리가 바뀌어도 발급 ID는 유지한다.
 
 `document_id`는 `TIL-DOC-001` 같은 **시스템 발급** 값이다. 2.1 샘플 문서/ZIP의 초기 번호와 `manifest.next_document_sequence`·`next_source_sequence`는 **예약된 DB 번호가 아니므로** 실제 발급 시 원장 대조가 필수다. `schema_version: '1.0'`, `template_version: '2.1'`, `version: 3`, 원문 `revision: 'r2'`는 서로 다른 독립 축이며 동등 비교하지 않는다.
 

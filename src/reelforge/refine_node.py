@@ -459,6 +459,8 @@ class RefineNode:
             CATEGORIES[topic.category],
             _content_sha256(s["topic_id"], topic, local.written),
             f"{'p02' if local.revised else 'p01'}:{s['run_id']}",
+            tuple((raw.source.upload_id, raw.source.file_number) for raw in topic.sources),
+            f"p01:{s['run_id']}" if local.revised else None,
         )
         ref = DocumentRef(document_id=issued.document_id, version=issued.version)
         content = _markdown(ref, s["topic_id"], topic, local).encode()

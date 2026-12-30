@@ -10,7 +10,7 @@ from dataclasses import replace
 import psycopg
 import pytest
 
-from adapters import learning_topics, migrate
+from adapters import documents, learning_topics, migrate
 from adapters.db import connect
 from adapters.uploads import (
     NOT_MARKDOWN,
@@ -746,3 +746,19 @@ def test_delete_source_marks_revisions_and_duplicates_records_changes_and_blocks
     assert originals(me) == []
     found_s2 = find(s2.source_namespace, s2.source_id, "r1")
     assert found_s2 and found_s2.deleted_at is not None
+
+
+def test_revision_keeps_document_source_key(me: str) -> None:
+    first = upload(me, 1, md(me))
+    saved(first, f"{me}-file")
+    second = upload(me, 2, replace(md(me, body="수정"), revises=first.source_id))
+    other = upload(me, 3, md(me, body="다른 글"))
+    with connect() as conn:
+
+        def key(a: Source, b: Source) -> str:
+            return documents._source_key(
+                conn, ((a.upload_id, a.file_number), (b.upload_id, b.file_number))
+            )
+
+        assert key(first, other) == key(other, second)
+        assert key(first, other) != key(first, second)

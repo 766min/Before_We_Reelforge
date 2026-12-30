@@ -704,6 +704,10 @@ def test_0021_blocks_unfinished_legacy_runs_until_resolved(
     new = "0021_category_topics.sql"
     run_before(new, tmp_path, monkeypatch)
 
+    # 0021 적용 전 실행을 현재 P01로 만들기 위해 문서 발급 원장만 맞춘다.
+    with connect() as conn:
+        conn.execute((migrate.FOLDER / "0023_document_identity.sql").read_text(encoding="utf-8"))
+
     class Quiet:
         def send(self, text: str) -> None:
             pass
