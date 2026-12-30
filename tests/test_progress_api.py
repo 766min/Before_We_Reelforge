@@ -232,7 +232,11 @@ def _state(run_id: str, **values: object) -> None:
 
 
 def _evaluation(
-    evaluation_id: str, version: int, run_id: str = "run-1", release: str = "CLEAR"
+    evaluation_id: str,
+    version: int,
+    run_id: str = "run-1",
+    release: str = "CLEAR",
+    decision: str = "REJECT",
 ) -> None:
     _change(
         "insert into document_registry (document_id, topic_id, category_code,"
@@ -249,17 +253,31 @@ def _evaluation(
     _change(
         "insert into til_evaluations (evaluation_id, run_id, rubric_version, evaluator,"
         " document_id, version, sha256, decision, release)"
-        " values (%s, %s, 'v2', 'sol', %s, %s, %s, 'REJECT', %s)",
+        " values (%s, %s, 'v2', 'sol', %s, %s, %s, %s, %s)",
         evaluation_id,
         run_id,
         DOC,
         version,
         "a" * 64,
+        decision,
         release,
     )
 
 
-def _judged_run(**state: object) -> tuple[TestClient, TestClient]:
+def _compared(decision: str) -> None:
+    """2판 평가를 1판과 비교한 평가로 넣는다."""
+    resolved = decision == "READY"
+    _evaluation("eval-2", 2, decision=decision)
+    _change(
+        "update til_evaluations set compared_evaluation_id = 'eval-1', requests_resolved = %s,"
+        " facts_and_limits_preserved = true, new_errors = false, adopted = %s"
+        " where evaluation_id = 'eval-2'",
+        resolved,
+        None if decision == "HOLD" else resolved,
+    )
+
+
+def _judged_run(second: str | None = "REJECT", **state: object) -> tuple[TestClient, TestClient]:
     """첫 판과 고친 판이 모두 탈락한 실행 하나. 팀장과 그 노트를 올린 팀원을 돌려준다."""
     owner, member = _join("member", "USER")
     _, admin = _join("lead", "ADMIN")
@@ -269,7 +287,8 @@ def _judged_run(**state: object) -> tuple[TestClient, TestClient]:
         run_records.finished("run-1", node, "SUCCEEDED")
     run_records.set_status("run-1", "DISCARDED")
     _evaluation("eval-1", 1)
-    _evaluation("eval-2", 2)
+    if second:
+        _compared(second)
     _state("run-1", **{"review_log": LOG, "draft_ref": V1, "til_status": "REJECT", **state})
     return admin, member
 
@@ -281,6 +300,30 @@ def _diagnosis(client: TestClient) -> dict[str, Any]:
     return dict(found.json())
 
 
+def _comparison(found: dict[str, Any]) -> list[object]:
+    fields = ("requests_resolved", "facts_and_limits_preserved", "new_errors", "adopted")
+    return [found["evaluations"][-1][name] for name in fields]
+
+
+@pytest.mark.parametrize(
+    "decision, compared",
+    [("READY", [True, True, False, True]), ("HOLD", [False, True, False, None])],
+)
+def test_diagnosis_shows_how_the_revision_ended(decision: str, compared: list[object]) -> None:
+    final = {"til_status": decision, "til_evaluation_id": "eval-2"}
+    admin, _ = _judged_run(second=decision, **final)
+    found = _diagnosis(admin)
+    assert (found["record"], found["til_status"], found["blocked"]) == ("OK", decision, False)
+    assert [one["key"] for one in found["rounds"]] == [V1, V2]
+    assert _comparison(found) == compared
+
+
+def test_diagnosis_reads_a_run_that_was_not_revised() -> None:
+    admin, _ = _judged_run(second=None, review_log=LOG[:2])
+    found = _diagnosis(admin)
+    assert (found["record"], [one["key"] for one in found["rounds"]]) == ("OK", [V1])
+
+
 def test_diagnosis_shows_what_each_version_failed() -> None:
     admin, _ = _judged_run()
     found = _diagnosis(admin)
@@ -290,6 +333,7 @@ def test_diagnosis_shows_what_each_version_failed() -> None:
         {"key": V1, "findings": [f"{V1}#1 · 자료 부족"]},
         {"key": V2, "findings": ["답 · 근거와 다르거나 근거를 벗어남"]},
     ]
+    assert _comparison(found) == [False, True, False, False]
     assert _diagnosis(admin) == found  # 다시 읽어도 늘거나 순서가 바뀌지 않는다
     with connect() as conn:
         assert conn.execute("select count(*) from execution_events").fetchone() == (4,)
@@ -306,7 +350,7 @@ def test_diagnosis_shows_what_each_version_failed() -> None:
     ids=["draft", "fact", "missing-round", "final-id"],
 )
 def test_diagnosis_attaches_no_findings_when_the_records_disagree(
-    state: dict[str, object],
+    state: dict[str, Any],
 ) -> None:
     admin, _ = _judged_run(**state)
     found = _diagnosis(admin)
@@ -334,7 +378,7 @@ def _assert_hidden(client: TestClient) -> None:
     assert (found["blocked"], found["rounds"]) == (True, [])
     assert "자료 부족" not in text and "근거와 다르거나" not in text
     assert [one["evaluation_id"] for one in found["evaluations"]] == ["eval-1", "eval-2"]
-    assert all(one["requests_resolved"] is None for one in found["evaluations"])
+    assert _comparison(found) == [None] * 4
 
 
 @pytest.mark.parametrize("case", ["first", "second", "another-run", "log"])
@@ -376,7 +420,7 @@ def test_diagnosis_hides_findings_when_the_note_can_no_longer_be_shared(change: 
 
 
 @pytest.mark.parametrize("state", [{"source_refs": []}, {"source_refs": ["upload/S09@r1"]}])
-def test_diagnosis_hides_findings_without_a_usable_source(state: dict[str, object]) -> None:
+def test_diagnosis_hides_findings_without_a_usable_source(state: dict[str, Any]) -> None:
     admin, _ = _judged_run(**state)
     _assert_hidden(admin)
 
