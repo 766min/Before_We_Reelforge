@@ -6,12 +6,16 @@
 import hashlib
 import io
 import json
+import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
 import wave
 from collections.abc import Callable
+from itertools import count
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -328,28 +332,110 @@ def test_voice_changed_while_rendering_is_not_used(
 
 
 @pytest.mark.parametrize(
-    ("tool", "code", "error", "message"),
+    ("tool", "code", "error", "message", "kind"),
     [
-        ("node", 2, FatalError, "화면에 다 들어가지 않습니다"),
-        ("node", 1, RetryableError, "화면을 그리지 못했습니다"),
-        ("node", 3, RetryableError, "종료 코드 3"),
-        ("ffmpeg", 1, RetryableError, "소리를 합치지 못했습니다"),
+        ("node", 2, FatalError, "화면에 다 들어가지 않습니다", "does_not_fit"),
+        ("node", 1, RetryableError, "화면을 그리지 못했습니다", "retryable"),
+        ("node", 3, RetryableError, "종료 코드 3", "retryable"),
+        ("ffmpeg", 1, RetryableError, "소리를 합치지 못했습니다", "retryable"),
     ],
 )
 def test_failure_leaves_no_video(
     tools: Tools,
     audio: list[Path],
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
     tool: str,
     code: int,
     error: type[ReelforgeError],
     message: str,
+    kind: str,
 ) -> None:
     tools.exits[tool] = code
+    caplog.set_level(logging.INFO, logger="adapters.video")
     with pytest.raises(error, match=message) as raised:
         make_video(timeline(), audio, "run-1", 1, tmp_path / "videos")
     assert SECRET not in str(raised.value)
     assert files(tmp_path / "videos") == []
+    stage = "remotion" if tool == "node" else "ffmpeg_sound"
+    messages = capsys.readouterr().err.splitlines()
+    assert re.fullmatch(
+        rf"video_stage stage={stage} duration_ms=\d+ error_kind={kind}",
+        messages[-1],
+    )
+    assert len(messages) == (1 if tool == "node" else 2)
+
+
+@pytest.mark.parametrize("ffmpeg_exit", [0, 1])
+def test_logging_failure_preserves_the_render_result(
+    tools: Tools,
+    audio: list[Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    ffmpeg_exit: int,
+) -> None:
+    attempts = 0
+
+    class BrokenStream(io.StringIO):
+        def write(self, text: str) -> int:
+            nonlocal attempts
+            attempts += 1
+            raise OSError("cannot write log")
+
+    caplog.set_level(logging.INFO, logger="adapters.video")
+    monkeypatch.setattr(sys, "stderr", BrokenStream())
+    tools.exits["ffmpeg"] = ffmpeg_exit
+    if ffmpeg_exit:
+        with pytest.raises(RetryableError, match="소리를 합치지 못했습니다"):
+            make_video(timeline(), audio, "run-1", 1, tmp_path)
+    else:
+        assert make_video(timeline(), audio, "run-1", 1, tmp_path).path.is_file()
+    assert attempts == (2 if ffmpeg_exit else 4)
+    assert tools.count("node") == 1
+
+
+def test_failing_file_logger_cannot_expose_the_business_exception(
+    tools: Tools,
+    audio: list[Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_path = tmp_path / "private-render-input"
+    private_error = "private render error"
+    original = OSError(5, private_error, str(private_path))
+
+    def fail_render() -> None:
+        raise original
+
+    def fail_rollover(record: logging.LogRecord) -> bool:
+        raise OSError("cannot write log")
+
+    tools.while_rendering = fail_render
+    caplog.set_level(logging.INFO, logger="adapters.video")
+    monkeypatch.setattr(logging, "raiseExceptions", True)
+    logger = logging.getLogger("adapters.video")
+    handler = RotatingFileHandler(tmp_path / "video.log", encoding="utf-8")
+    monkeypatch.setattr(handler, "shouldRollover", fail_rollover)
+    logger.addHandler(handler)
+    try:
+        with pytest.raises(OSError) as raised:
+            make_video(timeline(), audio, "run-1", 1, tmp_path)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+    assert raised.value is original
+    captured = capsys.readouterr().err
+    assert re.fullmatch(
+        r"video_stage stage=remotion duration_ms=\d+ error_kind=unexpected\n", captured
+    )
+    assert str(private_path) not in captured
+    assert private_error not in captured
+    assert "Traceback" not in captured
 
 
 @pytest.mark.parametrize(
@@ -391,18 +477,32 @@ def test_video_needs_one_picture_and_one_sound(
 
 
 def test_tiled_title_is_rejected_before_save_and_on_resume(
-    tools: Tools, audio: list[Path], tmp_path: Path
+    tools: Tools,
+    audio: list[Path],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    caplog.set_level(logging.INFO, logger="adapters.video")
     # 정상적인 단색 배경과 한 번만 나타나는 제목은 통과한다.
     stripe = bytes([180]) * (32 * 30) + bytes([30]) * (32 * 11)
     tools.tiles[28] = stripe + bytes([180]) * (32 * 151)
     made = make_video(timeline(), audio, "run-1", 1, tmp_path)
+    capsys.readouterr()
     tools.tiles[28] = (stripe * 5)[: 32 * 192]
     with pytest.raises(RetryableError, match="반복"):
         make_video(timeline(), audio, "run-1", 2, tmp_path)
     assert not made.path.with_name("video-v002.mp4").exists()
+    assert re.fullmatch(
+        r"video_stage stage=tile_check duration_ms=\d+ error_kind=rejected",
+        capsys.readouterr().err.splitlines()[-1],
+    )
     with pytest.raises(FatalError):
         make_video(timeline(), audio, "run-1", 1, tmp_path)
+    assert re.fullmatch(
+        r"video_stage stage=reuse duration_ms=\d+ error_kind=fatal",
+        capsys.readouterr().err.splitlines()[-1],
+    )
     assert hashlib.sha256(made.path.read_bytes()).hexdigest() == made.sha256
 
 
@@ -430,11 +530,30 @@ def test_incomplete_frame_scan_cannot_pass_qc(
 
 
 def test_running_again_returns_the_same_video(
-    tools: Tools, audio: list[Path], tmp_path: Path
+    tools: Tools,
+    audio: list[Path],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    first = make_video(timeline(), audio, "run-1", 1, tmp_path)
-    assert make_video(timeline(), audio, "run-1", 1, tmp_path) == first
-    assert tools.count("node") == 1
+    clock = count(0, 1_000_000)
+    monkeypatch.setattr(video, "monotonic_ns", clock.__next__)
+    caplog.set_level(logging.INFO, logger="adapters.video")
+    layout = timeline()
+    first = make_video(layout, audio, "run-1", 1, tmp_path)
+    assert sorted(capsys.readouterr().err.splitlines()) == [
+        f"video_stage stage={stage} duration_ms=1 error_kind=none"
+        for stage in ("ffmpeg_sound", "final_quality", "remotion", "tile_check")
+    ]
+    render_calls = tools.count("node")
+    assert make_video(layout, audio, "run-1", 1, tmp_path) == first
+    assert tools.count("node") == render_calls == 1
+    assert sorted(capsys.readouterr().err.splitlines()) == [
+        "video_stage stage=final_quality duration_ms=1 error_kind=none",
+        "video_stage stage=reuse duration_ms=5 error_kind=none",
+        "video_stage stage=tile_check duration_ms=1 error_kind=none",
+    ]
 
 
 def _edit_video(made: Path) -> None:
@@ -835,8 +954,16 @@ def test_a_staged_scene_replaces_the_rule_direction() -> None:
 
 @pytest.mark.parametrize("extra", [0, 1])
 def test_final_size_boundary(
-    tools: Tools, audio: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: int
+    tools: Tools,
+    audio: list[Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    extra: int,
 ) -> None:
+    monkeypatch.setattr(video, "monotonic_ns", count(0, 1_000_000).__next__)
+    caplog.set_level(logging.INFO, logger="adapters.video")
     monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 200_000)
     tools.tail = "|" * (200_000 - 64 + extra)
     tools.picture["color_primaries"] = "bt709"
@@ -847,16 +974,36 @@ def test_final_size_boundary(
     if extra:
         command = next(call for call in tools.calls if "libx264" in call)
         assert command[command.index("-color_primaries") + 1] == "bt709"
+    measurements = capsys.readouterr().err.splitlines()
+    assert [line for line in measurements if "stage=compression " in line] == [
+        "video_stage stage=compression duration_ms=1 error_kind=none"
+    ] * extra
+
+    assert make_video(timeline(), audio, "run-1", 1, tmp_path) == made
+    assert "stage=compression " not in capsys.readouterr().err
+    assert sum("libx264" in call for call in tools.calls) == extra
     monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 63)
     with pytest.raises(ManualRequiredError, match="같은 판본"):
         make_video(timeline(), audio, "run-1", 1, tmp_path)
     assert hashlib.sha256(made.path.read_bytes()).hexdigest() == made.sha256
 
 
-@pytest.mark.parametrize("failure", ["size", "codec", "exit"])
+@pytest.mark.parametrize(
+    ("failure", "compression_error_kind"),
+    [("size", "does_not_fit"), ("codec", "none"), ("exit", "retryable")],
+)
 def test_failed_compression_leaves_no_video(
-    tools: Tools, audio: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+    tools: Tools,
+    audio: list[Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+    compression_error_kind: str,
 ) -> None:
+    monkeypatch.setattr(video, "monotonic_ns", count(0, 1_000_000).__next__)
+    caplog.set_level(logging.INFO, logger="adapters.video")
     monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 200_000)
     if failure == "size":
         monkeypatch.setattr(video, "MAX_VIDEO_BYTES", 63)
@@ -869,3 +1016,6 @@ def test_failed_compression_leaves_no_video(
         make_video(timeline(), audio, "run-1", 1, tmp_path)
     assert sum("libx264" in call for call in tools.calls) == 1
     assert files(tmp_path) == sorted(path.name for path in audio)
+    assert [
+        line for line in capsys.readouterr().err.splitlines() if "stage=compression " in line
+    ] == [f"video_stage stage=compression duration_ms=1 error_kind={compression_error_kind}"]
