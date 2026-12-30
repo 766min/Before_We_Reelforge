@@ -18,6 +18,7 @@ class PostResult:
     url: str | None  # 게시된 뒤에도 늦게 올 수 있다
     # 실제 게시 시각. 모르면 None이고, 예약 시각이나 조회한 시각으로 채우지 않는다
     published_at: datetime | None = None
+    due_at: datetime | None = None  # 지금 예약된 시각. 승인한 뒤 팀장이 옮겼을 수 있다
 
 
 class Publisher(Protocol):

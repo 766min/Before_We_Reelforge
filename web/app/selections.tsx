@@ -21,7 +21,7 @@ type Candidate = {
     speaker_id: string;
     title: string;
     caption: string;
-    scenes: { scene_id: string; narration: string; subtitle: string; screen: string }[];
+    scenes: { scene_id: string; narration: string; subtitle: string }[];
   } | null;
   findings: { scene_id: string | null; description: string; suggestion: string }[];
 };
@@ -156,19 +156,22 @@ function Card({
           ))}
         </div>
       )}
-      <label className="field">
-        어떻게 할까요?
-        <select
-          value={decision}
-          onChange={(event) => setDecision(event.target.value as Decision)}
-        >
+      <fieldset className="field">
+        <legend>어떻게 할까요?</legend>
+        <span className="pills">
           {options.map((name) => (
-            <option key={name} value={name}>
+            <label key={name}>
+              <input
+                type="radio"
+                name="decision"
+                checked={decision === name}
+                onChange={() => setDecision(name)}
+              />
               {label(name)}
-            </option>
+            </label>
           ))}
-        </select>
-      </label>
+        </span>
+      </fieldset>
       <label className="field">
         {override ? "이유" : "의견 (안 적어도 돼요)"}
         <textarea name="feedback" required={override} maxLength={2000} rows={3} />
@@ -183,14 +186,14 @@ function Card({
 function Board({ found, held, pick }: { found: Candidate; held: boolean; pick: ReactNode }) {
   const { board } = found;
   return (
-    <article className="board field">
+    <article className={`board field ${board?.speaker_id ?? ""}`}>
       <div className="row">
-        <strong className="email">
+        <strong className="tag">
           {board ? (SPEAKERS[board.speaker_id] ?? board.speaker_id) : "읽지 못한 콘티"}
         </strong>
-        <strong>{found.score === null ? "점수 없음" : `${found.score}점`}</strong>
+        <strong className="score">{found.score === null ? "점수 없음" : `${found.score}점`}</strong>
       </div>
-      {pick || <small>{held ? "자료가 부족해 보류됐어요" : "이번에는 고를 수 없어요"}</small>}
+      {!pick && <small>{held ? "자료가 부족해 보류됐어요" : "이번에는 고를 수 없어요"}</small>}
       {found.release === "BLOCK" && (
         <small>공유가 금지된 콘티예요. 이 상태에서는 영상 제작이 차단돼요.</small>
       )}
@@ -202,15 +205,13 @@ function Board({ found, held, pick }: { found: Candidate; held: boolean; pick: R
       {board ? (
         <>
           <h2>{board.title}</h2>
-          <ol className="field">
+          <ol className="scenes">
             {board.scenes.map((scene) => (
               <li key={scene.scene_id}>
                 {scene.narration}
                 <br />
                 <small>
                   자막: {scene.subtitle}
-                  <br />
-                  화면: {scene.screen}
                 </small>
               </li>
             ))}
@@ -238,6 +239,7 @@ function Board({ found, held, pick }: { found: Candidate; held: boolean; pick: R
           </ul>
         </details>
       )}
+      {pick}
     </article>
   );
 }

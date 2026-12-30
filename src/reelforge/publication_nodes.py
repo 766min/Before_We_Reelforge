@@ -235,6 +235,11 @@ class PublicationResultNode:
                 return _result_update(entry, request)
             videos.save_publication(request, "UNKNOWN")
             raise
+        except FatalError:
+            # 취소하며 지운 게시물은 Buffer가 조회를 거절한다
+            if entry.status != "CANCELLED":
+                raise
+            return _result_update(entry, request)
         if entry.status == "CANCELLED":
             if result.status != "PUBLISHED":
                 return _result_update(entry, request)
@@ -254,7 +259,7 @@ class PublicationResultNode:
             )
         if entry.status == "PUBLISHED":
             return {**_result_update(entry, request), "verification_ref": resource.operation_key}
-        return _result_update(entry, request)
+        return _result_update(entry, request, result.due_at)
 
 
 def _confirmed_booking(
@@ -289,9 +294,11 @@ def read_confirmed_publication(s: State) -> tuple[PublicationRequest, videos.Pub
     return request, entry
 
 
-def _result_update(entry: videos.Publication, request: PublicationRequest) -> Update:
+def _result_update(
+    entry: videos.Publication, request: PublicationRequest, moved: datetime | None = None
+) -> Update:
     if entry.status == "SCHEDULED":
-        due = datetime.fromisoformat(request.publish_at)
+        due = moved or datetime.fromisoformat(request.publish_at)
         now = datetime.now(UTC)
         check_at = due if due > now else now + timedelta(minutes=1)
         return {"publication": "PENDING", "next_check_at": check_at.isoformat()}

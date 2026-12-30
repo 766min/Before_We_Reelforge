@@ -7,6 +7,7 @@ from pathlib import Path
 from fastapi import FastAPI
 
 from adapters import learning_topics
+from adapters.bookings import BookingCards, BufferBookings
 from adapters.drive import DriveFiles
 from adapters.elevenlabs import _VOICES
 from adapters.notion import DATA_SOURCES
@@ -15,6 +16,7 @@ from adapters.storyboard_bodies import StoryboardBodies
 from common.config import langfuse_base_url, optional, require
 from common.exceptions import FatalError
 
+from .booking_api import booking_router
 from .pipeline import _evidence, production_build, services_from_env
 from .recovery_api import recovery_router
 from .recovery_wiring import PrivateVideoStorage
@@ -98,6 +100,7 @@ def graph_app_from_env() -> FastAPI:
             extra_routers=(
                 selection_router(build, notifier, find_body),
                 review_router(build, notifier),
+                booking_router(build, notifier, BufferBookings(), BookingCards(), services.records),
                 recovery_router(
                     build, notifier, publisher=services.publisher, records=services.records
                 ),

@@ -590,7 +590,7 @@ def test_0021_unifies_topics_to_categories(
                 (topic_id, completed_change_id, updated_at),
             )
 
-    assert migrate.run() == [new]
+    assert migrate.run()[0] == new
     assert migrate.run() == []
     assert "learning_topic_pending_splits" in tables()
 

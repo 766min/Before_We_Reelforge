@@ -219,6 +219,14 @@ docker compose exec db psql -U postgres -d reelforge -c "select status, buffer_p
 | `FAILED` | 게시되지 않음 |
 | `UNKNOWN` | 예약이나 게시가 됐는지 몰라 사람이 확인해야 함 |
 
+팀장이 화면에서 예약을 취소하거나 시각을 옮기면 `booking_changes`에 한 줄씩 남습니다([`0022_booking_changes.sql`](../src/adapters/migrations/0022_booking_changes.sql)). 옮긴 시각은 여기와 노션 카드에 있고, `review_records.publish_at`은 승인한 시각 그대로입니다. 컬럼의 뜻은 [게시 상태](schema.md#게시-상태), 처리 순서는 [예약 바꾸기](screens.md#예약-바꾸기)에 있습니다. 읽고 쓰는 코드는 [`bookings.py`](../src/adapters/bookings.py)입니다.
+
+```bash
+docker compose exec db psql -U postgres -d reelforge -c "select action, publish_at, actor, created_at, done_at from booking_changes where run_id = '실행 ID' order by change_id"
+```
+
+되돌릴 때는 앱 코드를 먼저 내립니다. 표는 남겨 두어도 됩니다. 지우면 누가 예약을 바꿨는지가 사라지므로 먼저 [백업](#백업)합니다.
+
 부르는 쪽이 지킬 것:
 - 영상 검수의 답은 다시 만든 영상이 State를 덮기 전에 저장합니다. `answers`에는 어느 영상에 답했는지가 없어 나중에 채울 수 없습니다.
 - `review_round`에는 `answers`에서 `H02` 답만 센 순번을 넣습니다. State의 `review_round`는 `H00`과 `CONFIRM`의 답도 셉니다.

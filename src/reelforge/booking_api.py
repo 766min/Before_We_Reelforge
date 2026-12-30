@@ -1,0 +1,245 @@
+"""팀장이 게시 예약을 취소하거나 시각을 바꾸는 API. 목록은 progress_api가 준다."""
+
+import logging
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any, Literal, Protocol, cast
+
+from fastapi import APIRouter, Depends, HTTPException, Path
+from langgraph.types import StateSnapshot
+from pydantic import AwareDatetime, BaseModel
+
+from adapters import bookings, resources, videos
+from adapters.bookings import Card, Post
+from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
+from ports.notifier import Notifier
+from ports.records import RecordStore
+
+from . import runs
+from .auth import Token, current_admin, recheck_admin
+from .contracts.publication import PublicationRequest
+from .publication_flow import (
+    _CANCELLED_SYNC,
+    _SCHEDULED_SYNC,
+    PublicationCardNode,
+    StoreApprovedVideoNode,
+)
+from .publication_nodes import _approved_request, _confirmed_booking
+from .runs import Build
+from .state import State
+
+logger = logging.getLogger(__name__)
+# 임시값. 이보다 가까우면 바꾸는 사이에 올라갈 수 있다
+SOON = timedelta(minutes=2)
+
+RunId = Annotated[str, Path(pattern=r"^[a-z0-9_-]+$")]
+Admin = Annotated[str, Depends(current_admin)]
+
+
+class Bookings(Protocol):
+    def read(self, post_id: str) -> Post | None: ...
+    def delete(self, post_id: str) -> bool: ...
+    def move(self, post_id: str, due: datetime) -> Post | None: ...
+
+
+class Cards(Protocol):
+    def write(
+        self,
+        card: Card,
+        known: list[datetime],
+        sync: Literal["PROCESSING", "SYNCED", "FAILED", "UNKNOWN"],
+        due: datetime | None = None,
+        *,
+        same_video: Callable[[dict[str, Any]], None],
+    ) -> datetime: ...
+
+
+class NewTime(BaseModel, extra="forbid"):
+    publish_at: AwareDatetime
+
+
+def _synced(kind: str, state: State) -> bool:
+    """V01이 노션 카드의 게시 상태까지 바꾸고 확인했는가."""
+    key = resources.operation_key("notion", kind, state["video_id"], state["video_version"])
+    record = resources.read(key)
+    return record is not None and record.status == "DONE"
+
+
+def booking_router(
+    build: Build, notifier: Notifier, buffer: Bookings, cards: Cards, records: RecordStore
+) -> APIRouter:
+    router = APIRouter(prefix="/admin/bookings", dependencies=[Depends(current_admin)])
+    # S02와 V01이 쓰는 카드 검사다. check와 write_guard는 stored를 쓰지 않는다
+    approved_card = PublicationCardNode(cast(StoreApprovedVideoNode, None), records)
+
+    def change(
+        run_id: str, what: str, token: str | None, admin_id: str, act: Callable[..., None]
+    ) -> StateSnapshot | None:
+        """실행을 잠근 채 act로 Buffer를 바꾸고, V01을 다시 돌려 원장과 노션에 잇는다.
+
+        Buffer는 바뀌었는데 이어 가지 못하면 None이다. 부르는 쪽이 성공으로 답하면 안 된다.
+        """
+        changed = False
+
+        def check(snapshot: StateSnapshot) -> None:
+            nonlocal changed
+            recheck_admin(token)
+            waiting = snapshot.interrupts[0].value if snapshot.interrupts else {}
+            # 취소를 반영한 V01이 끝났지만 체크포인트를 저장하지 못한 실행. 이어 가기만 하면 된다
+            unsaved = not waiting and [task.name for task in snapshot.tasks] == ["V01"]
+            refused = HTTPException(409, "지금은 바꿀 수 있는 예약이 아니에요.")
+            if waiting.get("stage") != "V01" and not unsaved:
+                raise refused
+            state = cast(State, snapshot.values)
+            try:
+                request, _ = _approved_request(state)
+                entry, booking = _confirmed_booking(state, request)
+            except (FatalError, ManualRequiredError) as error:
+                raise HTTPException(409, str(error)) from None
+            if booking.in_progress:
+                raise HTTPException(409, "예약이 아직 처리 중이에요. 잠시 뒤 다시 해 주세요.")
+            if unsaved and entry.status != "CANCELLED":
+                raise refused
+            act(state, request, entry)
+            changed = True
+
+        result = "실패"
+        try:
+            after = runs.proceed(run_id, build, notifier, check=check)
+            result = "완료"
+            return after
+        except runs.RunNotFoundError:
+            raise HTTPException(404, "예약을 찾을 수 없어요.") from None
+        except Exception as error:
+            if not changed:
+                raise
+            # Buffer는 이미 바뀌었다. 노션 반영이 남았으면 게시 확인이 V01부터 다시 한다
+            result = f"완료, 이어 가기 실패 {type(error).__name__}"
+            return None
+        finally:
+            logger.info("예약 %s: %s 관리자 %s 결과 %s", what, run_id, admin_id, result)
+
+    def scheduled(entry: videos.Publication) -> Post | None:
+        """아직 바꿀 수 있는 예약인지 Buffer에서 다시 본다. 지워졌으면 None이다."""
+        assert entry.buffer_post_id  # _confirmed_booking이 확인했다
+        if entry.status != "SCHEDULED":
+            raise HTTPException(409, "이미 취소했거나 끝난 예약이에요.")
+        post = buffer.read(entry.buffer_post_id)
+        if post is None:
+            return None
+        if post.status != "scheduled" or not post.due_at:
+            raise HTTPException(409, "이미 올라가고 있거나 올라간 릴스예요.")
+        if post.due_at <= datetime.now(UTC) + SOON:
+            raise HTTPException(409, "곧 올라갈 릴스라 지금은 바꿀 수 없어요.")
+        return post
+
+    @router.post("/{run_id}/cancel", status_code=204)
+    def cancel(run_id: RunId, admin_id: Admin, token: Token = None) -> None:
+        card = cast(State, {})
+
+        def act(state: State, request: PublicationRequest, entry: videos.Publication) -> None:
+            nonlocal card
+            card = state
+            if entry.status == "CANCELLED":  # 원장까지 적고 멈췄다. 이어 가기만 한다
+                return
+            post, asked = scheduled(entry), bookings.cancelling(run_id)
+            if post is None and asked is None:
+                raise HTTPException(409, "Buffer에 이 예약이 없어요. Buffer를 직접 확인해 주세요.")
+            if post is not None:
+                asked = bookings.start(run_id, "CANCEL", admin_id)
+                if not buffer.delete(str(entry.buffer_post_id)):
+                    raise HTTPException(502, "취소하지 못했어요. 잠시 뒤 다시 눌러 주세요.")
+            videos.save_publication(request, "CANCELLED", buffer_post_id=entry.buffer_post_id)
+            bookings.done(cast(int, asked))
+
+        after = change(run_id, "취소", token, admin_id, act)
+        if not _synced(_CANCELLED_SYNC, card):
+            raise HTTPException(
+                502,
+                "Buffer 예약은 취소했지만 노션 카드에는 아직 적지 못했어요."
+                " 잠시 뒤에도 노션이 그대로면 실행 복구에서 확인해 주세요.",
+            )
+        if after is None or after.values.get("publication") != "CANCELLED":
+            raise HTTPException(
+                502,
+                "예약은 취소했지만 실행을 마무리하지 못했어요."
+                " 다음 게시 확인 뒤에도 그대로면 실행 복구에서 확인해 주세요.",
+            )
+
+    @router.post("/{run_id}/time", status_code=204)
+    def move(run_id: RunId, body: NewTime, admin_id: Admin, token: Token = None) -> None:
+        due = body.publish_at.astimezone(UTC).replace(second=0, microsecond=0)
+        if due <= datetime.now(UTC) + SOON:
+            raise HTTPException(422, "지금부터 2분이 지난 시각으로 정해 주세요.")
+
+        unwritten = False  # Buffer는 옮겼는데 노션에 적지 못했다
+
+        def act(state: State, request: PublicationRequest, entry: videos.Publication) -> None:
+            nonlocal unwritten
+            before = scheduled(entry)
+            if before is None:
+                raise HTTPException(409, "Buffer에 이 예약이 없어요. Buffer를 직접 확인해 주세요.")
+            # 카드가 SCHEDULED가 되기 전에는 V01이 노션 시각을 승인한 시각과 대조한다
+            if not _synced(_SCHEDULED_SYNC, state):
+                raise HTTPException(409, "노션에 예약을 아직 적고 있어요. 잠시 뒤 다시 해 주세요.")
+            post_id = str(entry.buffer_post_id)
+            card = Card(
+                {"Video ID": state["video_id"], "Video Version": state["video_version"]},
+                state["notion_id"],
+                post_id,
+            )
+            known = [datetime.fromisoformat(request.publish_at), *bookings.moves(run_id)]
+
+            def note(sync: Literal["SYNCED", "FAILED", "UNKNOWN"]) -> None:
+                """적지 못해도 카드는 PROCESSING으로 남아 맞는 것처럼 보이지 않는다."""
+                try:
+                    cards.write(card, [*known, due], sync, same_video=same_video)
+                except ReelforgeError as error:
+                    logger.warning("노션 동기화 상태를 남기지 못함: %s %s", run_id, error)
+
+            try:
+                same_video = approved_card.write_guard(approved_card.check(state)).validate
+                shown = cards.write(card, known, "PROCESSING", same_video=same_video)
+                shown = shown.replace(second=0, microsecond=0)
+            except RetryableError:
+                raise HTTPException(
+                    503, "노션에 연결하지 못해 시각을 바꾸지 않았어요. 잠시 뒤 다시 해 주세요."
+                ) from None
+            except (FatalError, ManualRequiredError) as error:
+                raise HTTPException(409, f"시각을 바꾸지 않았어요. {error}") from None
+
+            asked = bookings.start(run_id, "MOVE", admin_id, due)
+            after = None
+            try:
+                after = buffer.move(post_id, due)
+            finally:
+                moved = after == Post("scheduled", due, before.content)
+                if not moved:
+                    assert before.due_at  # scheduled가 확인했다
+                    same = shown == before.due_at.replace(second=0, microsecond=0)
+                    note("SYNCED" if after == before and same else "UNKNOWN")
+            if not moved:
+                raise HTTPException(
+                    502, "시각이 바뀌었는지 확인하지 못했어요. Buffer에서 확인해 주세요."
+                )
+            bookings.done(asked)
+            try:
+                cards.write(card, [*known, due], "SYNCED", due, same_video=same_video)
+            except ReelforgeError as error:
+                logger.warning("옮긴 시각을 노션에 적지 못함: %s %s", run_id, error)
+                unwritten = True
+                note("UNKNOWN" if isinstance(error, ManualRequiredError) else "FAILED")
+
+        waiting = change(run_id, "시각 변경", token, admin_id, act)
+        if unwritten:
+            raise HTTPException(
+                502,
+                "Buffer 시각은 바꿨지만 노션 카드에는 적지 못했어요."
+                " 같은 시각으로 한 번 더 바꾸면 노션에 다시 적어요.",
+            )
+        if waiting is None or not waiting.interrupts:
+            raise HTTPException(
+                502, "시각은 바꿨지만 게시 확인을 이어 가지 못했어요. 실행 복구에서 확인해 주세요."
+            )
+
+    return router

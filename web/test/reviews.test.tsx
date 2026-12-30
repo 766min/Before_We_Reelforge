@@ -78,8 +78,7 @@ test.each([
   render(<Page />);
   fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
   fireEvent.loadedData(await screen.findByLabelText("완성된 영상"));
-  const option = screen.getByRole<HTMLOptionElement>("option", { name });
-  fireEvent.change(screen.getByLabelText("게시 시점"), { target: { value: option.value } });
+  fireEvent.click(screen.getByLabelText(name));
   expect(screen.queryByLabelText(/게시 시각/)).toBeNull();
   const clicked = Date.parse("2099-12-25T00:00:00Z");
   const clock = vi.spyOn(Date, "now").mockReturnValue(clicked);
@@ -103,8 +102,8 @@ test("빠른 선택을 골랐다가 돌아와도 직접 정한 시각을 보낸�
   const at = () => screen.getByLabelText<HTMLInputElement>(/게시 시각/);
   expect(at().value).toBe("2099-01-01T09:00");
   fireEvent.change(at(), { target: { value: "2099-12-25T09:00" } });
-  fireEvent.change(screen.getByLabelText("게시 시점"), { target: { value: "5" } });
-  fireEvent.change(screen.getByLabelText("게시 시점"), { target: { value: "" } });
+  fireEvent.click(screen.getByLabelText("5분 뒤"));
+  fireEvent.click(screen.getByLabelText("직접 정하기"));
   expect(at().value).toBe("2099-12-25T09:00");
   fireEvent.click(screen.getByRole("button", { name: "승인하기" }));
   await screen.findByRole("status");
@@ -195,9 +194,7 @@ test("팀장은 이유를 적어 다시 만들게 한다", async () => {
   });
   render(<Page />);
   fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
-  fireEvent.change(await screen.findByLabelText("어떻게 할까요?"), {
-    target: { value: "redo_video" },
-  });
+  fireEvent.click(await screen.findByLabelText("영상만 다시 만들기"));
   fireEvent.change(screen.getByLabelText("이유"), { target: { value: "자막이 잘려요" } });
   fireEvent.click(screen.getByRole("button", { name: "영상만 다시 만들기" }));
   await screen.findByRole("button", { name: "지금 상태 보기" });

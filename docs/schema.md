@@ -630,6 +630,8 @@ V1.1 3.4절처럼 네 상태를 따로 둔다. 게시는 됐지만 기록만 실
 
 PostgreSQL `publications.status`는 [0020_publication_cancelled.sql](../src/adapters/migrations/0020_publication_cancelled.sql)로 `'CANCELLED'`를 추가해 `'SCHEDULED'`, `'PUBLISHED'`, `'CANCELLED'`, `'FAILED'`, `'UNKNOWN'`을 허용한다. 취소로 전환할 때 기존 `buffer_post_id`는 보존하며, `CANCELLED`에서 `SCHEDULED`, `FAILED`, `UNKNOWN`으로 되돌리는 전이는 막고 `CANCELLED` 재기록 또는 실제 게시가 확인된 `PUBLISHED` 전이만 허용한다.
 
+팀장이 예약을 바꾸면 [0022_booking_changes.sql](../src/adapters/migrations/0022_booking_changes.sql)의 `booking_changes`에 실행, 취소(`CANCEL`)·시각 변경(`MOVE`), 옮길 시각, 바꾼 사람을 Buffer에 보내기 전에 적고, Buffer에서 확인하면 `done_at`을 채운다. `done_at`이 비어 있으면 반영됐는지 모르는 것이다. 승인 해시가 가리키는 `review_records.publish_at`은 고치지 않는다. 화면에는 확인된 마지막 `MOVE`의 시각을 보여 주고, 노션 `Scheduled At`도 그 시각으로 고친다([예약 바꾸기](screens.md#예약-바꾸기)).
+
 ### 실행
 
 V1.1의 `workflow_runs`를 바탕으로 한다. 여기서는 다른 데이터가 참조하는 항목만 정한다.
