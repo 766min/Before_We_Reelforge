@@ -367,7 +367,7 @@ docker compose exec db psql -U postgres -d reelforge -c "select action, publish_
   3. `save_publication(request, "UNKNOWN")`을 먼저 남깁니다. 여기서 승인을 다시 확인합니다. 보낸 뒤 결과를 적기 전에 멈춰도 다시 승인받아 또 예약하지 않습니다.
   4. `resources.mark_sent()` 뒤에 Buffer에 예약하고, 결과를 `save_publication()`으로 적습니다.
 - 게시를 확인한 뒤 다시 불분명해져도 `PUBLISHED`를 되돌리지 않습니다. 이때 무엇을 더 남길지는 아직 정하지 않았습니다.
-- 한 실행에서 두 번째 예약은 기록하지 않습니다. 게시가 실패한 뒤 다시 예약할지는 [아직 정하지 않았습니다](storyboard/flow-nodes-state.md#아직-안-정한-것).
+- 한 실행에 게시 기록은 하나입니다. 게시물이 만들어지기 전에 거절된 기록만 `publication_retries`로 옮기고 [새 승인으로 다시 예약](screens.md#예약-바꾸기)합니다. 이전 승인과 작업 기록은 지우지 않습니다. 예약된 게시물이 게시에 실패한 뒤 다시 예약할지는 [아직 정하지 않았습니다](storyboard/flow-nodes-state.md#아직-안-정한-것).
 
 ## 표를 추가하거나 바꾸기
 1. `src/adapters/migrations/`에 다음 번호로 파일을 만듭니다. 예: `0014_이름.sql`

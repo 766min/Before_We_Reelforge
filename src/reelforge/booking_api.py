@@ -1,4 +1,4 @@
-"""팀장이 게시 예약을 취소하거나 시각을 바꾸는 API. 목록은 progress_api가 준다."""
+"""팀장이 게시 예약을 취소하거나 시각을 바꾸고, 거절된 예약을 다시 하는 API."""
 
 import logging
 from collections.abc import Callable
@@ -6,25 +6,39 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, Protocol, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Path
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import StateSnapshot
 from pydantic import AwareDatetime, BaseModel
 
 from adapters import bookings, resources, videos
 from adapters.bookings import Card, Post
+from adapters.checkpoint import open_run
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
+from common.notifications import notify
 from ports.notifier import Notifier
-from ports.records import RecordStore
+from ports.records import Key, RecordStore
 
 from . import runs
 from .auth import Token, current_admin, recheck_admin
 from .contracts.publication import PublicationRequest
+from .graph import NOT_APPROVED, approval_digest, run_status
 from .publication_flow import (
     _CANCELLED_SYNC,
     _SCHEDULED_SYNC,
     PublicationCardNode,
     StoreApprovedVideoNode,
+    _empty_published_evidence,
+    _page,
+    _scheduled_at_matches,
+    _write_publication_info,
+    _write_publication_status,
 )
-from .publication_nodes import _approved_request, _confirmed_booking
+from .publication_nodes import (
+    _approved_request,
+    _approved_video,
+    _confirmed_booking,
+    read_booking,
+)
 from .runs import Build
 from .state import State
 
@@ -56,6 +70,48 @@ class Cards(Protocol):
 
 class NewTime(BaseModel, extra="forbid"):
     publish_at: AwareDatetime
+
+
+class Rebook(BaseModel, extra="forbid"):
+    # GET에서 받은 지금 승인의 해시. 늦게 온 요청이 새 승인을 덮지 않는다
+    request_id: str
+    publish_at: AwareDatetime
+
+
+def _rebookable(snapshot: StateSnapshot) -> tuple[State, PublicationRequest]:
+    """Buffer에 게시물이 없는 것이 작업 기록으로 분명한 실행만 다시 예약한다. 아니면 409다.
+
+    빈 검색 결과는 근거로 쓰지 않는다. 보낸 뒤 결과를 모르는 예약은 사람이 확인한다.
+    """
+    state = cast(State, snapshot.values)
+    refused = HTTPException(409, "다시 예약할 수 있는 실패가 아니에요.")
+    stopped = snapshot.next == ("B01",) or (
+        not snapshot.next and run_status(snapshot) in ("MANUAL_REQUIRED", "COMPENSATED")
+    )
+    if snapshot.interrupts or not stopped or state.get("publication") in ("PUBLISHED", "CANCELLED"):
+        raise refused
+    try:
+        request, _ = _approved_request(state)
+        work, entry = read_booking(state), videos.publication(state["run_id"])
+    except (FatalError, ManualRequiredError) as error:
+        raise HTTPException(409, str(error)) from None
+    if (entry and entry.status == "UNKNOWN") or (
+        work and (work.status != "PENDING" or work.external_id or work.in_progress)
+    ):
+        raise HTTPException(
+            409,
+            "Buffer에 예약됐는지 확인할 수 없어 다시 예약하지 않아요."
+            " Buffer와 인스타그램을 직접 확인해 주세요.",
+        )
+    if entry and (
+        entry.status != "FAILED"
+        or entry.approval_digest != request.digest()
+        or entry.buffer_post_id
+        or entry.published_at
+        or entry.permalink
+    ):
+        raise refused
+    return state, request
 
 
 def _synced(kind: str, state: State) -> bool:
@@ -132,6 +188,148 @@ def booking_router(
         if post.due_at <= datetime.now(UTC) + SOON:
             raise HTTPException(409, "곧 올라갈 릴스라 지금은 바꿀 수 없어요.")
         return post
+
+    @router.get("/{run_id}/rebook")
+    def rebookable(run_id: RunId) -> dict[str, str]:
+        with open_run(run_id) as saver:
+            snapshot = build(saver).get_state({"configurable": {"thread_id": run_id}})
+        if snapshot.values.get("run_id") != run_id:
+            raise HTTPException(404, "실행을 찾을 수 없어요.")
+        reason = str(snapshot.values.get("publication_error") or "")
+        try:
+            _, request = _rebookable(snapshot)
+        except HTTPException as error:
+            return {
+                "request_id": "",
+                "publish_at": "",
+                "blocked": str(error.detail),
+                "reason": reason,
+            }
+        return {
+            "request_id": request.digest(),
+            "publish_at": request.publish_at,
+            "blocked": "",
+            "reason": reason,
+        }
+
+    def ready_card(state: State, due: datetime | None = None) -> None:
+        """카드가 예약 전 그대로인지 본다. due가 있으면 예약 준비됨과 새 시각을 적는다."""
+        row = approved_card.check(state)
+        approved = [
+            past.request.publish_at for past in videos.reviews(state["run_id"]) if past.request
+        ]
+        shown = [at for at in approved if _scheduled_at_matches(row, at)]
+        if (
+            row.get("Publish Status") not in ("NOT_STARTED", "READY_TO_SCHEDULE", "FAILED")
+            or row.get("Buffer Post ID") not in (None, "")
+            or not _empty_published_evidence(row)
+            or not shown
+        ):
+            raise ManualRequiredError("노션 카드가 예약 전 상태나 승인한 시각과 다릅니다.")
+        if due is None:
+            return
+        key: Key = {"Video ID": state["video_id"], "Video Version": state["video_version"]}
+        page_id, guard = _page(state["notion_id"]), approved_card.write_guard(row)
+        # 실패 상태의 카드는 예약 시각을 고칠 수 없어 상태부터 되돌린다
+        _write_publication_status(
+            records,
+            "Publications",
+            key,
+            "Publish Status",
+            "READY_TO_SCHEDULE",
+            page_id=page_id,
+            guard=guard,
+        )
+        _write_publication_info(
+            records,
+            key,
+            {"Scheduled At": due},
+            page_id=page_id,
+            guard=guard,
+            expected_scheduled_at=datetime.fromisoformat(shown[-1]),
+        )
+
+    @router.post("/{run_id}/rebook")
+    def rebook(run_id: RunId, body: Rebook, admin_id: Admin, token: Token = None) -> dict[str, str]:
+        """저장한 영상과 콘티를 그대로 두고, 새 게시 시각의 승인을 남긴 뒤 B01만 다시 돌린다."""
+        due = body.publish_at.astimezone(UTC).replace(second=0, microsecond=0)
+        if due <= datetime.now(UTC) + SOON:
+            raise HTTPException(422, "지금부터 2분이 지난 시각으로 정해 주세요.")
+        notice, result = None, "실패"
+        try:
+            with open_run(run_id) as saver:
+                graph = build(saver)
+                config: RunnableConfig = {"configurable": {"thread_id": run_id}}
+                try:
+                    snapshot = runs._saved(graph, config, run_id)
+                except runs.RunNotFoundError:
+                    raise HTTPException(404, "실행을 찾을 수 없어요.") from None
+                recheck_admin(token)
+                state, request = _rebookable(snapshot)
+                if request.digest() != body.request_id:
+                    raise HTTPException(409, "그사이 바뀌었어요. 다시 진단해 주세요.")
+                try:
+                    # 승인을 저장하다 끊긴 재예약이면 검수 기록부터 채운다
+                    runs._record_review(state)
+                    _approved_video(state, *_approved_request(state))
+                    ready_card(state)
+                    if videos.publication(run_id):
+                        videos.retire_publication(request, admin_id)
+                    state = approve_again(graph, config, state, due, admin_id)
+                    ready_card(state, due)
+                    after = runs._run(graph, config, None, notifier)
+                except ReelforgeError as error:
+                    logger.warning("다시 예약하지 못함: %s %s", run_id, type(error).__name__)
+                    raise HTTPException(
+                        502, "다시 예약하지 못했어요. 실행 복구에서 다시 진단해 주세요."
+                    ) from None
+                finally:
+                    notice = runs._stopped(graph, config, run_id)
+            result = run_status(after)
+            return {"run_status": result}
+        finally:
+            logger.info("예약 다시 하기: %s 관리자 %s 결과 %s", run_id, admin_id, result)
+            if notice:
+                notify(notifier, run_id, notice.alert, notice.details)
+
+    def approve_again(
+        graph: runs.Graph, config: RunnableConfig, state: State, due: datetime, admin_id: str
+    ) -> State:
+        """H02의 승인과 같은 기록을 새 시각으로 남기고 S02 다음(B01)으로 보낸다."""
+        publish_at = due.isoformat()
+        digest = approval_digest(cast(State, {**state, "publish_at": publish_at}))
+        now = datetime.now(UTC).isoformat()
+        graph.update_state(
+            config,
+            {
+                **NOT_APPROVED,
+                "publish_at": publish_at,
+                "approval_digest": digest,
+                "reviewer_id": admin_id,
+                "reviewed_at": now,
+                "decision": "approve",
+                "answers": [
+                    {
+                        "stage": "H02",
+                        "target": digest,
+                        "decision": "approve",
+                        "answered_by": admin_id,
+                        "role": "ADMIN",
+                        "answered_at": now,
+                        "feedback": "",
+                    }
+                ],
+                "review_round": state.get("review_round", 0) + 1,
+                "publication": "",
+                "publication_error": "",
+                "cleanup_verified": False,
+                "scheduled_sync_after": "",
+            },
+            as_node="S02",
+        )
+        saved = cast(State, graph.get_state(config).values)
+        runs._record_review(saved)
+        return saved
 
     @router.post("/{run_id}/cancel", status_code=204)
     def cancel(run_id: RunId, admin_id: Admin, token: Token = None) -> None:

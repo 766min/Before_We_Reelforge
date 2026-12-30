@@ -1,5 +1,6 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { api, ApiError, type Notice, type Run } from "./api";
+import { toKorean } from "./reviews";
 
 // recovery_api.py의 GET /admin/recovery/{run_id}
 type Plan = {
@@ -12,6 +13,18 @@ type Plan = {
   post: { status: string; published_at: string | null; url: string | null } | null;
 };
 type Verified = { run_status: string; publication: string | null };
+// booking_api.py의 GET /admin/bookings/{run_id}/rebook. blocked가 있으면 다시 예약할 수 없다
+type Rebooking = { request_id: string; publish_at: string; blocked: string; reason: string };
+
+// 예약에서 멈췄거나 승인한 영상의 게시가 확인되지 않은 실행만 다시 예약할 수 있는지 묻는다
+const askRebook = (plan: Plan) =>
+  plan.stage === "B01" ||
+  // 서버에 Buffer가 연결돼 있으면 게시물 없는 예약은 BOOKING_EVIDENCE_INCOMPLETE로 온다
+  [
+    "APPROVED_RUN_WITHOUT_PROVEN_PUBLICATION",
+    "BOOKING_OR_PUBLICATION_UNCERTAIN",
+    "BOOKING_EVIDENCE_INCOMPLETE",
+  ].includes(plan.reason);
 
 type Options = {
   run_id: string;
@@ -119,10 +132,14 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
 
   const [option, setOption] = useState<ReturnType<typeof allowed>>();
   const [decision, setDecision] = useState("");
+  const [rebooking, setRebooking] = useState<Rebooking>();
+  const [at, setAt] = useState("");
   const pending = useRef(false);
 
   function reset() {
     setOption(undefined);
+    setRebooking(undefined);
+    setAt("");
     setDecision("");
     setPlan(undefined);
     setFeedback("");
@@ -136,6 +153,14 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
       if (current.run_id !== id) throw new ApiError(409, "실행 ID가 달라요. 다시 진단해 주세요.");
       if (current.reason === "FAILED_STEP_REQUIRES_INVESTIGATION" || current.stage === "SHORTEN") {
         setOption(allowed(current, await api<Options>("GET", path + "/resume")));
+      }
+      if (askRebook(current)) {
+        try {
+          setRebooking(await api<Rebooking>("GET", `/admin/bookings/${encodeURIComponent(id)}/rebook`));
+        } catch (error) {
+          // 예약 라우터가 없는 서버에서도 진단은 보여 준다
+          if (!(error instanceof ApiError) || [401, 403].includes(error.status)) throw error;
+        }
       }
       setPlan(current);
     } catch (error) {
@@ -228,6 +253,33 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
     });
   }
 
+  function rebook(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!plan || !rebooking?.request_id || busy || pending.current || !checked || !at) return;
+    const body = { request_id: rebooking.request_id, publish_at: `${at}:00+09:00` };
+    const path = `/admin/bookings/${encodeURIComponent(plan.run_id)}/rebook`;
+    pending.current = true;
+    run(async () => {
+      try {
+        const { run_status } = await api<{ run_status: string }>("POST", path, body);
+        return run_status === "SCHEDULED"
+          ? { text: "다시 예약했어요." }
+          : { text: `예약하지 못했어요. 실행 상태: ${run_status}. 다시 진단해 주세요.`, error: true };
+      } catch (error) {
+        if (!(error instanceof ApiError) || [401, 403].includes(error.status)) throw error;
+        // 처리됐을 수도 있어 다시 보내지 않는다
+        const unsure = error.status === 0 || error.status >= 500;
+        return {
+          text: unsure ? `처리됐는지 확인할 수 없어요. 다시 진단해 주세요. ${error.message}` : error.message,
+          error: true,
+        };
+      } finally {
+        reset();
+        pending.current = false;
+      }
+    });
+  }
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     inspect(runId);
@@ -284,7 +336,38 @@ export function Recovery({ initial, busy, run }: { initial: string; busy: boolea
           {plan.action === "ANSWER" && ANSWER_TABS[plan.stage ?? ""] && (
             <p>‘{ANSWER_TABS[plan.stage!]}’ 메뉴에서 답해 주세요.</p>
           )}
-          {option ? (
+          {rebooking?.reason && <p>{rebooking.reason}</p>}
+          {rebooking?.blocked && <p>{rebooking.blocked}</p>}
+          {rebooking?.request_id ? (
+            <form className="field" onSubmit={rebook}>
+              <h2>예약 다시 하기</h2>
+              <p>
+                Buffer에 게시물이 만들어지기 전에 실패했어요. 저장한 영상과 콘티를 그대로 쓰고 새 게시
+                시각으로 다시 예약해요. 이 승인은 내 이름으로 남아요.
+              </p>
+              <label className="field">
+                새 게시 시각 (한국 시각)
+                <input
+                  type="datetime-local"
+                  required
+                  value={at}
+                  min={toKorean(new Date(Date.now() + 3 * 60_000).toISOString())}
+                  onChange={(event) => {
+                    setAt(event.target.value);
+                    setChecked(false);
+                  }}
+                />
+              </label>
+              <label className="choice">
+                <input type="checkbox" checked={checked}
+                  onChange={(event) => setChecked(event.target.checked)} />
+                영상과 새 게시 시각을 확인했어요
+              </label>
+              <button className="primary" disabled={busy || !checked || !at}>
+                이 시각으로 다시 예약하기
+              </button>
+            </form>
+          ) : option ? (
             <form className="field" onSubmit={recover}>
               {"request_id" in option ? (
                 <>

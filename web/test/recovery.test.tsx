@@ -378,3 +378,41 @@ test.each(["edit_conti", "discard"])("SHORTEN %s 선택과 충돌", async (decis
   expect(sent).toEqual([[`POST ${base}/shorten`, { request_id: "req", decision, feedback: "도입부" }]]);
   expect(notices[0]).toMatchObject({ error: true, text: expect.stringContaining("지난 요청") });
 });
+
+const REBOOK = "/admin/bookings/run-1/rebook";
+
+async function diagnoseFailed(rebook: Reply, posted?: Reply) {
+  const plan = {
+    run_id: "run-1", action: "MANUAL", stage: null, reason: "BOOKING_EVIDENCE_INCOMPLETE",
+    last_event: null, retention_event: null, post: null,
+  };
+  const made = server({
+    "GET /admin/recovery/run-1": [[200, plan], [200, plan]],
+    [`GET ${REBOOK}`]: [rebook, rebook],
+    [`POST ${REBOOK}`]: posted ? [posted] : [],
+  });
+  render(<Recovery initial="run-1" busy={false} run={made.run} />);
+  await screen.findByText("예약 기록이 서로 맞지 않거나 부족해요.");
+  return made;
+}
+
+test("거절된 예약은 확인한 새 시각과 지금 승인 번호로 한 번만 다시 예약한다", async () => {
+  const { sent, notices } = await diagnoseFailed(
+    [200, { request_id: "digest", publish_at: "2099-01-01T00:00:00+00:00", blocked: "" }],
+    [200, { run_status: "SCHEDULED" }],
+  );
+  type("새 게시 시각 (한국 시각)", "2099-12-27T18:30");
+  expect(button("이 시각으로 다시 예약하기").disabled).toBe(true);
+  check("영상과 새 게시 시각을 확인했어요");
+  fireEvent.click(button("이 시각으로 다시 예약하기"));
+  await vi.waitFor(() => expect(notices).toHaveLength(1));
+  expect(sent).toEqual([[`POST ${REBOOK}`, { request_id: "digest", publish_at: "2099-12-27T18:30:00+09:00" }]]);
+  expect(notices[0].text).toBe("다시 예약했어요.");
+});
+
+test("예약됐는지 모르면 이유만 보여 주고 다시 예약하는 단추를 주지 않는다", async () => {
+  await diagnoseFailed([200, { request_id: "", publish_at: "", blocked: "확인할 수 없어요.", reason: "결과를 모릅니다." }]);
+  screen.getByText("확인할 수 없어요.");
+  screen.getByText("결과를 모릅니다.");
+  expect(screen.queryByRole("button", { name: "이 시각으로 다시 예약하기" })).toBeNull();
+});
