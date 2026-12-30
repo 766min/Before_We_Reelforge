@@ -6,7 +6,7 @@
 |---|---|
 | BLOCKED | 공유 금지 기록을 확인한다. |
 | INVALID_RECORD | 저장 완료 여부와 파일 ID, TIL 판본을 확인한다. |
-| RECORD_MISMATCH | 콘티 파일 ID와 본문에 기록된 해시를 원장과 대조한다. |
+| RECORD_MISMATCH | 파일 ID, 파일 해시, 콘티 형식과 식별 정보를 저장 기록과 대조한다. 접근 실패만으로는 이 코드를 표시하지 않는다. |
 | EVALUATION_CHANGED | 화면의 평가와 최신 평가가 다르므로 평가 이력을 확인한다. |
 | EVALUATION_UNVERIFIED | 평가 필수 조건과 점수 기록을 확인한다. |
 | UNVERIFIED | TIL 공유 설정과 파일 접근 권한을 확인한다. 확인 실패만으로 권한 거부를 단정할 수 없다. |

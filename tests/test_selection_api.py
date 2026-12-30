@@ -48,7 +48,7 @@ def sessions(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 class Site:
     sessions: dict[str, User] = {}
 
-    def __init__(self, run_id: str, run: Run) -> None:
+    def __init__(self, run_id: str, run: Run, reader: Any = body) -> None:
         self.run_id = run_id
         self.run, self.url = run, f"/admin/selections/{run_id}"
         self.app = FastAPI()
@@ -57,7 +57,7 @@ class Site:
         def build(saver: Any) -> Any:
             return run.app.builder.compile(checkpointer=saver)
 
-        self.app.include_router(selection_router(build, Quiet(), body))
+        self.app.include_router(selection_router(build, Quiet(), reader))
         first = {"dedup_key": run_id, "config_rev": "1", "topic_id": "t", "source_refs": ["s"]}
         start({"run_id": run_id, **first}, build, Quiet())  # type: ignore[typeddict-item]
         run.calls.clear()
@@ -320,3 +320,32 @@ def test_revoke_inside_run_lock(
     assert not any(answer["stage"] == "H01" for answer in state.values.get("answers", []))
 
     assert site.request()["request_id"] == request
+
+
+def test_read_only_mismatch(run_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from adapters import resources
+    from adapters.storyboard_bodies import StoryboardBodies
+    from ports.files import FileStore
+
+    files = Mock(spec=FileStore)
+    files.read_document.side_effect = [b"private", RetryableError("private"), b"private"]
+    work = SimpleNamespace(
+        status="DONE",
+        in_progress=False,
+        external_id="file",
+        parent_id="folder",
+        content_hash="different",
+    )
+    monkeypatch.setattr(resources, "read", lambda _: work)
+    site = Site(run_id, Run((80, 80, 59)), StoryboardBodies(files, "folder").find_body)
+    params = {"request_id": site.request()["request_id"]}
+    response = site.client.get(site.url + "/storyboards", params=params)
+    assert response.status_code == 200
+    assert "private" not in response.text
+    assert [row["release_reason"] for row in response.json()] == [
+        "RECORD_MISMATCH",
+        "UNVERIFIED",
+        "RECORD_MISMATCH",
+    ]

@@ -16,6 +16,10 @@ from .db import connect
 from .save_once import save_document
 
 
+class StoryboardMismatch(ManualRequiredError):
+    """저장 기록과 파일이 다름을 확인한 경우에만 사용한다."""
+
+
 @dataclass(frozen=True)
 class StoryboardBodies:
     """StoryboardNode의 save_body와, find_body 자리에 넣을 settle_body.
@@ -77,7 +81,7 @@ class StoryboardBodies:
         # PENDING은 보낸 적이 없거나 분명히 거절된 것이라, 적어 둔 ID의 파일이 없다
         if work is None or work.status == "PENDING":
             if row.drive_file_id:
-                raise ManualRequiredError(f"DB와 작업 기록의 Drive 파일이 다릅니다: {key}")
+                raise StoryboardMismatch(f"DB와 작업 기록의 Drive 파일이 다릅니다: {key}")
             return None
         claim = None
         if settle:
@@ -115,7 +119,7 @@ class StoryboardBodies:
         key = f"{row.candidate_id}@{row.version}"
         file_id = work.external_id or ""
         if row.drive_file_id not in (None, file_id):
-            raise ManualRequiredError(f"DB와 작업 기록의 Drive 파일이 다릅니다: {key}")
+            raise StoryboardMismatch(f"DB와 작업 기록의 Drive 파일이 다릅니다: {key}")
         content = self.files.read_document(
             kind="application/json",
             folder_id=work.parent_id or "",  # 저장한 뒤 설정이 바뀌어도 그때의 폴더에서 찾는다
@@ -123,18 +127,18 @@ class StoryboardBodies:
             file_id=file_id,
         )
         if hashlib.sha256(content).hexdigest() != work.content_hash:
-            raise ManualRequiredError(f"저장한 콘티의 파일이 바뀌었습니다: {key}")
+            raise StoryboardMismatch(f"저장한 콘티의 파일이 바뀌었습니다: {key}")
         try:
             storyboard = json.loads(content)
             board = validate_saved(storyboard)
         except ValueError:  # 원래 오류에는 콘티 내용이 들어 있을 수 있다
-            raise ManualRequiredError(f"저장한 콘티의 형식이나 내용이 다릅니다: {key}") from None
+            raise StoryboardMismatch(f"저장한 콘티의 형식이나 내용이 다릅니다: {key}") from None
         if (board.candidate_id, board.version, board.content_sha256) != (
             row.candidate_id,
             row.version,
             row.content_sha256,
         ):
-            raise ManualRequiredError(f"Drive에 다른 콘티가 있습니다: {key}")
+            raise StoryboardMismatch(f"Drive에 다른 콘티가 있습니다: {key}")
         return FoundBody(file_id, storyboard)
 
 

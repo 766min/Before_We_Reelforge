@@ -7,6 +7,7 @@ from typing import Any, Literal, cast
 from fastapi import APIRouter
 
 from adapters import storyboards
+from adapters.storyboard_bodies import StoryboardMismatch
 from common.exceptions import ReelforgeError
 from ports.notifier import Notifier
 from ports.storyboards import StoredStoryboard
@@ -70,17 +71,22 @@ def selection_router(
         stored = storyboards.read(row["candidate_id"], row["revision"])
         # 그 뒤에 다시 평가했어도 이번에 점수를 낸 평가를 보여 준다
         judged = storyboards.read_evaluation(row["evaluation_id"])
+        mismatch = False
         found = None
         board = None
         try:
             found = find_body(stored) if stored else None
             board = found and found.storyboard
+        except StoryboardMismatch:
+            mismatch = True
         except ReelforgeError as error:  # 한 편을 못 읽어도 나머지는 보여 준다
             logger.warning("콘티를 읽지 못함: %s %s", key, type(error).__name__)
         return {
             "key": key,
             "score": row["score"],
-            "release_reason": _release_reason(state, row, stored, found),
+            "release_reason": "RECORD_MISMATCH"
+            if mismatch and stored and stored.release == "UNKNOWN"
+            else _release_reason(state, row, stored, found),
             "release": stored and stored.release,
             "board": board
             and {
