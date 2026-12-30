@@ -39,6 +39,10 @@ class Notice:
     # 같은 실행에서 key가 같은 알림은 한 번만 보낸다
     key: str
     details: dict[str, str] = field(default_factory=dict)
+    resolve: Callable[[], dict[str, str]] | None = field(default=None, repr=False, compare=False)
+
+    def delivery_details(self) -> dict[str, str]:
+        return self.resolve() if self.resolve else self.details
 
 
 @dataclass(frozen=True)
@@ -94,7 +98,15 @@ def notice_for(
             return Notice(Alert.REQUESTED, "SCHEDULED", {"게시 요청": requested})
         return Notice(Alert.SCHEDULED, "SCHEDULED", {"예약": _korean_time(s["publish_at"])})
     if status == "PUBLISHED":
-        return notice(Alert.PUBLISHED, **_published_details(s, check_sharing))
+        # 지연 발송 중 철회될 수 있으므로 원장에는 키만 쓰고 발송할 때 조회한다.
+        if check_sharing is None:
+            return notice(Alert.PUBLISHED, **_reel(s))
+        return Notice(
+            Alert.PUBLISHED,
+            f"PUBLISHED:{where}",
+            _reel(s),
+            lambda: _published_details(s, check_sharing),
+        )
     if status == "HELD":
         if s.get("production") == "BLOCK":
             return notice(Alert.FAILED, 이유="제작 전 확인을 통과하지 못했어요")

@@ -109,7 +109,7 @@ def answer(
     finally:
         # 전송이 오래 걸려도 그사이 온 답을 막지 않도록 실행의 잠금을 푼 뒤 보낸다
         if notice:
-            send = partial(notify, notifier, run_id, notice.alert, notice.details)
+            send = partial(_send_notice, notifier, run_id, notice)
             if defer_notice:
                 defer_notice(send)
             else:
@@ -166,7 +166,11 @@ def _open(run_id: str, build: Build, notifier: Notifier) -> Iterator[tuple[Graph
     finally:
         # 전송이 오래 걸려도 그사이 온 답을 막지 않도록 실행의 잠금을 푼 뒤 보낸다
         if notice:
-            notify(notifier, run_id, notice.alert, notice.details)
+            _send_notice(notifier, run_id, notice)
+
+
+def _send_notice(notifier: Notifier, run_id: str, notice: Notice) -> None:
+    notify(notifier, run_id, notice.alert, notice.resolve or notice.details)
 
 
 def _stopped(

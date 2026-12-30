@@ -2,7 +2,7 @@
 
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from enum import StrEnum
 
 from common.exceptions import RetryableError
@@ -45,27 +45,34 @@ class Alert(StrEnum):
     FAILED = "🚨 *작업이 중간에 멈췄어요*"
 
 
-def _send(notifier: Notifier, text: str) -> None:
+def _send(notifier: Notifier, text: Callable[[], str]) -> None:
     """안 간 것이 확실할 때만 다시 보낸다. 갔는지 모를 때 다시 보내면 두 번 갈 수 있다."""
     for wait in (2, 5):
         try:
-            return notifier.send(text)
+            return notifier.send(text())
         except RetryableError as error:
             if error.retry_after > _MAX_WAIT:
                 raise
             time.sleep(max(wait, error.retry_after))
-    notifier.send(text)
+    notifier.send(text())
 
 
 def notify(
-    notifier: Notifier, run_id: str, alert: Alert, details: Mapping[str, str] | None = None
+    notifier: Notifier,
+    run_id: str,
+    alert: Alert,
+    details: Mapping[str, str] | Callable[[], Mapping[str, str]] | None = None,
 ) -> None:
     """details는 {"제목": ..., "영상": ...}처럼 보여 줄 순서대로 넣는다."""
-    lines = [
-        f"⏰ *`{value}`*" if label == "예약" else f"{label}: {value}"
-        for label, value in (details or {}).items()
-    ]
-    text = "\n\n".join(filter(None, [alert, "\n".join(lines), f"`실행 ID: {run_id}`"]))
+
+    def text() -> str:
+        current = details() if callable(details) else details
+        lines = [
+            f"⏰ *`{value}`*" if label == "예약" else f"{label}: {value}"
+            for label, value in (current or {}).items()
+        ]
+        return "\n\n".join(filter(None, [alert, "\n".join(lines), f"`실행 ID: {run_id}`"]))
+
     try:
         _send(notifier, text)
     except Exception as error:
