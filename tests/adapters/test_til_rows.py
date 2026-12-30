@@ -33,7 +33,7 @@ from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge.adoption_evidence import AdoptionEvidenceReader
 from reelforge.contracts.documents import DocumentRef
 from reelforge.refine_node import FACT_HEADER, HANDOFF, RECORDS, _file_name, _table
-from reelforge.til_documents import register
+from reelforge.til_documents import register, source_document_id
 
 pytestmark = pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
 __all__ = ["me"]  # pytest가 이름으로 찾는 fixture
@@ -228,7 +228,7 @@ class World:
         return row
 
     def raw(self, source: uploads.Source) -> dict[str, Any]:
-        return self.row(f"SRC::upload::{source.source_id}", int(source.revision[1:]))
+        return self.row(source_id(source), int(source.revision[1:]))
 
     def expire(self) -> None:
         with connect() as conn:
@@ -237,6 +237,12 @@ class World:
                 " where run_id = %s and claim_expires_at is not null",
                 (self.run_id,),
             )
+
+
+def source_id(source: uploads.Source) -> str:
+    """새 원문의 Documents Document ID."""
+    reader = AdoptionEvidenceReader(cast(Any, None))
+    return source_document_id(reader, source.source_namespace, source.source_id)
 
 
 def markdown(ref: DocumentRef, sources: list[tuple[str, str]], question: str) -> str:
@@ -294,7 +300,7 @@ def test_first_version_links_its_source_and_is_found_by_storyboards(world: World
     assert raw == {
         "url": raw["url"],
         "Title": f"{source.source_id} r1",
-        "Document ID": f"SRC::upload::{source.source_id}",
+        "Document ID": source_id(source),
         "Version": 1,
         "Type": "RAW",
         "Drive File ID": file_id,
@@ -607,7 +613,7 @@ def test_row_waiting_for_a_person_is_not_linked(world: World) -> None:
     with connect() as conn:
         conn.execute(
             "update external_resources set status = 'UNKNOWN' where operation_key = %s",
-            (f"notion:documents:SRC::upload::{source.source_id}:v1",),
+            (f"notion:documents:{source_id(source)}:v1",),
         )
     with pytest.raises(ManualRequiredError, match="사람이 확인"):
         world.register(world.document(source, topic="b"))
@@ -641,7 +647,7 @@ def test_tampered_or_trashed_raw_row_is_marked_unknown_and_not_linked(
     for _ in range(2):
         with pytest.raises(ManualRequiredError):
             world.register(second)
-    work = resources.read(f"notion:documents:SRC::upload::{source.source_id}:v1")
+    work = resources.read(f"notion:documents:{source_id(source)}:v1")
     assert work and work.status == "UNKNOWN"
     assert len(world.notion.made) == 2
 
@@ -663,7 +669,7 @@ def test_tampered_or_trashed_previous_raw_revision_stops_newer_revision(
     for _ in range(2):
         with pytest.raises(ManualRequiredError):
             world.register(next_til)
-    work = resources.read(f"notion:documents:SRC::upload::{first.source_id}:v1")
+    work = resources.read(f"notion:documents:{source_id(first)}:v1")
     assert work and work.status == "UNKNOWN"
     assert len(world.notion.made) == 3
 
