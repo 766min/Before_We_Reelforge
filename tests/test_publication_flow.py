@@ -351,6 +351,133 @@ def test_publication_storage_rejects_changes_before_external_write(
     assert (storage.saved, cards.creates, publisher.schedule_calls) == (0, 0, 0)
 
 
+@pytest.mark.parametrize("node", ["S01", "S02"])
+def test_publication_storage_status_follows_the_drive_evidence(
+    run_id: str, tmp_path: Path, node: str
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    assert cards.card
+    cards.writes.clear()
+    storage.content = b"changed in Drive"
+    with pytest.raises(ManualRequiredError, match="Drive 영상 바이트"):
+        flow[node](s)
+    assert cards.writes == [("Storage Status", "UNKNOWN")]
+    storage.content = CONTENT
+    # 카드를 만든 뒤 체크포인트를 잃어 notion_id가 없는 재시작
+    s.pop("notion_id")
+    flow["S02"](s)
+    assert cards.writes == [("Storage Status", "UNKNOWN"), ("Storage Status", "PENDING")]
+    assert cards.card["Publish Status"] == "READY_TO_SCHEDULE"
+
+
+@pytest.mark.parametrize("case", ["retryable", "APPROVED", "REJECTED", "TRASHED", "foreign"])
+def test_publication_storage_status_is_left_alone_without_evidence(
+    run_id: str, tmp_path: Path, case: str
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    assert cards.card
+    cards.writes.clear()
+    error: type[Exception] = ManualRequiredError
+    storage.content = b"changed in Drive"
+    if case == "retryable":
+        error = RetryableError
+
+        def fail(_video: VideoRef) -> bytes:
+            raise RetryableError("synthetic Drive outage")
+
+        storage.read = fail  # type: ignore[assignment, method-assign]
+    elif case == "foreign":
+        cards.card["Video Hash"] = "f" * 64
+    else:
+        cards.card["Storage Status"] = case
+    with pytest.raises(error):
+        flow["S02"](s)
+    assert cards.writes == []
+
+
+def test_publication_storage_status_write_failure_keeps_the_drive_error(
+    run_id: str, tmp_path: Path
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    flow = nodes(storage, cards, publisher)
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise ManualRequiredError("synthetic lost Notion reply")
+
+    cards.set_status = fail  # type: ignore[method-assign]
+    storage.content = b"changed in Drive"
+    with pytest.raises(ManualRequiredError, match="Drive 영상 바이트"):
+        flow["S02"](s)
+
+
+@pytest.mark.parametrize("gone", ["deleted", "trashed"])
+def test_publication_storage_status_is_unknown_when_the_drive_file_is_gone(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gone: str
+) -> None:
+    from adapters.approved_video import ApprovedVideos
+
+    fake = install_transport(monkeypatch)
+    s = approved(run_id, tmp_path)
+    cards = Cards(run_id)
+    flow = nodes(cast(Storage, ApprovedVideos(root_folder_id="root")), cards, Publisher())
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    assert cards.card
+    cards.writes.clear()
+    if gone == "deleted":
+        fake.reject_ids.add(s["drive_file_id"])
+    else:
+        fake.rows[s["drive_file_id"]]["trashed"] = True
+    with pytest.raises(ManualRequiredError) as caught:
+        flow["S02"](s)
+    assert type(caught.value) is ManualRequiredError
+    assert cards.writes == [("Storage Status", "UNKNOWN")]
+
+
+@pytest.mark.parametrize("change", ["bytes", "sharing", "lookup"])
+def test_publication_storage_status_is_not_restored_on_stale_evidence(
+    run_id: str, tmp_path: Path, change: str
+) -> None:
+    s = approved(run_id, tmp_path)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    shared = [True]
+    flow = nodes(storage, cards, publisher, lambda _s: shared[0])
+    s.update(flow["S01"](s))
+    s.update(flow["S02"](s))
+    assert cards.card
+    cards.card["Storage Status"] = "UNKNOWN"
+    cards.writes.clear()
+    write = cards.set_status
+
+    def fail(_video: VideoRef) -> bytes:
+        raise RetryableError("synthetic Drive outage")
+
+    def change_before_write(*args: Any, **kwargs: Any) -> None:
+        # 첫 확인들이 끝나고 상태를 쓰기 직전에 근거가 바뀐다
+        if change == "bytes":
+            storage.content = b"changed in Drive"
+        elif change == "sharing":
+            shared[0] = False
+        else:
+            storage.read = fail  # type: ignore[assignment, method-assign]
+        write(*args, **kwargs)
+
+    cards.set_status = change_before_write  # type: ignore[method-assign]
+    flow["S02"](s)
+    assert cards.writes == [] and cards.card["Storage Status"] == "UNKNOWN"
+
+
 def test_publication_booking_rejects_card_ownership_change(run_id: str, tmp_path: Path) -> None:
     s = approved(run_id, tmp_path)
     storage, cards, publisher = Storage(), Cards(run_id), Publisher()
@@ -2805,3 +2932,92 @@ def test_publication_cancelled_sync_real_notion_guard_blocks_stale_write2(
     record = resources.read(cancel_key)
     assert record is not None and record.status == "UNKNOWN"
     assert updates == [{"Buffer Post ID": "post"}]
+
+
+def test_publication_graph_confirm_to_booking_restores_the_storage_status(
+    run_id: str, tmp_path: Path
+) -> None:
+    from test_graph import Run
+
+    from reelforge import runs
+    from reelforge.recovery_nodes import RecoverPublicationNode
+
+    path = tmp_path / "approved.mp4"
+    path.write_bytes(CONTENT)
+    storage, cards, publisher = Storage(), Cards(run_id), Publisher()
+    write_time = cards.set_publish_info
+    lost = [True]
+
+    def lose_first_reply(*args: Any, **kwargs: Any) -> None:
+        write_time(*args, **kwargs)
+        if lost.pop() if lost else False:
+            raise ManualRequiredError("synthetic lost schedule reply")
+
+    cards.set_publish_info = lose_first_reply  # type: ignore[method-assign]
+
+    class Notifier:
+        def send(self, text: str) -> None:
+            pass
+
+    def build(saver: Any) -> Any:
+        flow = build_publication_nodes(
+            storage=storage,
+            records=cast(RecordStore, cards),
+            publisher=publisher,
+            can_share=lambda _s: True,
+        )
+        assessed = {
+            run_id + "@1": selected_result(run_id),
+            "b@1": {**selected_result("b"), "score": 59},
+            "c@1": {**selected_result("c"), "score": 58},
+        }
+        return Run(
+            saver=saver,
+            P04=lambda _s: {"phase": "GENERAL", "expected": list(assessed)},
+            E01=lambda _s: {"results": assessed},
+            M03=lambda _s: {
+                "video_id": run_id,
+                "video_version": 1,
+                "preview_ref": str(path),
+                "preview_sha256": HASH,
+                "qc": True,
+                "caption": "문구",
+                "channel_id": "channel",
+                "publish_at": DUE,
+            },
+            **flow.as_graph_nodes(),
+            X01=RecoverPublicationNode(publisher.result, tmp_path, lambda _t: True),
+        ).app
+
+    first: Input = {
+        "run_id": run_id,
+        "dedup_key": run_id,
+        "config_rev": "1",
+        "topic_id": "topic",
+        "source_refs": ["source"],
+    }
+    notifier = Notifier()
+
+    def answer(decision: str, **extra: str) -> Any:
+        reply = {
+            "request_id": waiting.interrupts[0].value["request_id"],
+            "decision": decision,
+            "reviewer_id": run_id,
+            "role": "ADMIN",
+            "feedback": "Drive와 Notion을 확인함",
+            **extra,
+        }
+        return runs.answer(run_id, reply, build, notifier)
+
+    waiting = runs.start(first, build, notifier)
+    waiting = answer("approve")
+    assert waiting.interrupts[0].value["node"] == "S02" and cards.card
+    storage.content = b"changed in Drive"
+    waiting = answer("not_done")
+    assert waiting.interrupts[0].value["node"] == "S02"
+    assert cards.card["Storage Status"] == "UNKNOWN"
+    storage.content = CONTENT
+    answer("done", notion_id=PAGE)
+
+    assert publisher.schedule_calls == 1
+    assert cards.card["Storage Status"] == "PENDING"
