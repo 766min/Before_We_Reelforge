@@ -88,10 +88,21 @@ def run_id(sessions: None, made_runs: list[str], monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(
         storyboards,
         "read",
-        lambda id_, version: SimpleNamespace(candidate_id=id_, version=version, release="UNKNOWN"),
+        lambda id_, version: SimpleNamespace(
+            candidate_id=id_,
+            version=version,
+            release="UNKNOWN",
+            status="STORED",
+            drive_file_id="file",
+            til_version="v",
+            content_sha256="x",
+        ),
     )
     monkeypatch.setattr(
         storyboards, "read_evaluation", lambda id_: SimpleNamespace(findings=[finding])
+    )
+    monkeypatch.setattr(
+        storyboards, "latest_evaluation", lambda *_: SimpleNamespace(evaluation_id="new")
     )
     migrate.run()
     name = "select_" + os.urandom(4).hex()
@@ -108,6 +119,8 @@ def test_admin_compares_and_picks_one(run_id: str) -> None:
     assert (asked["choices"], asked["override"]) == (["a@1", "b@1"], False)
     params = {"request_id": asked["request_id"]}
     a, b, c = site.client.get(site.url + "/storyboards", params=params).json()
+    assert a["release_reason"] == "EVALUATION_CHANGED"
+    assert c["release_reason"] == "UNVERIFIED"
     assert (a["key"], a["score"], a["board"]["title"]) == ("a@1", 80, "a")
     assert a["board"]["scenes"] == [
         {"scene_id": "s1", "narration": "말", "subtitle": "자막", "screen": "화면"}

@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from fastapi import APIRouter
 
@@ -13,8 +13,9 @@ from ports.storyboards import StoredStoryboard
 
 from .auth import Token, current_admin
 from .runs import Build
-from .state import Result
+from .state import Result, State
 from .storyboard_node import FoundBody
+from .storyboard_release import _has_clear_evaluation
 from .waiting import Reply, Waiting
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,37 @@ class SelectionReply(Reply):
     selected_id: str | None = None
 
 
+def _release_reason(
+    state: State, row: Result, stored: StoredStoryboard | None, found: FoundBody | None
+) -> str | None:
+    if stored is None:
+        return "UNVERIFIED"
+    if stored.release == "BLOCK":
+        return "BLOCKED"
+    if stored.release == "CLEAR":
+        return None
+    if stored.status != "STORED" or not stored.drive_file_id or not stored.til_version:
+        return "INVALID_RECORD"
+    if found is None:
+        return "UNVERIFIED"
+    if (
+        found.file_id != stored.drive_file_id
+        or found.storyboard.get("content_sha256") != stored.content_sha256
+    ):
+        return "RECORD_MISMATCH"
+    try:
+        latest = storyboards.latest_evaluation(stored.candidate_id, stored.version)
+        if latest is None:
+            return "UNVERIFIED"
+        if latest.evaluation_id != row["evaluation_id"]:
+            return "EVALUATION_CHANGED"
+        if not _has_clear_evaluation(state, stored, row["evaluation_id"], lambda *_: latest):
+            return "EVALUATION_UNVERIFIED"
+    except ReelforgeError:
+        return "UNVERIFIED"
+    return "UNVERIFIED"
+
+
 def selection_router(
     build: Build, notifier: Notifier, find_body: Callable[[StoredStoryboard], FoundBody | None]
 ) -> APIRouter:
@@ -34,10 +66,11 @@ def selection_router(
     waiting = Waiting("H01", "PENDING_SELECT", SHOWN, build, notifier)
     router = waiting.router("/admin/selections", current_admin)
 
-    def candidate(key: str, row: Result) -> dict[str, Any]:
+    def candidate(state: State, key: str, row: Result) -> dict[str, Any]:
         stored = storyboards.read(row["candidate_id"], row["revision"])
         # 그 뒤에 다시 평가했어도 이번에 점수를 낸 평가를 보여 준다
         judged = storyboards.read_evaluation(row["evaluation_id"])
+        found = None
         board = None
         try:
             found = find_body(stored) if stored else None
@@ -47,6 +80,7 @@ def selection_router(
         return {
             "key": key,
             "score": row["score"],
+            "release_reason": _release_reason(state, row, stored, found),
             "release": stored and stored.release,
             "board": board
             and {
@@ -71,8 +105,9 @@ def selection_router(
     @router.get("/{run_id}/storyboards")
     def boards(run_id: str, request_id: str, token: Token) -> list[dict[str, Any]]:
         """이번에 비교할 콘티. 고를 수 없는 것도 견줘 볼 수 있게 함께 준다."""
-        _, state = waiting.asked(run_id, request_id)
-        boards = [candidate(key, state["results"][key]) for key in state["expected"]]
+        _, snapshot = waiting.asked(run_id, request_id)
+        state = cast(State, snapshot)
+        boards = [candidate(state, key, state["results"][key]) for key in state["expected"]]
         waiting.recheck(run_id, request_id, token)
         return boards
 
