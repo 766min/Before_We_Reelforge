@@ -58,7 +58,7 @@ test("팀원은 본 영상을 한국 시각으로 승인한다", async () => {
   render(<Page />);
   fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
   await approve();
-  expect((await screen.findByRole("status")).textContent).toMatch(/예약했어요/);
+  expect((await screen.findByRole("status")).textContent).toMatch(/Buffer에 넘겼어요/);
   expect(sent).toEqual([
     { request_id: "q:0", decision: "approve", publish_at: "2099-12-25T09:00:00+09:00" },
   ]);
@@ -66,10 +66,10 @@ test("팀원은 본 영상을 한국 시각으로 승인한다", async () => {
 });
 
 test.each([
-  ["바로 올리기 (약 3분 뒤)", 3],
+  ["바로 올리기 (승인하면 바로 게시)", 0],
   ["5분 뒤", 5],
   ["10분 뒤", 10],
-])("%s를 고르면 승인을 누른 때부터 센 시각을 보낸다", async (name, minutes) => {
+])("%s를 고르면 승인한 예약 조건을 보낸다", async (name, minutes) => {
   const sent = server({
     "GET /auth/me": [[200, MEMBER]],
     "GET /reviews": [[200, [review(asked("q:0"))]]],
@@ -85,7 +85,7 @@ test.each([
   fireEvent.click(screen.getByRole("button", { name: "승인하기" }));
   clock.mockRestore();
   await screen.findByRole("status");
-  const publish_at = new Date(clicked + minutes * 60_000).toISOString();
+  const publish_at = minutes ? new Date(clicked + minutes * 60_000).toISOString() : "asap";
   expect(sent).toEqual([{ request_id: "q:0", decision: "approve", publish_at }]);
 });
 

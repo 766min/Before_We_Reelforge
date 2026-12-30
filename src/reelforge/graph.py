@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
 from itertools import pairwise
@@ -15,6 +15,7 @@ from langgraph.types import Command, StateSnapshot, interrupt
 from pydantic import TypeAdapter, ValidationError
 
 from common.exceptions import DoesNotFitError, ManualRequiredError, RetryableError
+from ports.publisher import SEND_MARGIN
 
 from . import adoption_ids
 from .contracts.base import Sha256
@@ -236,6 +237,8 @@ def approval_digest(s: State) -> str:
         s["channel_id"],
         s["publish_at"],
     ]
+    if s.get("publish_asap"):
+        target.append("asap")
     return sha256(json.dumps(target, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -460,7 +463,7 @@ def review(s: State) -> Update:
             "channel_id": s["channel_id"],
             "publish_at": s["publish_at"],
             # 참이면 승인할 때 새 시각을 받아야 한다
-            "publish_at_passed": not _future(s["publish_at"]),
+            "publish_at_passed": bool(s.get("publish_asap")) or not _future(s["publish_at"]),
             "can_retry": can_retry,
             "error": s.get("answer_error", ""),
         }
@@ -468,25 +471,33 @@ def review(s: State) -> Update:
     decisions = ("approve", "discard", *(("redo_video", "edit_conti") if can_retry else ()))
     error = _answer_error(answer, request_id, decisions)
     publish_at = ""
+    asap = answer.get("publish_at") == "asap" if not error else False
     if not error:
         approves = answer["decision"] == "approve"
         # 다시 만들면 제작 비용이 또 들어 관리자만 정한다
         if answer.get("role") not in (("USER", "ADMIN") if approves else ("ADMIN",)):
             error = "영상을 승인하거나 반려할 권한이 없습니다."
         elif approves:
-            publish_at = _future(answer.get("publish_at", s["publish_at"]))
+            # 바로 올리기는 예약 시각 없이 게시한다. 승인 해시에는 승인한 때를 남긴다.
+            publish_at = (
+                datetime.now(UTC).replace(microsecond=0).isoformat()
+                if asap
+                else _future(answer.get("publish_at", s["publish_at"]), SEND_MARGIN)
+            )
             if s["qc"] is not True:
                 error = "품질 검사를 통과하지 못한 영상은 승인할 수 없습니다."
             elif not publish_at:
-                error = "게시 시각은 시간대가 있는 미래 시각이어야 합니다."
+                error = "게시 시각은 시간대가 있는 1분 뒤 이후의 미래 시각이어야 합니다."
         elif not _filled(answer.get("feedback")):
             error = "반려 이유가 필요합니다."
     # 이전 승인이 남아 있으면 반려하거나 잘못 답해도 예약될 수 있다
     if error:
         return {**NOT_APPROVED, "answer_error": error}
     if answer["decision"] == "approve":
-        digest = approval_digest({**s, "publish_at": publish_at})
+        digest = approval_digest({**s, "publish_at": publish_at, "publish_asap": asap})
     record = _record("H02", digest, answer)
+    if asap and answer["decision"] == "approve":
+        record["answered_at"] = publish_at
     update: Update = {
         **NOT_APPROVED,
         "answer_error": "",
@@ -498,6 +509,8 @@ def review(s: State) -> Update:
     if answer["decision"] == "approve":
         update |= {
             "publish_at": publish_at,
+            "publish_asap": asap,
+            "scheduled_at": "",
             "approval_digest": digest,
             "reviewer_id": record["answered_by"],
             "reviewed_at": record["answered_at"],
@@ -634,7 +647,7 @@ def _after_write(name: str, s: State) -> str:
     if name == "S02":
         # 승인한 뒤 영상이나 게시 조건이 바뀌었거나 게시 시각이 지났으면 다시 승인받는다
         same = s["approval_digest"] == approval_digest(s)
-        return "B01" if same and _future(s["publish_at"]) else "H02"
+        return "B01" if same and (s.get("publish_asap") or _future(s["publish_at"])) else "H02"
     return END
 
 
@@ -741,15 +754,18 @@ def _is_sha256(value: object) -> bool:
     return True
 
 
-def _future(value: object) -> str:
-    """미래 시각을 UTC 초 단위로 맞춘다. 표기만 달라도 승인 해시가 바뀐다. 미래가 아니면 빈 값."""
+def _future(value: object, margin: timedelta = timedelta()) -> str:
+    """미래 시각을 UTC 초 단위로 맞춘다. 표기만 달라도 승인 해시가 바뀐다.
+
+    margin보다 뒤가 아니면 빈 값.
+    """
     try:
         time = datetime.fromisoformat(value) if isinstance(value, str) else None
         if time is None or time.tzinfo is None:
             return ""
         # 소수초를 버리면 이미 지난 시각이 될 수 있어 버린 뒤에 비교한다
         time = time.astimezone(UTC).replace(microsecond=0)
-        return time.isoformat() if time > datetime.now(UTC) else ""
+        return time.isoformat() if time > datetime.now(UTC) + margin else ""
     except (ValueError, OverflowError):
         return ""
 

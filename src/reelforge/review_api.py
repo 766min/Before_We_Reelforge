@@ -31,6 +31,8 @@ SHOWN = (
 
 
 class ReviewReply(Reply):
+    """publish_at은 고정 ISO 시각 또는 시각 없이 바로 게시하는 asap이다."""
+
     decision: Literal["approve", "discard", "redo_video", "edit_conti"]
     publish_at: Annotated[str | None, Field(max_length=40)] = None
 

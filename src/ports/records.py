@@ -160,6 +160,7 @@ class RecordStore(Protocol):
 
         expected_scheduled_at은 예약 시각과 함께 넘긴다. "empty"면 빈 시각을, datetime이면
         그 시각을 쓰기 직전 조회 결과와 대조한다. 다르면 쓰지 않고 ManualRequiredError를 낸다.
+        datetime과 함께 `Scheduled At`에 None을 넘기면 그 시각을 비운다.
         새 시각의 승인 확인과 같은 행의 동시 작업 방지는 부르는 쪽에서 담당한다.
         마지막 조회와 갱신 요청 사이에는 Notion에서 행이 바뀔 수 있다.
         """

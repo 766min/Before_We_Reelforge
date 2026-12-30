@@ -336,15 +336,17 @@ where t.topic_id <> t.category
 
 ```bash
 docker compose exec db psql -U postgres -d reelforge -c "select review_round, video_version, decision, reviewer_id, reviewed_at, reason from review_records where run_id = '실행 ID' order by review_round"
-docker compose exec db psql -U postgres -d reelforge -c "select status, buffer_post_id, published_at, permalink from publications where run_id = '실행 ID'"
+docker compose exec db psql -U postgres -d reelforge -c "select status, buffer_post_id, scheduled_at, published_at, permalink from publications where run_id = '실행 ID'"
 ```
 
 | `publications.status` | 뜻 |
 |---|---|
 | `SCHEDULED` | 예약됨 |
-| `PUBLISHED` | 게시됨. `published_at`이 비어 있으면 실제 게시 시각을 아직 모르는 것입니다. 예약 시각은 `review_records.publish_at`에 있습니다 |
+| `PUBLISHED` | 게시됨. `published_at`이 비어 있으면 실제 게시 시각을 아직 모르는 것입니다. 예약 시각은 아래를 봅니다 |
 | `FAILED` | 게시되지 않음 |
 | `UNKNOWN` | 예약이나 게시가 됐는지 몰라 사람이 확인해야 함 |
+
+지정한 시각으로 승인하면 예약 시각은 `review_records.publish_at`입니다. 바로 올리기(`review_records.publish_asap`이 참)면 `publish_at`은 승인한 때이고 예약 시각은 없습니다. `publications.scheduled_at`(게시 요청 시각)과 `publications.asset_id`(올린 영상 자산 ID)는 요청 전 마지막 확인 바로 앞에 적습니다. 그 확인에서 거절되면 보내지 않고도 값이 남으므로, 값만으로 요청을 보냈다고 보지 않습니다. 응답을 잃으면 이 자산 ID로 게시물을 다시 찾습니다([`0024_publication_time.sql`](../src/adapters/migrations/0024_publication_time.sql)).
 
 팀장이 화면에서 예약을 취소하거나 시각을 옮기면 `booking_changes`에 한 줄씩 남습니다([`0022_booking_changes.sql`](../src/adapters/migrations/0022_booking_changes.sql)). 옮긴 시각은 여기와 노션 카드에 있고, `review_records.publish_at`은 승인한 시각 그대로입니다. 컬럼의 뜻은 [게시 상태](schema.md#게시-상태), 처리 순서는 [예약 바꾸기](screens.md#예약-바꾸기)에 있습니다. 읽고 쓰는 코드는 [`bookings.py`](../src/adapters/bookings.py)입니다.
 

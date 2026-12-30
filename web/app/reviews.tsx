@@ -20,16 +20,14 @@ const DECISIONS: Record<Decision, string> = {
   edit_conti: "콘티를 고쳐 다시 만들기",
   discard: "폐기하기",
 };
-// 0분 뒤로 보내면 영상을 저장하고 Buffer에 올리는 사이에 시각이 지나 예약하지 못한다
-// shortcut: 3분은 실제 업로드 시간을 재지 않은 추정, 자주 늦으면 늘린다
 const SOON = [
   ["", "직접 정하기"],
-  ["3", "바로 올리기 (약 3분 뒤)"],
+  ["asap", "바로 올리기 (승인하면 바로 게시)"],
   ["5", "5분 뒤"],
   ["10", "10분 뒤"],
 ];
 const STATUS = {
-  SCHEDULED: "승인했고, 게시를 예약했어요.",
+  SCHEDULED: "승인했고 Buffer에 넘겼어요. 게시 상황은 진행 상황에서 볼 수 있어요.",
   PUBLISHED: "게시까지 끝났어요.",
   DISCARDED: "영상을 폐기했어요.",
   PENDING_SELECT: "팀장이 콘티를 다시 골라야 해요.",
@@ -87,7 +85,7 @@ function Card({
       decision,
       ...(approves
         ? {
-            publish_at: minutes
+            publish_at: minutes === "asap" ? "asap" : minutes
               ? new Date(Date.now() + Number(minutes) * 60_000).toISOString()
               : `${publishAt}:00+09:00`,
           }

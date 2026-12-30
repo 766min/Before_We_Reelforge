@@ -15,6 +15,7 @@ export type Work = {
   video_version: number | null;
   caption: string | null; // 승인한 게시 문구의 첫 줄
   publish_at: string | null;
+  requested_at?: string | null; // 바로 올리기를 요청한 시각
   cancelled: boolean;
   published_at: string | null;
   permalink: string | null;
@@ -111,8 +112,12 @@ function describe(work: Work) {
   if (work.node === "P02" && !work.working && ["DISCARDED", "HELD"].includes(work.status))
     return "정제본이 평가를 통과하지 못했어요. 지나온 단계에서 이유를 보고, 고친 노트를 새 원문으로 올려 주세요";
   if (work.status === "DISCARDED") return "폐기했어요";
+  if (work.error === "ScheduleExpired")
+    return "게시 시각이 지나 예약하지 않았어요. 새 시각으로 다시 예약해야 해요";
   if (work.status === "COMPENSATED") return "예약을 취소하고 정리했어요";
   if (work.working) return `${doing ?? "시작"} 중 · ${at(work.since)}부터`;
+  if (work.status === "SCHEDULED" && work.requested_at)
+    return `${at(work.requested_at)}에 바로 게시를 요청했어요 · 게시 확인 중이에요`;
   if (work.status === "SCHEDULED" && work.publish_at) return `${at(work.publish_at)}에 올라가요`;
   if (work.status === "SCHEDULED") return "게시를 예약했어요";
   const todo = place(work);

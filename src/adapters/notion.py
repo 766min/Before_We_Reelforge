@@ -348,7 +348,11 @@ class NotionRecords:
             raise FatalError("게시 정보를 적을 행은 ID와 버전으로만 찾습니다.")
         if not values:
             raise FatalError("적을 게시 정보가 없습니다.")
-        if expected_scheduled_at is not None and values.get("Scheduled At") is None:
+        # 기존 시각을 대조하며 None을 넘기면 그 시각을 비운다
+        clear = (
+            isinstance(expected_scheduled_at, datetime) and values.get("Scheduled At", 0) is None
+        )
+        if expected_scheduled_at is not None and values.get("Scheduled At") is None and not clear:
             raise FatalError("예약 시각을 바꿀 때만 기존 시각을 대조할 수 있습니다.")
         for column, value in values.items():
             if column not in ("Scheduled At", *_PUBLISH_RECORD):
@@ -380,12 +384,18 @@ class NotionRecords:
                         )
                     )
                 else:
-                    matches = _holds(row, "Scheduled At", expected_scheduled_at)
+                    matches = _holds(row, "Scheduled At", expected_scheduled_at) or (
+                        clear and _holds(row, "Scheduled At", None)
+                    )
                 if not matches:
                     raise ManualRequiredError(
                         "쓰기 전에 Notion 예약 시각이 바뀌었습니다. 다시 승인받으세요."
                     )
-            wanted = {column: value for column, value in values.items() if value is not None}
+            wanted = {
+                column: value
+                for column, value in values.items()
+                if value is not None or (clear and column == "Scheduled At")
+            }
             new = {
                 column: value for column, value in wanted.items() if not _holds(row, column, value)
             }
@@ -406,7 +416,9 @@ class NotionRecords:
                 return
             properties: dict[str, Any] = {}
             for column, value in new.items():
-                if isinstance(value, datetime):
+                if value is None:
+                    properties[f"date:{column}:start"] = None
+                elif isinstance(value, datetime):
                     start = value.astimezone(UTC).isoformat(timespec="seconds")
                     properties[f"date:{column}:start"] = start
                     properties[f"date:{column}:is_datetime"] = 1
@@ -508,8 +520,11 @@ def _shown(row: dict[str, Any], column: str) -> Any:
     return row.get(f"date:{column}:start") or row.get(column)
 
 
-def _holds(row: dict[str, Any], column: str, value: str | datetime) -> bool:
+def _holds(row: dict[str, Any], column: str, value: str | datetime | None) -> bool:
     shown = _shown(row, column)
+    if value is None:
+        names = (column, f"date:{column}:start", f"date:{column}:end")
+        return all(row.get(name) in (None, "") for name in names)
     if not isinstance(value, datetime):
         return bool(shown == value)
     try:
@@ -694,7 +709,7 @@ async def _read_back(
     query: dict[str, Any],
     key: Key,
     page: str,
-    wanted: Mapping[str, str | datetime],
+    wanted: Mapping[str, str | datetime | None],
 ) -> dict[str, Any]:
     """쓴 페이지를 다시 읽어 wanted가 모두 보이는지 확인한다.
 

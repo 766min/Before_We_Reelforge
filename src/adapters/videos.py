@@ -55,6 +55,8 @@ class Publication:
     buffer_post_id: str | None = None
     published_at: datetime | None = None
     permalink: str | None = None
+    scheduled_at: datetime | None = None
+    asset_id: str | None = None
 
 
 def add_video(video: Video) -> None:
@@ -106,14 +108,16 @@ def add_review(review: Review) -> None:
         request = review.request
         conn.execute(
             "insert into review_records (run_id, review_round, video_id, video_version, decision,"
-            " reviewer_id, reviewed_at, reason, caption, channel_id, publish_at, approval_digest)"
-            " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            " reviewer_id, reviewed_at, reason, caption, channel_id, publish_at, approval_digest,"
+            " publish_asap)"
+            " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (
                 *_values(review)[:-1],
                 request and request.caption,
                 request and request.channel_id,
                 request and datetime.fromisoformat(request.publish_at),
                 request and request.digest(),
+                bool(request and request.publish_asap),
             ),
         )
         # 승인 해시는 시각의 표기까지 구분한다. DB에서 읽어 다시 계산할 수 없는 승인은 남기지 않는다
@@ -141,13 +145,22 @@ def save_publication(
     buffer_post_id: str | None = None,
     published_at: datetime | None = None,
     permalink: str | None = None,
+    scheduled_at: datetime | None = None,
+    asset_id: str | None = None,
 ) -> Publication:
     """예약하거나 조회한 결과를 적는다. 모르는 값은 None으로 넘기면 이미 적은 값을 지우지 않는다.
 
     published_at에는 Buffer가 준 실제 게시 시각만 넣는다. PUBLISHED는 다른 상태로 되돌리지 않는다.
     """
     new = Publication(
-        request.run_id, request.digest(), status, buffer_post_id, published_at, permalink
+        request.run_id,
+        request.digest(),
+        status,
+        buffer_post_id,
+        published_at,
+        permalink,
+        scheduled_at,
+        asset_id,
     )
     with connect() as conn:
         _lock(conn, request.run_id)
@@ -160,7 +173,8 @@ def save_publication(
                 )
             conn.execute(
                 "insert into publications (run_id, approval_digest, status, buffer_post_id,"
-                " published_at, permalink, review_round) values (%s, %s, %s, %s, %s, %s, %s)",
+                " published_at, permalink, scheduled_at, asset_id, review_round)"
+                " values (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (*_values(new), review_round),
             )
             return new
@@ -170,15 +184,16 @@ def save_publication(
             raise FatalError("이미 게시된 기록은 되돌리지 않습니다.")
         if old.status == "CANCELLED" and status not in ("CANCELLED", "PUBLISHED"):
             raise FatalError("취소된 예약은 다시 예약 상태로 되돌리지 않습니다.")
-        for name in ("buffer_post_id", "published_at", "permalink"):
+        for name in ("buffer_post_id", "published_at", "permalink", "scheduled_at", "asset_id"):
             before, after = getattr(old, name), getattr(new, name)
             if after is None:
                 new = replace(new, **{name: before})
             elif before not in (None, after):
                 raise FatalError(f"이미 적힌 게시 기록과 다릅니다: {name}")
         conn.execute(
-            "update publications set (status, buffer_post_id, published_at, permalink)"
-            " = (%s, %s, %s, %s) where run_id = %s",
+            "update publications set"
+            " (status, buffer_post_id, published_at, permalink, scheduled_at, asset_id)"
+            " = (%s, %s, %s, %s, %s, %s) where run_id = %s",
             (*_values(new)[2:], new.run_id),
         )
         return new
@@ -227,7 +242,7 @@ def _videos(conn: Connection[tuple[Any, ...]], run_id: str) -> list[Video]:
 def _reviews(conn: Connection[tuple[Any, ...]], run_id: str) -> list[Review]:
     rows = conn.execute(
         "select r.run_id, review_round, r.video_id, video_version, decision, reviewer_id,"
-        " reviewed_at, reason, sha256, caption, channel_id, publish_at"
+        " reviewed_at, reason, sha256, caption, channel_id, publish_at, publish_asap"
         " from review_records r"
         " join videos v on (v.video_id, v.version) = (r.video_id, r.video_version)"
         " where r.run_id = %s order by review_round",
@@ -248,6 +263,7 @@ def _request(row: tuple[Any, ...]) -> PublicationRequest:
         caption=row[9],
         channel_id=row[10],
         publish_at=row[11].astimezone(UTC).isoformat(),
+        publish_asap=row[12],
     )
 
 
@@ -267,7 +283,8 @@ def _approved_round(conn: Connection[tuple[Any, ...]], request: PublicationReque
 
 def _publication(conn: Connection[tuple[Any, ...]], run_id: str) -> Publication | None:
     row = conn.execute(
-        "select run_id, approval_digest, status, buffer_post_id, published_at, permalink"
+        "select run_id, approval_digest, status, buffer_post_id, published_at, permalink,"
+        " scheduled_at, asset_id"
         " from publications where run_id = %s",
         (run_id,),
     ).fetchone()

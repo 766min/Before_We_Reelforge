@@ -176,6 +176,8 @@ def booking_router(
 
         def act(state: State, request: PublicationRequest, entry: videos.Publication) -> None:
             nonlocal unwritten
+            if request.publish_asap:
+                raise HTTPException(409, "바로 올리기는 게시 시각을 바꿀 수 없어요.")
             before = scheduled(entry)
             if before is None:
                 raise HTTPException(409, "Buffer에 이 예약이 없어요. Buffer를 직접 확인해 주세요.")

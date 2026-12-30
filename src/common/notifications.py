@@ -34,6 +34,7 @@ class Alert(StrEnum):
     )
     STORYBOARD_SELECTED = "📝 *콘티가 정해졌어요*"
     SCHEDULED = "📅 *게시가 예약됐어요*"
+    REQUESTED = "📤 *바로 게시를 요청했어요. 게시 확인 중이에요*"
     PUBLISHED = "🎉 *인스타그램에 올라갔어요*"
     PUBLISH_CANCELLED = (
         "🚫 *게시가 취소됐어요*\n"

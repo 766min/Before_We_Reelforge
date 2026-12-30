@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock
@@ -287,6 +288,9 @@ def test_verify_publication_rejects_cancelled_scheduled_and_allows_published(
             self.schedule_calls += 1
             return f"post-{recovery_id}"
 
+        def find(self, asset_id: str, channel_id: str, since: datetime) -> str | None:
+            raise AssertionError
+
         def result(self, post_id: str) -> PostResult:
             assert post_id == f"post-{recovery_id}"
             return self.post
@@ -380,6 +384,9 @@ def test_x01_first_cancelled_or_checkpoint_cancelled_rejects_verify_scheduled(
         def schedule(self, *args: object, **kwargs: object) -> str:
             self.schedule_calls += 1
             return f"post-{recovery_id}"
+
+        def find(self, asset_id: str, channel_id: str, since: datetime) -> str | None:
+            raise AssertionError
 
         def result(self, post_id: str) -> PostResult:
             assert post_id == f"post-{recovery_id}"

@@ -853,10 +853,10 @@ class Clock(datetime):
 def test_time_within_the_current_second_is_not_future(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("reelforge.graph.datetime", Clock)
     run = Run().start()
-    run.resume(run.answer(decision="approve", publish_at="2099-01-01T09:00:00.900+00:00"))
+    run.resume(run.answer(decision="approve", publish_at="2099-01-01T09:01:00.900+00:00"))
     assert "게시 시각" in run.waiting["error"] and "S01" not in run.calls
-    run.resume(run.answer(decision="approve", publish_at="2099-01-01T09:00:01.100+00:00"))
-    assert run.state["publish_at"] == "2099-01-01T09:00:01+00:00"
+    run.resume(run.answer(decision="approve", publish_at="2099-01-01T09:01:01.100+00:00"))
+    assert run.state["publish_at"] == "2099-01-01T09:01:01+00:00"
     assert run.status == "PUBLISHED"
 
 

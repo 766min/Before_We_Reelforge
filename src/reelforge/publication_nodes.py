@@ -12,7 +12,12 @@ from pydantic import ValidationError
 
 from adapters import resources, videos
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
-from ports.publisher import Publisher, storable_permalink
+from ports.publisher import (
+    Immediately,
+    Publisher,
+    ScheduleExpired,
+    storable_permalink,
+)
 
 from .contracts.publication import Approval, PublicationRequest, VideoRef
 from .graph import Update
@@ -29,6 +34,7 @@ def _approved_request(s: State) -> tuple[PublicationRequest, Approval]:
             caption=s["caption"],
             channel_id=s["channel_id"],
             publish_at=s["publish_at"],
+            publish_asap=s.get("publish_asap", False),
         )
         approval = Approval(
             approval_digest=s["approval_digest"],
@@ -128,6 +134,8 @@ class BookingNode:
         if claim.status == "DONE":
             return self._resume(s, request, claim)
         if claim.status == "SENT":
+            if request.publish_asap and existing and existing.asset_id:
+                return self._adopt(request, claim, existing)
             resources.unknown(claim)
             raise ManualRequiredError("이전 Buffer 요청의 결과를 확인해야 합니다.")
         if existing is not None:
@@ -142,14 +150,17 @@ class BookingNode:
                 raise FatalError(
                     "업로드 중 공유 조건이 바뀌었습니다. 게시물을 예약하지 않았습니다."
                 )
+            # 바로 올리기는 되돌릴 수 없어, 느릴 수 있는 공유 확인 뒤에 승인을 마지막으로 본다
+            _approved_video(s, request, approval)
             resources.extend(claim)
 
         try:
             if not videos.can_book(request):
                 raise FatalError("저장된 승인으로 예약할 수 없습니다.")
             due = datetime.fromisoformat(request.publish_at)
-            if due.microsecond or due <= datetime.now(UTC):
-                raise FatalError("초 단위의 미래 게시 시각을 다시 승인받으세요.")
+            # 지난 시각은 게시 어댑터가 ScheduleExpired로 거절해 다른 거절과 같은 기록이 남는다
+            if due.microsecond:
+                raise FatalError("초 단위의 게시 시각을 다시 승인받으세요.")
             content = self.read_video(video)
             if not content or sha256(content).hexdigest() != request.video_sha256:
                 raise FatalError("Drive 영상의 내용이 승인본과 다릅니다. 다시 승인받으세요.")
@@ -162,14 +173,43 @@ class BookingNode:
                 sent = resources.mark_sent(claim)
                 videos.save_publication(request, "UNKNOWN")
                 resources.extend(claim)
-                return self._send(path, due, request, sent, before_create)
+
+                def record(asset_id: str) -> None:
+                    now = datetime.now(UTC).replace(microsecond=0)
+                    videos.save_publication(request, "UNKNOWN", scheduled_at=now, asset_id=asset_id)
+                    resources.extend(claim)
+
+                when = Immediately(record) if request.publish_asap else due
+                return self._send(path, when, request, sent, before_create)
         finally:
             resources.release(claim)
+
+    def _adopt(
+        self, request: PublicationRequest, claim: resources.Claim, entry: videos.Publication
+    ) -> Update:
+        """바로 게시를 보낸 뒤 멈췄으면 다시 보내지 않고 그 영상 자산의 게시물을 찾아 잇는다."""
+        assert entry.asset_id and entry.scheduled_at
+        try:
+            post_id = self.publisher.find(entry.asset_id, request.channel_id, entry.scheduled_at)
+        except RetryableError:
+            resources.release(claim)  # 보낸 상태 그대로라 다시 실행하면 조회만 한다
+            raise
+        except (FatalError, ManualRequiredError):
+            post_id = None
+        if post_id is None:
+            # 안 보였다고 안 보낸 것은 아니어서 다시 보내지 않는다
+            resources.unknown(claim)
+            raise ManualRequiredError(
+                f"게시됐는지 알 수 없습니다. Buffer에서 확인하세요. 영상 자산 ID: {entry.asset_id}"
+            )
+        resources.done(claim, post_id)
+        videos.save_publication(request, "SCHEDULED", buffer_post_id=post_id)
+        return _pending(request, post_id)
 
     def _send(
         self,
         path: Path,
-        due: datetime,
+        due: datetime | Immediately,
         request: PublicationRequest,
         sent: resources.Sent,
         before_create: Callable[[], None],
@@ -185,6 +225,11 @@ class BookingNode:
             )
             if not isinstance(post_id, str) or not re.fullmatch(r"\S+", post_id):
                 raise ManualRequiredError("Buffer 예약 ID를 확인할 수 없습니다.")
+        except ScheduleExpired:
+            # 그래프를 오류로 멈춰 화면과 알림에 이유가 남게 한다. 게시물은 만들지 않았다.
+            resources.rejected(sent)
+            videos.save_publication(request, "FAILED")
+            raise
         except (FatalError, RetryableError):
             # Publisher 계약상 예약 생성 전의 실패다. 의도는 감사 기록으로 보존한다.
             resources.rejected(sent)
@@ -198,7 +243,7 @@ class BookingNode:
             raise ManualRequiredError("Buffer에 예약됐는지 사람이 확인해야 합니다.") from None
         resources.done(sent.claim, post_id)
         videos.save_publication(request, "SCHEDULED", buffer_post_id=post_id)
-        return {"buffer_post_id": post_id, "publication": "PENDING"}
+        return _pending(request, post_id)
 
     def _resume(self, s: State, request: PublicationRequest, claim: resources.Claim) -> Update:
         entry = _ledger(request)
@@ -213,8 +258,18 @@ class BookingNode:
         if entry.buffer_post_id is None:
             # 외부 작업 결과를 쓴 뒤 게시 원장 또는 체크포인트를 쓰기 전에 멈췄다.
             videos.save_publication(request, "SCHEDULED", buffer_post_id=post_id)
-            return {"buffer_post_id": post_id, "publication": "PENDING"}
-        return {"buffer_post_id": post_id, **_result_update(entry, request)}
+            return _pending(request, post_id)
+        return {**_pending(request, post_id), **_result_update(entry, request)}
+
+
+def _pending(request: PublicationRequest, post_id: str) -> Update:
+    update: Update = {"buffer_post_id": post_id, "publication": "PENDING"}
+    if request.publish_asap:
+        entry = _ledger(request)
+        if entry is None or entry.scheduled_at is None:
+            raise ManualRequiredError("바로 올리기의 게시 요청 시각을 확인하세요.")
+        update["scheduled_at"] = entry.scheduled_at.isoformat()
+    return update
 
 
 @dataclass(frozen=True)
@@ -298,7 +353,7 @@ def _result_update(
     entry: videos.Publication, request: PublicationRequest, moved: datetime | None = None
 ) -> Update:
     if entry.status == "SCHEDULED":
-        due = moved or datetime.fromisoformat(request.publish_at)
+        due = moved or entry.scheduled_at or datetime.fromisoformat(request.publish_at)
         now = datetime.now(UTC)
         check_at = due if due > now else now + timedelta(minutes=1)
         return {"publication": "PENDING", "next_check_at": check_at.isoformat()}

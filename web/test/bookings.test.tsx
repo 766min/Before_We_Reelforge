@@ -98,3 +98,11 @@ test("팀원은 보기만 한다", () => {
   expect(screen.queryByText("승인 전")).toBeNull();
   expect(screen.queryAllByRole("button")).toEqual([]);
 });
+
+test("바로 올리기는 요청한 시각을 확인 중으로 보이고 바꾸는 버튼이 없다", () => {
+  const asked = work("즉시", { publish_at: null, requested_at: "2099-12-25T09:30:00Z" });
+  open("ADMIN", undefined, [asked]);
+  screen.getByText(/바로 게시를 요청해 확인 중이에요/);
+  expect(screen.queryByText(/에 올라가요/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /시각 바꾸기|예약 취소/ })).toBeNull();
+});
