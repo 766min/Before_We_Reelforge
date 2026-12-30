@@ -194,9 +194,9 @@ def check(raw: Any, scene: Scene, captions: int, corpus: str) -> _Scene:
     for shot in made.shots:
         _require(shot.on in ("all", "actor") or shot.on in props, "shot")
         _require(shot.other in (None, "actor") or shot.other in props, "shot")
-        for name in (shot.on, shot.other):
-            if prop := props.get(name or ""):  # 빈자리를 비추지 않는다
-                born, gone = prop.caption or 0, removed.get(prop.id, captions)
+        for target in (shot.on, shot.other):
+            if shown := props.get(target or ""):  # 빈자리를 비추지 않는다
+                born, gone = shown.caption or 0, removed.get(shown.id, captions)
                 _require(born <= shot.caption <= gone, "hidden")
     return made
 
