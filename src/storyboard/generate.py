@@ -9,6 +9,7 @@ from typing import Any
 from common.exceptions import FatalError, RetryableError
 from ports.llm import SplitPrompt, TextGenerator
 from ports.prompt import Prompt, PromptRef
+from ports.tracing import TraceScope, generate_with_trace
 
 from .pilot import (
     CHANNEL,
@@ -56,6 +57,22 @@ def same_guides(previous: dict[str, Any], persona_version: str) -> bool:
         TEMPLATE_VERSION,
         persona_version,
     )
+
+
+def _trace_scope(data: PilotInput) -> TraceScope | None:
+    if old := data.revision:
+        return TraceScope(
+            step="revise-storyboard",
+            target_id=old.candidate_id,
+            version=old.previous_version,
+        )
+    # 입력 검증에서 모든 근거가 같은 TIL 판본을 가리키는지 확인했다.
+    til_id, raw_version = data.sources[0].ref.split("#", 1)[0].split("@")
+    try:
+        version = int(raw_version)
+    except ValueError:
+        return None
+    return TraceScope(step="generate-storyboard", target_id=til_id, version=version)
 
 
 def generate_storyboard(
@@ -108,7 +125,8 @@ def generate_storyboard(
         if may_send(text) is not True:
             raise FatalError("콘티 입력을 외부 AI에 보낼 수 없습니다.")
         try:
-            output = parse_output(llm.generate(text), data.sources, on_invalid=remember)
+            answer = generate_with_trace(llm, text, _trace_scope(data))
+            output = parse_output(answer, data.sources, on_invalid=remember)
             break
         except RetryableError:
             retries += 1

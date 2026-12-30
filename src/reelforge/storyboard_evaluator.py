@@ -21,6 +21,7 @@ from ports.storyboards import (
     StoredStoryboard,
     StoryboardEvaluationStore,
 )
+from ports.tracing import TraceScope, generate_with_trace
 from storyboard.generate import load_persona, make_candidate_id, same_guides
 from storyboard.pilot import PilotInput, validate_saved
 
@@ -425,7 +426,13 @@ class StoryboardEvaluator:
             if not check.allowed:
                 raise ManualRequiredError(f"콘티 평가 전송을 차단했습니다: {check.reason}")
             try:
-                answer = self.model.llm.generate(prompt)
+                answer = generate_with_trace(
+                    self.model.llm,
+                    prompt,
+                    TraceScope(
+                        step="evaluate-storyboard", target_id=row.candidate_id, version=row.version
+                    ),
+                )
             except (RetryableError, TimeoutError):
                 raise RetryableError("콘티 평가 모델 호출을 다시 시도해야 합니다.") from None
             except FatalError:

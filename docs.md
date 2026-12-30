@@ -8,7 +8,7 @@ V1에서는 다음 흐름을 목표로 한다. 정상 흐름에서는 정제된 
 |---|---|---|
 | TIL 수집·정제 | [#104]는 대주제별로 원문을 정제하고 평가 근거를 채택 단계에 전달한다. [#99]의 원문과 첫 정제본 자동 비교는 kssk3님이 맡는다. [#86]은 최신 평가(READY·CLEAR), 모든 원문의 공유 허용, 판본·파일 해시·근거 일치 등 필수 검사를 먼저 한다. 실패하면 관리자도 채택할 수 없다. 검사 후 원문 비교를 통과하고 반려 이력이 없으면 자동 채택한다. 비교 결과가 없거나 불확실할 때, 누락·새 오류가 의심될 때, 반려 이력이 있을 때, 또는 새 실행에서 다시 정제한 `v2` 이상 판본(`revision` 없음, 이전 판·초기 판본 모두 `CLEAR`)일 때는 이전 실행의 원문 비교로 자동 채택하지 않고 관리자가 확인한다. **자동 채택 후** 같은 실행에서 같은 판본을 다시 평가하거나 채택 근거가 바뀌면 필수 검사를 통과해도 [관리자가 다시 확인한다](docs/architecture/graph-design.md#til-채택과-관리자-확인). | [채택 결정](docs/schema.md#til-채택-결정) · [채택 단계](src/reelforge/adoption_node.py) |
 | 콘티 생성·개선·선정 | [#105]에서 정제본을 화자별 콘티로 만들고 [#18]에서 평가 이력과 제작 인계 조건을 확인한다. 최초 통과작 중 단독 최고점은 자동 선정하고 최고점 동점은 팀장이 고른다. 일반 후보가 탈락해 통과작이 없으면 [#122]의 마스터 경로로 넘어간다. | [평가와 개선](evals/README.md) · [분기 예시](docs/architecture/graph-design.md#판정-예시) |
-| 이용자·관리자 화면 | 766min님이 [이용자 화면 #45](https://github.com/766min/Before_We_Reelforge/issues/45)과 [관리자 화면 #46](https://github.com/766min/Before_We_Reelforge/issues/46)을 모두 맡는다. | [로그인과 권한](docs/login.md) |
+| 이용자·관리자 화면 | 766min님이 [이용자 화면 #45](https://github.com/766min/Before_We_Reelforge/issues/45)과 [관리자 화면 #46](https://github.com/766min/Before_We_Reelforge/issues/46)을 모두 맡는다. | [로그인과 권한](docs/login.md) · [콘티 제작 차단 안내](docs/selection-reasons.md) |
 | 완성 영상 확인·예약·게시 | [#103]은 판본별 결정과 게시 결과 저장, [#47]은 승인한 영상의 예약과 게시 결과 확인을 다룬다. 영상 승인과 예약 운영은 팀장 역할(ADMIN)을 가진 사용자가 담당한다. 현행 권한상 팀원(USER)도 품질 검사를 통과한 영상을 승인하고 게시 시각을 정할 수 있다. 재제작·콘티 수정 요청·폐기는 팀장만 가능하다. | [역할별 처리](src/reelforge/graph.py) · [권한 표](docs/schema.md) |
 
 ### 콘티 선정과 제작의 경계
@@ -40,6 +40,7 @@ V1에서는 다음 흐름을 목표로 한다. 정상 흐름에서는 정제된 
 | 필드와 판본 규칙 확인 | [데이터별 항목](docs/schema.md#3-데이터별-항목) | [공통 계약](src/reelforge/contracts/) · [계약 테스트](tests/contracts/) | 식별자는 [ID와 버전](docs/schema.md#2-id와-버전-규칙), 합의 여부는 [미정 항목](docs/schema.md#8-확인이-필요한-내용) | 필드 정의, 생산·소비 단계와 [검증 사례](docs/schema.md#7-구현할-때-필요한-테스트) |
 | DB 표 추가·변경 | [표를 추가하거나 바꾸기](docs/database.md#표를-추가하거나-바꾸기) | [적용 순서](src/adapters/migrate.py) · [마이그레이션 테스트](tests/adapters/test_migrate.py) | 기존 DB의 `0008` 적용 전 [응답 순번 중복 확인](docs/database.md#응답-순번-중복-확인), 저장 위치까지 바뀌면 [저장 위치](docs/schema.md#1-저장-위치) | 새 파일과 적용 방법, 필드 계약. dev에 병합한 SQL은 보존 |
 | Drive 파일이나 Notion 행의 중복 저장 조사 | [Drive 호출](docs/drive.md#코드에서-쓰기) 또는 [Notion 호출](docs/notion.md#코드에서-쓰기) | [저장 처리](src/adapters/save_once.py) · [저장 테스트](tests/adapters/test_save_once.py) | 저장소 간 필드가 다르면 [저장 항목 대조표](docs/BEF-34-storage-mapping.md) | 재시도 시 기존 항목을 찾는 기준과 저장 위치 |
+| MCP 호출이 왜 실패했는지 확인 | [MCP 호출 실패 기록](docs/mcp-diagnostics.md) | [진단 기록](src/adapters/mcp_log.py) · [진단 테스트](tests/adapters/test_mcp_log.py) | 실패 분기와 재시도는 [호출 처리](src/adapters/mcp_call.py) | 도구·코드 목록과 로그 항목 |
 | 게시 예약 결과 확인 | [Buffer 호출](docs/buffer.md#코드에서-쓰기) | [어댑터](src/adapters/buffer.py) · [예약 테스트](tests/adapters/test_buffer.py) | 결과가 불명확하면 [실행 기록](docs/database.md#실행-기록-보기) | 예약·게시 시각 구분과 확인이 필요한 상태 |
 | 음성 생성이 멈춘 원인 확인 | [멈추는 경우](docs/voice.md#멈추는-경우) | [음성 단계](src/reelforge/voice_node.py) · [음성 테스트](tests/test_voice_node.py) | 재시도 전 [비용과 보관](docs/voice.md#비용과-보관) | 시간표 허용 조건과 재시도 기준 |
 | 페르소나 누락이나 화면 넘침으로 멈춘 실행 다시 잇기 | [멈춘 실행 다시 잇기](docs/video.md#멈춘-실행-다시-잇기) | [복구 API](src/reelforge/recovery_api.py) · [재개 테스트](tests/test_resume_stage.py) | 다른 오류로 멈췄으면 [실행 기록](docs/database.md#실행-기록-보기) | 다시 돌릴 수 있는 오류와 확인 조건 |

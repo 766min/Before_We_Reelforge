@@ -1,7 +1,9 @@
 """M02와 M03. 음성은 M01이 가짜 음성으로 만든 것이고, 그리는 일만 흉내 낸다."""
 
 import json
+import logging
 import os
+import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -121,7 +123,10 @@ def studio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Studio:
     return made
 
 
-def test_timeline_is_written_next_to_the_voice(studio: Studio) -> None:
+def test_timeline_is_written_next_to_the_voice(
+    studio: Studio, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    caplog.set_level(logging.INFO, logger="adapters.video")
     s = studio.spoken()
     update = studio.timeline(s)
 
@@ -135,6 +140,8 @@ def test_timeline_is_written_next_to_the_voice(studio: Studio) -> None:
         " ".join(line.split()) for line in LINES
     ]
     assert update["caption"] == studio.world.body["caption"]
+    (measurement,) = capsys.readouterr().err.splitlines()
+    assert re.fullmatch(r"video_stage stage=timeline duration_ms=\d+ error_kind=none", measurement)
     assert studio.timeline(s) == update  # 멈췄다 다시 돌아도 같은 파일이다
 
 
@@ -305,7 +312,7 @@ def test_production_duration_includes_pauses(
 
 
 def test_graph_goes_from_storyboard_to_approval(studio: Studio) -> None:
-    """실제 그래프의 M01, M02, M03 자리에 넣는다. 다시 만들면 음성부터 새 버전으로 만든다."""
+    """실제 그래프의 M01, M02, M03 자리에 넣는다. 다시 만들면 음성은 옮겨 쓴다."""
     run = graph(studio).start()
     assert run.waiting["stage"] == "H02"
     assert (run.waiting["caption"], run.waiting["channel_id"]) == ("설명", "channel-1")

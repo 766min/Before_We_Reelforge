@@ -195,6 +195,7 @@ test("팀장은 이유를 적어 다시 만들게 한다", async () => {
   render(<Page />);
   fireEvent.click(await screen.findByRole("button", { name: "영상 확인" }));
   fireEvent.click(await screen.findByLabelText("영상만 다시 만들기"));
+  expect(screen.getByText(/음성은 그대로 쓰고/)).toBeTruthy();
   fireEvent.change(screen.getByLabelText("이유"), { target: { value: "자막이 잘려요" } });
   fireEvent.click(screen.getByRole("button", { name: "영상만 다시 만들기" }));
   await screen.findByRole("button", { name: "지금 상태 보기" });

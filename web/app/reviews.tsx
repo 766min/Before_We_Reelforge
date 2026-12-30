@@ -168,6 +168,12 @@ function Card({
             />
           </label>
         )}
+        {decision === "redo_video" && (
+          <p>
+            콘티와 음성 설정이 같으면 음성은 그대로 쓰고 영상만 새로 만들어요. 바뀌었거나 음성
+            파일을 확인할 수 없으면 해당 음성은 다시 합성해요.
+          </p>
+        )}
         {!approves && (
           <label className="field">
             이유
