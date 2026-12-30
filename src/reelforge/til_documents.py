@@ -6,7 +6,7 @@ import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import replace
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import psycopg
 
@@ -372,18 +372,42 @@ def _check_shared(
     return evaluation
 
 
+def source_document_id(reader: AdoptionEvidenceReader, namespace: str, source_id: str) -> str:
+    """원문의 Documents `Document ID`.
+
+    `source_id`는 DB마다 S01부터 발급해, 팀이 같이 쓰는 Notion에서는 다른 DB의 원문과 겹친다.
+    새 원문에는 첫 판본 업로드 행으로 만든 값을 붙인다. 이 DB의 작업 기록에 예전 ID로 보낸
+    흔적이 있는 원문은 모든 판본이 예전 ID를 그대로 쓴다. 결과를 모르는 요청도 포함해,
+    사람이 확인하기 전에는 새 ID로 옮기지 않는다.
+    """
+    legacy = f"SRC::{namespace}::{source_id}"
+    first = reader.find_source(namespace, source_id, "r1")
+    if first is None:
+        raise ManualRequiredError(f"원문의 첫 판본이 없습니다: {source_id}")
+    version, source = 1, cast("uploads.Source | None", first)
+    while source is not None:
+        work = reader.read_resource(resources.operation_key("notion", "documents", legacy, version))
+        if work is not None and work.status != "PENDING":  # PENDING은 보낸 적이 없다
+            return legacy
+        version += 1
+        source = reader.find_source(namespace, source_id, f"r{version}")
+    # DB를 복제하거나 옮겨도 같고, 다른 DB에서 올린 원문과는 다르다
+    origin = f"{first.upload_id}/{first.file_number}"
+    return f"{legacy}::{hashlib.sha256(origin.encode()).hexdigest()[:16]}"
+
+
 def _source_details(
     reader: AdoptionEvidenceReader, namespace: str, source_id: str, revision: str
 ) -> tuple[int, str, str, str, str | None]:
     if not re.fullmatch(r"r[1-9][0-9]*", revision):
         raise ManualRequiredError(f"원문의 revision이 시스템이 발급한 형식이 아닙니다: {source_id}")
     version = int(revision[1:])
-    document_id = f"SRC::{namespace}::{source_id}"
     source = reader.find_source(namespace, source_id, revision)
     if source is None or source.status != "SAVED" or not source.drive_file_id:
         raise ManualRequiredError(f"저장을 마친 원문이 아닙니다: {source_id}@{revision}")
     before = reader.find_source(namespace, source_id, f"r{version - 1}") if version > 1 else None
     prev_rev = before.revision if before and before.status == "SAVED" else None
+    document_id = source_document_id(reader, namespace, source_id)
     return version, document_id, source.drive_file_id, source.sha256, prev_rev
 
 
@@ -515,16 +539,67 @@ def _verify_saved_page(
         and work.content_hash == expected_hash
     ):
         try:
-            row = records.read(
-                "Documents", {"Document ID": document_id, "Version": version}, work.external_id
-            )
-            _same_content("Documents", row, values)
-            _check_drive_url(row, file_id)
+            row = _read_saved_row(records, document_id, version, values, file_id, work.external_id)
         except ManualRequiredError:
             _mark_doc_unknown(document_id, version, expected_hash)
             raise
         return work.external_id, row
     return None
+
+
+def _read_saved_row(
+    records: RecordStore,
+    document_id: str,
+    version: int,
+    values: Values,
+    file_id: str,
+    page_id: str,
+) -> dict[str, Any]:
+    row = records.read("Documents", {"Document ID": document_id, "Version": version}, page_id)
+    _same_content("Documents", row, values)
+    _check_drive_url(row, file_id)
+    return row
+
+
+def check_saved_source(
+    reader: AdoptionEvidenceReader,
+    records: RecordStore,
+    namespace: str,
+    source_id: str,
+    revision: str,
+) -> None:
+    """끝난 원문 작업이 P04의 저장 검증을 지나는지 본다. 작업 기록과 행을 바꾸지 않는다.
+
+    끝난(`DONE`) 기록이 없으면 아무것도 보지 않는다. 다르면 ManualRequiredError다.
+    """
+    document_id = source_document_id(reader, namespace, source_id)
+
+    def saved(number: int) -> resources.Record | None:
+        return reader.read_resource(
+            resources.operation_key("notion", "documents", document_id, number)
+        )
+
+    work = saved(int(revision[1:]))
+    if work is None or work.status != "DONE":
+        return
+    # 저장을 마치지 못한 원문은 끝난 작업이 있을 때만 문제다
+    version, _, file_id, sha256, prev_rev = _source_details(reader, namespace, source_id, revision)
+    parent_id = records.source_id("Documents")
+    previous = None
+    if prev_rev:
+        before = saved(int(prev_rev[1:]))
+        if before is None or before.status != "DONE" or before.parent_id != parent_id:
+            raise ManualRequiredError("이전 판본의 끝난 작업 기록이 없거나 데이터 소스가 다릅니다.")
+        previous = before.external_id
+    values, expected_hash = _prepare_save(
+        _raw_values(document_id, version, source_id, revision), file_id, sha256, previous
+    )
+    if work.parent_id != parent_id:
+        raise ManualRequiredError("작업 기록의 데이터 소스가 지금 설정과 다릅니다.")
+    if work.content_hash != expected_hash:
+        raise ManualRequiredError("저장 값 해시가 원장과 다릅니다(이전 판본 연결 포함).")
+    assert work.external_id  # DONE이면 DB 제약으로 있다
+    _read_saved_row(records, document_id, version, values, file_id, work.external_id)
 
 
 def _has_valid_drive_url(row: dict[str, Any], file_id: str) -> bool:

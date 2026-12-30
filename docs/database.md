@@ -222,6 +222,51 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
 - 응답을 받지 못해 다시 부를 때는 같은 `upload_id`를 씁니다. 줄이 늘지 않습니다. 다른 사람이나 다른 파일, 다른 수정 대상, 다른 대주제에 쓰면 거절합니다. 이미 다른 원문으로 등록한 내용을 수정본으로 올리거나 같은 바이트를 다른 대주제로 올려도 거절합니다. 모두 `UploadConflict`이고 새 줄이 남지 않으며, `POST /uploads`는 저장 장애(500)와 구분해 409로 답합니다.
 - `user_id`는 로그인한 사용자의 서버 측 인증 정보에서 가져옵니다. `uploaded_by`와 `sharing_decided_by`는 `users.user_id`를 참조합니다. 공유 여부는 올린 사람이 직접 확인했을 때만 `ALLOWED`나 `FORBIDDEN`으로 넘기고, 아니면 `UNKNOWN`입니다.
 
+### 원문의 Notion Document ID
+
+원문 번호(`S01`)는 DB마다 따로 발급합니다. 팀이 같이 쓰는 Notion Documents에서 다른 DB의 원문과 겹치지 않게, RAW 행의 `Document ID`는 아래처럼 정합니다. 업로드 기록의 번호와 저장한 Markdown은 바뀌지 않습니다.
+
+| 이 DB의 작업 기록(`external_resources`) | `Document ID` |
+|---|---|
+| 그 원문의 어느 판본이든 예전 ID로 `SENT`, `DONE`, `UNKNOWN` | `SRC::upload::S01` (기존 행, 링크, 다음 판본까지 그대로) |
+| 없거나 `PENDING`(보낸 적 없음)뿐 | `SRC::upload::S01::{16자리}` |
+
+16자리는 첫 판본 업로드 행의 `upload_id`와 `file_number`의 SHA-256 앞부분입니다. DB를 복제하거나 옮겨도 같습니다. 기존 번호를 다시 발급하거나 기존 Notion 행과 Drive 파일을 고치지 않습니다.
+
+DB, Notion, Drive가 맞는지는 아래로 확인합니다. 세 곳에 쓰지 않으며 파일 이름과 올린 사람은 출력하지 않습니다. 원문마다 Notion 조회를 쓰므로 조회 한도가 있으면 원문 ID를 지정합니다. 끝난(`DONE`) 작업은 P04 저장 검증과 같이 기록한 페이지 ID, 데이터 소스, 저장 값 해시, 이전 판본 연결까지 대조합니다. 다르거나, 지정한 원문 ID가 이 DB에 없으면 `점검 필요`로 표시하고 종료 코드 1을 냅니다.
+
+```bash
+uv run python scripts/check_source_ids.py S01
+```
+
+#### 다른 DB의 행과 겹쳐 `UNKNOWN`이 된 원문
+
+예전 코드가 `SRC::upload::S01`로 등록하려다 다른 DB의 행을 만나면 작업 기록이 `UNKNOWN`으로 남고, 새 코드도 계속 멈춥니다. **기본은 `UNKNOWN`을 그대로 두는 것입니다.** `UNKNOWN`에 페이지 ID가 없다는 것은 외부 생성 결과를 확인하지 못했다는 뜻일 뿐, Notion의 기존 행이 남의 것이라는 뜻이 아닙니다. 점검 결과만으로는 지우지 않습니다.
+
+원장 복구는 **운영 DB를 고치는 일이라 아래 근거를 모두 갖추고 팀 승인을 받은 뒤** 사람이 합니다. 하나라도 확인할 수 없으면 `UNKNOWN`을 유지합니다.
+
+1. 이 DB를 쓰는 실행 서버와 관련 실행을 모두 멈춥니다. 복구를 마칠 때까지 다시 켜지 않습니다.
+2. 점검을 다시 실행해 예전 ID가 `작업 기록 UNKNOWN, Notion 다른 파일의 행`인지 확인합니다. `UNKNOWN(페이지 ID 있음)`, `읽지 못함`(행이 여러 개, 휴지통 등), `행 없음`, `일치`이면 지우지 않습니다.
+3. 그 행이 다른 작업의 것임을 생성 이력으로 확인합니다.
+   - 다른 DB의 `external_resources`에 그 페이지 ID로 끝난(`DONE`) 작업이 있고, 행의 `Drive File ID`가 그 DB의 파일이어야 합니다.
+   - 이 DB 작업의 `sent_at` 뒤에 이 DB의 파일로 만든 행이 Notion(휴지통 포함)에 없어야 합니다. 페이지의 생성 시각과 변경 이력도 대조합니다.
+4. 같은 원문의 예전 ID 작업 기록에 `DONE`이나 `SENT`가 없는지 확인합니다. 있으면 지우지 않습니다.
+5. 확인한 근거와 지울 행의 내용을 남기고 DB를 백업한 뒤, 해당 행만 지웁니다. `UNKNOWN`인 판본마다 `v1`을 바꿔 실행하고, 지운 행이 1개가 아니면 되돌립니다.
+
+```sql
+delete from external_resources
+ where status = 'UNKNOWN' and external_id is null and operation_key = 'notion:documents:SRC::upload::S01:v1';
+```
+
+6. 점검을 다시 실행해 상태를 확인한 뒤 실행 서버를 켜고, 멈췄던 등록을 다시 실행합니다. 새 ID로 행이 만들어지면 점검을 한 번 더 실행합니다.
+
+알려진 한계:
+
+- 정제본의 `TIL-{분류}-{번호}`도 DB마다 발급합니다. 두 DB의 정제본 ID가 같으면 다른 내용을 덮어쓰지 않고 멈추며, 이 절의 방법으로는 풀리지 않습니다.
+- `external_resources` 없이 업로드 기록만 옮긴 DB는 예전에 만든 행을 알아보지 못해 새 ID의 행을 하나 더 만듭니다. 두 표는 함께 옮깁니다.
+- 예전 ID로 등록한 뒤 복제한 두 DB가 같은 원문을 각각 고치면 새 판본은 여전히 겹쳐 멈춥니다.
+- 같은 DB를 쓰는 실행 서버는 함께 새 코드로 바꿉니다. 예전 코드는 예전 ID로 행을 만듭니다.
+
 ### 학습 질문 등록과 원문 연결 (`0015_learning_topics.sql`, 이후 `0021`로 대체)
 
 > 이 절은 `0015_learning_topics.sql` 도입 당시의 자유 입력 질문 모델을 기록한 이력입니다. 현재 운영 구조는 [대주제 단일 체계 통일 (`0021_category_topics.sql`)](#대주제-단일-체계-통일-0021_category_topicssql)이 대체하며, `create`, `validate_new`, `TopicConflict`와 `question` 필수·고유 제약은 제거되었습니다.
