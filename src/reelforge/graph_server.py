@@ -1,12 +1,13 @@
 """환경 변수의 설정으로 A01~F01 그래프, 스케줄러, 답을 받는 API를 한 앱에 켠다."""
 
 import json
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 
 from fastapi import FastAPI
 
-from adapters import learning_topics
+from adapters import learning_topics, videos
 from adapters.bookings import BookingCards, BufferBookings
 from adapters.drive import DriveFiles
 from adapters.elevenlabs import _VOICES
@@ -17,13 +18,20 @@ from common.config import langfuse_base_url, optional, require
 from common.exceptions import FatalError
 
 from .booking_api import booking_router
+from .notices import PublishedPost, SharingCheck
 from .pipeline import _evidence, production_build, services_from_env
+from .publication_flow import _reviewed
 from .recovery_api import recovery_router
 from .recovery_wiring import PrivateVideoStorage
 from .review_api import review_router
+from .runs import NoticeBuild
 from .selection_api import selection_router
 from .server_wiring import GraphAppConfig, create_graph_app
+from .state import State
+from .storyboard_evaluator import confirm_current_til_sharing
+from .storyboard_node import AdoptedTil
 from .til_pipeline import build_til_nodes_from_env, model_from_env
+from .til_reader import TilReader
 from .topic_discovery import TopicDiscoveryRunner
 
 PROMPT_LABEL = "REELFORGE_PROMPT_LABEL"
@@ -88,6 +96,7 @@ def graph_app_from_env() -> FastAPI:
         video_folder=video_folder,
         cleanup_enabled=cleanup_enabled,
     )
+    build = NoticeBuild(build, PublicationSharing(TilReader(_evidence(til), files)))
     find_body = StoryboardBodies(files, storyboards_folder_id).find_body
     return create_graph_app(
         GraphAppConfig(
@@ -125,3 +134,35 @@ def _approved_destinations() -> frozenset[tuple[str, str]]:
     if not all(service and project for service, project in pairs):
         raise FatalError("APPROVED_DESTINATIONS는 서비스/프로젝트를 쉼표로 나눠 적어야 합니다.")
     return frozenset(pairs)
+
+
+class PublicationSharing:
+    """공개 조회는 동일 게시물의 현재 공개 상태를 확인한 경우에만 그 식별값을 반환한다."""
+
+    def __init__(
+        self,
+        read_til: Callable[[State], AdoptedTil],
+        public_post: Callable[[PublishedPost], PublishedPost | None] | None = None,
+    ) -> None:
+        self.read_til = read_til
+        self.public_post = public_post
+
+    def __call__(self, state: State, post: PublishedPost) -> SharingCheck | None:
+        # Buffer의 sent와 externalLink만으로는 계정 공개 여부를 판단할 수 없다.
+        if self.public_post is None:
+            return None
+        _reviewed(state)
+        record = videos.publication(post.run_id)
+        if (
+            record is None
+            or record.status != "PUBLISHED"
+            or (record.run_id, record.approval_digest, record.buffer_post_id, record.permalink)
+            != (post.run_id, post.approval_digest, post.buffer_post_id, post.permalink)
+        ):
+            return None
+        if self.public_post(post) != post:
+            return None
+        til = self.read_til(state)
+        if til.sha256 != state["til_sha256"] or not confirm_current_til_sharing(state, til):
+            return None
+        return SharingCheck(post, True, True)

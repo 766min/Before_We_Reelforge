@@ -7,6 +7,7 @@
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from typing import Any, cast
@@ -25,7 +26,7 @@ from ports.notifier import Notifier
 
 from .contracts.publication import PublicationRequest
 from .graph import approval_digest, run_status
-from .notices import CheckSharing, Notice, notice_for
+from .notices import CheckSharing, Notice, PublishedPost, SharingCheck, notice_for
 from .state import HumanAnswer, Input, State
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,17 @@ logger = logging.getLogger(__name__)
 type Graph = CompiledStateGraph[State, None, State, State]
 # 저장소를 받아 build_graph(..., checkpointer=저장소)를 돌려주는 함수
 type Build = Callable[[BaseCheckpointSaver[Any]], Graph]
+
+
+@dataclass(frozen=True)
+class NoticeBuild:
+    """기존 그래프 생성과 발송 시점의 읽기 전용 검사를 함께 전달한다."""
+
+    build: Build
+    check: Callable[[State, PublishedPost], SharingCheck | None]
+
+    def __call__(self, saver: BaseCheckpointSaver[Any]) -> Graph:
+        return self.build(saver)
 
 
 class StaleAnswerError(FatalError):
@@ -105,7 +117,7 @@ def answer(
                     on_adopted=on_adopted,
                 )
             finally:
-                notice = _stopped(graph, config, run_id)
+                notice = _stopped(graph, config, run_id, build=build)
     finally:
         # 전송이 오래 걸려도 그사이 온 답을 막지 않도록 실행의 잠금을 푼 뒤 보낸다
         if notice:
@@ -162,7 +174,7 @@ def _open(run_id: str, build: Build, notifier: Notifier) -> Iterator[tuple[Graph
             try:
                 yield graph, config
             finally:
-                notice = _stopped(graph, config, run_id)
+                notice = _stopped(graph, config, run_id, build=build)
     finally:
         # 전송이 오래 걸려도 그사이 온 답을 막지 않도록 실행의 잠금을 푼 뒤 보낸다
         if notice:
@@ -174,7 +186,12 @@ def _send_notice(notifier: Notifier, run_id: str, notice: Notice) -> None:
 
 
 def _stopped(
-    graph: Graph, config: RunnableConfig, run_id: str, *, check_sharing: CheckSharing | None = None
+    graph: Graph,
+    config: RunnableConfig,
+    run_id: str,
+    *,
+    build: Build | None = None,
+    check_sharing: CheckSharing | None = None,
 ) -> Notice | None:
     """멈춘 상태를 남기고, 아직 보내지 않은 알림이 있으면 돌려준다.
 
@@ -192,6 +209,8 @@ def _stopped(
                 _record_review(cast(State, snapshot.values))
             except Exception:
                 logger.warning("영상 검수를 남기지 못함: 실행 ID %s", run_id, exc_info=True)
+        if isinstance(build, NoticeBuild):
+            check_sharing = partial(build.check, cast(State, snapshot.values))
         notice = notice_for(snapshot, check_sharing=check_sharing)
         node = snapshot.next[0] if snapshot.next else "END"
         if notice and run_records.claim_notice(run_id, node, notice.key):
