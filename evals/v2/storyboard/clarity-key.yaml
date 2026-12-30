@@ -1,0 +1,120 @@
+- id: volume-good
+  line: 1
+  pair: volume
+  speaker: doldori
+  topic: 컨테이너를 지우면 그 안에 쓴 파일은 어떻게 될까?
+  answer: 안에만 쓴 파일은 사라지고, 남길 파일은 볼륨에 저장한다.
+  expected:
+    result: PASS
+    gate: null
+    location: ''
+    defect: null
+    reason: 주제, 인과, 화면 대응, 답이 모두 보이고 화자의 판단 순서가 남는다.
+- id: volume-bad
+  line: 2
+  pair: volume
+  speaker: doldori
+  topic: 컨테이너를 지우면 그 안에 쓴 파일은 어떻게 될까?
+  answer: 안에만 쓴 파일은 사라지고, 남길 파일은 볼륨에 저장한다.
+  expected:
+    result: REVISE
+    gate: Q5
+    location: s2.narration
+    defect: '인과 끊김: 왜 사라지는지 없이 해결책으로 건너뛴다'
+    reason: 파일이 사라지는 일이 빠져 볼륨을 써야 하는 이유를 설명할 수 없다.
+- id: api-good
+  line: 3
+  pair: api
+  speaker: ieum
+  topic: 버튼을 누르면 데이터는 어디서 올까?
+  answer: 앱이 서버에 요청하고 서버가 응답한다. API는 그 약속이다.
+  expected:
+    result: PASS
+    gate: null
+    location: ''
+    defect: null
+    reason: 주제, 인과, 화면 대응, 답이 모두 보이고 화자의 판단 순서가 남는다.
+- id: api-bad
+  line: 4
+  pair: api
+  speaker: ieum
+  topic: 버튼을 누르면 데이터는 어디서 올까?
+  answer: 앱이 서버에 요청하고 서버가 응답한다. API는 그 약속이다.
+  expected:
+    result: REVISE
+    gate: Q4
+    location: s2.visual
+    defect: '대사와 화면 불일치: 보낸다고 말하지만 화면에는 명사만 있다'
+    reason: 누가 어디로 보내는지 화면에 없어 말과 강조 대상이 대응하지 않는다.
+- id: cache-good
+  line: 5
+  pair: cache
+  speaker: suseong
+  topic: 캐시는 왜 빠르고, 무엇을 담아야 할까?
+  answer: 가까운 복사본이라 DB까지 안 가서 빠르다. 옛 값일 수 있으니 자주 찾고 잘 안 바뀌는 데이터를 담는다.
+  expected:
+    result: PASS
+    gate: null
+    location: ''
+    defect: null
+    reason: 주제, 인과, 화면 대응, 답이 모두 보이고 화자의 판단 순서가 남는다.
+- id: cache-bad
+  line: 6
+  pair: cache
+  speaker: suseong
+  topic: 캐시는 왜 빠르고, 무엇을 담아야 할까?
+  answer: 가까운 복사본이라 DB까지 안 가서 빠르다. 옛 값일 수 있으니 자주 찾고 잘 안 바뀌는 데이터를 담는다.
+  expected:
+    result: REVISE
+    gate: template
+    location: s5.narration
+    defect: '답 없음: 질문으로 끝난다'
+    reason: 마지막 장면이 무엇을 캐시에 둘지 답하지 않는다.
+- id: ci-good
+  line: 7
+  pair: ci
+  speaker: ieum
+  topic: CI 영상 검사가 제한 시간을 넘길 것 같을 때 어떻게 줄일까?
+  answer: 확인할 것은 모든 장소가 그려지는지이므로, 장소 수는 두고 장소당 장면 길이를 줄인다.
+  expected:
+    result: PASS
+    gate: null
+    location: ''
+    defect: null
+    reason: 주제, 인과, 화면 대응, 답이 모두 보이고 화자의 판단 순서가 남는다.
+- id: ci-bad
+  line: 8
+  pair: ci
+  speaker: ieum
+  topic: CI 영상 검사가 제한 시간을 넘길 것 같을 때 어떻게 줄일까?
+  answer: 확인할 것은 모든 장소가 그려지는지이므로, 장소 수는 두고 장소당 장면 길이를 줄인다.
+  expected:
+    result: REVISE
+    gate: template
+    location: s1.subtitle
+    defect: '주제 불명: 첫 화면만으로 무엇의 시간인지 알 수 없다'
+    reason: 도입이 주제와 볼 이유를 알리는 일을 하지 못한다.
+- id: gitignore-good
+  line: 9
+  pair: gitignore
+  speaker: master
+  topic: .gitignore에 적은 파일이 왜 계속 올라갈까?
+  answer: 이미 추적 중이기 때문이다. git rm --cached로 추적을 풀어야 하고 옛 커밋에는 남는다.
+  expected:
+    result: PASS
+    gate: null
+    location: ''
+    defect: null
+    reason: 주제, 인과, 화면 대응, 답이 모두 보이고 화자의 판단 순서가 남는다.
+- id: gitignore-bad
+  line: 10
+  pair: gitignore
+  speaker: master
+  topic: .gitignore에 적은 파일이 왜 계속 올라갈까?
+  answer: 이미 추적 중이기 때문이다. git rm --cached로 추적을 풀어야 하고 옛 커밋에는 남는다.
+  expected:
+    result: REVISE
+    gate: speaker
+    location: 전체
+    defect: '화자 사고방식 없음: 이유를 쪼개지 않고 항목을 나열한다'
+    reason: 당연하게 여긴 것을 묻고 조건으로 답하는 흐름이 없다.
