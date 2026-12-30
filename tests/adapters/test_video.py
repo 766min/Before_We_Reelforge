@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import wave
@@ -398,6 +399,21 @@ def test_tiled_title_is_rejected_before_save_and_on_resume(
     with pytest.raises(FatalError):
         make_video(timeline(), audio, "run-1", 1, tmp_path)
     assert hashlib.sha256(made.path.read_bytes()).hexdigest() == made.sha256
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg가 있어야 한다")
+@pytest.mark.parametrize(("period", "repeated"), [(192, False), (41, True)])
+def test_the_installed_ffmpeg_runs_the_repeat_check(
+    period: int, repeated: bool, tmp_path: Path
+) -> None:
+    """옵션이 없어진 ffmpeg에서는 정상 영상도 멈춘다. 그래서 여기서만 진짜 ffmpeg를 부른다."""
+    frame = b"".join(bytes([row % period * (192 // period)]) * 32 for row in range(192))
+    made = tmp_path / "made.mkv"
+    raw = ["-f", "rawvideo", "-pix_fmt", "gray", "-s", "32x192", "-r", "30", "-i", "-"]
+    command = ["ffmpeg", "-v", "error", *raw, "-c:v", "ffv1", str(made)]
+    subprocess.run(command, input=frame * 3, check=True)
+
+    assert ("반복" in video._check_tiles(made, 3)) is repeated
 
 
 def test_incomplete_frame_scan_cannot_pass_qc(
