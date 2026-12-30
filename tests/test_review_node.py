@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 
 import jsonschema  # type: ignore[import-untyped]
 import pytest
@@ -898,7 +899,9 @@ def test_rejected_draft_is_improved_once(weak: Review) -> None:
             "request_id": "R1",
             "problem": LABEL,
             "text": "컨테이너 안의 파일은 `a|b`처럼 사라진다.",
-            "instruction": review_node.ADVICE["UNSUPPORTED"],
+            "instruction": f"{review_node.ADVICE['UNSUPPORTED']} 평가가 본 원문 근거의 종류: "
+            f"{review_node.BASES['DOCUMENT']}.",
+            "cited": [ANY],
         }
     ]
     assert "requests" not in json.loads(weak.asked[1].split("## 입력\n\n")[1])
@@ -907,6 +910,52 @@ def test_rejected_draft_is_improved_once(weak: Review) -> None:
     old, new = ("\n".join(both[name]) for name in ("previous", "revised"))
     assert r"`a\|b`처럼" in old and r"`a\|b`처럼" not in new
     assert refine_node.RECORDS in both["revised"]  # 분리한 내용은 처리 기록에 있다
+
+
+@needs_db
+@pytest.mark.parametrize("fixed", [True, False])
+def test_rewrite_gets_what_the_evaluator_saw_behind_observation_rows(
+    stored: World, made_runs: list[str], fixed: bool
+) -> None:
+    # 모두 지어낸 합성 원문이다. 설정과 설명만 있고 실행 기록은 없다
+    lines = ["제한은 20분으로 둔다.", "0.6초가 0.2초가 된다고 적혀 있다.", "장소는 7개다.", "끝."]
+    stored.sources = [raw(body="\n".join(lines))]
+
+    def draft(kind: str, note: str) -> dict[str, Any]:
+        rows = [
+            evidence(n, first_line=n, last_line=n, confirmation_types=[kind], observation=note)
+            for n in (1, 2, 3)
+        ]
+        facts = [{"text": f"사실 {n}", "evidence": [f"EV-0{n}"]} for n in (1, 2, 3)]
+        found: dict[str, Any] = written(evidence=rows, facts=facts)
+        return found
+
+    stored.answer = draft("direct_observation", "관찰")
+    stored.revised = draft("document_study" if fixed else "direct_observation", "다시 씀")
+    run = drafted(stored, made_runs[0])
+
+    def judge(prompt: str) -> dict[str, Any]:
+        found: dict[str, Any] = judged(prompt)
+        rows = numbers(prompt, "| 직접 관찰 |")
+        found["others"] = [
+            {
+                "draft_line": row,
+                "basis": "DOCUMENT",
+                "support": "UNSUPPORTED",
+                "cited": [cite(first=n, last=n)],
+            }
+            for n, row in enumerate(rows, 1)
+        ]
+        return found
+
+    run.answer = judge
+    result = run.node(run.s)
+    sent = json.loads(stored.asked[1].split("## 입력\n\n")[1])["requests"]
+    assert [each["cited"] for each in sent] == [[line] for line in lines[:3]]
+    assert all("| 직접 관찰 |" in each["text"] for each in sent)
+    assert all(review_node.BASES["DOCUMENT"] in each["instruction"] for each in sent)
+    assert result["til_status"] == ("READY" if fixed else "REJECT")
+    assert len(stored.asked) == 2 and len(run.asked) == 3  # 같은 오류여도 더 부르지 않는다
 
 
 @needs_db

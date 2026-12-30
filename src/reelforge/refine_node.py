@@ -189,22 +189,27 @@ class _Written(_Json):
 
 
 class _InvalidField(ValueError):
-    def __init__(self, field: str, message: str) -> None:
+    def __init__(
+        self, field: str, message: str, category: Literal["invalid", "unconfirmed"] = "invalid"
+    ) -> None:
         super().__init__(message)
         self.field = field
+        self.category = category
 
 
 class _RetryHint(_Json):
     """실행을 재개할 때에도 모델이 쓴 값이나 임의의 키를 다시 보내지 않는다."""
 
     basis: str
-    category: Literal["missing", "json_invalid", "extra_forbidden", "invalid", "evidence"]
+    category: Literal[
+        "missing", "json_invalid", "extra_forbidden", "invalid", "evidence", "unconfirmed"
+    ]
     field: str
 
     @classmethod
     def from_error(cls, basis: str, error: ValueError) -> "_RetryHint":
         if isinstance(error, _InvalidField):
-            return cls(basis=basis, category="invalid", field=error.field)
+            return cls(basis=basis, category=error.category, field=error.field)
         if not isinstance(error, ValidationError):
             return cls(basis=basis, category="evidence", field="evidence")
         first = error.errors(include_input=False, include_context=False, include_url=False)[0]
@@ -246,6 +251,9 @@ PROMPT = """\
 - 원문에 실행 기록이 있을 때만 direct_observation을 쓴다. 문서에서 배운 것은 document_study다.
 - facts에는 확인된 사실만 한 항목에 하나씩, 성립 조건과 함께 쓴다. initial_hypothesis나 unverified
   근거만으로는 쓰지 않고 unverified에 남긴다. 확인된 사실이 없으면 빈 목록으로 둔다.
+- confirmation_types에 initial_hypothesis나 unverified가 하나라도 있는 evidence는 다른 유형이 함께
+  있어도 미확인 근거다. 확인된 부분과 미확인 부분은 evidence를 나눠 적는다. facts의 각 항목과
+  answer_evidence에는 미확인이 아닌 evidence가 하나 이상 있어야 한다.
 - 본문의 주장 끝에는 [EV-01]처럼 근거를 붙인다. answer와 facts의 text에는 붙이지 않는다.
 - visual_requirement는 화면에서 비교해 확인할 차이 한 문장이다. 장면, 자막, 화자는 쓰지 않는다.
 - 원문에 질문이 여러 개면 근거가 가장 분명하고 한두 문장으로 답할 수 있는 질문 하나만 고른다.
@@ -265,7 +273,17 @@ REVISE = """\
 - 고칠 점과 상관없는 사실, 수치, 조건, 예외, 실패 기록은 빼거나 바꾸지 않는다.
 - 고친 곳은 changes에 "정정", "보완", "범위 축소" 가운데 하나로 남긴다. draft의 changes도 지우지
   않는다.
+- requests의 cited는 평가가 그 고칠 점에서 인용한 원문 줄이고, 비어 있으면 인용한 줄이 없다.
+  text가 원문별 근거 표의 줄이면 그 EV 번호의 observation, supports, confirmation_types를 함께 다시
+  확인한다. 원문에 실행 기록이 없으면 direct_observation을 빼고, 문서에서 배운 것이면
+  document_study, 확인할 수 없으면 unverified로 둔다. 미확인이 된 근거에만 기대는 facts는 빼서
+  unverified에 남기고 answer_evidence도 맞춘다.
 """
+# 검증에 걸린 규칙 가운데 위치만으로는 알 수 없는 것. 모델이 쓴 값 없이 고정 문구만 다시 보낸다
+UNCONFIRMED_HINT = (
+    "initial_hypothesis나 unverified가 섞이지 않은 evidence가 없습니다. 원문으로 확인되는 근거를 "
+    "따로 적어 연결하고, 확인할 수 없는 주장은 facts에서 빼 unverified에 남기세요."
+)
 SCHEMA = "\n## 출력 형식(JSON Schema)\n\n"
 
 
@@ -425,6 +443,8 @@ class RefineNode:
             if hint.field not in _Written.model_fields and hint.field != "output":
                 raise ManualRequiredError("저장한 검증 위치를 확인할 수 없습니다.")
             guide += f"\n\n이전 응답 검증 오류: {hint.category} {hint.field}"
+            if hint.category == "unconfirmed":
+                guide += f"\n{UNCONFIRMED_HINT}"
         text = f"{guide}\n\n## 입력\n\n{json.dumps(data, ensure_ascii=False)}"
         refs = tuple(raw.ref for raw in topic.sources)
         started = datetime.now(UTC)
@@ -573,15 +593,17 @@ def numbered(topic: RawTopic) -> list[dict[str, object]]:
     ]
 
 
-def requested(found: EvaluationFindings) -> list[dict[str, str]]:
+def requested(found: EvaluationFindings) -> list[dict[str, object]]:
     """AI에 보낼 고칠 점."""
     findings = {finding.finding_id: finding for finding in found.findings}
+    lines = {evidence.ref: evidence.text for evidence in found.evidence}
     return [
         {
             "request_id": r.request_id,
             "problem": findings[r.finding_id].error_type,
             "text": findings[r.finding_id].description,
             "instruction": r.instruction,
+            "cited": [lines[ref] for ref in findings[r.finding_id].evidence_refs],
         }
         for r in found.requests
     ]
@@ -741,9 +763,11 @@ def _check_evidence(written: _Written, topic: RawTopic) -> _Written:
     }
     # 확인된 사실이 없으면 답도 확인할 수 없다. 그때는 노드가 사람에게 넘긴다
     if any(confirmed.isdisjoint(fact.evidence) for fact in written.facts):
-        raise _InvalidField("facts", "가설이나 미확인 근거만 있는 사실입니다")
+        raise _InvalidField("facts", "가설이나 미확인 근거만 있는 사실입니다", "unconfirmed")
     if written.facts and confirmed.isdisjoint(written.answer_evidence):
-        raise _InvalidField("answer_evidence", "가설이나 미확인 근거만 있는 사실입니다")
+        raise _InvalidField(
+            "answer_evidence", "가설이나 미확인 근거만 있는 사실입니다", "unconfirmed"
+        )
     return written.model_copy(
         update={
             "evidence": evidence,
