@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -14,6 +15,7 @@ from fastmcp import Client
 from fastmcp.client.auth import BearerAuth
 
 from adapters.mcp_call import call, is_id, read_approved, run
+from adapters.mcp_log import carried, failed
 from common.config import require
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from ports.publisher import (
@@ -277,7 +279,7 @@ async def _read(client: Client[Any], tool: str, arguments: dict[str, Any]) -> di
 def publishing_channel() -> str:
     """동기 그래프에서 호출한다. 호출 스레드에 이벤트 루프가 있어도 조회할 수 있다."""
     with ThreadPoolExecutor(1) as pool:
-        return pool.submit(asyncio.run, checked_channel_id()).result()
+        return pool.submit(carried(asyncio.run), checked_channel_id()).result()
 
 
 async def check() -> str:
@@ -292,19 +294,27 @@ async def checked_channel_id() -> str:
         raise FatalError("BUFFER_CHANNEL_ID를 확인하세요.")
     organization_id = require("BUFFER_ORGANIZATION_ID")
     client = connect()
+    started = time.monotonic()
+    tool = ""  # 연결하는 중
     try:
         async with asyncio.timeout(30), client:
-            channel = await _read(client, "get_channel", {"channelId": channel_id})
+            tool = "get_channel"
+            channel = await _read(client, tool, {"channelId": channel_id})
+            tool = "list_posts"
             posts = await _read(
                 client,
-                "list_posts",
+                tool,
                 {"organizationId": organization_id, "channelIds": [channel_id], "first": 1},
             )
-    except ReelforgeError:
+    except ReelforgeError as error:
+        failed(tool, error, started, error=type(error).__name__)
         raise
     except Exception as error:
         # 원래 문구에 키가 섞일 수 있어 종류만 남긴다
-        raise RetryableError(f"Buffer MCP 호출 실패: {type(error).__name__}") from None
+        lost = RetryableError(f"Buffer MCP 호출 실패: {type(error).__name__}")
+        name = type(error).__name__
+        failed(tool or "connect", lost, started, service="buffer", error=name)
+        raise lost from None
     # 게시물이 없으면 빈 목록이 온다. 목록 자체가 없으면 조회한 것으로 보지 않는다
     if not isinstance(posts.get("edges"), list):
         raise FatalError("Buffer list_posts 응답에 게시물 목록이 없어 확인할 수 없습니다.")
