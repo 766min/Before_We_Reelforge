@@ -30,7 +30,12 @@ from ports.records import (
 
 from .contracts.publication import VideoRef
 from .graph import Node, Update
-from .publication_nodes import BookingNode, PublicationResultNode, _approved_request
+from .publication_nodes import (
+    BookingNode,
+    PublicationResultNode,
+    _approved_request,
+    read_booking,
+)
 from .publish_record_node import PublishRecordNode, _page_id
 from .state import State
 
@@ -971,7 +976,45 @@ class PublicationNodes:
 
     def book(self, s: State) -> Update:
         # DONE 복구는 DB 원장만으로 먼저 끝낸다. 새 전송의 검사는 gate가 전후로 수행한다.
-        return self.booking(s)
+        try:
+            update = self.booking(s)
+        except FatalError:
+            self._mark_unbooked(s, "FAILED")
+            raise
+        except ManualRequiredError:
+            self._mark_unbooked(s, "UNKNOWN")
+            raise
+        if update.get("publication") == "FAILED":
+            self._mark_unbooked(s, "FAILED")
+        return update
+
+    def _mark_unbooked(self, s: State, status: str) -> None:
+        """예약하지 못했거나 결과를 모르면 카드가 예약 준비됨으로 남지 않게 적는다.
+
+        적지 못해도 예약 결과는 바꾸지 않는다. UNKNOWN은 보낸 기록이 있을 때만 적는다.
+        """
+        with suppress(ReelforgeError):
+            entry, work = videos.publication(s["run_id"]), read_booking(s)
+            if (work and work.status == "DONE") or (
+                entry.status != status if entry else status == "UNKNOWN"
+            ):
+                return
+            row = self.card.check(s, verify_storyboard=False)
+            if (
+                row.get("Publish Status") not in ("NOT_STARTED", "READY_TO_SCHEDULE")
+                or row.get("Buffer Post ID") not in (None, "")
+                or not _empty_published_evidence(row)
+            ):
+                return
+            _write_publication_status(
+                self.card.records,
+                "Publications",
+                {"Video ID": s["video_id"], "Video Version": s["video_version"]},
+                "Publish Status",
+                status,
+                page_id=_page(s.get("notion_id")),
+                guard=self.card.write_guard(row),
+            )
 
     def finish(self, s: State) -> Update:
         # F01의 원장 검증 → Buffer 조회 → 카드 확인 순서를 유지한다.

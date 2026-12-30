@@ -3,7 +3,8 @@
 import json
 import os
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -35,15 +36,16 @@ from adapters.bookings import BookingCards, BufferBookings, Post
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
-from ports.publisher import PostResult
+from ports.publisher import Immediately, PostResult, ScheduleExpired
 from ports.records import RecordStore
-from reelforge import auth, publication_schedule, runs
+from reelforge import auth, booking_api, publication_schedule, runs
 from reelforge.booking_api import booking_router
 from reelforge.graph import run_status
 from reelforge.publication_flow import build_publication_nodes
 from reelforge.publication_schedule import PublicationCheckRunner
+from reelforge.recovery import inspect_saved_run
 from reelforge.recovery_nodes import RecoverPublicationNode
-from reelforge.state import Input
+from reelforge.state import Input, State
 
 __all__ = ["_registered_storyboard", "run_id"]
 
@@ -90,6 +92,32 @@ class Buffer(Publisher):  # type: ignore[misc]
         return self.saved
 
 
+class Refusing(Buffer):
+    """errors에 담은 오류를 차례로 낸다. BufferPublisher가 만들기 전에 거절하면 FatalError다."""
+
+    def __init__(self, *errors: Exception) -> None:
+        super().__init__()
+        self.errors = list(errors)
+        self.created: list[datetime | Immediately] = []
+
+    def schedule(
+        self,
+        video: Path,
+        sha256: str,
+        caption: str,
+        channel_id: str,
+        publish_at: datetime | Immediately,
+        **kw: Any,
+    ) -> str:
+        if isinstance(publish_at, Immediately):
+            publish_at.record("asset")
+        kw["before_create"]()
+        if self.errors:
+            raise self.errors.pop(0)
+        self.created.append(publish_at)
+        return "post"
+
+
 class CardStore(Cards):  # type: ignore[misc]
     """그래프와 BookingCards가 함께 쓰는 노션 카드. broken이 있으면 취소 상태를 적지 못한다."""
 
@@ -129,9 +157,12 @@ def _notion(cards: CardStore, refuse: list[str]) -> FastMCP[Any]:
 
 
 class Booked:
-    def __init__(self, run_id: str, folder: Path) -> None:
-        self.run_id, self.cards, self.buffer = run_id, CardStore(run_id), Buffer()
+    def __init__(
+        self, run_id: str, folder: Path, buffer: Buffer | None = None, when: str = ""
+    ) -> None:
+        self.run_id, self.cards, self.buffer = run_id, CardStore(run_id), buffer or Buffer()
         self.refuse: list[str] = []
+        self.sent: list[str] = []
         path = folder / "approved.mp4"
         path.write_bytes(CONTENT)
         assessed = {
@@ -174,7 +205,14 @@ class Booked:
             "request_id": waiting.interrupts[0].value["request_id"],
             **{"decision": "approve", "reviewer_id": run_id, "role": "USER"},
         }
-        assert run_status(runs.answer(run_id, reply, build, self)) == "SCHEDULED"
+        if when:
+            reply["publish_at"] = when
+        try:
+            after = run_status(runs.answer(run_id, reply, build, self))
+        except ScheduleExpired:  # 그래프가 B01의 오류로 멈춘다
+            after = "FAILED"
+        refused = ("MANUAL_REQUIRED", "FAILED")
+        assert after in (refused if isinstance(self.buffer, Refusing) else ("SCHEDULED",))
         app = FastAPI()
         app.include_router(
             booking_router(build, self, self.buffer, BookingCards(), cast(RecordStore, self.cards))
@@ -182,7 +220,7 @@ class Booked:
         self.app = app
 
     def send(self, text: str) -> None:
-        pass
+        self.sent.append(text)
 
     def post(self, role: users.Role, what: str, body: Any = None) -> int:
         with connect() as conn:
@@ -218,10 +256,209 @@ def booked(run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
     monkeypatch.setattr(notion, "_READ_BACK_WAITS", (0,))
     monkeypatch.setenv("NOTION_PUBLICATIONS_DATA_SOURCE_ID", "cards")
     yield booked
+    _clear(run_id)
+
+
+def _clear(run_id: str) -> None:
     with connect() as conn:
         conn.execute("delete from booking_changes where run_id = %s", (run_id,))
+        conn.execute("delete from publication_retries where run_id = %s", (run_id,))
+        conn.execute("delete from publication_rebook_cards where run_id = %s", (run_id,))
         conn.execute("delete from learning_topic_runs where run_id = %s", (run_id,))
         conn.execute("delete from login_sessions where user_id = %s", (run_id,))
+
+
+@pytest.fixture
+def failed(
+    run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Callable[..., Booked]]:
+    install_transport(monkeypatch)
+
+    def make(*errors: Exception, when: str = "") -> Booked:
+        return Booked(run_id, tmp_path, Refusing(*errors), when)
+
+    yield make
+    _clear(run_id)
+
+
+def _request(booked: Booked) -> str:
+    values = booked.saved().values
+    return f"{values['approval_digest']}:{values['review_round']}"
+
+
+def _reviews(run_id: str) -> int:
+    return len(videos.reviews(run_id))
+
+
+def _rebook(booked: Booked, *, due: datetime = LATER, request_id: str = "") -> int:
+    body = {
+        "request_id": request_id or _request(booked),
+        "publish_at": due.isoformat(),
+    }
+    return booked.post("ADMIN", "rebook", body)
+
+
+def _why(booked: Booked) -> Any:
+    with connect() as conn:
+        conn.execute(
+            "update users set role = 'ADMIN', email_verified = true where user_id = %s",
+            (booked.run_id,),
+        )
+    token = users.google_login(booked.run_id, f"{booked.run_id}@example.invalid")
+    client = TestClient(booked.app, headers={"Cookie": f"{auth.COOKIE}={token}"})
+    return client.get(f"/admin/bookings/{booked.run_id}/rebook").json()
+
+
+def _retries(run_id: str) -> int:
+    with connect() as conn:
+        row = conn.execute(
+            "select count(*) from publication_retries where run_id = %s", (run_id,)
+        ).fetchone()
+    assert row
+    return int(row[0])
+
+
+def test_a_refused_booking_is_booked_once_with_the_same_video(
+    failed: Callable[..., Booked],
+) -> None:
+    booked = failed(FatalError("거절"), FatalError("또 거절"))
+    buffer = cast(Refusing, booked.buffer)
+    assert _ledger(booked.run_id) == "FAILED" and booked.cards.card["Publish Status"] == "FAILED"
+    first, sent = _request(booked), len(booked.sent)
+    assert booked.saved().values["publication"] == "FAILED"
+    # 운영의 진단은 Buffer를 넘긴다. 화면은 이 이유를 보고 다시 예약할 수 있는지 묻는다
+    plan = inspect_saved_run(booked.run_id, booked.build, publisher=buffer)
+    assert plan.reason == "BOOKING_EVIDENCE_INCOMPLETE"
+    assert booked.post("USER", "rebook", {"request_id": first, "publish_at": str(LATER)}) == 403
+
+    assert _rebook(booked) == 200  # 두 번째도 거절됐다
+    assert _ledger(booked.run_id) == "FAILED" and booked.cards.card["Publish Status"] == "FAILED"
+    assert _rebook(booked, request_id=first) == 409 and buffer.created == []
+    assert len(booked.sent) == sent + 1  # 다시 실패한 알림 한 번. 거절한 요청은 알리지 않는다
+
+    later = LATER + timedelta(hours=1)
+    assert _rebook(booked, due=later) == 200
+    saved = booked.saved().values
+    assert buffer.created == [later] and saved["publication"] == "PENDING"
+    assert _ledger(booked.run_id) == "SCHEDULED" and _retries(booked.run_id) == 2
+    assert booked.cards.card["Publish Status"] == "SCHEDULED"
+    assert datetime.fromisoformat(booked.cards.card["date:Scheduled At:start"]) == later
+    assert booked.cards.creates == 1 and len(videos.videos(booked.run_id)) == 1
+    assert runs.review_recorded(cast(State, saved))
+    assert _rebook(booked) == 409 and buffer.created == [later]
+
+
+@pytest.mark.parametrize(
+    "when, error",
+    [
+        ("asap", FatalError("Buffer가 생성 전에 거절")),
+        ("", ScheduleExpired("게시 시각이 지났습니다.")),
+    ],
+)
+def test_a_refused_booking_of_either_kind_is_booked_at_the_chosen_time(
+    failed: Callable[..., Booked], when: str, error: Exception
+) -> None:
+    booked = failed(error, when=when)
+    assert _ledger(booked.run_id) == "FAILED" and booked.cards.card["Publish Status"] == "FAILED"
+
+    plan = inspect_saved_run(booked.run_id, booked.build, publisher=booked.buffer)
+    # 화면은 이 두 값으로 폼을 띄우고 사유를 보여 준다
+    assert plan.reason == "BOOKING_EVIDENCE_INCOMPLETE" and _why(booked)["request_id"]
+    assert ("지나" if isinstance(error, ScheduleExpired) else "완료되지") in _why(booked)["reason"]
+    assert _rebook(booked) == 200
+
+    saved = booked.saved().values
+    assert cast(Refusing, booked.buffer).created == [LATER]
+    assert not saved["publish_asap"] and not saved["scheduled_at"]
+    assert datetime.fromisoformat(booked.cards.card["date:Scheduled At:start"]) == LATER
+    assert _ledger(booked.run_id) == "SCHEDULED"
+    entry = videos.publication(booked.run_id)
+    assert entry and entry.asset_id is None and entry.scheduled_at is None
+    with connect() as conn:
+        kept = conn.execute(
+            "select asset_id, scheduled_at is not null from publication_retries where run_id = %s",
+            (booked.run_id,),
+        ).fetchone()
+    assert kept == (("asset", True) if when else (None, False))
+
+
+@pytest.mark.parametrize("when", ["first", "rebooked"])
+def test_an_unconfirmed_booking_is_never_sent_again(
+    failed: Callable[..., Booked], when: str
+) -> None:
+    lost = ManualRequiredError("응답 유실")
+    booked = failed(*([lost] if when == "first" else [FatalError("거절"), lost]))
+    if when == "rebooked":
+        assert _rebook(booked) == 200
+    assert _ledger(booked.run_id) == "UNKNOWN" and booked.cards.card["Publish Status"] == "UNKNOWN"
+    sent = len(booked.sent)
+    assert _rebook(booked, due=LATER + timedelta(hours=1)) == 409
+    assert cast(Refusing, booked.buffer).created == [] and len(booked.sent) == sent
+
+
+def test_an_old_request_is_refused_after_the_same_time_is_refused_again(
+    failed: Callable[..., Booked],
+) -> None:
+    booked = failed(FatalError("거절"), FatalError("또 거절"), FatalError("같은 시각도 거절"))
+    assert _rebook(booked) == 200
+    old, digest = _request(booked), booked.saved().values["approval_digest"]
+    assert _rebook(booked) == 200  # 같은 시각이라 승인 해시는 그대로다
+    assert booked.saved().values["approval_digest"] == digest and _request(booked) != old
+    reviews, sent = _reviews(booked.run_id), len(booked.sent)
+
+    assert _rebook(booked, request_id=old) == 409
+
+    assert cast(Refusing, booked.buffer).created == []
+    assert _reviews(booked.run_id) == reviews and len(booked.sent) == sent
+
+
+@pytest.mark.parametrize("edited", [DUE, ""], ids=["past_time", "emptied"])
+def test_a_card_time_changed_by_hand_is_not_rebooked_over(
+    failed: Callable[..., Booked], edited: str
+) -> None:
+    booked = failed(FatalError("거절"), FatalError("또 거절"))
+    assert _rebook(booked) == 200  # 지금 승인과 카드는 LATER다
+    card = booked.cards.card
+    card["date:Scheduled At:start"] = edited or None
+    reviews = _reviews(booked.run_id)
+
+    assert _rebook(booked, due=LATER + timedelta(hours=1)) == 502
+
+    assert cast(Refusing, booked.buffer).created == [] and _reviews(booked.run_id) == reviews
+    assert card["date:Scheduled At:start"] == (edited or None)
+
+
+@pytest.mark.parametrize("when", ["", "asap"])
+@pytest.mark.parametrize("broken", ["approval_digest", "_write_publication_info"])
+def test_a_rebooking_cut_off_halfway_is_finished_by_asking_again(
+    failed: Callable[..., Booked], monkeypatch: pytest.MonkeyPatch, broken: str, when: str
+) -> None:
+    booked = failed(FatalError("거절"), when=when)
+
+    def cut(*args: Any, **kwargs: Any) -> str:
+        raise RetryableError("끊겼다")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(booking_api, broken, cut)
+        assert _rebook(booked) == 502
+    assert cast(Refusing, booked.buffer).created == []
+    assert _rebook(booked) == 200
+    assert (
+        cast(Refusing, booked.buffer).created == [LATER] and _ledger(booked.run_id) == "SCHEDULED"
+    )
+    assert runs.review_recorded(cast(State, booked.saved().values))
+
+
+def test_two_rebookings_at_once_make_one_post(failed: Callable[..., Booked]) -> None:
+    booked = failed(FatalError("거절"))
+    asked = _request(booked)
+    with ThreadPoolExecutor(2) as pool:
+        codes = list(pool.map(lambda _: _rebook(booked, request_id=asked), range(2)))
+    assert codes.count(200) == 1 and cast(Refusing, booked.buffer).created == [LATER]
+
+
+def test_a_live_booking_cannot_be_booked_again(booked: Booked) -> None:
+    assert _rebook(booked) == 409 and _retries(booked.run_id) == 0
 
 
 def _ledger(run_id: str) -> str:

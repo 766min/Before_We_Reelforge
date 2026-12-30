@@ -95,14 +95,15 @@ class RecoverPublicationNode:
         try:
             request, entry, booking = _booking(s)
             if _rejected_before_creation(entry, booking):
-                target = _server_target(s, request, self.root)
-                if self.can_cleanup(target) is True:
+                # 정리하지 못해도 예약이 거절된 것은 분명하다. 결과를 모르는 것과 구분한다
+                reason = s.get("publication_error") or "Buffer 예약이 거절돼 게시물이 없습니다."
+                held.update(publication="FAILED", publication_error=reason)
+                if self.can_cleanup(_server_target(s, request, self.root)) is True:
                     return {
                         "publication": "FAILED",
                         "cleanup_verified": True,
                         "publication_error": "",
                     }
-                held["publication_error"] = "현재 영상의 소유권과 정리 권한을 확인해야 합니다."
                 return held
             post_id = booking.external_id
             if booking.status != "DONE" or not post_id:
@@ -132,7 +133,8 @@ class RecoverPublicationNode:
             elif status == "PUBLISHED":
                 held["publication_error"] = "게시가 확인되었습니다. 게시 기록을 확인하세요."
         except (ReelforgeError, OSError, TypeError, ValueError):
-            held["publication_error"] = "현재 승인과 예약 결과의 근거를 확인해야 합니다."
+            if held["publication"] != "FAILED":  # 거절 뒤 정리 확인만 실패하면 사유를 남긴다
+                held["publication_error"] = "현재 승인과 예약 결과의 근거를 확인해야 합니다."
         return held
 
 

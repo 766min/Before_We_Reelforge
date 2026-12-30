@@ -199,6 +199,58 @@ def save_publication(
         return new
 
 
+def retire_publication(request: PublicationRequest, actor: str) -> None:
+    """만들기 전에 거절된 예약의 게시 기록을 이력으로 옮긴다. 그래야 새 승인으로 다시 예약한다.
+
+    보낸 적이 없는지는 부르는 쪽이 작업 기록으로 확인한다. 게시물 ID나 게시 근거가 있으면 거절한다.
+    """
+    with connect() as conn:
+        _lock(conn, request.run_id)
+        moved = conn.execute(
+            "with old as (delete from publications where run_id = %s and approval_digest = %s"
+            " and status = 'FAILED' and buffer_post_id is null and published_at is null"
+            " and permalink is null"
+            " returning run_id, review_round, approval_digest, scheduled_at, asset_id)"
+            " insert into publication_retries"
+            " (run_id, review_round, approval_digest, scheduled_at, asset_id, actor)"
+            " select run_id, review_round, approval_digest, scheduled_at, asset_id, %s from old",
+            (request.run_id, request.digest(), actor),
+        )
+        if not moved.rowcount:
+            raise FatalError("다시 예약할 수 있는 거절 기록이 아닙니다.")
+
+
+def save_rebook_card(run_id: str, review_round: int, shown: datetime | None) -> None:
+    """이 회차로 다시 예약하기 직전에 카드에서 확인한 예약 시각을 남긴다."""
+    with connect() as conn:
+        conn.execute(
+            "insert into publication_rebook_cards (run_id, review_round, scheduled_at)"
+            " values (%s, %s, %s) on conflict (run_id, review_round)"
+            " do update set scheduled_at = excluded.scheduled_at",
+            (run_id, review_round, shown),
+        )
+
+
+def rebook_card(run_id: str, review_round: int) -> list[datetime | None]:
+    """그 회차에 남긴 카드 시각. 남긴 적이 없으면 빈 목록이다."""
+    with connect() as conn:
+        rows = conn.execute(
+            "select scheduled_at from publication_rebook_cards"
+            " where run_id = %s and review_round = %s",
+            (run_id, review_round),
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
+def forget_rebook_card(run_id: str, review_round: int) -> None:
+    """카드에 새 시각을 적었다. 그 전 시각은 더는 근거가 아니다."""
+    with connect() as conn:
+        conn.execute(
+            "delete from publication_rebook_cards where run_id = %s and review_round = %s",
+            (run_id, review_round),
+        )
+
+
 def videos(run_id: str) -> list[Video]:
     """이 실행에서 만든 모든 판본. 오래된 순서다."""
     with connect() as conn:

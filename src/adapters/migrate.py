@@ -41,6 +41,7 @@ REQUIRED = {
     "0022_booking_changes.sql",
     "0023_document_identity.sql",
     "0024_publication_time.sql",
+    "0025_publication_retries.sql",
 }
 
 # 지금 스키마에 있는 표의 컬럼과 제약. 저장된 데이터는 읽지 않는다
