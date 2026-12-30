@@ -36,7 +36,7 @@ from adapters.bookings import BookingCards, BufferBookings, Post
 from adapters.checkpoint import open_run
 from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
-from ports.publisher import PostResult
+from ports.publisher import Immediately, PostResult, ScheduleExpired
 from ports.records import RecordStore
 from reelforge import auth, booking_api, publication_schedule, runs
 from reelforge.booking_api import booking_router
@@ -98,7 +98,7 @@ class Refusing(Buffer):
     def __init__(self, *errors: Exception) -> None:
         super().__init__()
         self.errors = list(errors)
-        self.created: list[datetime] = []
+        self.created: list[datetime | Immediately] = []
 
     def schedule(
         self,
@@ -106,9 +106,11 @@ class Refusing(Buffer):
         sha256: str,
         caption: str,
         channel_id: str,
-        publish_at: datetime,
+        publish_at: datetime | Immediately,
         **kw: Any,
     ) -> str:
+        if isinstance(publish_at, Immediately):
+            publish_at.record("asset")
         kw["before_create"]()
         if self.errors:
             raise self.errors.pop(0)
@@ -155,7 +157,9 @@ def _notion(cards: CardStore, refuse: list[str]) -> FastMCP[Any]:
 
 
 class Booked:
-    def __init__(self, run_id: str, folder: Path, buffer: Buffer | None = None) -> None:
+    def __init__(
+        self, run_id: str, folder: Path, buffer: Buffer | None = None, when: str = ""
+    ) -> None:
         self.run_id, self.cards, self.buffer = run_id, CardStore(run_id), buffer or Buffer()
         self.refuse: list[str] = []
         self.sent: list[str] = []
@@ -201,8 +205,14 @@ class Booked:
             "request_id": waiting.interrupts[0].value["request_id"],
             **{"decision": "approve", "reviewer_id": run_id, "role": "USER"},
         }
-        after = run_status(runs.answer(run_id, reply, build, self))
-        assert after == ("MANUAL_REQUIRED" if isinstance(self.buffer, Refusing) else "SCHEDULED")
+        if when:
+            reply["publish_at"] = when
+        try:
+            after = run_status(runs.answer(run_id, reply, build, self))
+        except ScheduleExpired:  # 그래프가 B01의 오류로 멈춘다
+            after = "FAILED"
+        refused = ("MANUAL_REQUIRED", "FAILED")
+        assert after in (refused if isinstance(self.buffer, Refusing) else ("SCHEDULED",))
         app = FastAPI()
         app.include_router(
             booking_router(build, self, self.buffer, BookingCards(), cast(RecordStore, self.cards))
@@ -263,8 +273,8 @@ def failed(
 ) -> Iterator[Callable[..., Booked]]:
     install_transport(monkeypatch)
 
-    def make(*errors: Exception) -> Booked:
-        return Booked(run_id, tmp_path, Refusing(*errors))
+    def make(*errors: Exception, when: str = "") -> Booked:
+        return Booked(run_id, tmp_path, Refusing(*errors), when)
 
     yield make
     _clear(run_id)
@@ -315,6 +325,36 @@ def test_a_refused_booking_is_booked_once_with_the_same_video(
     assert booked.cards.creates == 1 and len(videos.videos(booked.run_id)) == 1
     assert runs.review_recorded(cast(State, saved))
     assert _rebook(booked) == 409 and buffer.created == [later]
+
+
+@pytest.mark.parametrize(
+    "when, error",
+    [
+        ("asap", FatalError("Buffer가 생성 전에 거절")),
+        ("", ScheduleExpired("게시 시각이 지났습니다.")),
+    ],
+)
+def test_a_refused_booking_of_either_kind_is_booked_at_the_chosen_time(
+    failed: Callable[..., Booked], when: str, error: Exception
+) -> None:
+    booked = failed(error, when=when)
+    assert _ledger(booked.run_id) == "FAILED" and booked.cards.card["Publish Status"] == "FAILED"
+
+    assert _rebook(booked) == 200
+
+    saved = booked.saved().values
+    assert cast(Refusing, booked.buffer).created == [LATER]
+    assert not saved["publish_asap"] and not saved["scheduled_at"]
+    assert datetime.fromisoformat(booked.cards.card["date:Scheduled At:start"]) == LATER
+    assert _ledger(booked.run_id) == "SCHEDULED"
+    entry = videos.publication(booked.run_id)
+    assert entry and entry.asset_id is None and entry.scheduled_at is None
+    with connect() as conn:
+        kept = conn.execute(
+            "select asset_id, scheduled_at is not null from publication_retries where run_id = %s",
+            (booked.run_id,),
+        ).fetchone()
+    assert kept == (("asset", True) if when else (None, False))
 
 
 @pytest.mark.parametrize("when", ["first", "rebooked"])

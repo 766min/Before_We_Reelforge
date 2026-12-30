@@ -209,9 +209,11 @@ def retire_publication(request: PublicationRequest, actor: str) -> None:
         moved = conn.execute(
             "with old as (delete from publications where run_id = %s and approval_digest = %s"
             " and status = 'FAILED' and buffer_post_id is null and published_at is null"
-            " and permalink is null returning run_id, review_round, approval_digest)"
-            " insert into publication_retries (run_id, review_round, approval_digest, actor)"
-            " select run_id, review_round, approval_digest, %s from old",
+            " and permalink is null"
+            " returning run_id, review_round, approval_digest, scheduled_at, asset_id)"
+            " insert into publication_retries"
+            " (run_id, review_round, approval_digest, scheduled_at, asset_id, actor)"
+            " select run_id, review_round, approval_digest, scheduled_at, asset_id, %s from old",
             (request.run_id, request.digest(), actor),
         )
         if not moved.rowcount:

@@ -4,6 +4,9 @@ create table publication_retries (
     review_round integer not null,
     approval_digest text not null,
     actor text not null,
+    -- 거절된 게시 요청에 적었던 시각과 올린 영상 자산 ID. 원장에서 옮겨 비운다
+    scheduled_at timestamptz,
+    asset_id text,
     retired_at timestamptz not null default now(),
     primary key (run_id, review_round),
     foreign key (run_id, review_round, approval_digest)

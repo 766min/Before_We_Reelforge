@@ -16,6 +16,7 @@ from adapters.checkpoint import open_run
 from common.exceptions import FatalError, ManualRequiredError, ReelforgeError, RetryableError
 from common.notifications import notify
 from ports.notifier import Notifier
+from ports.publisher import SEND_MARGIN
 from ports.records import Key, RecordStore
 
 from . import runs
@@ -215,15 +216,20 @@ def booking_router(
     def ready_card(state: State, due: datetime | None = None) -> None:
         """카드가 예약 전 그대로인지 본다. due가 있으면 예약 준비됨과 새 시각을 적는다."""
         row = approved_card.check(state)
-        approved = [
-            past.request.publish_at for past in videos.reviews(state["run_id"]) if past.request
+        past = [one.request for one in videos.reviews(state["run_id"]) if one.request]
+        # 바로 올리기의 publish_at은 승인한 때라 카드에 없다. 카드의 예약 시각은 비어 있다
+        shown = [
+            one.publish_at
+            for one in past
+            if not one.publish_asap and _scheduled_at_matches(row, one.publish_at)
         ]
-        shown = [at for at in approved if _scheduled_at_matches(row, at)]
+        columns = ("Scheduled At", "date:Scheduled At:start", "date:Scheduled At:end")
+        empty = all(row.get(column) in (None, "") for column in columns)
         if (
             row.get("Publish Status") not in ("NOT_STARTED", "READY_TO_SCHEDULE", "FAILED")
             or row.get("Buffer Post ID") not in (None, "")
             or not _empty_published_evidence(row)
-            or not shown
+            or not (shown or (empty and any(one.publish_asap for one in past)))
         ):
             raise ManualRequiredError("노션 카드가 예약 전 상태나 승인한 시각과 다릅니다.")
         if due is None:
@@ -246,15 +252,15 @@ def booking_router(
             {"Scheduled At": due},
             page_id=page_id,
             guard=guard,
-            expected_scheduled_at=datetime.fromisoformat(shown[-1]),
+            expected_scheduled_at=datetime.fromisoformat(shown[-1]) if shown else "empty",
         )
 
     @router.post("/{run_id}/rebook")
     def rebook(run_id: RunId, body: Rebook, admin_id: Admin, token: Token = None) -> dict[str, str]:
         """저장한 영상과 콘티를 그대로 두고, 새 게시 시각의 승인을 남긴 뒤 B01만 다시 돌린다."""
         due = body.publish_at.astimezone(UTC).replace(second=0, microsecond=0)
-        if due <= datetime.now(UTC) + SOON:
-            raise HTTPException(422, "지금부터 2분이 지난 시각으로 정해 주세요.")
+        if due <= datetime.now(UTC) + SEND_MARGIN:
+            raise HTTPException(422, "지금부터 1분이 지난 시각으로 정해 주세요.")
         notice, result = None, "실패"
         try:
             with open_run(run_id) as saver:
@@ -297,13 +303,17 @@ def booking_router(
     ) -> State:
         """H02의 승인과 같은 기록을 새 시각으로 남기고 S02 다음(B01)으로 보낸다."""
         publish_at = due.isoformat()
-        digest = approval_digest(cast(State, {**state, "publish_at": publish_at}))
+        # 다시 예약은 팀장이 시각을 정하므로 바로 올리기였어도 지정 시각 승인이 된다
+        fixed: State = {**state, "publish_at": publish_at, "publish_asap": False}
+        digest = approval_digest(fixed)
         now = datetime.now(UTC).isoformat()
         graph.update_state(
             config,
             {
                 **NOT_APPROVED,
                 "publish_at": publish_at,
+                "publish_asap": False,
+                "scheduled_at": "",
                 "approval_digest": digest,
                 "reviewer_id": admin_id,
                 "reviewed_at": now,
