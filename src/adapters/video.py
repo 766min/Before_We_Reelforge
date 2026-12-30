@@ -45,7 +45,7 @@ _TOPICS = {
 }
 
 RENDER_SECONDS = 180  # 그리기를 준비하는 시간. render.mjs가 첫 화면을 기다리는 120초보다 길다
-FRAME_SECONDS = 1  # 한 장을 그리는 시간. CPU 4개로 잰 값의 두 배쯤이다
+FRAME_SECONDS = 1  # 한 장을 그리는 시간. CPU 4개로 재면 0.65~0.96초다
 FFMPEG_SECONDS = 300
 _REMOTION = Path(__file__).parents[2] / "remotion"
 _DOES_NOT_FIT = 2  # render.mjs의 종료 코드
