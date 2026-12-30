@@ -253,25 +253,39 @@ def test_callable_returns_graph_verdict_and_persists_the_assessment(
     assert {"answer", "comment", "revision", "author"}.isdisjoint(transmitted["context"])
 
 
-@pytest.mark.parametrize("defect", ["json", "citation", "timeout"])
+@pytest.mark.parametrize(
+    ("defect", "diagnostic"),
+    [
+        ("json", "JSON 형식"),
+        ("citation", "evidence[].text"),
+        ("schema", "gates 필드 형식"),
+        ("extra", "$ 필드 형식"),
+        ("source", "evidence[].ref/text"),
+        ("timeout", "모델 호출"),
+    ],
+)
 def test_retry_uses_the_same_pending_request_without_inventing_a_result(
-    case: Case, defect: str
+    case: Case, defect: str, diagnostic: str
 ) -> None:
     node, state, judge, ledger = case
     answer = judge.answer
     assert isinstance(answer, dict)
     if defect == "json":
         judge.answer = "not JSON: untrusted detail"
-    elif defect == "citation":
-        judge.answer = answer | {
-            "evidence": [{"ref": "board:s1.screen", "text": "untrusted detail"}]
-        }
+    elif defect == "schema":
+        judge.answer = answer | {"gates": {"untrusted detail": "invalid"}}
+    elif defect == "extra":
+        judge.answer = answer | {"untrusted detail": "invalid"}
+    elif defect in ("citation", "source"):
+        ref = "board:s1.screen" if defect == "citation" else "TIL-DOC-001@1#1"
+        judge.answer = answer | {"evidence": [{"ref": ref, "text": "untrusted detail"}]}
     else:
         judge.timeout = True
 
     with pytest.raises(RetryableError) as raised:
         node(state)
     assert "untrusted detail" not in str(raised.value)
+    assert diagnostic in str(raised.value)
     assert len(ledger.requests) == 1 and not ledger.saved
     pending = ledger.requests[0][0].request_id
     judge.answer, judge.timeout = answer, False
@@ -355,6 +369,26 @@ def test_reevaluation_counts_cannot_hide_a_changed_score(case: Case) -> None:
     with pytest.raises(ManualRequiredError):
         node(state | {"results": {"run-ieum@1": row}})
     assert len(judge.calls) == 1
+
+
+def test_invalid_board_path_resumes_with_the_exact_scene_quote(case: Case) -> None:
+    node, state, judge, ledger = case
+    answer = judge.answer
+    assert isinstance(answer, dict)
+    citation = {"ref": "board:scenes[0].screen", "text": "File remains"}
+    answer["evidence"] = [citation]
+    with pytest.raises(RetryableError, match=r"evidence\[\].ref") as error:
+        node(state)
+    assert not ledger.saved
+    assert "scenes[0]" not in str(error.value)
+    assert "File remains" not in str(error.value)
+    instructions = judge.calls[0].split("\n\n## 입력", 1)[0]
+    assert "board:<scene_id>.<field>" in instructions
+    assert "one-based" in instructions
+    citation["ref"] = "board:s1.screen"
+    result = node(state)
+    assert result["results"]["run-ieum@1"]["verdict"] == "SCORED"
+    assert len(ledger.requests) == len(ledger.saved) == 1
 
 
 def test_duplicate_score_fields_are_a_retryable_reply_error(case: Case) -> None:

@@ -1546,6 +1546,26 @@ def test_cleans_up_only_when_verified() -> None:
     assert run.status == "COMPENSATED"
 
 
+def test_e01_resume_keeps_the_stored_storyboards() -> None:
+    attempts = iter([False, True])
+
+    def evaluate(state: State) -> Update:
+        if not next(attempts):
+            raise RetryableError("콘티 평가 응답의 형식 또는 근거가 맞지 않습니다.")
+        return {
+            "results": {key: result(key, 80 if key == "a@1" else 59) for key in state["expected"]}
+        }
+
+    run = Run(E01=evaluate)
+    with pytest.raises(RetryableError):
+        run.start()
+    assert run.status == "FAILED"
+    run.app.invoke(None, run.config)
+    assert run.state["selected_id"] == "a@1"
+    assert run.calls.count("P04") == 1
+    assert run.calls.count("E01") == 2
+
+
 def test_resumes_from_the_failed_step() -> None:
     tries = iter([RetryableError("일시 오류"), None])
 
