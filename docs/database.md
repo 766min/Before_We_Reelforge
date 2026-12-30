@@ -167,7 +167,7 @@ docker compose exec db psql -U postgres -d reelforge -c "select file_number, fil
   - 기존 `topic_id <> category` 행을 가리키던 `uploaded_files`, `learning_topic_changes`, `learning_topic_runs`의 `topic_id`를 해당 `category`로 옮깁니다.
   - `learning_topic_discoveries`는 `greatest(completed_change_id)`·`greatest(updated_at)`으로 대주제별 커서를 병합한 뒤 기존 질문 기준 행을 삭제합니다. 새 `learning_topic_changes` 재탐지 행은 여러 `topic_id`의 업로드가 한 대주제로 병합됐거나 미완료 구 변경(`max(change_id) > coalesce(completed_change_id, 0)`)이 있는 대주제에만 남겨, 이미 끝난 단일 질문 주제가 중복 재실행되지 않게 합니다.
   - `topic_id <> category`인 구 `learning_topics` 행을 삭제한 뒤 `topic_id` 기본값 시퀀스를 제거하고 `learning_topics_topic_id_matches_category check (topic_id = category)`를 추가합니다.
-  - 같은 대주제의 여러 원문 중 한 질문만 정제하고 나머지를 `changes("분리")`로 남긴 경우를 이어서 처리하기 위해 `learning_topic_pending_splits(topic_id, change_id, parent_run_id, source_refs, updated_at)` 표를 추가합니다.
+  - 같은 대주제의 여러 원문 중 한 질문만 정제하고 나머지를 `changes("분리")`로 남긴 경우를 이어서 처리하기 위해 `learning_topic_pending_splits(topic_id, change_id, parent_run_id, source_refs, updated_at)` 표를 추가합니다. `DISCARDED`(H00/H01 등 반려)와 `COMPENSATED` 종료도 분리된 원문의 `learning_topic_pending_splits`를 유지하며, 완료 원장만 있고 체크포인트를 확인할 수 없으면 커서를 올리지 않습니다(fail-closed).
 - **적용 전 미완료 실행 확인(필수):** `0021_category_topics.sql`은 구 `learning_topics` 행(`topic_id <> category`)에 연결된 미완료 실행(`PUBLISHED`, `DISCARDED`, `COMPENSATED` 외 상태)이 `learning_topic_runs`, `til_evaluations`+`document_registry`, `til_adoptions`+`document_registry` 중 하나라도 남아 있으면 표를 바꾸지 않고 예외로 중단합니다. 적용 전에 아래 조회로 대상 실행을 확인하고 기존 코드에서 `H00` 확인·재개·종료를 마친 뒤 `0021`을 적용합니다.
 
 ```sql

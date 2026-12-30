@@ -289,8 +289,14 @@ class TilBatchRunner:
         except Exception as error:
             error_type = _log_failure(batch, run_id, error)
             return RunOutcome(batch.topic_id, run_id, dedup_key, action, error_type=error_type)
-        raw_splits = snapshot.values.get("split_source_refs") or ()
-        split_refs = tuple(sorted(str(ref) for ref in raw_splits))
+        raw_splits = snapshot.values.get("split_source_refs")
+        if raw_splits is None:
+            split_refs: tuple[str, ...] = ()
+        elif isinstance(raw_splits, list | tuple):
+            split_refs = tuple(sorted(str(ref) for ref in raw_splits))
+        else:
+            error_type = _log_failure(batch, run_id, ManualRequiredError("분리 원문 형식 오류"))
+            return RunOutcome(batch.topic_id, run_id, dedup_key, action, error_type=error_type)
         return RunOutcome(
             batch.topic_id,
             run_id,
