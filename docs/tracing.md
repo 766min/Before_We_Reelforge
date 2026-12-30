@@ -6,19 +6,19 @@
 
 | 항목 | 보내는 값 |
 |---|---|
-| 단계 이름 | `src/adapters/tracing.py`의 `Step`에 적힌 이름만 |
+| 단계 이름 | [추적 포트](../src/ports/tracing.py)의 `Step`에 적힌 이름만 |
 | 모델 | `.env`의 `LLM_MODEL_*`에 적은 이름. AI 회사가 그 뒤에 날짜만 붙여 돌려주면 날짜까지 |
 | 모델 등급 | `LUNA`, `SOL`, `TERA` |
 | 토큰 수 | 입력, 출력, 전체와 정해 둔 세부 항목(캐시, 추론, 음성, 요금제) |
 | 시간과 결과 | 시작과 끝 시각, 실패했다면 오류 종류 |
 | 실행 환경 | `APP_ENV` |
 
-Langfuse SDK가 공개키, SDK 버전, 무작위 실행 번호도 함께 보냅니다. HTTP 요청의 `User-Agent`에는 OpenTelemetry 내보내기 라이브러리 버전이 들어갑니다. 배포 환경에 따라 커밋 번호가 포함됩니다.
+Langfuse SDK가 공개키, SDK 버전, 무작위 실행 번호도 함께 보냅니다. HTTP 요청의 `User-Agent`에는 OpenTelemetry 내보내기 라이브러리 버전이 들어갑니다. 배포 환경에 따라 커밋 번호가 포함됩니다. SDK가 예상 밖의 속성이나 이벤트를 붙이거나 배포 식별자가 커밋 번호 형식이 아니면 해당 기록을 보내지 않습니다.
 
 질문, 답, 오류 문구, 그래프 상태, 사람 확인 요청 내용은 보내지 않습니다. AI 회사가 모르는 모델 이름이나 토큰 항목을 돌려줘도 그 글자는 보내지 않습니다. 상위 호출에 붙은 사용자 ID와 메타데이터, 그리고 `OTEL_RESOURCE_ATTRIBUTES`나 `OTEL_SERVICE_NAME`으로 설정한 리소스 속성도 기록에서 제외합니다.
 
 ## 켜는 방법
-두 가지가 모두 있어야 기록합니다.
+세 가지 조건을 모두 충족해야 기록합니다.
 
 1. `.env`에 아래 값을 넣습니다. Langfuse 키를 받는 방법은 [프롬프트 관리](prompts.md#준비)에 있습니다.
 
@@ -28,20 +28,33 @@ Langfuse SDK가 공개키, SDK 버전, 무작위 실행 번호도 함께 보냅�
    | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | 받은 키 |
    | `LANGFUSE_BASE_URL` | 인증서의 호스트 이름과 일치하는 `https://` 주소. 로컬 가짜 서버는 루프백 주소에서만 `http://`를 쓸 수 있습니다. |
 
-2. AI를 부르는 코드에서 단계 이름을 넘깁니다.
+2. 서버를 조립하는 코드에서 `graph_app_from_env(trace_approval=...)`로 [`TraceApproval`](../src/adapters/tracing.py)을 주입합니다. 승인한 Langfuse 프로젝트를 실제 `LANGFUSE_BASE_URL`과 공개키에 연결하고 승인 환경 목록과 최신 검사 함수를 제공합니다. 기본 서버 시작은 정책을 주입하지 않습니다. 환경변수와 AI 수신처 승인만으로는 기록이 시작되지 않습니다.
+3. AI 호출부는 자체 전송 검사를 마친 뒤 현재 대상과 단계를 넘깁니다. P01 최초 정제의 예입니다.
 
    ```python
-   LangChainGenerator("LUNA", trace="generate-storyboard")
+   from ports.tracing import TraceScope, generate_with_trace
+
+   scope = TraceScope(step="refine-til", sources=batch.sources)
+   answer = generate_with_trace(author.llm, prompt, scope)
    ```
 
-`trace`를 비우면 `.env`에서 켰어도 그 호출은 기록하지 않습니다. AI에 보내도 되는 자료라고 해서 Langfuse 기록까지 허용된 것은 아니기 때문입니다. 호출하는 코드가 [외부 평가·수정과 Langfuse 기록의 사전 전송 검사](schema.md#외부-평가수정과-langfuse-기록의-사전-전송-검사)를 마친 실행에서만 넘깁니다. 기록기는 허용 여부를 대신 확인하지 않습니다.
+판본이 있는 대상은 `target_id`와 `version`을 함께 넘깁니다. 원문을 전송하는 호출은 실제 입력에 쓰는 `sources`를 넘깁니다. 정책의 검사 함수는 호출할 때마다 현재 대상의 `LANGFUSE` 검사 결과를 반환합니다. 수신 프로젝트, 공유 권한, 허용 필드와 민감정보 제거 여부를 [사전 전송 검사 기준](schema.md#외부-평가수정과-langfuse-기록의-사전-전송-검사)에 따라 확인합니다. 여러 원문을 쓰면 모든 원문에 대한 검사가 필요합니다. 호출 범위나 승인이 빠졌거나 조건이 달라졌으면 기록만 건너뜁니다.
 
-기록기는 `LangChainGenerator`가 자기 모델에 붙이므로 그래프에는 따로 붙이지 않습니다. 그래프에 함께 붙여도 한 호출이 두 번 기록되거나 `trace`를 비운 호출이 기록되지는 않습니다.
+| 모델 호출 | 사용할 수 있는 단계 이름 |
+|---|---|
+| TIL 최초 정제와 재정제 | `refine-til` |
+| TIL 평가 | `evaluate-til` |
+| 최초 정제본과 원문 비교 | `compare-original` |
+| 콘티 생성 | `generate-storyboard` |
+| 콘티 수정 | `revise-storyboard` |
+| 콘티 평가 | `evaluate-storyboard` |
 
-[TIL 조립 함수](../src/reelforge/til_pipeline.py)는 `author_trace`와 `evaluator_trace`를 각각 받을 수 있습니다. 두 값의 기본값은 `None`이고, 현재 `dev`의 실행 경로에서 기록할 단계를 지정하는 연결은 아직 없습니다. 새 단계 이름을 연결할 때는 `Step`에 추가합니다. 이름은 그대로 전송되므로 본문이나 사람 이름을 넣지 않습니다.
+표는 공용 포트가 받는 이름입니다. 각 호출부의 연결과 검증 상태는 해당 작업에서 확인합니다. 음성·영상 측정은 별도 승인 전까지 로컬에서 확인합니다.
+
+새 호출별 경로는 승인된 모델 호출에만 콜백을 넘깁니다. 그래프에 별도 기록기를 붙일 필요가 없습니다. 기존 호출자의 `LangChainGenerator(trace=...)`와 TIL 조립 함수의 `author_trace`, `evaluator_trace` 옵션은 `refine-til`, `generate-storyboard`, `evaluate-storyboard`만 받습니다. 기존 옵션의 사전 승인 책임은 해당 호출자에게 있고, 신규 단계는 호출별 정책이 필요합니다.
 
 ## 처음 켤 때 확인하기
-가짜 서버를 쓰는 [추적 어댑터 테스트](../tests/adapters/test_tracing.py)와 [TIL 조립 테스트](../tests/test_til_pipeline.py)에서 허용된 호출의 기록, 키만 넣었을 때 미전송, 본문 제외, 단계 이름 전달을 확인할 수 있습니다. [파일럿 테스트 명령](prompts.md#파일럿에서-확인하기)을 사용합니다.
+가짜 서버를 쓰는 [추적 어댑터 테스트](../tests/adapters/test_tracing.py)에 실제 서버 조립의 정책 주입과 루프백 수신기 예시가 있습니다. 승인·차단·비활성화, HTTP 거절, 수신 뒤 응답 유실에서 모델 호출 횟수를 대조합니다. 응답이 유실되면 수신기에 같은 기록이 다시 도착할 수 있습니다. `uv run --locked pytest -q tests/adapters/test_tracing.py -k server_policy`로 실행할 수 있습니다.
 
 실제 프로젝트 추적은 미검증입니다. 승인된 연결과 HTTPS 주소가 준비되면 담당자가 다음을 확인합니다.
 
@@ -56,7 +69,7 @@ Langfuse SDK가 공개키, SDK 버전, 무작위 실행 번호도 함께 보냅�
 ## 기록되지 않을 때
 기록에 문제가 있어도 AI 호출은 계속됩니다. 먼저 로그를 봅니다.
 
-**로그에 아무 말이 없으면** 대부분 기록이 켜지지 않은 것입니다. `LANGFUSE_TRACING_ENABLED`가 `true`인지, `.env`를 고친 뒤 프로그램을 다시 시작했는지, 코드에서 `trace`를 넘겼는지 확인합니다. `LOG_LEVEL`이 `ERROR`이면 아래 두 문구가 로그에 나오지 않습니다.
+**로그에 아무 말이 없으면** `LANGFUSE_TRACING_ENABLED`가 `true`인지, `.env`를 고친 뒤 프로그램을 다시 시작했는지, 정책과 호출 범위를 전달했는지 확인합니다. `LOG_LEVEL`이 `ERROR`이면 아래 두 문구가 로그에 나오지 않습니다.
 
 **`Langfuse 기록을 끕니다` 또는 `Langfuse 기록에 실패했습니다`가 있으면** 이유나 오류 종류가 함께 적혀 있습니다.
 
