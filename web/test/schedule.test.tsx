@@ -64,6 +64,13 @@ async function change(cron: string) {
   fireEvent.click(screen.getByRole("button", { name: "바꾸기" }));
 }
 
+test("지금 정제 시작은 예약 시각을 저장하지 않는다", async () => {
+  const sent = open([200, MIDNIGHT], [200, { status: "empty" }]);
+  fireEvent.click(await screen.findByRole("button", { name: "지금 정제 시작" }));
+  await screen.findByText("지금 정제할 TIL이 없어요.");
+  expect(sent).toEqual(["GET /admin/schedule", "POST /admin/schedule/run {}"]);
+});
+
 test("서버가 준 선택지로 바꾸고 다음 실행을 보여 준다", async () => {
   const sent = open([200, MIDNIGHT], [200, SIX]);
   await screen.findByText(/다음 실행: 2026년 12월 30일.* 00:00$/);
@@ -139,6 +146,7 @@ function openPage(answer: [status: number, body?: object], ...roles: (string | n
   const sent: string[] = [];
   vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
     sent.push(`${init.method} ${path}`);
+    if (path === "/admin/schedule/run") return Response.json({ status: "started" });
     if (path === "/auth/me") {
       const role = roles.shift();
       return Response.json({ user_id: "u", email: "me@b.test", role, verify_code: "C", name: "나" });
@@ -154,6 +162,14 @@ function openPage(answer: [status: number, body?: object], ...roles: (string | n
 const menu = () => screen.queryByRole("button", { name: "자동 실행" });
 const openMenu = async () =>
   fireEvent.click(await screen.findByRole("button", { name: "자동 실행" }));
+
+test("팀장이 자동 실행 메뉴에서 정제를 시작한다", async () => {
+  const sent = openPage([200, MIDNIGHT], "ADMIN");
+  await openMenu();
+  fireEvent.click(await screen.findByRole("button", { name: "지금 정제 시작" }));
+  await screen.findByText("정제를 시작했어요.");
+  expect(sent).toContain("POST /admin/schedule/run");
+});
 
 test("팀장은 메뉴에서 자동 실행 시각을 연다", async () => {
   openPage([200, MIDNIGHT], "ADMIN");

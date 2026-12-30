@@ -3,7 +3,7 @@
 import logging
 import traceback
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from datetime import datetime, timedelta
 from threading import Event, Lock
 from typing import Annotated, Any
@@ -11,14 +11,16 @@ from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from fastapi import APIRouter, Depends, FastAPI
+from fastapi import APIRouter, Depends, FastAPI, HTTPException
 from pydantic import AfterValidator, BaseModel
 
 from adapters import settings
+from adapters.checkpoint import open_locked
 from common.config import optional
 from common.exceptions import FatalError, RetryableError
 
 from .auth import current_admin
+from .til_runner import BatchSummary
 
 logger = logging.getLogger(__name__)
 # 1분마다 도는 확인 작업이 INFO 로그를 채우지 않게 한다
@@ -73,7 +75,8 @@ def next_run() -> datetime | None:
 class ScanSchedule:
     """DB에 저장한 시각이 기준이고, 스케줄러는 1분마다 그 값에 맞춘다."""
 
-    def __init__(self, run: Callable[[], object]) -> None:
+    def __init__(self, run: Callable[[], object], *, shared: bool = False) -> None:
+        self._shared = shared
         self._run = run
         self._lock = Lock()  # 저장과 적용 사이에 옛 값이 끼어들지 못하게 한다
         self._stopping = Event()
@@ -137,11 +140,21 @@ class ScanSchedule:
         slot = _slot(cron, datetime.now(KST))
         try:
             # 실행하기 전에 기록한다. 중간에 실패해도 같은 시각에 두 번 실행하지 않는다
-            if slot and self._claim(cron, slot):
-                logger.info("TIL 정제 자동 실행 시작: %s", slot)
-                self._run()
-            else:
-                logger.info("시각이 바뀌었거나 이미 맡은 회차라 건너뜁니다: %s", slot)
+            with ExitStack() as stack:
+                while self._shared and slot:
+                    try:
+                        stack.enter_context(open_locked("til:refinement", "정제가 진행 중입니다."))
+                        break
+                    except RetryableError as error:
+                        if str(error) != "정제가 진행 중입니다.":
+                            raise
+                        if self._stopping.wait(2):
+                            return
+                if slot and self._claim(cron, slot):
+                    logger.info("TIL 정제 자동 실행 시작: %s", slot)
+                    self._run()
+                else:
+                    logger.info("시각이 바뀌었거나 이미 맡은 회차라 건너뜁니다: %s", slot)
         except Exception as error:
             # 예외 문구에는 비공개 자료가 섞일 수 있어 종류와 코드 위치만 남긴다
             where = "".join(traceback.format_tb(error.__traceback__))
@@ -178,7 +191,13 @@ def schedule_router(
 
     admin은 요청한 관리자의 ID를 돌려주고, 관리자가 아니면 HTTPException을 내야 한다.
     """
-    schedule = ScanSchedule(run)
+
+    def execute() -> object:
+        # 예약 회차 기록과 별개로 서버 간 동시 진입을 막는다.
+        with open_locked("til:refinement", "정제가 진행 중입니다."):
+            return run()
+
+    schedule = ScanSchedule(run, shared=True)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -198,5 +217,26 @@ def schedule_router(
     def change(body: ScheduleChange, admin_id: Annotated[str, Depends(admin)]) -> dict[str, Any]:
         schedule.change(body.scan_cron, admin_id)
         return schedule.status()
+
+    @router.post("/run", dependencies=[Depends(admin)])
+    def start_now(body: dict[str, Any]) -> dict[str, str]:
+        if body:
+            raise HTTPException(422, "실행 설정은 받지 않습니다.")
+        try:
+            result = execute()
+        except RetryableError as error:
+            if str(error) == "정제가 진행 중입니다.":
+                return {"status": "busy"}
+            raise HTTPException(503, "정제 상태를 확인할 수 없습니다.") from None
+        except Exception:
+            raise HTTPException(500, "정제 중 오류가 발생했습니다.") from None
+        if isinstance(result, BatchSummary):
+            if result.failed_count or any(item.error_type for item in result.outcomes):
+                raise HTTPException(500, "일부 정제 작업에 실패했습니다.")
+            if not (result.started_count or result.resumed_count):
+                if result.skipped_count:
+                    return {"status": "skipped"}
+                return {"status": "empty"}
+        return {"status": "started"}
 
     return router

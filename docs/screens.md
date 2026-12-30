@@ -104,6 +104,8 @@ TIL 확인, 콘티 고르기, 영상 확인, 저장 확인, 게시 확인, 실�
 확인하는 시험은 [test_adoption_view.py](../tests/test_adoption_view.py)와 [adoptions.test.tsx](../web/test/adoptions.test.tsx)입니다.
 
 ## 자동 실행
+
+팀장은 **지금 정제 시작**으로 현재 대상 TIL을 처리한다. `POST /admin/schedule/run`에 빈 JSON 객체를 보낸다. 예약 시각과 회차 기록은 바뀌지 않는다. 예약과 같은 잠금과 정제 절차를 쓰며 진행 중이면 건너뛴다. 사람의 확인이 필요한 실행은 확인을 기다린다.
 [`schedule.py`](../src/reelforge/schedule.py)의 `/admin/schedule`을 씁니다. 저장 규칙과 선택지는 [앱 설정](schema.md#앱-설정)에 있습니다.
 
 그래프를 끈 서버는 정제 함수가 없어 이 주소가 `404`이고 "아직 서버에 연결되지 않아 쓸 수 없어요"가 나옵니다. [`REELFORGE_GRAPH_ENABLED=true`](../src/reelforge/server.py)로 켠 [운영 그래프](../src/reelforge/graph_server.py)는 `scheduled_run`을 넣어 붙입니다.
