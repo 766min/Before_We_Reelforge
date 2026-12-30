@@ -27,7 +27,7 @@ const SOON = [
   ["10", "10분 뒤"],
 ];
 const STATUS = {
-  SCHEDULED: "승인했고, 게시를 예약했어요.",
+  SCHEDULED: "승인했고 Buffer에 넘겼어요. 게시 상황은 진행 상황에서 볼 수 있어요.",
   PUBLISHED: "게시까지 끝났어요.",
   DISCARDED: "영상을 폐기했어요.",
   PENDING_SELECT: "팀장이 콘티를 다시 골라야 해요.",
