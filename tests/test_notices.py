@@ -8,7 +8,7 @@ from test_graph import Run, checked, one_by_one  # type: ignore[import-not-found
 
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge.graph import Update
-from reelforge.notices import Notice, notice_for
+from reelforge.notices import Notice, SharingCheck, notice_for
 
 SECRET = "TIL 본문과 비밀"
 
@@ -262,6 +262,26 @@ def test_record_failure_hides_published_reel() -> None:
     assert "이유" in found.details and REEL not in repr(found)
 
 
+@pytest.mark.parametrize("public,allowed", [(True, False), (False, True), (True, True)])
+def test_current_sharing(public: bool, allowed: bool) -> None:
+    run = stopped(
+        answers=1,
+        V01=gives(
+            publication="PUBLISHED",
+            permalink=REEL,
+            approval_digest="old",
+            buffer_post_id="post",
+            channel_id="channel",
+        ),
+    )
+    snapshot = run.app.get_state(run.config)
+    found = notice_for(
+        snapshot, check_sharing=lambda post: SharingCheck(post, public, allowed, "영상 제목")
+    )
+    assert found
+    assert found.details == ({"제목": "영상 제목", "릴스": REEL} if public and allowed else {})
+
+
 def test_published_reel_claimed_once(monkeypatch: pytest.MonkeyPatch) -> None:
     from unittest.mock import Mock
 
@@ -269,7 +289,16 @@ def test_published_reel_claimed_once(monkeypatch: pytest.MonkeyPatch) -> None:
     from common.notifications import notify
     from reelforge import runs
 
-    run = stopped(answers=1, V01=gives(publication="PUBLISHED", permalink=REEL))
+    run = stopped(
+        answers=1,
+        V01=gives(
+            publication="PUBLISHED",
+            permalink=REEL,
+            approval_digest="approved",
+            buffer_post_id="post",
+            channel_id="channel",
+        ),
+    )
     monkeypatch.setattr(run_records, "set_status", Mock())
     monkeypatch.setattr(runs, "_record_answers", Mock())
     monkeypatch.setattr(runs, "_record_review", Mock())
@@ -277,10 +306,12 @@ def test_published_reel_claimed_once(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(run_records, "claim_notice", claim)
     fake = Mock()
     for _ in range(2):
-        found = runs._stopped(run.app, run.config, "run-1")
+        found = runs._stopped(
+            run.app, run.config, "run-1", check_sharing=lambda post: SharingCheck(post, True, True)
+        )
         if found:
             notify(fake, "run-1", found.alert, found.details)
     assert len(claim.call_args_list) == 2
     assert claim.call_args_list[0] == claim.call_args_list[1]
     fake.send.assert_called_once()
-    assert REEL not in fake.send.call_args.args[0]
+    assert fake.send.call_args.args[0].count(REEL) == 1

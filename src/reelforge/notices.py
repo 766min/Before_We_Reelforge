@@ -1,9 +1,10 @@
 """그래프가 멈춘 뒤 어떤 알림을 보낼지 정한다. 규칙은 docs/slack.md의 "그래프가 멈췄을 때"에 있다.
 
-공유해도 되는 자료인지 여기서는 알 수 없어 제목과 본문, 링크, 오류 문구는 넣지 않는다.
+게시 완료 상세는 전송 시점에 공유가 확인된 경우에만 넣는다.
 """
 
-from collections.abc import Mapping
+import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -40,7 +41,29 @@ class Notice:
     details: dict[str, str] = field(default_factory=dict)
 
 
-def notice_for(snapshot: StateSnapshot) -> Notice | None:
+@dataclass(frozen=True)
+class PublishedPost:
+    run_id: str
+    approval_digest: str
+    buffer_post_id: str
+    channel_id: str
+    permalink: str
+
+
+@dataclass(frozen=True)
+class SharingCheck:
+    post: PublishedPost
+    public: bool
+    sharing_allowed: bool
+    slack_title: str | None = None
+
+
+CheckSharing = Callable[[PublishedPost], SharingCheck | None]
+
+
+def notice_for(
+    snapshot: StateSnapshot, *, check_sharing: CheckSharing | None = None
+) -> Notice | None:
     """멈춘 상태에 맞는 알림. 알릴 것이 없으면 None."""
     s = snapshot.values
     status = run_status(snapshot)
@@ -71,7 +94,7 @@ def notice_for(snapshot: StateSnapshot) -> Notice | None:
             return Notice(Alert.REQUESTED, "SCHEDULED", {"게시 요청": requested})
         return Notice(Alert.SCHEDULED, "SCHEDULED", {"예약": _korean_time(s["publish_at"])})
     if status == "PUBLISHED":
-        return notice(Alert.PUBLISHED, **_reel(s))
+        return notice(Alert.PUBLISHED, **_published_details(s, check_sharing))
     if status == "HELD":
         if s.get("production") == "BLOCK":
             return notice(Alert.FAILED, 이유="제작 전 확인을 통과하지 못했어요")
@@ -111,6 +134,34 @@ def _failed(task: PregelTask, s: Mapping[str, Any], where: str) -> Notice:
         details["주의"] = "Buffer 예약과 인스타그램을 확인하기 전에 다시 올리지 마세요"
     # 같은 단계라도 다른 이유로 멈췄으면 다시 알린다
     return Notice(alert, f"{alert.name}:{where}:{kind}", details)
+
+
+def _published_details(s: Mapping[str, Any], check: CheckSharing | None) -> dict[str, str]:
+    fallback = _reel(s)
+    if check is None or s.get("publication") != "PUBLISHED":
+        return fallback
+    fields = ("run_id", "approval_digest", "buffer_post_id", "channel_id", "permalink")
+    if any(not isinstance(s.get(key), str) or not s[key].strip() for key in fields):
+        return fallback
+    post = PublishedPost(*(s[key] for key in fields))
+    if not re.fullmatch(r"https://(?:www\.)?instagram\.com/reel/[A-Za-z0-9_-]+/?", post.permalink):
+        return fallback
+    try:
+        result = check(post)
+    except Exception:
+        return fallback
+    if not isinstance(result, SharingCheck) or result.post != post:
+        return fallback
+    if result.public is not True or result.sharing_allowed is not True:
+        return fallback
+    title = result.slack_title
+    if (
+        isinstance(title, str)
+        and re.fullmatch(r"[가-힣A-Za-z0-9 ,!?()-]{1,100}", title)
+        and title.strip()
+    ):
+        return {"제목": title, "릴스": post.permalink}
+    return {"릴스": post.permalink}
 
 
 def _reel(s: Mapping[str, Any]) -> dict[str, str]:

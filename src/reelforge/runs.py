@@ -25,7 +25,7 @@ from ports.notifier import Notifier
 
 from .contracts.publication import PublicationRequest
 from .graph import approval_digest, run_status
-from .notices import Notice, notice_for
+from .notices import CheckSharing, Notice, notice_for
 from .state import HumanAnswer, Input, State
 
 logger = logging.getLogger(__name__)
@@ -169,7 +169,9 @@ def _open(run_id: str, build: Build, notifier: Notifier) -> Iterator[tuple[Graph
             notify(notifier, run_id, notice.alert, notice.details)
 
 
-def _stopped(graph: Graph, config: RunnableConfig, run_id: str) -> Notice | None:
+def _stopped(
+    graph: Graph, config: RunnableConfig, run_id: str, *, check_sharing: CheckSharing | None = None
+) -> Notice | None:
     """멈춘 상태를 남기고, 아직 보내지 않은 알림이 있으면 돌려준다.
 
     실패해도 원래 오류를 가리지 않는다. 다음에 이 실행을 열 때 다시 남기고 알린다.
@@ -186,7 +188,7 @@ def _stopped(graph: Graph, config: RunnableConfig, run_id: str) -> Notice | None
                 _record_review(cast(State, snapshot.values))
             except Exception:
                 logger.warning("영상 검수를 남기지 못함: 실행 ID %s", run_id, exc_info=True)
-        notice = notice_for(snapshot)
+        notice = notice_for(snapshot, check_sharing=check_sharing)
         node = snapshot.next[0] if snapshot.next else "END"
         if notice and run_records.claim_notice(run_id, node, notice.key):
             return notice
