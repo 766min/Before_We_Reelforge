@@ -330,7 +330,7 @@ const said = (value: boolean | null) => (value === null ? "확인 못 함" : val
 
 function Why({ work, found }: { work: Work; found: Diagnosis }) {
   const note = found.blocked
-    ? "원문을 지금 공유할 수 있는지 확인되지 않아 판별 사유와 비교 결과는 보여 주지 않아요."
+    ? "원문을 지금 공유할 수 있는지 확인되지 않아 판본별 평가 사유와 비교 결과는 보여 주지 않아요."
     : found.evaluations.length || found.til_status
       ? RECORD[found.record]
       : "";
