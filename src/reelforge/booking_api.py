@@ -23,6 +23,7 @@ from . import runs
 from .auth import Token, current_admin, recheck_admin
 from .contracts.publication import PublicationRequest
 from .graph import NOT_APPROVED, approval_digest, run_status
+from .notices import ERRORS
 from .publication_flow import (
     _CANCELLED_SYNC,
     _SCHEDULED_SYNC,
@@ -197,6 +198,9 @@ def booking_router(
         if snapshot.values.get("run_id") != run_id:
             raise HTTPException(404, "실행을 찾을 수 없어요.")
         reason = str(snapshot.values.get("publication_error") or "")
+        for task in snapshot.tasks:  # 오류로 멈추면 State에 사유가 없다. 알림과 같은 문구만 쓴다
+            if not reason and task.error:
+                reason = ERRORS.get(str(task.error).partition("(")[0], "")
         try:
             _, request = _rebookable(snapshot)
         except HTTPException as error:

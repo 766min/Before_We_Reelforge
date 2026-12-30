@@ -288,6 +288,17 @@ def _rebook(booked: Booked, *, due: datetime = LATER, request_id: str = "") -> i
     return booked.post("ADMIN", "rebook", body)
 
 
+def _why(booked: Booked) -> Any:
+    with connect() as conn:
+        conn.execute(
+            "update users set role = 'ADMIN', email_verified = true where user_id = %s",
+            (booked.run_id,),
+        )
+    token = users.google_login(booked.run_id, f"{booked.run_id}@example.invalid")
+    client = TestClient(booked.app, headers={"Cookie": f"{auth.COOKIE}={token}"})
+    return client.get(f"/admin/bookings/{booked.run_id}/rebook").json()
+
+
 def _retries(run_id: str) -> int:
     with connect() as conn:
         row = conn.execute(
@@ -340,6 +351,10 @@ def test_a_refused_booking_of_either_kind_is_booked_at_the_chosen_time(
     booked = failed(error, when=when)
     assert _ledger(booked.run_id) == "FAILED" and booked.cards.card["Publish Status"] == "FAILED"
 
+    plan = inspect_saved_run(booked.run_id, booked.build, publisher=booked.buffer)
+    # 화면은 이 두 값으로 폼을 띄우고 사유를 보여 준다
+    assert plan.reason == "BOOKING_EVIDENCE_INCOMPLETE" and _why(booked)["request_id"]
+    assert ("지나" if isinstance(error, ScheduleExpired) else "완료되지") in _why(booked)["reason"]
     assert _rebook(booked) == 200
 
     saved = booked.saved().values
