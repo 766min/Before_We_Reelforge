@@ -29,7 +29,15 @@ from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExport
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import SpanExportResult
-from opentelemetry.sdk.trace.sampling import TraceIdRatioBased
+from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
+from opentelemetry.sdk.trace.sampling import (
+    ParentBasedTraceIdRatio,
+    Sampler,
+    SamplingResult,
+    TraceIdRatioBased,
+)
+from opentelemetry.trace import Link, SpanKind, TraceState
+from opentelemetry.util.types import Attributes
 from requests import PreparedRequest, Request, Response, Session
 
 from common.config import langfuse_base_url, optional, require
@@ -45,6 +53,7 @@ _PARTS = {
 }
 _OWNER = "langfuse_recorder"
 _APPROVAL_KEY = create_key("langfuse_export_check")
+_ROOT_ID: ContextVar[tuple[int, bool] | None] = ContextVar("langfuse_root_id", default=None)
 _MAX_PENDING_CHECKS = 2048
 # 예전 생성자 옵션으로 새 단계의 호출별 검사를 건너뛸 수 없어야 한다.
 _LEGACY_STEPS = ("refine-til", "generate-storyboard", "evaluate-storyboard")
@@ -86,6 +95,18 @@ class TraceApproval:
     public_key: str = field(repr=False)
     approved_environments: frozenset[str]
     check: Callable[[TraceScope], tuple[TransmissionCheck, ...]] = field(repr=False)
+    check_link: Callable[[TraceScope], bool] | None = field(default=None, repr=False)
+
+    def allows_link(self, scope: TraceScope) -> bool:
+        trace_id = scope.external_trace_id
+        if trace_id is None:
+            return True
+        return (
+            isinstance(trace_id, UUID)
+            and trace_id.version == 4
+            and self.check_link is not None
+            and self.check_link(scope) is True
+        )
 
     def allows(self, scope: TraceScope, tier: str, environment: str | None) -> bool:
         targets: set[tuple[SourceRef | None, str | None, int | None]]
@@ -132,6 +153,42 @@ class TraceApproval:
 
 
 type _SendCheck = Callable[[], bool]
+
+
+class _RunIdGenerator(RandomIdGenerator):
+    def generate_trace_id(self) -> int:
+        hint = _ROOT_ID.get()
+        if hint is None or hint[1]:
+            return super().generate_trace_id()
+        trace_id = hint[0]
+        _ROOT_ID.set((trace_id, True))
+        return trace_id
+
+
+class _RunRatioSampler(Sampler):
+    def __init__(self, sampler: Sampler) -> None:
+        self._sampler = sampler
+
+    def get_description(self) -> str:
+        return self._sampler.get_description()
+
+    def should_sample(
+        self,
+        parent_context: Context | None,
+        trace_id: int,
+        name: str,
+        kind: SpanKind | None = None,
+        attributes: Attributes = None,
+        links: Sequence[Link] | None = None,
+        trace_state: TraceState | None = None,
+    ) -> SamplingResult:
+        if _ROOT_ID.get() == (trace_id, True):
+            # UUIDv4 fixes the variant bits at positions 63 and 62. Replace
+            # them for the ratio decision with random bits 65 and 64.
+            trace_id = (trace_id & ((1 << 62) - 1)) | (((trace_id >> 64) & 3) << 62)
+        return self._sampler.should_sample(
+            parent_context, trace_id, name, kind, attributes, links, trace_state
+        )
 
 
 def _legacy_check() -> bool:
@@ -268,6 +325,7 @@ class _Recorder(BaseCallbackHandler):
         *,
         call_id: UUID | None = None,
         send_check: _SendCheck = _legacy_check,
+        external_trace_id: UUID | None = None,
     ) -> None:
         self._client = client
         self._step = step
@@ -275,6 +333,7 @@ class _Recorder(BaseCallbackHandler):
         self._model = model
         self._call_id = call_id
         self._send_check = send_check
+        self._external_trace_id = external_trace_id
         self._running: dict[UUID, LangfuseGeneration] = {}
         self.owner = uuid4().hex
 
@@ -294,6 +353,9 @@ class _Recorder(BaseCallbackHandler):
             return
         # SDK가 상위 호출의 사용자 ID나 메타데이터를 물려받지 않게 한다
         token = attach(set_value(_APPROVAL_KEY, self._send_check, Context()))
+        root = _ROOT_ID.set(
+            (self._external_trace_id.int, False) if self._external_trace_id is not None else None
+        )
         try:
             self._running[run_id] = self._client.start_observation(
                 name=self._step,
@@ -304,6 +366,7 @@ class _Recorder(BaseCallbackHandler):
         except Exception as error:
             _warn(error)
         finally:
+            _ROOT_ID.reset(root)
             detach(token)
 
     def on_llm_end(self, response: LLMResult, *, run_id: UUID, **kwargs: Any) -> None:
@@ -369,7 +432,7 @@ def scoped_recorder(
         environment = connection.environment or None
         if connection.public_key != approval.public_key or connection.base_url != approval.base_url:
             return None
-        if not approval.allows(scope, tier, environment):
+        if not approval.allows(scope, tier, environment) or not approval.allows_link(scope):
             return None
 
         def send_check() -> bool:
@@ -377,6 +440,7 @@ def scoped_recorder(
                 return (
                     _enabled()
                     and approval.allows(scope, tier, environment)
+                    and approval.allows_link(scope)
                     and _connection() == connection
                 )
             except Exception as error:
@@ -390,6 +454,7 @@ def scoped_recorder(
             model,
             call_id=call_id,
             send_check=send_check,
+            external_trace_id=scope.external_trace_id,
         )
     except Exception as error:
         _warn(error)
@@ -432,7 +497,12 @@ def _client(connection: _Connection) -> Langfuse:
             provider = TracerProvider(
                 resource=Resource({}),
                 sampler=TraceIdRatioBased(sample_rate) if sample_rate < 1 else None,
+                id_generator=_RunIdGenerator(),
             )
+            # Preserve the SDK's environment-selected sampler when the app
+            # has no explicit ratio. Adapt only the built-in ratio samplers.
+            if isinstance(provider.sampler, (TraceIdRatioBased, ParentBasedTraceIdRatio)):
+                provider.sampler = _RunRatioSampler(provider.sampler)
             pending = _PendingChecks()
             provider.add_span_processor(pending)
             try:

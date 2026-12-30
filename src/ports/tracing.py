@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from ports.llm import TextGenerator
 
 if TYPE_CHECKING:
+    from uuid import UUID
+
     from reelforge.contracts.documents import SourceRef
 
 
@@ -28,6 +30,7 @@ class TraceScope:
     sources: tuple[SourceRef, ...] = ()
     target_id: str | None = None
     version: int | None = None
+    external_trace_id: UUID | None = field(default=None, repr=False)
 
 
 @runtime_checkable

@@ -3,15 +3,19 @@
 import gzip
 import json
 import os
-from collections.abc import Iterator
+import runpy
+import subprocess
+import sys
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Barrier, Thread
 from typing import Any, TypedDict
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
@@ -19,17 +23,20 @@ from fastmcp import Client, FastMCP
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableConfig
 from langfuse import propagate_attributes
 from langfuse._client.resource_manager import LangfuseResourceManager
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
+from langgraph.types import Command, interrupt
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 
 from adapters.llm import LangChainGenerator
 from adapters.mcp_call import call, run
+from adapters.tracing import TraceApproval, _RunIdGenerator
 from common.exceptions import FatalError
 from ports.llm import TextGenerator
 from ports.tracing import TraceScope, generate_with_trace
@@ -37,6 +44,7 @@ from reelforge import graph_server
 from reelforge.contracts.documents import SourceRef
 from reelforge.contracts.preflight import TRACE_FIELDS, TransmissionCheck
 from reelforge.til_pipeline import build_til_nodes_from_env
+from reelforge.trace_run import trace_for_run
 
 PROVIDER_MESSAGE = "provider-echoed-request-detail"
 ANSWER = "가짜 답"
@@ -365,6 +373,282 @@ def test_server_policy_reaches_the_model_and_fake_receiver(
         assert len(spans) == 1
     else:
         assert spans == []
+
+
+def _link_policy(server: Server, check_link: Callable[[TraceScope], bool] | None) -> TraceApproval:
+    def check(scope: TraceScope) -> tuple[TransmissionCheck, ...]:
+        return (
+            TransmissionCheck(
+                target_id=scope.target_id,
+                version=scope.version,
+                purpose="LANGFUSE",
+                service="langfuse",
+                project="trace-project",
+                checked_at=datetime.now(UTC).isoformat(),
+                allowed_fields=tuple(sorted(TRACE_FIELDS)),
+                sharing_ok=True,
+                fields_ok=True,
+                redaction_ok=True,
+            ),
+        )
+
+    return TraceApproval(
+        project="trace-project",
+        base_url=server.url,
+        public_key=os.environ["LANGFUSE_PUBLIC_KEY"],
+        approved_environments=frozenset(),
+        check=check,
+        check_link=check_link,
+    )
+
+
+def _wire_ids(server: Server) -> list[tuple[bytes, bytes]]:
+    server.received()
+    result = []
+    for body in server.raw:
+        for resource in ExportTraceServiceRequest.FromString(body).resource_spans:
+            for scope in resource.scope_spans:
+                for span in scope.spans:
+                    assert not span.parent_span_id
+                    assert "langfuse.internal.as_root" not in {item.key for item in span.attributes}
+                    result.append((span.trace_id, span.span_id))
+    return result
+
+
+@pytest.mark.parametrize(
+    ("mode", "checks", "exported"),
+    [
+        ("allowed", [0, 1], True),
+        ("no-opt-in", [], False),
+        ("denied", [0], False),
+        ("withdrawn", [0, 1], False),
+        ("invalid-id", [], False),
+        ("wrong-receiver", [], False),
+        ("off", [], False),
+    ],
+)
+def test_link_requires_fresh_target_and_receiver_opt_in(
+    langfuse: Server, monkeypatch: pytest.MonkeyPatch, mode: str, checks: list[int], exported: bool
+) -> None:
+    monkeypatch.delenv("APP_ENV", raising=False)
+    if mode == "off":
+        monkeypatch.setenv("LANGFUSE_SAMPLE_RATE", "0.5")
+        monkeypatch.setenv("OTEL_TRACES_SAMPLER", "always_off")
+    external = UUID(int=0) if mode == "invalid-id" else uuid4()
+    scope = TraceScope(
+        step="generate-storyboard",
+        target_id="private-target",
+        version=1,
+        external_trace_id=external,
+    )
+    phases: list[int] = []
+
+    def check_link(current: TraceScope) -> bool:
+        assert current == scope
+        phases.append(langfuse.model_calls)
+        return mode != "denied" and not (mode == "withdrawn" and langfuse.model_calls)
+
+    policy = _link_policy(langfuse, None if mode == "no-opt-in" else check_link)
+    if mode == "wrong-receiver":
+        policy = replace(policy, base_url="http://127.0.0.1:1")
+    generator = LangChainGenerator(trace_approval=policy)
+    assert generator.generate_traced("private-prompt", scope) == ANSWER
+    traces = _wire_ids(langfuse)
+    assert [trace_id for trace_id, _ in traces] == ([external.bytes] if exported else [])
+    assert phases == checks
+    assert langfuse.model_calls == 1
+    assert "private-target" not in _sent(langfuse)
+    assert "private-prompt" not in _sent(langfuse)
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_changed_receiver_during_send_approval_drops_observation(
+    langfuse: Server, monkeypatch: pytest.MonkeyPatch, linked: bool
+) -> None:
+    monkeypatch.delenv("APP_ENV", raising=False)
+    original = _link_policy(langfuse, lambda _: True)
+
+    def check(scope: TraceScope) -> tuple[TransmissionCheck, ...]:
+        if langfuse.model_calls:
+            monkeypatch.setenv("LANGFUSE_BASE_URL", "http://127.0.0.1:1")
+        return original.check(scope)
+
+    scope = TraceScope(
+        step="generate-storyboard",
+        target_id="board",
+        version=1,
+        external_trace_id=uuid4() if linked else None,
+    )
+    model = LangChainGenerator(trace_approval=replace(original, check=check))
+    assert model.generate_traced("synthetic", scope) == ANSWER
+    assert _wire_ids(langfuse) == []
+    assert langfuse.model_calls == 1
+
+
+@pytest.mark.parametrize("otel_sampler", [None, "traceidratio", "parentbased_traceidratio"])
+def test_linked_sampling_at_half_rate_uses_random_uuid_bits(
+    langfuse: Server, monkeypatch: pytest.MonkeyPatch, otel_sampler: str | None
+) -> None:
+    monkeypatch.delenv("APP_ENV", raising=False)
+    if otel_sampler is None:
+        monkeypatch.setenv("LANGFUSE_SAMPLE_RATE", "0.5")
+    else:
+        monkeypatch.setenv("OTEL_TRACES_SAMPLER", otel_sampler)
+        monkeypatch.setenv("OTEL_TRACES_SAMPLER_ARG", "0.5")
+    kept = UUID(int=uuid4().int & ~(3 << 64))
+    dropped = UUID(int=uuid4().int | (3 << 64))
+    scope = TraceScope(step="generate-storyboard", target_id="board", version=1)
+    generator = LangChainGenerator(trace_approval=_link_policy(langfuse, lambda _: True))
+    for trace_id in (kept, dropped, kept):
+        assert generator.generate_traced("", replace(scope, external_trace_id=trace_id)) == ANSWER
+    traces = _wire_ids(langfuse)
+    assert [trace_id for trace_id, _ in traces] == [kept.bytes, kept.bytes]
+    assert len({span_id for _, span_id in traces}) == 2
+    assert langfuse.model_calls == 3
+
+
+def test_concurrent_linked_calls_keep_their_id_on_a_shared_model(
+    langfuse: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("APP_ENV", raising=False)
+    generator = LangChainGenerator(trace_approval=_link_policy(langfuse, lambda _: True))
+    barrier = Barrier(2)
+    generate_id = _RunIdGenerator.generate_trace_id
+
+    def overlap(self: _RunIdGenerator) -> int:
+        barrier.wait(timeout=5)
+        return generate_id(self)
+
+    monkeypatch.setattr(_RunIdGenerator, "generate_trace_id", overlap)
+    scope = TraceScope(step="generate-storyboard", target_id="board", version=1)
+    ids = (uuid4(), uuid4())
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        answers = tuple(
+            workers.map(
+                lambda trace_id: generator.generate_traced(
+                    "prompt", replace(scope, external_trace_id=trace_id)
+                ),
+                ids,
+            )
+        )
+    monkeypatch.setattr(_RunIdGenerator, "generate_trace_id", generate_id)
+    assert generator.generate_traced("ordinary", scope) == ANSWER
+
+    assert answers == (ANSWER, ANSWER)
+    assert langfuse.model_calls == 3
+    traces = _wire_ids(langfuse)
+    assert len(traces) == len({trace_id for trace_id, _ in traces}) == 3
+    assert {trace_id.bytes for trace_id in ids} <= {trace_id for trace_id, _ in traces}
+    assert len({span_id for _, span_id in traces}) == 3
+
+
+def _linked_checkpoint_process(run_id: str, resume: str, store_path: str) -> None:
+    store_class = runpy.run_path(str(Path(__file__).parents[1] / "test_trace_run.py"))[
+        "_SqliteTraceStore"
+    ]
+    external = trace_for_run(run_id, store=store_class(Path(store_path)), resume=resume == "resume")
+    assert external is not None
+    server = Server(url=os.environ["LANGFUSE_BASE_URL"])
+    generator = LangChainGenerator(trace_approval=_link_policy(server, lambda _: True))
+    scope = TraceScope(
+        step="generate-storyboard", target_id="private-board", version=1, external_trace_id=external
+    )
+
+    def before(state: _State) -> _State:
+        return {"answer": generator.generate_traced("private-before", scope)}
+
+    def pause(state: _State) -> _State:
+        return {"answer": interrupt("synthetic checkpoint")}
+
+    def after(state: _State) -> _State:
+        updated = replace(scope, step="evaluate-storyboard")
+        return {"answer": generator.generate_traced("private-after", updated)}
+
+    graph = StateGraph(_State)
+    graph.add_node("before", before)
+    graph.add_node("pause", pause)
+    graph.add_node("after", after)
+    graph.add_edge(START, "before")
+    graph.add_edge("before", "pause")
+    graph.add_edge("pause", "after")
+    graph.add_edge("after", END)
+    with PostgresSaver.from_conn_string(os.environ["DATABASE_URL"]) as saver:
+        app = graph.compile(checkpointer=saver)
+        config: RunnableConfig = {"configurable": {"thread_id": run_id}}
+        if resume == "resume":
+            assert app.get_state(config).next == ("pause",)
+            assert app.invoke(Command(resume="go"), config)["answer"] == ANSWER
+            assert not app.get_state(config).next
+        else:
+            app.invoke({"answer": ""}, config)
+            assert app.get_state(config).next == ("pause",)
+    server.received()  # Flush the real SDK in this worker before exiting.
+    print(external.hex)
+
+
+@pytest.mark.skipif("CI" not in os.environ, reason="CI에만 시험용 DB가 있다")
+def test_linked_checkpoint_resume_in_new_process_keeps_trace_without_repeating_model_work(
+    langfuse: Server, tmp_path: Path
+) -> None:
+    with PostgresSaver.from_conn_string(os.environ["DATABASE_URL"]) as saver:
+        saver.setup()
+    worker_env = {
+        key: os.environ[key]
+        for key in (
+            "DATABASE_URL",
+            "LLM_PROVIDER",
+            "LLM_API_KEY",
+            "LLM_MODEL_LUNA",
+            "OPENAI_BASE_URL",
+            "LANGFUSE_BASE_URL",
+            "LANGFUSE_PUBLIC_KEY",
+            "LANGFUSE_SECRET_KEY",
+            "LANGFUSE_TRACING_ENABLED",
+        )
+    }
+    worker_env["NETRC"] = os.devnull
+    first_run = f"private-run-{uuid4().hex}"
+    second_run = f"private-run-{uuid4().hex}"
+
+    def invoke(run_id: str, action: str) -> bytes:
+        output = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                "import runpy, sys; ns = runpy.run_path(sys.argv[1]); "
+                "ns['_linked_checkpoint_process'](*sys.argv[2:])",
+                __file__,
+                run_id,
+                action,
+                str(tmp_path / "traces.sqlite"),
+            ],
+            timeout=20,
+            env=worker_env,
+            text=True,
+            encoding="utf-8",
+        )
+        return bytes.fromhex(output.strip())
+
+    first = invoke(first_run, "start")
+    assert langfuse.model_calls == 1
+    resumed = invoke(first_run, "resume")
+    assert langfuse.model_calls == 2
+    separate = invoke(second_run, "start")
+    assert langfuse.model_calls == 3
+
+    assert first == resumed != separate
+    spans = _wire_ids(langfuse)
+    assert [span["name"] for span in langfuse.spans] == [
+        "generate-storyboard",
+        "evaluate-storyboard",
+        "generate-storyboard",
+    ]
+    assert [trace_id for trace_id, _ in spans] == [first, first, separate]
+    assert len({span_id for _, span_id in spans}) == 3
+    assert all(
+        marker not in _sent(langfuse)
+        for marker in (first_run, second_run, "private-board", "private-before", "private-after")
+    )
 
 
 def test_records_model_tokens_and_tier(langfuse: Server) -> None:
