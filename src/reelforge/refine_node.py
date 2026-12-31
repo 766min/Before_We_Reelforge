@@ -20,6 +20,7 @@ from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from common.private_folder import make_private_folder, others_allowed
 from ports.files import FileStore, Sharing
 from ports.llm import TextGenerator
+from ports.tracing import TraceScope, generate_with_trace
 
 from .contracts.adoption import AdoptionSource
 from .contracts.base import Contract, Text, Version
@@ -456,7 +457,8 @@ class RefineNode:
         if rewrite:
             rewrite.may_send(text)
 
-        answer = model.llm.generate(text)
+        scope = TraceScope(step="refine-til", sources=refs)
+        answer = generate_with_trace(model.llm, text, scope)
         written = parse_answer(
             _Written, answer, lambda w: _check_evidence(w, topic), "초안", on_invalid=on_invalid
         )

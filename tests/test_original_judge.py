@@ -21,6 +21,7 @@ from adapters.documents import Issued
 from adapters.til_evaluations import TilEvaluation
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.files import Sharing
+from ports.tracing import TraceScope
 from reelforge.adoption_evidence import _parse_stored
 from reelforge.contracts.documents import DocumentRef
 from reelforge.original_comparison import Result
@@ -39,6 +40,7 @@ class Box(InMemoryLedger):  # type: ignore[misc]
     failure: Exception | None = None
     before_answer: Callable[[], None] = lambda: None
     prompts: list[str] = field(default_factory=list)
+    scopes: list[TraceScope] = field(default_factory=list)
     opened: list[str] = field(default_factory=list)  # Drive에서 읽은 파일
     on_open: Callable[[str], None] = lambda file_id: None
 
@@ -68,6 +70,10 @@ class Box(InMemoryLedger):  # type: ignore[misc]
             "first_line": line_of(data["first"], f"- answer · {ANSWER}"),
         }
         return json.dumps(answer | self.change, ensure_ascii=False)
+
+    def generate_traced(self, prompt: str, scope: TraceScope) -> str:
+        self.scopes.append(scope)
+        return self.generate(prompt)
 
     def store(self, version: int = 1, status: str = "STORED", **change: Any) -> str:
         """P01이 저장한 모양 그대로 정제본을 남기고 본문을 돌려준다."""
@@ -222,6 +228,7 @@ def test_first_stored_version_is_compared_not_the_current(box: Box) -> None:
     assert found.comparison.sha256 == sha256(first.encode()).hexdigest()
     assert "컨테이너 내부 파일은 삭제 시 사라진다." not in box.prompts[0]
     assert f"{DOC}@2" in box.prompts[0] and f"{DOC}@3" not in box.prompts[0]
+    assert box.scopes == [TraceScope(step="compare-original", target_id=DOC, version=2)]
 
 
 BLOCKED: list[tuple[Sharing, str, str | None]] = [
@@ -276,7 +283,7 @@ def test_sharing_revoked_after_preflight_is_never_sent(
     monkeypatch.setattr(OriginalJudge, "_clear", then_revoke)
     assert box.compare() is None
     assert seen == [True, True, True]
-    assert box.prompts == []
+    assert not box.prompts and not box.scopes
 
 
 def test_preflight_itself_records_the_revoked_original(
