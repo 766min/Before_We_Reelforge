@@ -21,7 +21,7 @@ from ports.storyboards import (
     StoredStoryboard,
     StoryboardEvaluationStore,
 )
-from ports.tracing import TraceScope, generate_with_trace
+from ports.tracing import TraceScope, carry_run_trace, generate_with_trace
 from storyboard.generate import load_persona, make_candidate_id, same_guides
 from storyboard.pilot import PilotInput, validate_saved
 
@@ -271,8 +271,9 @@ class StoryboardEvaluator:
         ) or not is_safe_text(self.instructions):
             raise FatalError("콘티 평가 모델 설정과 지침을 확인하세요.")
 
+        evaluate_one = carry_run_trace(self._evaluate)
         with ThreadPoolExecutor(max_workers=len(pending)) as pool:
-            tasks = {key: pool.submit(self._evaluate, state, key) for key in pending}
+            tasks = {key: pool.submit(evaluate_one, state, key) for key in pending}
         if errors := [error for task in tasks.values() if (error := task.exception())]:
             raise min(errors, key=_can_retry)
         results = {key: task.result() for key, task in tasks.items()}

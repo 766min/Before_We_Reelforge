@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from threading import Event
 from types import SimpleNamespace
 from typing import Any, NamedTuple, cast
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -12,7 +13,7 @@ from adapters import adoptions, til_evaluations, uploads
 from adapters.uploads import Source
 from common.exceptions import ManualRequiredError, RetryableError
 from ports.storyboards import EvaluationDispatch, StoredEvaluation, StoredStoryboard
-from ports.tracing import TraceScope
+from ports.tracing import TraceScope, bind_run_trace
 from reelforge import storyboard_evaluator
 from reelforge.contracts.documents import DocumentRef
 from reelforge.evaluation.domain import StoryboardIdentity
@@ -28,6 +29,7 @@ class Judge:
     def __init__(self) -> None:
         self.calls: list[str] = []
         self.scopes: list[tuple[str, str | None, int | None]] = []
+        self.trace_ids: list[UUID | None] = []
         self.timeout = False
         self.answer: dict[str, Any] | str = {
             "areas": {"facts": 35, "flow": 25, "visual": 20, "persona": 10, "common": 0},
@@ -49,6 +51,7 @@ class Judge:
 
     def generate_traced(self, prompt: str, scope: TraceScope) -> str:
         self.scopes.append((scope.step, scope.target_id, scope.version))
+        self.trace_ids.append(scope.external_trace_id)
         return self.generate(prompt)
 
 
@@ -194,6 +197,16 @@ def saved_board(til: AdoptedTil, speaker: str) -> dict[str, Any]:
         speaker_id=speaker,
         persona_version=f"{speaker}@1",
     )
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_evaluation_worker_uses_the_active_run_approval_scope(case: Case, linked: bool) -> None:
+    trace_id = uuid4() if linked else None
+    with bind_run_trace(trace_id, enabled=True):
+        case.node(case.state)
+
+    assert len(case.judge.calls) == 1
+    assert case.judge.trace_ids == ([trace_id] if linked else [])
 
 
 def test_restart_reuses_saved_evaluation_without_a_model_call(case: Case) -> None:

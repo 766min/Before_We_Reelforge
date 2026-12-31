@@ -113,9 +113,11 @@ def _app_to_run() -> FastAPI:
         raise FatalError("REELFORGE_GRAPH_ENABLED에는 true나 false를 적으세요.")
     if enabled == "false":
         return app
+    from adapters.trace_policy import runtime_approval
+
     from .graph_server import graph_app_from_env  # 그 모듈이 이 파일의 create_app을 쓴다
 
-    return graph_app_from_env()
+    return graph_app_from_env(runtime=runtime_approval())
 
 
 def main() -> None:

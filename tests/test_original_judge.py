@@ -229,6 +229,7 @@ def test_first_stored_version_is_compared_not_the_current(box: Box) -> None:
     assert "컨테이너 내부 파일은 삭제 시 사라진다." not in box.prompts[0]
     assert f"{DOC}@2" in box.prompts[0] and f"{DOC}@3" not in box.prompts[0]
     assert box.scopes == [TraceScope(step="compare-original", target_id=DOC, version=2)]
+    assert box.scopes[0].lineage == tuple(raw.ref for raw in box.load_topic({}).sources)
 
 
 BLOCKED: list[tuple[Sharing, str, str | None]] = [

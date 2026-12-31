@@ -7,6 +7,7 @@
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from typing import Any, cast
@@ -22,17 +23,33 @@ from adapters.db import connect
 from common.exceptions import FatalError, ManualRequiredError
 from common.notifications import Alert, notify
 from ports.notifier import Notifier
+from ports.tracing import bind_run_trace
 
 from .contracts.publication import PublicationRequest
 from .graph import approval_digest, run_status
 from .notices import Notice, notice_for
 from .state import HumanAnswer, Input, State
+from .trace_run import TraceRunStore, trace_for_run
 
 logger = logging.getLogger(__name__)
 
 type Graph = CompiledStateGraph[State, None, State, State]
 # 저장소를 받아 build_graph(..., checkpointer=저장소)를 돌려주는 함수
 type Build = Callable[[BaseCheckpointSaver[Any]], Graph]
+
+
+@dataclass(frozen=True)
+class _BuildWithTraceRunStore:
+    build: Build
+    trace_store: TraceRunStore
+
+    def __call__(self, saver: BaseCheckpointSaver[Any]) -> Graph:
+        return self.build(saver)
+
+
+def with_trace_run_store(build: Build, store: TraceRunStore) -> Build:
+    """Opt in to execution linkage for a production graph builder."""
+    return _BuildWithTraceRunStore(build, store)
 
 
 class StaleAnswerError(FatalError):
@@ -52,7 +69,7 @@ def start(first: Input, build: Build, notifier: Notifier) -> StateSnapshot:
         saved = graph.get_state(config).values
         _check_config(graph, saved or first)
         if not saved:
-            return _run(graph, config, first, notifier)
+            return _run(graph, config, first, notifier, build=build, new_run=True)
         if any(saved.get(name) != value for name, value in first.items()):
             raise FatalError(f"같은 실행 ID를 다른 입력으로 시작했습니다: {run_id}")
         return graph.get_state(config)
@@ -103,6 +120,7 @@ def answer(
                     Command(resume=dict(reply)),
                     notifier,
                     on_adopted=on_adopted,
+                    build=build,
                 )
             finally:
                 notice = _stopped(graph, config, run_id)
@@ -139,7 +157,7 @@ def proceed(
         if snapshot.interrupts:
             if snapshot.interrupts[0].value.get("stage") != "V01":
                 return snapshot
-            return _run(graph, config, Command(resume=True), notifier)
+            return _run(graph, config, Command(resume=True), notifier, build=build)
         # 단계가 끝나고 체크포인트를 저장하기 전에 꺼지면 next는 비어도 tasks에 그 단계가 남아 있다
         if not snapshot.tasks:
             return snapshot
@@ -149,7 +167,7 @@ def proceed(
         errors = [str(task.error) for task in snapshot.tasks if task.error]
         if errors != [fixed] and not all(e.startswith("RetryableError(") for e in errors):
             raise FatalError(f"다시 시도할 수 없는 오류로 멈춘 실행입니다: {run_id}")
-        return _run(graph, config, None, notifier)
+        return _run(graph, config, None, notifier, build=build)
 
 
 @contextmanager
@@ -222,32 +240,38 @@ def _run(
     notifier: Notifier,
     *,
     on_adopted: Callable[[bool], None] | None = None,
+    build: Build | None = None,
+    new_run: bool = False,
 ) -> StateSnapshot:
-    # 기본값은 저장이 끝나기 전에 다음 노드를 시작해, 꺼지면 끝난 노드가 다시 돌 수 있다
-    recorded = 0
-    for event in graph.stream(value, config, stream_mode="tasks", durability="sync"):
-        found = cast(dict[str, Any], event)
-        # 앞 단계의 체크포인트를 저장한 뒤에 다음 단계를 시작하므로 input의 답은 모두 저장된 것이다
-        answers = found.get("input", {}).get("answers", [])
-        if len(answers) > recorded:
-            _record_answers(config["configurable"]["thread_id"], answers)
-            _record_review(found["input"])
-            recorded = len(answers)
-        if on_adopted and found["name"] == "P04" and "input" in found:
-            # H00 답을 적은 뒤에도 ADOPT가 다시 확인을 요구할 수 있다.
-            # 같은 실행 잠금 안에서 P04 직전의 확정 판본만 읽는다.
-            pinned = graph.get_state(graph.get_state(config).config)
-            if not _approved(pinned, config["configurable"]["thread_id"], value.resume):
-                raise FatalError("저장된 채택 결정이 요청과 다릅니다.")
-            try:
+    store = build.trace_store if isinstance(build, _BuildWithTraceRunStore) else None
+    trace_id = trace_for_run(config["configurable"]["thread_id"], store=store, resume=not new_run)
+    with bind_run_trace(trace_id, enabled=store is not None):
+        # 기본값은 저장이 끝나기 전에 다음 노드를 시작해, 꺼지면 끝난 노드가 다시 돌 수 있다
+        recorded = 0
+        for event in graph.stream(value, config, stream_mode="tasks", durability="sync"):
+            found = cast(dict[str, Any], event)
+            # 다음 단계는 앞 단계의 체크포인트를 저장한 뒤에 실행한다.
+            # 따라서 input의 답은 모두 저장된 것이다.
+            answers = found.get("input", {}).get("answers", [])
+            if len(answers) > recorded:
+                _record_answers(config["configurable"]["thread_id"], answers)
+                _record_review(found["input"])
+                recorded = len(answers)
+            if on_adopted and found["name"] == "P04" and "input" in found:
+                # H00 답을 적은 뒤에도 ADOPT가 다시 확인을 요구할 수 있다.
+                # 같은 실행 잠금 안에서 P04 직전의 확정 판본만 읽는다.
+                pinned = graph.get_state(graph.get_state(config).config)
+                if not _approved(pinned, config["configurable"]["thread_id"], value.resume):
+                    raise FatalError("저장된 채택 결정이 요청과 다릅니다.")
+                try:
+                    _record(config, found, notifier)
+                except Exception:
+                    on_adopted(False)
+                    raise
+                on_adopted(True)
+                on_adopted = None
+            else:
                 _record(config, found, notifier)
-            except Exception:
-                on_adopted(False)
-                raise
-            on_adopted(True)
-            on_adopted = None
-        else:
-            _record(config, found, notifier)
     return graph.get_state(config)
 
 

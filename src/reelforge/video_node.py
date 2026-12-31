@@ -3,7 +3,7 @@
 import json
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -222,25 +222,34 @@ def video_nodes(
     load_til: Callable[[State], AdoptedTil],
     director: TextGenerator | None = None,
     may_direct: Callable[[State], bool] = lambda _: False,
+    observer_for: Callable[[State], MediaObserver | None] | None = None,
 ) -> dict[str, Node]:
     """build_graph의 nodes에 합칠 제작 단계. 음성과 같은 저장소와 제작 조건을 쓴다."""
+    timeline = TimelineNode(
+        can_produce=voice.can_produce,
+        reevaluated=voice.reevaluated,
+        store=voice.store,
+        find_body=voice.find_body,
+        load_til=load_til,
+        director=director,
+        may_direct=may_direct,
+    )
+    render = RenderNode(
+        can_produce=voice.can_produce,
+        reevaluated=voice.reevaluated,
+        check_channel=publishing_channel,
+        folder=voice.folder,
+    )
+    if observer_for is None:
+        return {"M01": voice, "M02": timeline, "M03": render}
+
+    def observe(node: TimelineNode | RenderNode, s: State) -> Update:
+        return replace(node, media_observer=observer_for(s))(s)
+
     return {
         "M01": voice,
-        "M02": TimelineNode(
-            can_produce=voice.can_produce,
-            reevaluated=voice.reevaluated,
-            store=voice.store,
-            find_body=voice.find_body,
-            load_til=load_til,
-            director=director,
-            may_direct=may_direct,
-        ),
-        "M03": RenderNode(
-            can_produce=voice.can_produce,
-            reevaluated=voice.reevaluated,
-            check_channel=publishing_channel,
-            folder=voice.folder,
-        ),
+        "M02": lambda s: observe(timeline, s),
+        "M03": lambda s: observe(render, s),
     }
 
 

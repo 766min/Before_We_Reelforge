@@ -3,7 +3,6 @@
 import gzip
 import json
 import os
-import runpy
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -44,7 +43,7 @@ from reelforge import graph_server
 from reelforge.contracts.documents import SourceRef
 from reelforge.contracts.preflight import TRACE_FIELDS, TransmissionCheck
 from reelforge.til_pipeline import build_til_nodes_from_env
-from reelforge.trace_run import trace_for_run
+from reelforge.trace_run import TraceRunFileStore, trace_for_run
 
 PROVIDER_MESSAGE = "provider-echoed-request-detail"
 ANSWER = "가짜 답"
@@ -194,6 +193,8 @@ def _sent(server: Server) -> str:
     "mode",
     [
         "allowed",
+        "startup",
+        "startup-denied",
         "revoked",
         "off",
         "receiver-error",
@@ -250,7 +251,7 @@ def test_server_policy_reaches_the_model_and_fake_receiver(
         source_namespace="private-namespace",
         source_id="S01",
         revision="private-revision",
-        location="private-location",
+        location="전체" if mode.startswith("startup") else "private-location",
     )
 
     def take_model(**kwargs: Any) -> Any:
@@ -297,7 +298,39 @@ def test_server_policy_reaches_the_model_and_fake_receiver(
         approved_environments=frozenset({"pilot"}),
         check=approve,
     )
-    graph_server.graph_app_from_env(trace_approval=None if mode == "no-policy" else policy)
+    if mode.startswith("startup"):
+        from adapters import trace_policy
+        from reelforge import server
+
+        monkeypatch.setenv("REELFORGE_GRAPH_ENABLED", "true")
+
+        path = tmp_path / "authority.toml"
+        fields = json.dumps(sorted(TRACE_FIELDS))
+        path.write_text(
+            f"""
+project = "trace-project"
+base_url = "{langfuse.url}"
+public_key = "{policy.public_key}"
+environment = "pilot"
+expires_at = 2099-01-01T00:00:00Z
+[[grants]]
+step = "refine-til"
+fields = {fields}
+[[grants.sources]]
+source_namespace = "private-namespace"
+source_id = "S01"
+revision = "private-revision"
+location = "전체"
+""",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("LANGFUSE_TRACE_POLICY", str(path))
+        monkeypatch.setattr(
+            trace_policy, "_source_ok", lambda ref: mode == "startup" and ref == source
+        )
+        server._app_to_run()
+    else:
+        graph_server.graph_app_from_env(trace_approval=None if mode == "no-policy" else policy)
     [model] = models
     scope = (
         TraceScope(step="evaluate-til", target_id="TIL-PRIVATE-001", version=2)
@@ -346,7 +379,7 @@ def test_server_policy_reaches_the_model_and_fake_receiver(
         assert len(checked) == 2
     elif mode == "revoked-on-retry":
         assert len(checked) >= 3
-    if mode in ("allowed", "receiver-error", "scoped-new-step", "mixed-after-model"):
+    if mode in ("startup", "allowed", "receiver-error", "scoped-new-step", "mixed-after-model"):
         [span] = spans
         assert span["name"] == scope.step
         assert span["langfuse.observation.type"] == "generation"
@@ -543,10 +576,9 @@ def test_concurrent_linked_calls_keep_their_id_on_a_shared_model(
 
 
 def _linked_checkpoint_process(run_id: str, resume: str, store_path: str) -> None:
-    store_class = runpy.run_path(str(Path(__file__).parents[1] / "test_trace_run.py"))[
-        "_SqliteTraceStore"
-    ]
-    external = trace_for_run(run_id, store=store_class(Path(store_path)), resume=resume == "resume")
+    external = trace_for_run(
+        run_id, store=TraceRunFileStore(Path(store_path)), resume=resume == "resume"
+    )
     assert external is not None
     server = Server(url=os.environ["LANGFUSE_BASE_URL"])
     generator = LangChainGenerator(trace_approval=_link_policy(server, lambda _: True))
@@ -607,6 +639,7 @@ def test_linked_checkpoint_resume_in_new_process_keeps_trace_without_repeating_m
         )
     }
     worker_env["NETRC"] = os.devnull
+    worker_env["PYTHON_DOTENV_DISABLED"] = "1"
     first_run = f"private-run-{uuid4().hex}"
     second_run = f"private-run-{uuid4().hex}"
 
@@ -620,7 +653,7 @@ def test_linked_checkpoint_resume_in_new_process_keeps_trace_without_repeating_m
                 __file__,
                 run_id,
                 action,
-                str(tmp_path / "traces.sqlite"),
+                str(tmp_path / "trace-runs"),
             ],
             timeout=20,
             env=worker_env,
@@ -1104,3 +1137,62 @@ def test_graph_callbacks_still_see_the_call(langfuse: Server) -> None:
 
     assert watcher.calls == 1
     assert len(langfuse.received()) == 1
+
+
+def test_startup_policy_groups_model_voice_and_video_on_one_receiver(
+    langfuse: Server, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from adapters import trace_policy
+    from adapters.media_tracing import media_observer
+    from ports.tracing import bind_run_trace, current_run_trace_id
+
+    path = tmp_path / "approval.toml"
+    monkeypatch.setenv("APP_ENV", "pilot")
+    monkeypatch.setenv("LANGFUSE_TRACE_POLICY", str(path))
+    monkeypatch.setattr(trace_policy, "_current", lambda *_: True)
+    policy = f"""
+project = "pilot"
+base_url = "{langfuse.url}"
+public_key = "{os.environ["LANGFUSE_PUBLIC_KEY"]}"
+environment = "pilot"
+expires_at = 2099-01-01T00:00:00Z
+link_runs = true
+"""
+    for stage in ("evaluate-storyboard", "voice-tts-post", "remotion"):
+        fields = (
+            sorted(TRACE_FIELDS)
+            if stage == "evaluate-storyboard"
+            else ["step", "duration", "error_type"]
+        )
+        policy += f"""
+[[grants]]
+step = "{stage}"
+target_id = "private-board"
+version = 1
+fields = {json.dumps(fields)}
+sources = [{{source_namespace="upload", source_id="S01", revision="r1", location="전체"}}]
+"""
+    path.write_text(policy, encoding="utf-8")
+    runtime = trace_policy.runtime_approval()
+    assert runtime and runtime.link_runs
+    model = LangChainGenerator(trace_approval=runtime.model)
+    run_id = uuid4()
+    with bind_run_trace(run_id, enabled=True):
+        scope = TraceScope(step="evaluate-storyboard", target_id="private-board", version=1)
+        assert generate_with_trace(model, "private-input", scope) == ANSWER
+        record = media_observer(
+            runtime.media, target_id="private-board", version=1, trace_id=current_run_trace_id
+        )
+        record("voice-tts-post", "ok", 8)
+        record("remotion", "none", 25)
+        record("compression", "none", 9)
+    spans = _wire_ids(langfuse)
+    assert langfuse.model_calls == 1
+    assert sorted(row["name"] for row in langfuse.spans) == [
+        "evaluate-storyboard",
+        "remotion",
+        "voice-tts-post",
+    ]
+    assert {trace_id for trace_id, _ in spans} == {run_id.bytes}
+    assert len({span_id for _, span_id in spans}) == 3
+    assert all(marker not in _sent(langfuse) for marker in ("private-board", "private-input"))

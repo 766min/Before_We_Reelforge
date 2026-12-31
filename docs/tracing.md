@@ -28,7 +28,7 @@ Langfuse SDK가 공개키, SDK 버전, 무작위 실행 번호도 함께 보냅�
    | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | 받은 키 |
    | `LANGFUSE_BASE_URL` | 인증서의 호스트 이름과 일치하는 `https://` 주소. 로컬 가짜 서버는 루프백 주소에서만 `http://`를 쓸 수 있습니다. |
 
-2. 서버를 조립하는 코드에서 `graph_app_from_env(trace_approval=...)`로 [`TraceApproval`](../src/adapters/tracing.py)을 주입합니다. 승인한 Langfuse 프로젝트를 실제 `LANGFUSE_BASE_URL`과 공개키에 연결하고 승인 환경 목록과 최신 검사 함수를 제공합니다. 기본 서버 시작은 정책을 주입하지 않습니다. 환경변수와 AI 수신처 승인만으로는 기록이 시작되지 않습니다.
+2. 기본 서버에서는 `APP_ENV`와 `LANGFUSE_TRACE_POLICY`를 지정합니다. 뒤의 값은 승인 담당자만 수정할 수 있는 저장소 밖 TOML 파일의 절대 경로입니다. 아래 [전송 승인 파일](#전송-승인-파일)을 참고하세요. 키와 AI 수신처 승인만으로는 기록하지 않습니다. 직접 조립하는 테스트에서는 기존처럼 `graph_app_from_env(trace_approval=...)`로 모델 기록만 주입할 수 있습니다.
 3. AI 호출부는 자체 전송 검사를 마친 뒤 현재 대상과 단계를 넘깁니다. P01 최초 정제의 예입니다.
 
    ```python
@@ -51,7 +51,37 @@ Langfuse SDK가 공개키, SDK 버전, 무작위 실행 번호도 함께 보냅�
 | 콘티 수정 | `revise-storyboard` |
 | 콘티 평가 | `evaluate-storyboard` |
 
-표는 공용 포트가 받는 이름입니다. 각 호출부의 연결과 검증 상태는 해당 작업에서 확인합니다. 음성·영상 측정은 별도 승인 전까지 로컬에서 확인합니다.
+최초 정제와 재정제는 같은 이름을 씁니다. [TIL 호출](tracing-til.md)과 [콘티 호출](tracing-storyboard.md)은 실제로 모델을 다시 호출할 때마다 기록을 시도합니다. 승인되지 않은 [음성·영상](tracing-media.md)은 로컬에서만 측정합니다.
+
+## 전송 승인 파일
+
+다음은 가상의 원문 하나를 사용한 예입니다. 실제 승인과 별도로 이 예시만으로 전송을 허용하지 마세요. 실제 파일에는 공개키만 적고 비밀키, 본문, 파일 경로는 넣지 않습니다. 파일은 사용자 업로드와 분리하고 서버에는 읽기 권한만 부여하세요.
+
+```toml
+project = "example-project"
+base_url = "https://example.invalid"
+public_key = "example-public"
+environment = "pilot"
+expires_at = 2026-01-01T00:00:00Z
+link_runs = false
+
+[[grants]]
+step = "refine-til"
+fields = ["step", "duration", "error_type", "model", "tokens", "tier", "environment"]
+sources = [{source_namespace="upload", source_id="S01", revision="r1", location="전체"}]
+
+[[grants]]
+step = "remotion"
+target_id = "example-board"
+version = 1
+fields = ["step", "duration", "error_type"]
+sources = [{source_namespace="upload", source_id="S01", revision="r1", location="전체"}]
+```
+
+- 예시는 만료된 값입니다. 승인된 프로젝트의 주소와 공개키가 서버 설정과 같아야 합니다. 기본 OTLP 경로 `api/public/otel/v1/traces`만 지원합니다. `environment`는 `APP_ENV`를 소문자로 바꾼 값입니다. `expires_at`에 시간대를 포함하세요.
+- 승인한 단계마다 `[[grants]]`를 둡니다. 정제는 원문 전체를, 나머지는 원문 전체와 대상 ID·판본을 지정합니다. 평가·원문 비교는 정제본, 콘티 생성은 채택한 TIL, 수정·콘티 평가·미디어는 해당 콘티 판본을 사용합니다. 승인 파일의 원문 참조와 ID는 로컬 대조에만 씁니다. 대상을 미리 알 수 없으면 승인 전의 해당 기록은 남지 않습니다.
+- [서버 정책](../src/adapters/trace_policy.py)은 모델 호출과 전송 직전에 원문 공유 상태를 다시 조회합니다. 콘티 제작에는 최신 채택과 평가가 필요하며 미디어는 공유가 허용된 콘티만 기록합니다. 권한 미확인, 판본 불일치, 만료, 삭제, 파일 내용 변경 시 기록을 건너뜁니다. 승인 내용을 바꾼 뒤 서버를 재시작합니다.
+- [실행 연결](tracing-resume.md)을 별도로 승인했을 때만 `link_runs = true`로 지정합니다. 같은 실행의 판본은 외부 UUID를 공유하되 판본마다 전송 승인이 필요합니다. `REELFORGE_DATA_DIR/trace-runs-<수신처 해시>`를 실행 데이터와 함께 보관하세요. 프로젝트·주소·공개키·환경 중 하나가 바뀌면 기존 매핑을 쓰지 않습니다. 승인이 철회되거나 만료되면 매핑 조회와 새 파일 저장도 중단합니다. 기존 매핑 파일은 자동 삭제하지 않습니다. 재개할 때 매핑을 읽지 못하면 기록을 생략합니다. 기본값은 연결 끄기입니다.
 
 새 호출별 경로는 승인된 모델 호출에만 콜백을 넘깁니다. 그래프에 별도 기록기를 붙일 필요가 없습니다. 기존 호출자의 `LangChainGenerator(trace=...)`와 TIL 조립 함수의 `author_trace`, `evaluator_trace` 옵션은 `refine-til`, `generate-storyboard`, `evaluate-storyboard`만 받습니다. 기존 옵션의 사전 승인 책임은 해당 호출자에게 있고, 신규 단계는 호출별 정책이 필요합니다.
 
