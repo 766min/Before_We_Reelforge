@@ -10,6 +10,9 @@ from common.config import optional
 from common.exceptions import FatalError
 
 _FORMAT = "%(asctime)s [%(levelname)s] %(name)s:%(lineno)d - %(message)s"
+_MASKED_NAMES = frozenset(
+    {"PGPASSWORD", "SMTP_USER", "SMTP_FROM", "INITIAL_ADMIN_EMAIL", "LANGFUSE_TRACE_POLICY"}
+)
 _SECRET_SUFFIXES = ("_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_WEBHOOK_URL")
 _PATTERNS = (
     # 한글은 \w라서 "는sk-"를 못 잡으므로 이 패턴의 경계만 ASCII로 본다
@@ -48,7 +51,7 @@ def _mask_personal(text: str) -> str:
 def mask(text: str) -> str:
     """키, 토큰, 이메일, 휴대폰 번호를 ***로 바꾼다."""
     for key, value in os.environ.items():
-        if key in {"PGPASSWORD", "SMTP_USER", "SMTP_FROM", "INITIAL_ADMIN_EMAIL"} and value:
+        if key in _MASKED_NAMES and value:
             text = text.replace(value, "***")
         elif key.endswith(_SECRET_SUFFIXES) and len(value) >= 8:
             text = text.replace(value, "***")

@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
+from uuid import UUID
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
@@ -13,9 +14,11 @@ from adapters.approved_video import ApprovedVideos
 from adapters.buffer import BufferPublisher
 from adapters.db import connect
 from adapters.elevenlabs import ElevenLabs, speaker_voices
+from adapters.media_tracing import MediaTraceApproval, media_observer
 from adapters.persona_records import check_personas
 from adapters.storyboard_bodies import StoryboardBodies
 from adapters.storyboard_records import StoryboardRecords
+from adapters.video import MediaObserver
 from common.config import require
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from ports.notifier import Notifier
@@ -142,6 +145,8 @@ def production_build(
     video_folder: Path,
     compare_originals: bool = False,
     cleanup_enabled: bool = False,
+    media_trace_approval: MediaTraceApproval | None = None,
+    media_trace_id: Callable[[], UUID | None] | None = None,
 ) -> Build:
     """til_build에 콘티, 제작, 게시·복구(P04부터 F01·X01·C01까지)를 더 잇는다.
 
@@ -163,6 +168,8 @@ def production_build(
         본인만 열 수 있어야 한다.
     video_folder: 음성과 승인 전 영상을 두는 서버 폴더(/app/videos).
     cleanup_enabled: True일 때만 C01의 전용 서버 영상 삭제를 허용한다. 기본값은 False다.
+    media_trace_approval: 음성과 영상 관측의 별도 전송 승인. 없으면 로컬에서만 측정한다.
+    media_trace_id: 현재 제작 실행의 외부 전용 ID를 읽는 함수. 넣었는데 ID가 없으면 보내지 않는다.
     """
     for label, value in (
         ("설정 버전", config_rev),
@@ -294,9 +301,32 @@ def production_build(
         folder=video_folder,
     )
 
+    def observe(s: State) -> MediaObserver | None:
+        if media_trace_approval is None:
+            return None
+        selected = s.get("selected_id")
+        row = s.get("results", {}).get(selected) if selected else None
+        if row is None:
+            return None
+        return media_observer(
+            media_trace_approval,
+            target_id=row["candidate_id"],
+            version=row["revision"],
+            trace_id=media_trace_id,
+        )
+
     def speak(s: State) -> Update:
         # 음성 전송 검사는 State를 받지 않아, 이 실행이 채택한 TIL을 보게 여기서 묶는다
-        return replace(voice, may_send=replace(preflight, check_til=partial(til_ok, s)))(s)
+        observer = observe(s)
+        speech = voice.speech
+        if observer is not None and isinstance(speech, ElevenLabs):
+            speech = speech.with_media_observer(observer)
+        return replace(
+            voice,
+            may_send=replace(preflight, check_til=partial(til_ok, s)),
+            speech=speech,
+            media_observer=observer,
+        )(s)
 
     def can_share(s: State) -> bool:
         row = s["results"][s["selected_id"]]
@@ -319,7 +349,11 @@ def production_build(
             "P04": partial(run_board, p04),
             "P05": partial(run_board, p05),
             "E01": wrap_evaluator(evaluate, find_body=bodies.settle_body, check_til=til_ok),
-            **video_nodes(voice, load_til=load_til),
+            **video_nodes(
+                voice,
+                load_til=load_til,
+                observer_for=observe if media_trace_approval is not None else None,
+            ),
             "M01": speak,
             **publication.as_graph_nodes(),
             "X01": RecoverPublicationNode(

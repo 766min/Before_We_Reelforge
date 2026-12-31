@@ -152,7 +152,7 @@ class OriginalJudge:
             data,
             sharing,
             lambda data, request: self._clear(data, request, sharing),
-            lambda request: self._ask(request, first),
+            lambda request: self._ask(request, first, refs),
         )
 
     def _body(self, ref: SourceRef, source: AdoptionSource) -> str:
@@ -208,10 +208,13 @@ class OriginalJudge:
             ),
         )
 
-    def _ask(self, request: Request, first: DocumentRef) -> Verdict:
+    def _ask(self, request: Request, first: DocumentRef, refs: tuple[SourceRef, ...]) -> Verdict:
         """번호가 실제 줄인지, 이번 요청의 답인지는 compare_originals가 본다."""
         scope = TraceScope(
-            step="compare-original", target_id=first.document_id, version=first.version
+            step="compare-original",
+            target_id=first.document_id,
+            version=first.version,
+            lineage=refs,
         )
         answer = _Answer.model_validate_json(
             generate_with_trace(self.model.llm, _text(request), scope)

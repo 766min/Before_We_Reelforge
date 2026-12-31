@@ -469,7 +469,10 @@ class ReviewNode:
         text = instructions + json.dumps(data, ensure_ascii=False)
         self._clear(topic, text, evaluation_id, drafts, self.model)
         scope = TraceScope(
-            step="evaluate-til", target_id=target.document_id, version=target.version
+            step="evaluate-til",
+            target_id=target.document_id,
+            version=target.version,
+            lineage=tuple(raw.ref for raw in topic.sources),
         )
         return generate_with_trace(self.model.llm, text, scope)
 

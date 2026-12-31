@@ -15,19 +15,23 @@ from adapters.llm import LangChainGenerator
 from adapters.notion import DATA_SOURCES
 from adapters.slack import SlackNotifier
 from adapters.storyboard_bodies import StoryboardBodies
+from adapters.trace_policy import RuntimeApproval
 from adapters.tracing import TraceApproval
 from common.config import langfuse_base_url, optional, require
 from common.exceptions import FatalError
+from ports.tracing import current_run_trace_id
 
 from .booking_api import booking_router
 from .pipeline import _evidence, production_build, services_from_env
 from .recovery_api import recovery_router
 from .recovery_wiring import PrivateVideoStorage
 from .review_api import review_router
+from .runs import with_trace_run_store
 from .selection_api import selection_router
 from .server_wiring import GraphAppConfig, create_graph_app
 from .til_pipeline import build_til_nodes_from_env, model_from_env
 from .topic_discovery import TopicDiscoveryRunner
+from .trace_run import TraceRunFileStore
 
 PROMPT_LABEL = "REELFORGE_PROMPT_LABEL"
 CLEANUP_ENABLED = "REELFORGE_VIDEO_CLEANUP_ENABLED"
@@ -47,7 +51,9 @@ ACCESS = ("DATABASE_URL", "LLM_API_KEY", "TTS_API_KEY", "BUFFER_API_KEY", "DRIVE
 LANGFUSE = ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_BASE_URL")
 
 
-def graph_app_from_env(*, trace_approval: TraceApproval | None = None) -> FastAPI:
+def graph_app_from_env(
+    *, trace_approval: TraceApproval | None = None, runtime: RuntimeApproval | None = None
+) -> FastAPI:
     """설정이 빠졌거나 허용하지 않은 곳으로 보내게 돼 있으면 외부를 부르기 전에 멈춘다."""
     needed = SETTINGS + ACCESS + (LANGFUSE if optional(PROMPT_LABEL, "") else ())
     if missing := [name for name in needed if not optional(name, "").strip()]:
@@ -65,6 +71,9 @@ def graph_app_from_env(*, trace_approval: TraceApproval | None = None) -> FastAP
     project = require("LLM_PROJECT_ID")
     folder = Path(require("REELFORGE_DATA_DIR")).resolve()
     files, notifier = DriveFiles(), SlackNotifier()
+    if runtime is not None:
+        trace_approval = runtime.model
+    linked = runtime is not None and runtime.link_runs
     make_llm = partial(LangChainGenerator, trace_approval=trace_approval)
 
     til = build_til_nodes_from_env(
@@ -92,7 +101,14 @@ def graph_app_from_env(*, trace_approval: TraceApproval | None = None) -> FastAP
         storyboard_folder=folder / "storyboards",
         video_folder=video_folder,
         cleanup_enabled=cleanup_enabled,
+        media_trace_approval=runtime.media if runtime else None,
+        media_trace_id=current_run_trace_id if linked else None,
     )
+    if runtime and linked:
+        store = TraceRunFileStore(
+            folder / f"trace-runs-{runtime.receiver_id}", allowed=runtime.allow_mapping
+        )
+        build = with_trace_run_store(build, store)
     find_body = StoryboardBodies(files, storyboards_folder_id).find_body
     return create_graph_app(
         GraphAppConfig(

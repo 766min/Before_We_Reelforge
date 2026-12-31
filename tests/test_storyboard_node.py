@@ -13,6 +13,7 @@ from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
 from test_graph import TIL_SHA256, Run  # type: ignore[import-not-found]  # tests는 패키지가 아니다
@@ -25,6 +26,7 @@ from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from common.private_folder import make_private_folder, others_allowed
 from ports.prompt import Prompt
 from ports.storyboards import StoredStoryboard
+from ports.tracing import TraceScope, bind_run_trace
 from reelforge import runs
 from reelforge.contracts.documents import DocumentRef
 from reelforge.evaluation import (
@@ -906,6 +908,25 @@ def test_one_empty_persona_stops_all_three(monkeypatch: pytest.MonkeyPatch) -> N
     with pytest.raises(ManualRequiredError, match="run-1-suseong.*persona"):
         world.node(state())
     assert not world.inputs
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_storyboard_workers_use_the_active_run_approval_scope(linked: bool) -> None:
+    seen: list[UUID | None] = []
+
+    class TracedWorld(World):
+        def generate_traced(self, prompt: str, scope: TraceScope) -> str:
+            seen.append(scope.external_trace_id)
+            return self.generate(prompt)
+
+    world = TracedWorld(SimpleNamespace(last_version=lambda _: 0))
+    world.replies = {speaker: [CONFLICT] for speaker in SPEAKERS}
+    trace_id = uuid4() if linked else None
+    with bind_run_trace(trace_id, enabled=True), pytest.raises(ManualRequiredError):
+        world.node(state())
+
+    assert len(world.inputs) == len(SPEAKERS)
+    assert seen == ([trace_id] * len(SPEAKERS) if linked else [])
 
 
 def test_conflict_keeps_only_the_references() -> None:

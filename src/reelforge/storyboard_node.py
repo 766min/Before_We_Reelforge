@@ -17,6 +17,7 @@ from common.private_folder import make_private_folder, others_allowed
 from ports.llm import TextGenerator
 from ports.prompt import Prompt
 from ports.storyboards import StoredEvaluation, StoredStoryboard, StoryboardStore
+from ports.tracing import carry_run_trace
 from storyboard.generate import (
     PERSONAS,
     Draft,
@@ -164,9 +165,10 @@ class StoryboardNode:
         if other and None in written.values():
             raise ManualRequiredError(f"다른 템플릿으로 쓴 콘티와 섞이게 됩니다: {other}")
         prompt = self.load_prompt(s) if None in written.values() else None
+        write = carry_run_trace(self._write)
         with ThreadPoolExecutor(len(plans)) as pool:
             writing = {
-                id_: pool.submit(self._write, s, til, plan, prompt)
+                id_: pool.submit(write, s, til, plan, prompt)
                 for id_, plan in plans.items()
                 if isinstance(plan, _Job)
             }

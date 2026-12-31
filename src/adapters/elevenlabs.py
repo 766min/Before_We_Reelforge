@@ -8,6 +8,7 @@ import sys
 import wave
 from collections.abc import Callable
 from contextlib import suppress
+from copy import copy
 from itertools import pairwise
 from time import monotonic
 
@@ -67,6 +68,22 @@ class ElevenLabs:
         self._key = require("TTS_API_KEY")
         self.model = require("TTS_MODEL_ID")
         self._media_observer = media_observer
+
+    def with_media_observer(
+        self, observer: Callable[[str, str, float | None], None]
+    ) -> "ElevenLabs":
+        # Shared adapters may serve concurrent storyboard runs.
+        scoped = copy(self)
+        previous = self._media_observer
+
+        def combined(step: str, outcome: str, duration_ms: float | None) -> None:
+            if previous is not None:
+                with suppress(Exception):
+                    previous(step, outcome, duration_ms)
+            observer(step, outcome, duration_ms)
+
+        scoped._media_observer = combined
+        return scoped
 
     def speak(self, text: str, voice_id: str) -> Speech:
         if not _is_voice_id(voice_id):

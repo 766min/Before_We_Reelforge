@@ -676,6 +676,7 @@ def test_resume_asks_once_and_keeps_one_record(
     found = review.node(review.s)
     assert review.node(review.s) == found and found["til_status"] == "READY"
     assert len(review.asked) == 1 and [r.evaluation_id for r in review.kept] == [evaluation_id]
+    assert review.scopes[0].lineage == tuple(raw.ref for raw in review.world.sources)
     assert review.scopes == [
         TraceScope(
             step="evaluate-til", target_id=review.ref.document_id, version=review.ref.version

@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from importlib.metadata import version
 from os import getenv
 from threading import Lock
+from time import time_ns
 from typing import Any, get_args
 from uuid import UUID, uuid4
 
@@ -36,7 +37,7 @@ from opentelemetry.sdk.trace.sampling import (
     SamplingResult,
     TraceIdRatioBased,
 )
-from opentelemetry.trace import Link, SpanKind, TraceState
+from opentelemetry.trace import Link, SpanKind, Tracer, TraceState
 from opentelemetry.util.types import Attributes
 from requests import PreparedRequest, Request, Response, Session
 
@@ -70,6 +71,31 @@ _SPAN_ATTRIBUTES = frozenset(
         "langfuse.internal.is_app_root",
     }
 )
+_MEDIA_TRACER = "reelforge.media"
+_MEDIA_ATTRIBUTES = frozenset(
+    {
+        "langfuse.observation.type",
+        "langfuse.observation.level",
+        "langfuse.observation.status_message",
+        "langfuse.internal.is_app_root",
+    }
+)
+_VOICE_ERRORS = frozenset(
+    {
+        "rate_limit",
+        "server_error",
+        "transport_error",
+        "http_rejected",
+        "invalid_response",
+        "unexpected_error",
+    }
+)
+_VIDEO_ERRORS = frozenset(
+    {"does_not_fit", "fatal", "retryable", "manual_required", "unexpected", "rejected"}
+)
+_VIDEO_STAGES = frozenset(
+    {"timeline", "remotion", "ffmpeg_sound", "compression", "final_quality", "tile_check", "reuse"}
+)
 _log = logging.getLogger(__name__)
 _lock = Lock()
 
@@ -83,7 +109,14 @@ class _Connection:
     environment: str
 
 
-_clients: dict[str, tuple[_Connection, Langfuse]] = {}
+@dataclass(frozen=True)
+class _Receiver:
+    connection: _Connection
+    client: Langfuse
+    media_tracer: Tracer
+
+
+_clients: dict[str, _Receiver] = {}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -489,6 +522,10 @@ def _connection() -> _Connection:
 
 
 def _client(connection: _Connection) -> Langfuse:
+    return _receiver(connection).client
+
+
+def _receiver(connection: _Connection) -> _Receiver:
     public_key = connection.public_key
     with _lock:
         if public_key not in _clients:
@@ -519,19 +556,109 @@ def _client(connection: _Connection) -> Langfuse:
             except Exception:
                 provider.shutdown()
                 raise
-            _clients[public_key] = (connection, client)
-        first, client = _clients[public_key]
-    if first != connection:
+            _clients[public_key] = _Receiver(connection, client, provider.get_tracer(_MEDIA_TRACER))
+        receiver = _clients[public_key]
+    if receiver.connection != connection:
         # SDK는 공개키마다 첫 연결을 계속 쓴다. 그대로 두면 바꾸기 전 서버로 보낸다
         raise FatalError("실행 중에 Langfuse 설정이 바뀌었습니다. 프로그램을 다시 시작하세요.")
-    return client
+    return receiver
+
+
+def record_media_span(
+    *,
+    step: str,
+    outcome: str,
+    duration_ms: float | None,
+    base_url: str,
+    public_key: str,
+    allowed: Callable[[str | None], bool],
+    external_trace_id: UUID | None,
+) -> None:
+    """Use the private provider and checked exporter without inheriting parent data."""
+    ended = time_ns()
+    if not _enabled():
+        return
+    if step == "voice-reuse":
+        if duration_ms is not None:
+            return
+    elif duration_ms is None or not 0 <= duration_ms <= ended / 1_000_000:
+        return
+    if not _media_outcome_allowed(step, outcome):
+        return
+    try:
+        connection = _connection()
+        if connection.public_key != public_key or connection.base_url != base_url:
+            return
+        environment = connection.environment or None
+        if not allowed(environment):
+            return
+
+        def send_check() -> bool:
+            try:
+                return _enabled() and allowed(environment) and _connection() == connection
+            except Exception as error:
+                _warn(error)
+                return False
+
+        tracer = _receiver(connection).media_tracer
+        attributes: dict[str, str] = {"langfuse.observation.type": "span"}
+        if outcome not in ("ok", "none"):
+            attributes["langfuse.observation.level"] = "ERROR"
+            attributes["langfuse.observation.status_message"] = outcome
+        context = set_value(_APPROVAL_KEY, send_check, Context())
+        root = _ROOT_ID.set(
+            (external_trace_id.int, False) if external_trace_id is not None else None
+        )
+        try:
+            span = tracer.start_span(
+                step,
+                context=context,
+                attributes=attributes,
+                start_time=ended - int((duration_ms or 0) * 1_000_000),
+            )
+            span.end(end_time=ended)
+        finally:
+            _ROOT_ID.reset(root)
+    except Exception as error:
+        _warn(error)
+
+
+def _media_outcome_allowed(step: str, outcome: str) -> bool:
+    if step == "voice-reuse":
+        return outcome == "ok"
+    if step == "voice-tts-post":
+        return outcome == "ok" or outcome in _VOICE_ERRORS
+    return step in _VIDEO_STAGES and (outcome == "none" or outcome in _VIDEO_ERRORS)
+
+
+def _safe_media_span(span: ReadableSpan) -> bool:
+    attributes = span.attributes or {}
+    if (
+        not _MEDIA_ATTRIBUTES.issuperset(attributes)
+        or attributes.get("langfuse.observation.type") != "span"
+        or span.status.description
+    ):
+        return False
+    if "langfuse.observation.status_message" not in attributes:
+        return "langfuse.observation.level" not in attributes and _media_outcome_allowed(
+            span.name, "ok" if span.name.startswith("voice-") else "none"
+        )
+    outcome = attributes["langfuse.observation.status_message"]
+    return (
+        attributes.get("langfuse.observation.level") == "ERROR"
+        and isinstance(outcome, str)
+        and outcome not in ("ok", "none")
+        and _media_outcome_allowed(span.name, outcome)
+    )
 
 
 def _safe_span(span: ReadableSpan) -> bool:
     """SDK가 붙인 전송 속성까지 확인한다. 정해 둔 형식을 벗어나면 기록 전체를 버린다."""
-    if not is_langfuse_span(span) or span.name not in get_args(Step):
-        return False
     if span.parent or span.events or span.links or span.resource.attributes:
+        return False
+    if span.instrumentation_scope and span.instrumentation_scope.name == _MEDIA_TRACER:
+        return _safe_media_span(span)
+    if not is_langfuse_span(span) or span.name not in get_args(Step):
         return False
     attributes = span.attributes or {}
     if not _SPAN_ATTRIBUTES.issuperset(attributes):
