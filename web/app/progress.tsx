@@ -29,6 +29,30 @@ type Queued = {
 };
 export type Overview = { runs: Work[]; queued: Queued[]; next_run_at: string | null };
 type Step = { node: string; status: string; created_at: string; findings?: string[] };
+// progress_api.py의 GET /progress/{run_id}/diagnosis. 팀장에게만 온다
+type Evaluation = {
+  document_id: string;
+  version: number;
+  evaluation_id: string;
+  decision: "READY" | "REJECT" | "HOLD";
+  release: "CLEAR" | "BLOCK";
+  requests_resolved: boolean | null;
+  facts_and_limits_preserved: boolean | null;
+  new_errors: boolean | null;
+  adopted: boolean | null;
+  created_at: string;
+};
+type Diagnosis = {
+  run_status: string;
+  til_status: string | null;
+  adoption_blocked: boolean;
+  blocked: boolean;
+  record: "OK" | "NONE" | "PARTIAL" | "MISMATCH";
+  duplicate: boolean;
+  evaluations: Evaluation[];
+  rounds: { key: string; findings: string[] }[];
+  stops: { node: string; kind: string; failed_at: string; resumed_at: string | null }[];
+};
 export type Place = "adoptions" | "selections" | "reviews" | "confirmations" | "recovery";
 
 const STAGES = ["정제", "콘티", "영상", "예약", "게시"];
@@ -66,6 +90,20 @@ const STEP_STATUS: Record<string, string> = {
   FAILED: "실패",
   UNKNOWN: "결과 모름",
   WAITING: "답 기다림",
+};
+const DECISION = { READY: "통과", REJECT: "탈락", HOLD: "보류" };
+const RESULT: Record<string, string> = { READY: "평가 통과", REJECT: "평가 탈락", HOLD: "평가 보류" };
+const KIND: Record<string, string> = {
+  TEMPORARY: "일시 오류",
+  PERMANENT: "영구 실패",
+  MANUAL: "사람 확인 필요",
+  UNKNOWN: "분류하지 못한 오류",
+};
+const RECORD: Record<Diagnosis["record"], string> = {
+  OK: "",
+  NONE: "평가 기록이 없어요.",
+  PARTIAL: "평가 기록은 있는데 걸린 점 기록이 일부 없어요.",
+  MISMATCH: "판본이 맞지 않아 걸린 점을 붙이지 않았어요.",
 };
 const QUEUED: Record<Queued["state"], string> = {
   READY: "다음 자동 실행 때 정제를 시작해요",
@@ -225,6 +263,7 @@ export function ProgressBoard({
                     key={work.run_id}
                     work={work}
                     todo={mine(work) ? place(work) : undefined}
+                    admin={role === "ADMIN"}
                     go={go}
                   />
                 ))}
@@ -239,10 +278,12 @@ export function ProgressBoard({
 function Row({
   work,
   todo,
+  admin,
   go,
 }: {
   work: Work;
   todo?: Place;
+  admin: boolean;
   go: (to: Place, runId: string) => void;
 }) {
   const stage = work.status === "PUBLISHED" ? STAGES.length : (NODES[work.node ?? ""]?.[0] ?? 0);
@@ -274,15 +315,111 @@ function Row({
         ))}
       </ol>
       <small>{describe(work)}</small>
-      <History work={work} />
+      <History work={work} admin={admin} />
     </li>
   );
 }
 
-function History({ work }: { work: Work }) {
+function lasted(from: string, to: string | null) {
+  const seconds = Math.max(0, Math.round(((to ? Date.parse(to) : Date.now()) - Date.parse(from)) / 1000));
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes ? `${minutes}분 ` : ""}${seconds % 60}초`;
+}
+
+const said = (value: boolean | null) => (value === null ? "확인 못 함" : value ? "예" : "아니오");
+
+function Why({ work, found }: { work: Work; found: Diagnosis }) {
+  const note = found.blocked
+    ? "원문을 지금 공유할 수 있는지 확인되지 않아 판본별 평가 사유와 비교 결과는 보여 주지 않아요."
+    : found.evaluations.length || found.til_status
+      ? RECORD[found.record]
+      : "";
+  // 끝난 실행은 언제까지 멈췄는지 알 근거가 없어 기간을 세지 않는다
+  const over = finished({ ...work, status: found.run_status });
+  return (
+    <div className="diagnosis">
+      {note && <p>{note}</p>}
+      {found.duplicate && <p>같은 판의 평가가 두 번 이상 남아 있어요.</p>}
+      <ul>
+        {found.evaluations.map((one, index) => {
+          const key = `${one.document_id}@${one.version}`;
+          const lines = found.rounds.find((round) => round.key === key)?.findings;
+          const compared = [
+            one.requests_resolved,
+            one.facts_and_limits_preserved,
+            one.new_errors,
+          ].some((value) => value !== null);
+          return (
+            <li key={one.evaluation_id}>
+              <strong>
+                {index + 1}차 평가 · {key} · {DECISION[one.decision]}
+                {one.release === "BLOCK" && " · 공유 차단"}
+              </strong>
+              <small title={one.evaluation_id}>평가 {one.evaluation_id.slice(0, 8)}</small>
+              {!!lines?.length && <small>걸린 점: {lines.join(" / ")}</small>}
+              {compared && (
+                <small>
+                  앞 판과 비교 · 고칠 점 반영 {said(one.requests_resolved)} · 사실과 조건 보존{" "}
+                  {said(one.facts_and_limits_preserved)} · 새 오류 {said(one.new_errors)}
+                </small>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {found.til_status && <p>최종 결과: {RESULT[found.til_status] ?? found.til_status}</p>}
+      {found.adoption_blocked && <p>채택이 차단됐어요. 채택 단계의 걸린 점을 확인해 주세요.</p>}
+      {found.stops.map((stop) => (
+        <p key={`${stop.node} ${stop.failed_at}`}>
+          {NODES[stop.node]?.[1] ?? stop.node} · {KIND[stop.kind]} · {at(stop.failed_at)}
+          {stop.resumed_at
+            ? `부터 ${lasted(stop.failed_at, stop.resumed_at)} 멈춘 뒤 다시 시작`
+            : over
+              ? "에 멈춤 · 재시작 기록 없음"
+              : `부터 지금까지 ${lasted(stop.failed_at, null)}`}
+        </p>
+      ))}
+      {!over && found.stops.some((stop) => !stop.resumed_at) && place(work) === "recovery" && (
+        <p>이어 갈 수 있는지는 ‘멈춘 이유 보기’에서 확인해 주세요.</p>
+      )}
+    </div>
+  );
+}
+
+function History({ work, admin }: { work: Work; admin: boolean }) {
   // undefined는 아직 열지 않은 상태, null은 불러오지 못한 상태
   const [steps, setSteps] = useState<Step[] | null>();
   const [open, setOpen] = useState(false);
+  const [found, setFound] = useState<Diagnosis | null>();
+  useEffect(() => {
+    if (!open || !admin) return;
+    let live = true;
+    let latest = 0;
+    let busy = false;
+    // 실행 상태가 그대로여도 공유가 철회될 수 있어 10초마다 다시 읽고, 읽는 동안에는 앞 상세를 숨긴다
+    function read() {
+      const mine = ++latest;
+      setFound(undefined);
+      busy = !document.hidden;
+      if (!busy) return;
+      api<Diagnosis>("GET", `/progress/${encodeURIComponent(work.run_id)}/diagnosis`)
+        .catch(() => null)
+        .then((diagnosis) => {
+          if (!live || mine !== latest) return;
+          busy = false;
+          setFound(diagnosis);
+        });
+    }
+    read();
+    const timer = setInterval(() => busy || read(), 10_000);
+    document.addEventListener("visibilitychange", read);
+    return () => {
+      live = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", read);
+      setFound(undefined);
+    };
+  }, [open, admin, work.node, work.node_status, work.since]);
   useEffect(() => {
     if (!open) return;
     let live = true;
@@ -304,6 +441,9 @@ function History({ work }: { work: Work }) {
       <summary>지나온 단계</summary>
       {steps === undefined && <p>불러오고 있어요.</p>}
       {steps === null && <p>불러오지 못했어요. 닫았다가 다시 열어 주세요.</p>}
+      {admin && found === undefined && <p>평가 진단을 불러오고 있어요.</p>}
+      {admin && found && <Why work={work} found={found} />}
+      {admin && found === null && <p>평가 진단을 불러오지 못했어요.</p>}
       <ol className="history">
         {steps?.map((step, index) => (
           <li key={index}>

@@ -628,6 +628,18 @@ input.wide {
   border-top-style: dashed;
   color: #a3341a;
 }
+.diagnosis ul {
+  display: grid;
+  gap: 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.diagnosis li {
+  display: grid;
+  overflow-wrap: anywhere;
+}
+
 .history {
   margin-top: 8px;
   font-size: 15px;
@@ -660,6 +672,11 @@ input.wide {
   }
   .email {
     flex-basis: 150px;
+  }
+  /* 고정 폭 열이면 단계 이름이 꺾여 상태와 붙어 읽힌다 */
+  .history li {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    column-gap: 12px;
   }
 }
 

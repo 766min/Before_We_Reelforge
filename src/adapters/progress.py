@@ -7,6 +7,9 @@ from typing import Any, Literal
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from psycopg import Connection
 
+from reelforge.contracts.documents import DocumentRef
+
+from . import til_evaluations
 from .db import connect
 from .run_views import LOCKED, open_to_read
 
@@ -51,6 +54,32 @@ class Step:
     status: str
     created_at: datetime
     findings: list[str] = field(default_factory=list)  # 정제본 평가와 채택에서 걸린 점
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    """til_evaluations의 한 줄. 판정과 식별자만 읽고 파일 해시는 읽지 않는다."""
+
+    document_id: str
+    version: int
+    evaluation_id: str
+    decision: str
+    release: str
+    requests_resolved: bool | None
+    facts_and_limits_preserved: bool | None
+    new_errors: bool | None
+    adopted: bool | None
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class Failure:
+    """단계가 오류로 멈춘 한 번. resumed_at은 같은 실행에서 그 단계를 다시 시작한 시각이다."""
+
+    node: str
+    error: str | None
+    failed_at: datetime
+    resumed_at: datetime | None
 
 
 def _my_runs(conn: Connection[tuple[Any, ...]], user_id: str | None) -> list[str] | None:
@@ -133,12 +162,68 @@ def steps(run_id: str, user_id: str | None) -> list[Step]:
     return [Step(*row) for row in rows]
 
 
-def reasons(run_id: str) -> tuple[list[str], str]:
-    """P02의 평가 기록과 ADOPT가 남긴 이유. 시스템이 쓴 문구라 원문은 없다."""
+def _state(run_id: str) -> dict[str, Any]:
     with open_to_read() as saver:
         saved = saver.get_tuple({"configurable": {"thread_id": run_id}})
-    state = saved.checkpoint["channel_values"] if saved else {}
+    return saved.checkpoint["channel_values"] if saved else {}
+
+
+def reasons(run_id: str) -> tuple[list[str], str]:
+    """P02의 평가 기록과 ADOPT가 남긴 이유. 시스템이 쓴 문구라 원문은 없다."""
+    state = _state(run_id)
     return list(state.get("review_log", [])), state.get("til_reason", "")
+
+
+def judged(run_id: str) -> dict[str, Any]:
+    """P02의 결과를 평가 기록과 대조할 때 보는 값. 원문과 초안 본문은 꺼내지 않는다."""
+    state = _state(run_id)
+    names = (
+        *("review_log", "draft_ref", "til_status", "til_evaluation_id", "til_adoption"),
+        *("source_refs", "topic_id"),  # 지금도 보여도 되는 원문인지 확인한다
+    )
+    return {name: state[name] for name in names if name in state}
+
+
+def evaluations(run_id: str) -> tuple[list[Evaluation], bool]:
+    """이 실행의 평가를 판 순서로 준다. 뒤의 값은 그 판들 중 지금 공유가 막힌 것이 있는가다."""
+    with connect() as conn:
+        rows = conn.execute(
+            "select document_id, version, evaluation_id, decision, release, requests_resolved,"
+            " facts_and_limits_preserved, new_errors, adopted, created_at"
+            " from til_evaluations where run_id = %s order by version, created_at, evaluation_id",
+            (run_id,),
+        ).fetchall()
+        found = [Evaluation(*row) for row in rows]
+        blocked = any(one.release == "BLOCK" for one in found)
+        for document_id, version in {(one.document_id, one.version) for one in found}:
+            # 다른 실행이 나중에 같은 판을 막았을 수 있다
+            latest = til_evaluations.latest(
+                conn, DocumentRef(document_id=document_id, version=version)
+            )
+            blocked = blocked or (latest is not None and latest.release == "BLOCK")
+    return found, blocked
+
+
+def run_status(run_id: str) -> str | None:
+    """실행의 지금 상태. 없는 실행이면 None."""
+    with connect() as conn:
+        row = conn.execute(
+            "select status from workflow_runs where run_id = %s", (run_id,)
+        ).fetchone()
+    return row[0] if row else None
+
+
+def failures(run_id: str) -> list[Failure]:
+    with connect() as conn:
+        rows = conn.execute(
+            "select e.node, e.error, e.created_at, (select min(s.created_at)"
+            " from execution_events s where s.run_id = e.run_id and s.node = e.node"
+            " and s.status = 'STARTED' and s.event_log_id > e.event_log_id)"
+            " from execution_events e where e.run_id = %s and e.status = 'FAILED'"
+            " order by e.event_log_id",
+            (run_id,),
+        ).fetchall()
+    return [Failure(*row) for row in rows]
 
 
 def queued(user_id: str | None) -> list[Queued]:
