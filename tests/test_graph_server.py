@@ -495,3 +495,66 @@ def test_schedule_and_every_answer_use_the_same_graph(
         assert len(outside.booked) == 1
         for path in ("/admin/confirmations", "/admin/publications/unresolved"):
             assert client.get(path).json() == []
+
+
+def test_server_published_notice(
+    ready: Path, wired: list[GraphAppConfig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from test_notices import REEL, gives, stopped  # type: ignore[import-not-found]
+
+    from adapters import run_records, videos
+    from reelforge import runs
+    from reelforge.runs import NoticeBuild
+
+    graph_server.graph_app_from_env()
+    build = wired[-1].build
+    assert isinstance(build, NoticeBuild)
+    run = stopped(
+        answers=1,
+        V01=gives(
+            publication="PUBLISHED",
+            permalink=REEL,
+            approval_digest="approved",
+            buffer_post_id="post",
+            channel_id="channel",
+        ),
+    )
+    monkeypatch.setattr(runs, "open_run", lambda _: nullcontext(None))
+    monkeypatch.setattr(run_records, "set_status", Mock())
+    monkeypatch.setattr(run_records, "claim_notice", Mock(return_value=True))
+    monkeypatch.setattr(runs, "_record_answers", Mock())
+    monkeypatch.setattr(runs, "_record_review", Mock())
+    notifier = Mock()
+    local = NoticeBuild(lambda _: run.app, build.check)
+    runs.proceed("run-1", local, notifier)
+    notifier.send.assert_called_once()
+    assert REEL not in notifier.send.call_args.args[0]
+
+    reviewed = Mock()
+    monkeypatch.setattr(graph_server, "_reviewed", reviewed)
+    monkeypatch.setattr(
+        videos,
+        "publication",
+        lambda _: videos.Publication("run-1", "approved", "PUBLISHED", "post", permalink=REEL),
+    )
+    sharing = Mock(side_effect=[True, False])
+    monkeypatch.setattr(graph_server, "confirm_current_til_sharing", sharing)
+    check = graph_server.PublicationSharing(
+        lambda state: Mock(sha256=state["til_sha256"]), lambda post: post
+    )
+    local = NoticeBuild(lambda _: run.app, check)
+    for allowed in (True, False):
+        runs.proceed("run-1", local, notifier)
+        assert (REEL in notifier.send.call_args.args[0]) == allowed
+    assert sharing.call_count == 2
+    monkeypatch.setattr(
+        videos,
+        "publication",
+        lambda _: videos.Publication("run-1", "previous", "PUBLISHED", "post", permalink=REEL),
+    )
+    runs.proceed("run-1", local, notifier)
+    assert REEL not in notifier.send.call_args.args[0]
+    assert sharing.call_count == 2

@@ -8,7 +8,7 @@ from test_graph import Run, checked, one_by_one  # type: ignore[import-not-found
 
 from common.exceptions import FatalError, ManualRequiredError, RetryableError
 from reelforge.graph import Update
-from reelforge.notices import Notice, notice_for
+from reelforge.notices import Notice, SharingCheck, notice_for
 
 SECRET = "TIL 본문과 비밀"
 
@@ -262,25 +262,138 @@ def test_record_failure_hides_published_reel() -> None:
     assert "이유" in found.details and REEL not in repr(found)
 
 
-def test_published_reel_claimed_once(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("public,allowed", [(True, False), (False, True), (True, True)])
+def test_current_sharing(public: bool, allowed: bool) -> None:
+    run = stopped(
+        answers=1,
+        V01=gives(
+            publication="PUBLISHED",
+            permalink=REEL,
+            approval_digest="old",
+            buffer_post_id="post",
+            channel_id="channel",
+        ),
+    )
+    snapshot = run.app.get_state(run.config)
+    found = notice_for(
+        snapshot, check_sharing=lambda post: SharingCheck(post, public, allowed, "영상 제목")
+    )
+    assert found
+    assert found.delivery_details() == (
+        {"제목": "영상 제목", "릴스": REEL} if public and allowed else {}
+    )
+
+
+@pytest.mark.parametrize("revoked", [True, False])
+def test_published_reel_claimed_once(monkeypatch: pytest.MonkeyPatch, revoked: bool) -> None:
+    from functools import partial
     from unittest.mock import Mock
 
     from adapters import run_records
-    from common.notifications import notify
     from reelforge import runs
 
-    run = stopped(answers=1, V01=gives(publication="PUBLISHED", permalink=REEL))
+    run = stopped(
+        answers=1,
+        V01=gives(
+            publication="PUBLISHED",
+            permalink=REEL,
+            approval_digest="approved",
+            buffer_post_id="post",
+            channel_id="channel",
+        ),
+    )
     monkeypatch.setattr(run_records, "set_status", Mock())
     monkeypatch.setattr(runs, "_record_answers", Mock())
     monkeypatch.setattr(runs, "_record_review", Mock())
     claim = Mock(side_effect=[True, False])
     monkeypatch.setattr(run_records, "claim_notice", claim)
     fake = Mock()
+    allowed = True
+    deferred = []
     for _ in range(2):
-        found = runs._stopped(run.app, run.config, "run-1")
+        found = runs._stopped(
+            run.app,
+            run.config,
+            "run-1",
+            check_sharing=lambda post: SharingCheck(post, True, allowed, "영상 제목"),
+        )
         if found:
-            notify(fake, "run-1", found.alert, found.details)
+            deferred.append(partial(runs._send_notice, fake, "run-1", found))
+    allowed = not revoked
+    for send in deferred:
+        send()
     assert len(claim.call_args_list) == 2
     assert claim.call_args_list[0] == claim.call_args_list[1]
     fake.send.assert_called_once()
-    assert REEL not in fake.send.call_args.args[0]
+    assert fake.send.call_args.args[0].count(REEL) == int(allowed)
+    assert ("영상 제목" in fake.send.call_args.args[0]) == allowed
+
+
+@pytest.mark.parametrize("case", ["timeout", "old", "wrong_post", "invalid", "missing"])
+def test_sharing_evidence_must_match(case: str) -> None:
+    from dataclasses import replace
+
+    from reelforge.notices import PublishedPost
+
+    def check(post: PublishedPost) -> SharingCheck | None:
+        if case == "timeout":
+            raise TimeoutError
+        if case == "missing":
+            return None
+        if case == "old":
+            post = replace(post, approval_digest="previous")
+        if case == "wrong_post":
+            post = replace(post, buffer_post_id="other")
+        return SharingCheck(post, True, True, "영상 제목")
+
+    url = REEL + "?token=secret" if case == "invalid" else REEL
+    run = stopped(
+        answers=1,
+        V01=gives(
+            publication="PUBLISHED",
+            permalink=url,
+            approval_digest="current",
+            buffer_post_id="post",
+            channel_id="channel",
+        ),
+    )
+    found = notice_for(run.app.get_state(run.config), check_sharing=check)
+    assert found and found.alert.name == "PUBLISHED" and found.delivery_details() == {}
+
+
+@pytest.mark.parametrize("title", ["a" * 101, "<@everyone>", "https://example.org"])
+def test_unsafe_title_and_retry(title: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from common.notifications import notify
+    from reelforge.notices import PublishedPost
+
+    run = stopped(
+        answers=1,
+        V01=gives(
+            publication="PUBLISHED",
+            permalink=REEL,
+            approval_digest="current",
+            buffer_post_id="post",
+            channel_id="channel",
+        ),
+    )
+    allowed = True
+
+    def check(post: PublishedPost) -> SharingCheck:
+        return SharingCheck(post, True, allowed, title)
+
+    found = notice_for(run.app.get_state(run.config), check_sharing=check)
+    assert found and found.resolve
+
+    def revoke(wait: float) -> None:
+        nonlocal allowed
+        allowed = False
+
+    monkeypatch.setattr("common.notifications.time.sleep", revoke)
+    fake = Mock()
+    fake.send.side_effect = [RetryableError("retry"), None]
+    notify(fake, "run-1", found.alert, found.resolve)
+    first, second = fake.send.call_args_list
+    assert REEL in first.args[0] and title not in first.args[0]
+    assert REEL not in second.args[0] and title not in second.args[0]
