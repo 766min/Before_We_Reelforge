@@ -190,20 +190,26 @@ def test_failed_scene_gives_nothing_and_is_the_first_to_continue(world: World) -
     assert [text for text, _ in world.spoken] == [*LINES[:2], *LINES[1:]]
 
 
+@pytest.mark.parametrize("level", [logging.INFO, logging.WARNING])
 def test_resume_counts_four_posts_and_four_reuses(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     capsys: pytest.CaptureFixture[str],
+    level: int,
 ) -> None:
     monkeypatch.setenv("TTS_API_KEY", "test-tts-key")
     monkeypatch.setenv("TTS_MODEL_ID", "test-model")
-    caplog.set_level("INFO", logger="adapters.elevenlabs")
-    caplog.set_level("INFO", logger="reelforge.voice_node")
+    caplog.set_level(level, logger="adapters.elevenlabs")
+    caplog.set_level(level, logger="reelforge.voice_node")
     lines = tuple(f"합성용 대사 {n}" for n in range(8))
     storyboard = board(lines)
     posted: list[str] = []
+    events: list[tuple[str, str, float | None]] = []
     reject_fifth = True
+
+    def observe(stage: str, outcome: str, duration_ms: float | None) -> None:
+        events.append((stage, outcome, duration_ms))
 
     def reply(request: httpx.Request) -> httpx.Response:
         text = json.loads(request.content)["text"]
@@ -226,20 +232,37 @@ def test_resume_counts_four_posts_and_four_reuses(
     client = httpx.Client
     monkeypatch.setattr(elevenlabs, "_client", lambda: client(transport=httpx.MockTransport(reply)))
 
+    def build(folder: Path) -> VoiceNode:
+        return replace(
+            World(folder, storyboard).node,
+            speech=elevenlabs.ElevenLabs(media_observer=observe),
+            media_observer=observe,
+        )
+
     def check(folder: Path, new: tuple[str, ...], reused: int) -> None:
         capsys.readouterr()
         posted.clear()
-        node = replace(World(folder, storyboard).node, speech=elevenlabs.ElevenLabs())
-        assert len(node(state())["audio_refs"]) == 8
+        events.clear()
+        assert len(build(folder)(state())["audio_refs"]) == 8
         assert posted == list(new)
+        assert events[:reused] == [("voice-reuse", "ok", None)] * reused
+        attempts = events[reused:]
+        assert [(stage, outcome) for stage, outcome, _ in attempts] == [
+            ("voice-tts-post", "ok")
+        ] * len(new)
+        assert all(elapsed is not None and elapsed >= 0 for _, _, elapsed in attempts)
         records = capsys.readouterr().err.splitlines()
-        assert records.count("voice-reuse") == reused
+        assert records.count("voice-reuse") == (reused if level == logging.INFO else 0)
         assert sum(message.startswith("voice-tts-post outcome=ok ") for message in records) == len(
             new
-        )
+        ) * (level == logging.INFO)
 
     folder = tmp_path / "resume"
-    first = replace(World(folder, storyboard).node, speech=elevenlabs.ElevenLabs())
+    denied = replace(build(folder), may_send=lambda text, *, target_id, version: False)
+    with pytest.raises(ManualRequiredError):
+        denied(state())
+    assert not posted and not events
+    first = build(folder)
     with pytest.raises(RetryableError, match="HTTP 503"):
         first(state())
     assert posted == list(lines[:5])
@@ -247,6 +270,24 @@ def test_resume_counts_four_posts_and_four_reuses(
     reject_fifth = False
     check(folder, lines[4:], reused=4)
     check(tmp_path / "fresh", lines, reused=0)
+
+
+def test_failed_reuse_observer_preserves_existing_result(
+    world: World, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    original = world.node(state())
+    events: list[tuple[str, str, float | None]] = []
+
+    def observe(stage: str, outcome: str, duration_ms: float | None) -> None:
+        events.append((stage, outcome, duration_ms))
+        raise OSError("synthetic observer failure")
+
+    caplog.set_level(logging.INFO, logger="reelforge.voice_node")
+    assert replace(world.node, media_observer=observe)(state()) == original
+    assert events == [("voice-reuse", "ok", None)] * len(LINES)
+    assert world.spoken == [(line, "voiceA") for line in LINES]
+    assert capsys.readouterr().err.splitlines() == ["voice-reuse"] * len(LINES)
+    assert "synthetic observer failure" not in caplog.text
 
 
 @pytest.mark.parametrize(
