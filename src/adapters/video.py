@@ -63,6 +63,7 @@ _ENV = ("PATH", "HOME", "SYSTEMROOT", "USERPROFILE", "LOCALAPPDATA", "TEMP", "TM
 type _Piece = tuple[str, int]  # 글, 나오는 프레임
 # 장면과 자막을 받아 장면마다 연출 계획을 준다. 못 만든 장면은 None이다
 type Stager = Callable[[str, list[Scene], list[list[str]]], list[dict[str, Any] | None]]
+type MediaObserver = Callable[[str, str, float | None], None]
 
 
 @dataclass(frozen=True)
@@ -87,7 +88,9 @@ class _StageResult:
 
 
 @contextmanager
-def measure_video_stage(stage: VideoStage) -> Iterator[_StageResult]:
+def measure_video_stage(
+    stage: VideoStage, *, media_observer: MediaObserver | None = None
+) -> Iterator[_StageResult]:
     """Record a local duration without attaching media data or exception details."""
     started = monotonic_ns()
     result = _StageResult()
@@ -110,14 +113,23 @@ def measure_video_stage(stage: VideoStage) -> Iterator[_StageResult]:
     finally:
         if result.rejected and error_kind == "none":
             error_kind = "rejected"
+        log_to_stderr = False
         with suppress(Exception):
-            if logging.getLogger(__name__).isEnabledFor(logging.INFO):
-                duration_ms = (monotonic_ns() - started) // 1_000_000
-                # Handler error diagnostics can print the active business exception.
+            log_to_stderr = logging.getLogger(__name__).isEnabledFor(logging.INFO)
+        elapsed_ns = None
+        if log_to_stderr or media_observer is not None:
+            with suppress(Exception):
+                elapsed_ns = monotonic_ns() - started
+        if elapsed_ns is not None and log_to_stderr:
+            # Handler error diagnostics can print the active business exception.
+            with suppress(Exception):
                 sys.stderr.write(
-                    f"video_stage stage={stage.value} duration_ms={duration_ms} "
+                    f"video_stage stage={stage.value} duration_ms={elapsed_ns // 1_000_000} "
                     f"error_kind={error_kind}\n"
                 )
+        if elapsed_ns is not None and media_observer is not None:
+            with suppress(Exception):
+                media_observer(stage.value, error_kind, elapsed_ns / 1_000_000)
 
 
 class _Word(BaseModel, strict=True):
@@ -314,6 +326,8 @@ def make_video(
     run_id: str,
     version: int,
     folder: Path = Path("videos"),
+    *,
+    media_observer: MediaObserver | None = None,
 ) -> Video:
     """{folder}/{run_id}/video-vNNN.mp4를 만든다. audio는 장면 순서대로 하나씩이다.
 
@@ -336,22 +350,22 @@ def make_video(
     source = hashlib.sha256(json.dumps(timeline, sort_keys=True).encode()).hexdigest()
     target = folder / run_id / f"video-v{version:03}.mp4"
     if target.exists():
-        return _made_before(target, sum(frames), source)
+        return _made_before(target, sum(frames), source, media_observer)
 
     make_private_folder(target.parent)
     with TemporaryDirectory(dir=target.parent, prefix=".making-") as name:
         work = Path(name)
         silent, done = work / "silent.mp4", work / "done.mp4"
-        with measure_video_stage(VideoStage.REMOTION):
+        with measure_video_stage(VideoStage.REMOTION, media_observer=media_observer):
             _render(timeline, sum(frames), work / "timeline.json", silent)
         # 그리는 동안 원래 파일이 바뀌어도 확인한 음성을 쓴다
         checked = [work / f"{n:03}.wav" for n in range(1, len(voices) + 1)]
         for path, voice in zip(checked, voices, strict=True):
             path.write_bytes(voice)
-        with measure_video_stage(VideoStage.FFMPEG_SOUND):
+        with measure_video_stage(VideoStage.FFMPEG_SOUND, media_observer=media_observer):
             _add_sound(silent, checked, frames, source, done)
-        done = _fit_upload(done, sum(frames), source)
-        if problem := _problem(done, sum(frames), source):
+        done = _fit_upload(done, sum(frames), source, media_observer)
+        if problem := _problem(done, sum(frames), source, media_observer):
             raise RetryableError(problem)
         sha256, note = _hash(done), work / "sha256"
         note.write_text(sha256, encoding="ascii")
@@ -360,7 +374,7 @@ def make_video(
         try:
             os.link(done, target)  # 그사이 다른 쪽이 만들었으면 덮어쓰지 않고 실패한다
         except FileExistsError:
-            return _made_before(target, sum(frames), source)
+            return _made_before(target, sum(frames), source, media_observer)
         # 영상을 둔 쪽만 적는다. 그 직전에 꺼지면 기록이 없어 다음에 사람이 확인한다
         os.replace(note, target.with_suffix(".sha256"))
     return Video(target, sha256)
@@ -423,7 +437,9 @@ def _add_sound(
         raise RetryableError(f"소리를 합치지 못했습니다 (종료 코드 {done.returncode}).")
 
 
-def _fit_upload(path: Path, frames: int, source: str) -> Path:
+def _fit_upload(
+    path: Path, frames: int, source: str, media_observer: MediaObserver | None = None
+) -> Path:
     if path.stat().st_size <= MAX_VIDEO_BYTES:
         return path
 
@@ -441,7 +457,7 @@ def _fit_upload(path: Path, frames: int, source: str) -> Path:
     ):
         if picture.get(key) and picture[key] != "unknown":
             colors.extend([flag, picture[key]])
-    with measure_video_stage(VideoStage.COMPRESSION):
+    with measure_video_stage(VideoStage.COMPRESSION, media_observer=media_observer):
         result = _run(
             [
                 "ffmpeg",
@@ -482,13 +498,13 @@ def _fit_upload(path: Path, frames: int, source: str) -> Path:
     return output
 
 
-def _problem(path: Path, frames: int, source: str) -> str:
-    with measure_video_stage(VideoStage.FINAL_QUALITY) as quality:
+def _problem(path: Path, frames: int, source: str, media_observer: MediaObserver | None) -> str:
+    with measure_video_stage(VideoStage.FINAL_QUALITY, media_observer=media_observer) as quality:
         problem = _quality_problem(path, frames, source)
         quality.rejected = bool(problem)
     if problem:
         return problem
-    with measure_video_stage(VideoStage.TILE_CHECK) as tiles:
+    with measure_video_stage(VideoStage.TILE_CHECK, media_observer=media_observer) as tiles:
         problem = _check_tiles(path, frames)
         tiles.rejected = bool(problem)
     return problem
@@ -566,8 +582,10 @@ def _check_tiles(path: Path, frames: int) -> str:
     return ""
 
 
-def _made_before(target: Path, frames: int, source: str) -> Video:
-    with measure_video_stage(VideoStage.REUSE):
+def _made_before(
+    target: Path, frames: int, source: str, media_observer: MediaObserver | None
+) -> Video:
+    with measure_video_stage(VideoStage.REUSE, media_observer=media_observer):
         note, sha256 = target.with_suffix(".sha256"), _hash(target)
         if not note.exists() or note.read_text(encoding="ascii") != sha256:
             raise ManualRequiredError(
@@ -578,7 +596,7 @@ def _made_before(target: Path, frames: int, source: str) -> Video:
                 "저장 영상이 100 MB를 초과합니다. 기존 파일을 보존하고 관리자에게 문의하세요. "
                 "같은 판본은 재개할 수 없습니다."
             )
-        if _problem(target, frames, source):
+        if _problem(target, frames, source, media_observer):
             raise FatalError(
                 f"{target.name}이 이미 있는데 내용이 다릅니다. 영상 버전을 올려 다시 만드세요."
             )

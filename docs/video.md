@@ -91,6 +91,10 @@ nodes.update(video_nodes(voice, load_til=load_til))
 
 `error_kind`는 성공 시 `none`입니다. 검사에서 규격 불일치나 반복 화면이 확인되면 해당 검사에 `rejected`를 기록합니다. 실행 예외는 `does_not_fit`, `retryable`, `fatal`, `manual_required`, `unexpected` 중 하나로 기록합니다. 파일·경로·명령 인자·ID·예외 본문은 이 로그에 포함하지 않습니다. 로그 기록에 실패해도 기존 영상 결과나 오류를 그대로 반환합니다. 합성 입력과 로컬 로그 수집으로 검증하며, 영상 측정을 Langfuse로 보내려면 별도 승인과 실제 환경 확인이 필요합니다.
 
+#### Opt-in local observer
+
+Pass a keyword-only `media_observer` to `TimelineNode`, `RenderNode` or a direct `make_video` call to receive one callback per measured operation. The callback takes three positional arguments, `(stage, error_kind, duration_ms)`. It receives the stage and outcome labels above and uses the same monotonic interval as stderr, with fractional milliseconds. The callback runs independently of stderr. An ordinary callback exception leaves the video result or original error intact, and cancellation propagates. The default is `None`. Server assembly does not register a callback.
+
 ### Notion의 저장 상태
 
 Publications의 `Storage Status`는 검수·게시 상태와 별개인 [영상 파일의 저장 위치](BEF-34-storage-mapping.md#영상-파일의-생명주기)입니다.
